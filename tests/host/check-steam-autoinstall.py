@@ -240,7 +240,8 @@ with tempfile.TemporaryDirectory(prefix='mdeck-steam-setup-') as tmp:
     swift=Path(tmp)/'Session.swift'
     swift.write_text('''import Foundation
 struct LibraryEntry { var id: Int; var steamClientAppID: Int?; var steamAppID: Int?; var arguments = ""; var desktop: Bool? }
-final class LibraryModel { static let shared=LibraryModel(); var entries:[LibraryEntry]=[] }
+final class LibraryModel { static let shared=LibraryModel(); var entries:[LibraryEntry]=[]; static var drive=URL(fileURLWithPath:"/tmp") }
+enum SteamClient64Bootstrap { static func is64BitExecutable(at url:URL)throws->Bool{false} }
 final class LogStore { static let shared=LogStore(); func log(_ text:String) {} }
 enum SteamClient {
     static let installerID=1

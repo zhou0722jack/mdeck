@@ -166,6 +166,65 @@ func winios_steam_setup_reset(){}
         print("PASS: fresh prefix initialized before client registration; downloaded client retained; failed/stamped/unstamped/running prefixes protected; redirected drive never supplies registry location")
         LibraryModel.drive=root
         defer{for (key,value) in zip(keys,savedDefaults){defaults.set(value,forKey:key)}}
+        defaults.set("64",forKey:SteamClient.architectureKey)
+        defaults.set(false,forKey:SteamClient.bigPictureKey)
+        defaults.set(SteamClient.clientArguments,forKey:SteamClient.argumentsKey)
+        let skipFlags=SteamClient.x64SkipUpdateFlags
+        func hasAllSkipFlags(_ value:String)->Bool{let tokens=value.lowercased().split(whereSeparator:{$0.isWhitespace});return skipFlags.allSatisfy{flag in tokens.contains(Substring(flag))}}
+        func makePE64(_ is64:Bool)->Data{
+            var data=Data(repeating:0,count:128);data[0]=0x4d;data[1]=0x5a;data[60]=64
+            data[64]=0x50;data[65]=0x45;data[68]=is64 ? 0x64:0x4c;data[69]=is64 ? 0x86:0x01
+            data[88]=is64 ? 0x0b:0x0b;data[89]=is64 ? 0x02:0x01
+            return data
+        }
+        let scenarios=root.deletingLastPathComponent().appendingPathComponent("mdeck-routing-scenarios-"+UUID().uuidString)
+        try fm.createDirectory(at:scenarios,withIntermediateDirectories:true)
+        defer{try? fm.removeItem(at:scenarios)}
+        let notInstalled=scenarios.appendingPathComponent("not-installed")
+        LibraryModel.drive=notInstalled
+        precondition(!hasAllSkipFlags(SteamClient.launchArguments()))
+        let incomplete=scenarios.appendingPathComponent("incomplete")
+        LibraryModel.drive=incomplete
+        let incompleteClient=incomplete.appendingPathComponent("Program Files/Steam Client")
+        try fm.createDirectory(at:incompleteClient,withIntermediateDirectories:true)
+        try Data([1]).write(to:incompleteClient.appendingPathComponent("Steam.exe"))
+        precondition(!hasAllSkipFlags(SteamClient.launchArguments()))
+        let readyDrive=scenarios.appendingPathComponent("ready-drive")
+        LibraryModel.drive=readyDrive
+        let readyClient=readyDrive.appendingPathComponent("pRoGrAm fIlEs/sTeAm cLiEnT")
+        let cef=readyClient.appendingPathComponent("BIN/CEF/CEF.WIN64")
+        try fm.createDirectory(at:cef,withIntermediateDirectories:true)
+        for name in ["SteamUI.DLL","SteamClient64.dll","LibCEF.DLL","Chrome_Elf.dll"] { try Data([1]).write(to:(name.hasPrefix("Steam") ? readyClient:cef).appendingPathComponent(name)) }
+        let helper=cef.appendingPathComponent("SteamWebHelper.ExE")
+        try makePE64(true).write(to:helper)
+        let readyArgs=SteamClient.launchArguments()
+        precondition(hasAllSkipFlags(readyArgs))
+        let readyTokens=readyArgs.lowercased().split(whereSeparator:{$0.isWhitespace})
+        precondition(SteamClient.x64SkipUpdateFlags.allSatisfy{flag in readyTokens.filter{String($0)==flag}.count==1})
+        var desktopReady=LibraryEntry(title:"Desktop",relativePath:"windows/explorer.exe",bits:64)
+        desktopReady.desktop=true
+        SteamClient.configureSession(desktopReady)
+        let desktopReadyArgs=String(cString:getenv("MADEIRA_CHILD_ARGS"))
+        precondition(desktopReadyArgs.hasPrefix("steam.exe ") && desktopReadyArgs.lowercased().contains("-noverifyfiles") && desktopReadyArgs.lowercased().contains("-norepairfiles") && desktopReadyArgs.lowercased().contains("-nobootstrapperupdate") && desktopReadyArgs.lowercased().contains("-skipinitialbootstrap"))
+        try fm.removeItem(at:readyClient.appendingPathComponent("SteamClient64.dll"))
+        precondition(!hasAllSkipFlags(SteamClient.launchArguments()))
+        try Data([1]).write(to:readyClient.appendingPathComponent("SteamClient64.dll"))
+        try makePE64(false).write(to:helper)
+        precondition(!hasAllSkipFlags(SteamClient.launchArguments()))
+        try makePE64(true).write(to:helper)
+        let outside=scenarios.appendingPathComponent("outside.dll");try Data([1]).write(to:outside)
+        try fm.removeItem(at:cef.appendingPathComponent("LibCEF.DLL"))
+        try fm.createSymbolicLink(at:cef.appendingPathComponent("LibCEF.DLL"),withDestinationURL:outside)
+        precondition(!hasAllSkipFlags(SteamClient.launchArguments()))
+        try fm.removeItem(at:cef.appendingPathComponent("LibCEF.DLL"))
+        try Data([1]).write(to:cef.appendingPathComponent("LibCEF.DLL"))
+        defaults.set("-console \"-VERIFYFILES\"",forKey:SteamClient.argumentsKey)
+        precondition(!hasAllSkipFlags(SteamClient.launchArguments()))
+        defaults.set("-forcesteamupdate",forKey:SteamClient.argumentsKey)
+        precondition(!hasAllSkipFlags(SteamClient.launchArguments()))
+        defaults.set(SteamClient.clientArguments,forKey:SteamClient.argumentsKey)
+        LibraryModel.drive=root
+        defaults.set(true,forKey:SteamClient.bigPictureKey)
         precondition(SteamClient.windowsExecutable=="C:\\Program Files\\Steam Client\\Steam.exe")
         let folder=root.appendingPathComponent(SteamClient.clientDirectory)
         try SteamClient.registerLibraries()
@@ -263,7 +322,9 @@ func winios_steam_setup_reset(){}
         precondition(!SteamClient.entry(install:false).arguments.contains("-gamepadui"))
         let installing=SteamClient.entry(install:true,appID:570)
         SteamClient.configureSession(installing)
-        precondition(String(cString:getenv("MADEIRA_CHILD_ARGS")).contains("-applaunch 570 -novid"))
+        let installerChildArgs=String(cString:getenv("MADEIRA_CHILD_ARGS"))
+        precondition(installerChildArgs.contains("-applaunch 570 -novid"))
+        precondition(SteamClient.x64SkipUpdateFlags.allSatisfy{!installerChildArgs.lowercased().contains($0)})
         SteamClient.configureSession(SteamClient.entry(install:false))
         precondition(!String(cString:getenv("MADEIRA_CHILD_ARGS")).contains("-applaunch"))
         precondition(!String(cString:getenv("MADEIRA_CHILD_ARGS")).contains("-novid"))

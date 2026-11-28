@@ -148,7 +148,44 @@ enum SteamClient {
             ?? clientArguments
     }
 
-    static func launchArguments(appID: Int? = nil) -> String {
+    static let x64SkipUpdateFlags = ["-noverifyfiles", "-norepairfiles", "-nobootstrapperupdate", "-skipinitialbootstrap"]
+
+    private static func caseInsensitiveChild(_ name: String, in directory: URL) -> URL? {
+        guard let children = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey]) else { return nil }
+        return children.first { $0.lastPathComponent.caseInsensitiveCompare(name) == .orderedSame }
+    }
+
+    static func readyX64Client(drive: URL) -> Bool {
+        let driveRoot = drive.standardizedFileURL.resolvingSymlinksInPath()
+        var current = driveRoot
+        for component in ["Program Files", "Steam Client"] {
+            guard let child = caseInsensitiveChild(component, in: current),
+                  let values = try? child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+                  values.isDirectory == true, values.isSymbolicLink != true else { return false }
+            current = child
+        }
+        let clientRoot = current.standardizedFileURL
+        let requiredFiles = ["steamui.dll", "steamclient64.dll", "bin/cef/cef.win64/steamwebhelper.exe", "bin/cef/cef.win64/libcef.dll", "bin/cef/cef.win64/chrome_elf.dll"]
+        for relativePath in requiredFiles {
+            let components = relativePath.split(separator: "/").map(String.init)
+            var file = clientRoot
+            for (index, component) in components.enumerated() {
+                guard let child = caseInsensitiveChild(component, in: file),
+                      let values = try? child.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]),
+                      values.isSymbolicLink != true else { return false }
+                file = child
+                if index < components.count - 1 && values.isDirectory != true { return false }
+            }
+            guard file.standardizedFileURL.resolvingSymlinksInPath().path.hasPrefix(clientRoot.path + "/"),
+                  (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { return false }
+            if relativePath.caseInsensitiveCompare("bin/cef/cef.win64/steamwebhelper.exe") == .orderedSame {
+                guard (try? SteamClient64Bootstrap.is64BitExecutable(at: file)) == true else { return false }
+            }
+        }
+        return true
+    }
+
+    static func launchArguments(appID: Int? = nil, allowInstalledClientSkips: Bool = true) -> String {
         var arguments = compatibilityArguments(extraArguments)
         // The explicit preference owns the mode; the editable field cannot
         // silently override it or carry a stale game's launch request.
@@ -162,6 +199,12 @@ enum SteamClient {
             // The full matching Win32 client/CEF is already staged. Keep its
             // bootstrapper from migrating to Win64 during this launch.
             arguments += " -cef-force-32bit -nobootstrapperupdate -skipinitialbootstrap"
+        } else if allowInstalledClientSkips && readyX64Client(drive: LibraryModel.drive) {
+            let tokens = argumentTokens(arguments).map { $0.replacingOccurrences(of: "\"", with: "").lowercased() }
+            let forcesUpdate = tokens.contains("-verifyfiles") || tokens.contains("-forcesteamupdate")
+            if !forcesUpdate {
+                for flag in x64SkipUpdateFlags where !tokens.contains(flag) { arguments += " " + flag }
+            }
         }
         if let appID, appID > 0, UInt64(appID) < UInt64(UInt32.max) {
             arguments += " -applaunch \(appID)"
@@ -225,7 +268,10 @@ enum SteamClient {
         setenv("MADEIRA_DESKTOP", "1", 1)
         // Rebuild from persistent global/game preferences each time. Reusing
         // the previous child rule can leak that game's flags to another game.
-        let childArguments = launchArguments(appID: owns(entry) ? entry.steamClientAppID : nil)
+        let childArguments = launchArguments(
+            appID: owns(entry) ? entry.steamClientAppID : nil,
+            allowInstalledClientSkips: entry.id != installerID
+        )
         setenv("MADEIRA_CHILD_ARGS", "steam.exe " + childArguments, 1)
         // Desktop shortcuts may already contain -applaunch and game flags.
         // Steam options belong before that selector, not among game options.
