@@ -68,7 +68,7 @@ assert "GameSetupShareSheet(entry:" in library and "GameSetupApplySheet(setup:" 
 assert "DeckSetupTabs(selected: $deckSetupTab)" in library
 assert "session.current != nil || scenePhase != .active" in design
 assert "DeckBootSettings()" in library
-for label in ["Flathub", "Smart glasses", "Head tracking", "Calibration", "Spatial setup", "Check for updates"]:
+for label in ["Flathub", "Check for updates"]:
     assert 'DeckPendingFeatureButton(title: L("' + label + '")' in library, label
 assert "case .workshop:" in library and "case .iniFiles:" in library
 print("PASS: native routes retain Steam, JIT, Workshop, cloud and shared-setup actions")

@@ -2618,7 +2618,7 @@ struct HardwareInputSettings: View {
                             .font(.system(size: 13))
                             .foregroundColor(.secondary)
                             .accessibilityLabel("Mouse sensitivity")
-                        Slider(value: $input.sensMouse, in: 0.10...8.0)
+                        DeckLiquidGlassSlider(value: $input.sensMouse, in: 0.10...8.0)
                         Text(String(format: "%.2f", input.sensMouse))
                             .font(.system(size: 12, design: .monospaced))
                             .foregroundColor(.secondary)

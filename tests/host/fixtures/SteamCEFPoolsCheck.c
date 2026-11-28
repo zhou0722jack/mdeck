@@ -96,8 +96,10 @@ int main(int argc,char **argv)
     assert(!reserve(&m,1,0x7800000000ull,pool,&placed)&&m.calls==calls); /* real fixed requests */
     assert(!reserve(&m,1,0x135400000001ull,pool,&placed)&&m.calls==calls);
     assert(!reserve(&m,1,0x135400000000ull,2*pool,&placed)&&m.calls==calls);
-    assert(!ios_steam_cef_pool_reserve(run,1,helper,chars,0x8664,0x135400000000ull,pool,0x2000,1,
-        0xfc0000000ull,fixed_model,&m,&placed)&&m.calls==calls); /* smaller task map */
+    struct map smaller={0};
+    assert(ios_steam_cef_pool_reserve(run,1,helper,chars,0x8664,0x135400000000ull,pool,0x2000,1,
+        0xfc0000000ull,fixed_model,&smaller,&placed));
+    assert(placed + pool <= 0xfc0000000ull && !(placed & (pool-1)));
     assert(!ios_steam_cef_pool_reserve(later,1,helper,chars,0x8664,0x135400000000ull,pool,0x2000,1,
         0x8000000000ull,fixed_model,&m,&placed)&&m.calls==calls);
     assert(!ios_steam_cef_pool_reserve(run,1,helper,chars,0x14c,0x135400000000ull,pool,0x2000,1,

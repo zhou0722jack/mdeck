@@ -344,7 +344,11 @@ struct EntryJITIndicatorStrip: View {
     var healthy: Bool
     var progress: Double
     var select: (EntryJITIndicatorKind) -> Void
-    private let green = Color(red: 61 / 255, green: 220 / 255, blue: 132 / 255)
+    @Environment(\.deckPalette) private var palette
+    private var green: Color {
+        palette.isLight ? Color(red: 16 / 255, green: 185 / 255, blue: 129 / 255) : Color(red: 61 / 255, green: 220 / 255, blue: 132 / 255)
+    }
+    private var label: Color { palette.isLight ? palette.text : .white.opacity(0.9) }
     var body: some View {
         HStack(spacing: 22) {
             indicator(.jit, enabled: jitEnabled, symbol: "bolt.fill")
@@ -352,8 +356,9 @@ struct EntryJITIndicatorStrip: View {
             indicator(.activity, enabled: healthy, symbol: "waveform.path.ecg")
         }
         .padding(.horizontal, 22).padding(.vertical, 12)
-        .background(.black.opacity(0.24), in: Capsule())
-        .overlay(Capsule().stroke(.white.opacity(0.9), lineWidth: 1.4))
+        .background(palette.isLight ? Color.white.opacity(0.92) : Color.black.opacity(0.24), in: Capsule())
+        .overlay(Capsule().stroke(palette.isLight ? palette.line : Color.white.opacity(0.9), lineWidth: palette.isLight ? 1 : 1.4))
+        .shadow(color: .black.opacity(palette.isLight ? 0.08 : 0), radius: 10, y: 4)
         .fixedSize(horizontal: true, vertical: true)
     }
 
@@ -371,7 +376,7 @@ struct EntryJITIndicatorStrip: View {
                     }
                     Image(systemName: symbol).font(.system(size: 16, weight: .semibold)).foregroundStyle(color)
                 }.frame(width: 38, height: 38)
-                Text(kind.title).font(.system(size: 10, weight: .medium)).foregroundStyle(.white.opacity(0.9))
+                Text(kind.title).font(.system(size: 10, weight: .medium)).foregroundStyle(label)
                     .lineLimit(1).minimumScaleFactor(0.8)
             }.frame(minWidth: 48, minHeight: 62).contentShape(Rectangle())
         }.buttonStyle(.plain)

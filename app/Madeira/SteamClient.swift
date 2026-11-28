@@ -26,6 +26,19 @@ enum SteamClient {
         entry.id == installerID || entry.id == clientID
     }
 
+    private static let installCacheLock = NSLock()
+    private static var cachedFolderPath: String?
+    private static var cachedFolderIno: UInt64 = 0
+    private static var cachedFolderMtimeSec: Int = 0
+    private static var cachedFolderMtimeNsec: Int = 0
+    private static var cachedExecutableURL: URL?
+
+    static func invalidateInstallCache() {
+        installCacheLock.lock()
+        cachedFolderPath = nil
+        installCacheLock.unlock()
+    }
+
     static var installed: Bool {
         executableURL != nil
     }
@@ -33,13 +46,43 @@ enum SteamClient {
     /// Wine is case-insensitive, while the host drive may not be. NSIS writes
     /// Steam.exe and an updater can replace it with steam.exe.
     static var executableURL: URL? {
-        guard let folder = try? destination(clientDirectory),
-              let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isRegularFileKey]) else { return nil }
-        return files.first { url in
-            url.lastPathComponent.caseInsensitiveCompare("Steam.exe") == .orderedSame &&
-                (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true &&
-                url.resolvingSymlinksInPath().path.hasPrefix(folder.resolvingSymlinksInPath().path + "/")
+        guard let folder = try? destination(clientDirectory) else { return nil }
+        let path = folder.path
+        var st = stat()
+        let hasStat = stat(path, &st) == 0
+        if hasStat {
+            installCacheLock.lock()
+            if cachedFolderPath == path &&
+                cachedFolderIno == st.st_ino &&
+                cachedFolderMtimeSec == st.st_mtimespec.tv_sec &&
+                cachedFolderMtimeNsec == st.st_mtimespec.tv_nsec {
+                let hit = cachedExecutableURL
+                installCacheLock.unlock()
+                return hit
+            }
+            installCacheLock.unlock()
         }
+
+        let resolved: URL? = {
+            guard let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isRegularFileKey]) else { return nil }
+            let folderPrefix = folder.resolvingSymlinksInPath().path + "/"
+            return files.first { url in
+                url.lastPathComponent.caseInsensitiveCompare("Steam.exe") == .orderedSame &&
+                    (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true &&
+                    url.resolvingSymlinksInPath().path.hasPrefix(folderPrefix)
+            }
+        }()
+
+        if hasStat {
+            installCacheLock.lock()
+            cachedFolderPath = path
+            cachedFolderIno = st.st_ino
+            cachedFolderMtimeSec = st.st_mtimespec.tv_sec
+            cachedFolderMtimeNsec = st.st_mtimespec.tv_nsec
+            cachedExecutableURL = resolved
+            installCacheLock.unlock()
+        }
+        return resolved
     }
 
     static func entry(install: Bool, appID: Int? = nil) -> LibraryEntry {
@@ -526,27 +569,29 @@ struct SteamClientView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section {
-                    Button { launch(SteamClient.entry(install: false)) } label: {
-                        Label("Start Steam", systemImage: "play.fill")
+                Group {
+                    Section {
+                        Button { launch(SteamClient.entry(install: false)) } label: {
+                            Label("Start Steam", systemImage: "play.fill")
+                        }
+                        .disabled(!SteamClient.installed)
+                        Button { launch(SteamClient.entry(install: true)) } label: {
+                            Label("Run Steam installer", systemImage: "shippingbox")
+                        }
+                    } footer: {
+                        Text("Missing components are prepared first. If Steam.exe exists in the client folder, it starts with compatibility options. Otherwise setup runs behind the progress screen, closes, and Steam starts in the same session.")
                     }
-                    .disabled(!SteamClient.installed)
-                    Button { launch(SteamClient.entry(install: true)) } label: {
-                        Label("Run Steam installer", systemImage: "shippingbox")
+                    Section {
+                        Text(SteamClient.windowsDirectory).font(.footnote.monospaced()).textSelection(.enabled)
+                    } header: {
+                        Text("Steam client folder")
+                    } footer: {
+                        Text("This folder is separate from Madeira Dock's pinned Steam components. Do not select Madeira Dock's Steam folder in the installer.")
                     }
-                } footer: {
-                    Text("Missing components are prepared first. If Steam.exe exists in the client folder, it starts with compatibility options. Otherwise setup runs behind the progress screen, closes, and Steam starts in the same session.")
-                }
-                Section {
-                    Text(SteamClient.windowsDirectory).font(.footnote.monospaced()).textSelection(.enabled)
-                } header: {
-                    Text("Steam client folder")
-                } footer: {
-                    Text("This folder is separate from Madeira Dock's pinned Steam components. Do not select Madeira Dock's Steam folder in the installer.")
-                }
-                Section {
-                    Text("Starting the installer or Steam uses the same JIT setup as a game. In external script mode, run Madeira's script in StikDebug first. Steam compatibility on this device still needs testing.")
-                }
+                    Section {
+                        Text("Starting the installer or Steam uses the same JIT setup as a game. In external script mode, run Madeira's script in StikDebug first. Steam compatibility on this device still needs testing.")
+                    }
+                }.listRowBackground(DeckAppearance.shared.palette().surface)
             }
             .modifier(DeckFormSkin())
             .navigationTitle("Steam")

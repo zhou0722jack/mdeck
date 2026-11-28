@@ -83,6 +83,7 @@ struct SteamAccountSettingsView: View {
                 SteamSettingsSection { route in
                     if case .steamSignIn = route { signIn = true }
                 }
+                .listRowBackground(DeckAppearance.shared.palette().surface)
             }
             .modifier(DeckFormSkin())
             .navigationTitle("Steam account and downloads")

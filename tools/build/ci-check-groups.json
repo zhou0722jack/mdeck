@@ -10,6 +10,7 @@
     "check-steam-autoinstall.py",
     "check-steam-client-routing.py",
     "check-steam-client64.py",
+    "check-steam-cef-patch.py",
     "check-steam-client32.py",
     "check-steam-signin-sync.py",
     "check-steam-catalog.py",
@@ -25,6 +26,10 @@
     "check-steam-cm-transport.py"
   ],
   "runtime": [
+    "check-address-space-scan.py",
+    "check-fex-lock-diagnostic.py",
+    "check-image-address-fallback.py",
+    "check-jit-image-copy.py",
     "check-steam-hotspot.py",
     "check-steam-fex-stages.py",
     "check-steam-compile-reasons.py",

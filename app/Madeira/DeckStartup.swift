@@ -261,6 +261,8 @@ struct DeckSteamSetupStatus {
     @Published private(set) var slow = false
     @Published private(set) var setupMessage: String?
     @Published private(set) var setupFraction: Double?
+    private(set) var launchOrigin: CGRect = .zero
+    private var launchOriginUpdatedAt: Date?
     private let preparation: DeckComponentPreparation
     private var launch: ((UUID) -> Void)?
     private var prepareClient: (@MainActor () async throws -> Void)?
@@ -307,6 +309,23 @@ struct DeckSteamSetupStatus {
         preparationStarted = false
         phase = .components
         presented = true
+    }
+
+    func recordLaunchOrigin(_ rect: CGRect) {
+        guard !rect.isEmpty else { return }
+        launchOrigin = rect
+        launchOriginUpdatedAt = Date()
+    }
+
+    func clearLaunchOrigin() {
+        launchOrigin = .zero
+        launchOriginUpdatedAt = nil
+    }
+
+    func activeLaunchOrigin(maxAge: TimeInterval = 4.0) -> CGRect {
+        guard !launchOrigin.isEmpty, let updatedAt = launchOriginUpdatedAt,
+              Date().timeIntervalSince(updatedAt) <= maxAge else { return .zero }
+        return launchOrigin
     }
 
     func beginPreparation() {
@@ -494,9 +513,9 @@ struct DeckStartupRoot<Content: View>: View {
     @ObservedObject private var startup = DeckStartupModel.shared
     @Environment(\.accessibilityReduceMotion) private var reduced
     @Environment(\.scenePhase) private var entryScenePhase
-    @AppStorage(DeckStartupRules.movieKey) private var movieEnabled = true
+    @AppStorage(DeckStartupRules.movieKey) private var movieEnabled = false
     @AppStorage(DeckStartupRules.soundKey) private var soundEnabled = true
-    @State private var movieFinished = false
+    @State private var movieFinished = true
     @ViewBuilder var content: () -> Content
 
     var body: some View {
@@ -642,51 +661,497 @@ struct DeckComponentProgress: View {
     }
 }
 
+/// Animatable rounded portal clip interpolating from the trigger button/card frame to full screen.
+private struct DeckLaunchExpandShape: Shape {
+    var progress: CGFloat
+    var origin: CGRect
+    var startRadius: CGFloat
+
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        let t = min(1, max(0, progress))
+        let current = CGRect(
+            x: origin.minX + (rect.minX - origin.minX) * t,
+            y: origin.minY + (rect.minY - origin.minY) * t,
+            width: origin.width + (rect.width - origin.width) * t,
+            height: origin.height + (rect.height - origin.height) * t
+        )
+        let rawCorner: CGFloat
+        if t < 0.30 {
+            rawCorner = startRadius + (42 - startRadius) * (t / 0.30)
+        } else if t < 0.78 {
+            rawCorner = 42 + (34 - 42) * ((t - 0.30) / 0.48)
+        } else {
+            rawCorner = 34 * (1 - (t - 0.78) / 0.22)
+        }
+        let maxRadius = min(current.width, current.height) * 0.5
+        let corner = min(maxRadius, max(0, rawCorner))
+        return Path(roundedRect: current, cornerRadius: corner, style: .continuous)
+    }
+}
+
+/// Vector Steam crank-gear emblem rendered cleanly for the dark dot-wave launch HUD.
+private struct DeckLaunchSteamGlyph: View {
+    var color: Color = .white
+
+    var body: some View {
+        Canvas { context, size in
+            let s = min(size.width, size.height) / 24.0
+            let ox = (size.width - 24 * s) * 0.5
+            let oy = (size.height - 24 * s) * 0.5
+            func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+                CGPoint(x: ox + x * s, y: oy + y * s)
+            }
+
+            let stroke = StrokeStyle(lineWidth: max(1.6, 2.0 * s), lineCap: .round, lineJoin: .round)
+            var arm = Path()
+            arm.move(to: pt(15.2, 8.8))
+            arm.addLine(to: pt(10.8, 13.7))
+            arm.addLine(to: pt(4.8, 16.0))
+            context.stroke(arm, with: .color(color), style: stroke)
+
+            let hubs: [(CGFloat, CGFloat, CGFloat, Bool)] = [
+                (15.4, 8.6, 3.6, false),
+                (10.6, 13.8, 2.4, true),
+                (5.2, 16.2, 1.9, true),
+            ]
+            for (cx, cy, r, filled) in hubs {
+                let rect = CGRect(x: ox + (cx - r) * s, y: oy + (cy - r) * s, width: r * 2 * s, height: r * 2 * s)
+                let ring = Path(ellipseIn: rect)
+                if filled {
+                    context.fill(ring, with: .color(color))
+                } else {
+                    context.stroke(ring, with: .color(color), style: stroke)
+                }
+            }
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+/// Interactive 4-corner sweeping dual-hue dot-wave backdrop and frosted Liquid Glass HUD matching the HTML prototype.
+private struct DeckDotWaveLaunchView<Details: View>: View {
+    let phase: DeckSteamLaunchPreparation.Phase
+    let installer: Bool
+    let error: String?
+    let startedAt: Date?
+    let fraction: Double?
+    let setupMessage: String?
+    let motionEnabled: Bool
+    let originNormalized: CGPoint
+    let covers: [Image]
+    @ViewBuilder let details: () -> Details
+
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @ObservedObject private var motion = DeckMotionActivity.shared
+    @State private var indeterminateShift = false
+
+    private var animate: Bool { motionEnabled && !reduced && motion.active && phase != .failed }
+
+    private var headlineText: String {
+        switch phase {
+        case .failed:
+            return L("Steam could not start")
+        case .installing:
+            return L("Installing Steam")
+        default:
+            return L("Starting Steam")
+        }
+    }
+
+    private var subtitleText: String {
+        if phase == .failed {
+            return error ?? L("Steam could not start. Check the log.")
+        }
+        if let setupMessage, !setupMessage.isEmpty {
+            return setupMessage
+        }
+        switch phase {
+        case .components:
+            return L("Downloading and verifying components…")
+        case .starting:
+            return L("Preparing JIT and starting Steam…")
+        case .installing:
+            return L("Preparing the Steam installation…")
+        case .waitingForFrame:
+            return installer ? L("Waiting for the Steam installer's first frame…") : L("Waiting for Steam's first frame…")
+        case .revealing:
+            return L("Waiting for Steam's first frame…")
+        case .idle, .failed:
+            return error ?? L("Steam could not start. Check the log.")
+        }
+    }
+
+    var body: some View {
+        ZStack {
+            Color(red: 6 / 255, green: 8 / 255, blue: 13 / 255)
+                .allowsHitTesting(false)
+
+            if let backdropCover = covers.first {
+                backdropCover
+                    .resizable()
+                    .scaledToFill()
+                    .opacity(0.06)
+                    .blur(radius: 16)
+                    .allowsHitTesting(false)
+            }
+
+            // Ambient obsidian-cobalt zenith and emerald/azure bottom glow
+            RadialGradient(
+                colors: [
+                    Color(red: 26 / 255, green: 159 / 255, blue: 1).opacity(0.18),
+                    Color(red: 123 / 255, green: 92 / 255, blue: 1).opacity(0.08),
+                    Color.clear
+                ],
+                center: .init(x: originNormalized.x, y: originNormalized.y),
+                startRadius: 12,
+                endRadius: 520
+            )
+            .allowsHitTesting(false)
+
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !animate)) { timeline in
+                let now = timeline.date
+                let elapsed = max(0, now.timeIntervalSince(startedAt ?? now))
+                dotWaveCanvas(time: animate ? elapsed : 0.9)
+            }
+
+            hudCard
+                .padding(.horizontal, 24)
+        }
+        .ignoresSafeArea()
+    }
+
+    private func dotWaveCanvas(time: Double) -> some View {
+        Canvas { context, size in
+            let step: CGFloat = 30
+            let cols = max(1, Int(ceil(size.width / step)) + 1)
+            let rows = max(1, Int(ceil(size.height / step)) + 1)
+            let ox = originNormalized.x * size.width
+            let oy = originNormalized.y * size.height
+            let maxDim = max(1, hypot(size.width, size.height))
+            let invMaxDim = 1.0 / maxDim
+            let cornerBlend = min(1.0, max(0.0, (time - 0.15) * 0.72))
+
+            let cx = size.width * 0.5
+            let cy = size.height * 0.5
+            let invCardW = 1.0 / max(1, size.width * 0.36)
+            let invCardH = 1.0 / max(1, size.height * 0.30)
+
+            for r in 0..<rows {
+                let py = CGFloat(r) * step + step * 0.5
+                let dyCard = (py - cy) * invCardH
+                for c in 0..<cols {
+                    let px = CGFloat(c) * step + step * 0.5
+
+                    // Distance to all 4 corners + tap origin ripple
+                    let dTL = hypot(px, py)
+                    let dTR = hypot(size.width - px, py)
+                    let dBL = hypot(px, size.height - py)
+                    let dBR = hypot(size.width - px, size.height - py)
+                    let dCorner = min(min(dTL, dTR), min(dBL, dBR)) * invMaxDim
+                    let dOrigin = hypot(px - ox, py - oy) * invMaxDim
+
+                    let cornerWave = 0.5 + 0.5 * sin(dCorner * 18.0 - time * 2.55)
+                    let originWave = 0.5 + 0.5 * sin(dOrigin * 16.5 - time * 3.15)
+                    let rawCrest = cornerWave * cornerBlend + originWave * (1.0 - cornerBlend)
+                    let easedCrest = rawCrest * rawCrest * (3.0 - 2.0 * rawCrest)
+
+                    // Fade smoothly near center behind HUD for effortless legibility
+                    let hudDist = hypot((px - cx) * invCardW, dyCard)
+                    let cardAtten = min(1.0, max(0.28, hudDist))
+
+                    let radius = (1.15 + 2.35 * easedCrest) * cardAtten
+                    let alpha = (0.14 + 0.68 * easedCrest) * cardAtten
+
+                    let color: Color
+                    if phase == .failed {
+                        color = Color(red: 1, green: 118 / 255, blue: 92 / 255).opacity(alpha * 0.55)
+                    } else {
+                        let hueMix = 0.5 + 0.5 * sin(dCorner * 9.0 + time * 0.85)
+                        let cr = (26.0 * (1.0 - hueMix) + 123.0 * hueMix) / 255.0
+                        let cg = (159.0 * (1.0 - hueMix) + 92.0 * hueMix) / 255.0
+                        let pearl = max(0.0, (easedCrest - 0.68) / 0.32) * 0.55
+                        color = Color(
+                            red: cr + (1 - cr) * pearl,
+                            green: cg + (1 - cg) * pearl,
+                            blue: 1.0
+                        ).opacity(alpha)
+                    }
+
+                    if easedCrest > 0.74 && phase != .failed {
+                        let haloR = radius * 2.2
+                        let haloRect = CGRect(x: px - haloR, y: py - haloR, width: haloR * 2, height: haloR * 2)
+                        context.fill(Path(ellipseIn: haloRect), with: .color(color.opacity(0.16)))
+                    }
+
+                    let dotRect = CGRect(x: px - radius, y: py - radius, width: radius * 2, height: radius * 2)
+                    context.fill(Path(ellipseIn: dotRect), with: .color(color))
+                }
+            }
+        }
+        .allowsHitTesting(false)
+    }
+
+    private var hudCard: some View {
+        VStack(spacing: 16) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: phase == .failed
+                                ? [Color(red: 196 / 255, green: 56 / 255, blue: 44 / 255), Color(red: 120 / 255, green: 30 / 255, blue: 28 / 255)]
+                                : [Color(red: 26 / 255, green: 159 / 255, blue: 1).opacity(0.88), Color(red: 90 / 255, green: 72 / 255, blue: 224 / 255).opacity(0.90)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .shadow(
+                        color: (phase == .failed ? Color.red : Color(red: 26 / 255, green: 159 / 255, blue: 1)).opacity(0.40),
+                        radius: 16,
+                        y: 5
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.32), lineWidth: 1)
+                    )
+                DeckLaunchSteamGlyph(color: .white)
+                    .frame(width: 28, height: 28)
+            }
+            .frame(width: 56, height: 56)
+
+            VStack(spacing: 6) {
+                Text(L("STEAM CLIENT · WINDOWS"))
+                    .font(.system(size: 10, weight: .semibold))
+                    .tracking(1.6)
+                    .foregroundStyle(
+                        phase == .failed
+                            ? Color(red: 1, green: 148 / 255, blue: 124 / 255)
+                            : Color(red: 124 / 255, green: 200 / 255, blue: 1)
+                    )
+
+                Text(headlineText)
+                    .font(.system(size: 21, weight: .bold))
+                    .foregroundStyle(.white)
+                    .multilineTextAlignment(.center)
+
+                Text(subtitleText)
+                    .font(.footnote)
+                    .foregroundStyle(Color.white.opacity(0.76))
+                    .multilineTextAlignment(.center)
+                    .lineLimit(3)
+            }
+
+            // Luminous pill progress track
+            VStack(spacing: 8) {
+                GeometryReader { barGeo in
+                    let w = barGeo.size.width
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(Color.white.opacity(0.12))
+
+                        if phase == .failed {
+                            Capsule()
+                                .fill(Color(red: 1, green: 96 / 255, blue: 82 / 255))
+                                .frame(width: w)
+                        } else if let fraction {
+                            let clamped = min(1, max(0.06, fraction))
+                            Capsule()
+                                .fill(
+                                    LinearGradient(
+                                        colors: [
+                                            Color(red: 26 / 255, green: 159 / 255, blue: 1),
+                                            Color(red: 123 / 255, green: 92 / 255, blue: 1),
+                                            Color(red: 224 / 255, green: 245 / 255, blue: 1)
+                                        ],
+                                        startPoint: .leading,
+                                        endPoint: .trailing
+                                    )
+                                )
+                                .frame(width: w * clamped)
+                                .shadow(color: Color(red: 26 / 255, green: 159 / 255, blue: 1).opacity(0.55), radius: 8)
+                        } else {
+                            let pillW = max(56, w * 0.34)
+                            Capsule()
+                                .fill(
+                                    LinearGradient(
+                                        colors: [
+                                            Color(red: 26 / 255, green: 159 / 255, blue: 1).opacity(0.45),
+                                            Color(red: 148 / 255, green: 218 / 255, blue: 1),
+                                            Color(red: 123 / 255, green: 92 / 255, blue: 1).opacity(0.55)
+                                        ],
+                                        startPoint: .leading,
+                                        endPoint: .trailing
+                                    )
+                                )
+                                .frame(width: pillW)
+                                .offset(x: animate ? (indeterminateShift ? w : -pillW) : w * 0.25)
+                                .animation(
+                                    animate ? .linear(duration: 1.45).repeatForever(autoreverses: false) : .default,
+                                    value: indeterminateShift
+                                )
+                                .onAppear {
+                                    if animate && !indeterminateShift { indeterminateShift = true }
+                                }
+                                .onChange(of: animate) { _, active in
+                                    indeterminateShift = active
+                                }
+                        }
+                    }
+                    .clipShape(Capsule())
+                }
+                .frame(height: 6)
+
+                HStack {
+                    if let fraction {
+                        Text("\(Int((min(1, max(0, fraction)) * 100).rounded()))%")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(Color.white.opacity(0.68))
+                    } else {
+                        Text(" ")
+                            .font(.caption)
+                    }
+                    Spacer()
+                    TimelineView(.periodic(from: .now, by: 1.0)) { tick in
+                        let elapsed = max(0, tick.date.timeIntervalSince(startedAt ?? tick.date))
+                        let mins = Int(elapsed) / 60
+                        let secs = Int(elapsed) % 60
+                        Text(String(format: "%02d:%02d", mins, secs))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(Color.white.opacity(0.62))
+                    }
+                }
+            }
+
+            details()
+        }
+        .padding(.horizontal, 26)
+        .padding(.vertical, 24)
+        .frame(maxWidth: 420)
+        .foregroundStyle(.white)
+        .environment(\.colorScheme, .dark)
+        .background {
+            ZStack {
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .fill(.ultraThinMaterial)
+                    .shadow(color: .black.opacity(0.42), radius: 24, y: 12)
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .fill(Color(red: 12 / 255, green: 15 / 255, blue: 22 / 255).opacity(0.76))
+            }
+        }
+        .overlay(
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [
+                            Color.white.opacity(0.28),
+                            Color.white.opacity(0.08),
+                            Color(red: 26 / 255, green: 159 / 255, blue: 1).opacity(0.22)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 1
+                )
+        )
+    }
+}
+
 struct DeckSteamPreparationView: View {
     @ObservedObject private var preparation = DeckComponentPreparation.shared
     @ObservedObject private var launch = DeckSteamLaunchPreparation.shared
     @ObservedObject private var library = LibraryModel.shared
     @ObservedObject private var appearance = DeckAppearance.shared
+    @Environment(\.accessibilityReduceMotion) private var reducedMotion
     @State private var covers: [Image] = []
     @State private var layerOpacity = 1.0
+    @State private var expandProgress: CGFloat = 0
+    @State private var capturedOrigin: CGRect = .zero
     var body: some View {
-        DeckSteamLoadingArtwork(phase: launch.phase, installer: launch.installer, error: launch.error,
-                               startedAt: launch.startedAt, fraction: launch.phase == .installing ? launch.setupFraction :
-                                   (launch.phase == .components && launch.setupMessage != nil ? nil : preparation.loadingFraction),
-                               setupMessage: launch.setupMessage,
-                               motionEnabled: appearance.animations, covers: covers) {
-            if launch.phase == .components || (launch.phase == .failed && !preparation.complete) {
-                DisclosureGroup("Component details") { DeckComponentProgress().padding(.top, 12) }
-                    .font(.footnote).frame(maxWidth: 520).padding(.top, 20)
+        GeometryReader { geo in
+            let bounds = CGRect(origin: .zero, size: geo.size)
+            let globalFrame = geo.frame(in: .global)
+            let localCaptured = capturedOrigin.offsetBy(dx: -globalFrame.minX, dy: -globalFrame.minY)
+            let resolvedOrigin: CGRect = {
+                if !capturedOrigin.isEmpty && bounds.intersects(localCaptured) {
+                    let clamped = localCaptured.intersection(bounds)
+                    if clamped.width >= 20 && clamped.height >= 20 { return clamped }
+                }
+                return CGRect(
+                    x: 24,
+                    y: max(24, geo.size.height - 96),
+                    width: min(280, max(160, geo.size.width * 0.34)),
+                    height: 64
+                )
+            }()
+            let originNorm = CGPoint(
+                x: min(1, max(0, resolvedOrigin.midX / max(1, geo.size.width))),
+                y: min(1, max(0, resolvedOrigin.midY / max(1, geo.size.height)))
+            )
+            let unfold: CGFloat = (reducedMotion || !appearance.animations) ? 1 : expandProgress
+            let rimOpacity = unfold < 0.995 ? Double(max(0, sin(unfold * .pi))) * 0.65 : 0.0
+            let shape = DeckLaunchExpandShape(progress: unfold, origin: resolvedOrigin, startRadius: 22)
+
+            DeckDotWaveLaunchView(phase: launch.phase, installer: launch.installer, error: launch.error,
+                                  startedAt: launch.startedAt, fraction: launch.phase == .installing ? launch.setupFraction :
+                                      (launch.phase == .components && launch.setupMessage != nil ? nil : preparation.loadingFraction),
+                                  setupMessage: launch.setupMessage,
+                                  motionEnabled: appearance.animations, originNormalized: originNorm, covers: covers) {
+                if launch.phase == .components || (launch.phase == .failed && !preparation.complete) {
+                    DisclosureGroup("Component details") { DeckComponentProgress().padding(.top, 12) }
+                        .font(.footnote).frame(maxWidth: 520).padding(.top, 20)
+                }
+                if launch.phase == .failed {
+                    HStack(spacing: 14) {
+                        if launch.canRetry && library.current == nil && !preparation.running {
+                            Button(preparation.complete ? L("Try again") : L("Retry downloads")) {
+                                clearLaunchAlerts(); launch.retry()
+                            }.buttonStyle(DeckButtonStyle(primary: true))
+                        }
+                        ShareLink(item: LogStore.shared.logURL) { Label("Share log", systemImage: "square.and.arrow.up") }
+                            .buttonStyle(DeckButtonStyle())
+                        if library.current != nil {
+                            Button("Close session") { launch.closeRequested(); library.requestQuit() }
+                                .buttonStyle(DeckButtonStyle()).disabled(launch.closing)
+                        } else if !preparation.running {
+                            Button("Return to library") { clearLaunchAlerts(); launch.returnToLibrary() }.buttonStyle(DeckButtonStyle())
+                        }
+                    }.padding(.top, 22)
+                } else if launch.phase != .components {
+                    HStack(spacing: 14) {
+                        ShareLink(item: LogStore.shared.logURL) { Label("Share log", systemImage: "square.and.arrow.up") }
+                            .buttonStyle(DeckButtonStyle())
+                        Button("Cancel") {
+                            if library.current != nil { launch.closeRequested(); library.requestQuit() }
+                            else { launch.returnToLibrary() }
+                        }.buttonStyle(DeckButtonStyle())
+                    }.padding(.top, 22)
+                }
             }
-            if launch.phase == .failed {
-                HStack(spacing: 14) {
-                    if launch.canRetry && library.current == nil && !preparation.running {
-                        Button(preparation.complete ? L("Try again") : L("Retry downloads")) {
-                            clearLaunchAlerts(); launch.retry()
-                        }.buttonStyle(DeckButtonStyle(primary: true))
-                    }
-                    ShareLink(item: LogStore.shared.logURL) { Label("Share log", systemImage: "square.and.arrow.up") }
-                        .buttonStyle(DeckButtonStyle())
-                    if library.current != nil {
-                        Button("Close session") { launch.closeRequested(); library.requestQuit() }
-                            .buttonStyle(DeckButtonStyle()).disabled(launch.closing)
-                    } else if !preparation.running {
-                        Button("Return to library") { clearLaunchAlerts(); launch.returnToLibrary() }.buttonStyle(DeckButtonStyle())
-                    }
-                }.padding(.top, 22)
-            } else if launch.phase != .components {
-                HStack(spacing: 14) {
-                    ShareLink(item: LogStore.shared.logURL) { Label("Share log", systemImage: "square.and.arrow.up") }
-                        .buttonStyle(DeckButtonStyle())
-                    Button("Cancel") {
-                        if library.current != nil { launch.closeRequested(); library.requestQuit() }
-                        else { launch.returnToLibrary() }
-                    }.buttonStyle(DeckButtonStyle())
-                }.padding(.top, 22)
-            }
+            .scaleEffect(0.93 + 0.07 * unfold)
+            .clipShape(shape)
+            .overlay(
+                shape.stroke(Color.white.opacity(rimOpacity), lineWidth: 1.5)
+                    .allowsHitTesting(false)
+            )
+            .scaleEffect(layerOpacity < 1 && !reducedMotion && appearance.animations ? 1.03 : 1.0)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .opacity(layerOpacity)
+        .onAppear {
+            capturedOrigin = launch.activeLaunchOrigin()
+            if reducedMotion || !appearance.animations {
+                expandProgress = 1
+            } else {
+                expandProgress = 0
+                withAnimation(.spring(response: 0.50, dampingFraction: 0.86)) {
+                    expandProgress = 1
+                }
+            }
+        }
         .onChange(of: launch.phase, initial: true) { _, phase in
             guard phase == .revealing, let id = launch.revealID else {
                 layerOpacity = 1
@@ -719,16 +1184,23 @@ struct DeckSteamPreparationView: View {
 struct DeckComponentSetupView: View {
     @ObservedObject private var preparation = DeckComponentPreparation.shared
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.deckPalette) private var palette
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
                     DeckComponentProgress()
+                        .padding(20)
+                        .background(palette.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(palette.line, lineWidth: 1))
+                        .shadow(color: palette.warmShadow.opacity(palette.isLight ? 0.06 : 0), radius: 3, y: 1)
+                        .shadow(color: palette.warmShadow.opacity(palette.isLight ? 0.11 : 0), radius: 16, y: 8)
                     if !preparation.running {
                         Button("Prepare missing components") { preparation.prepare() }.buttonStyle(DeckButtonStyle(primary: true))
                     }
                 }.padding(24).frame(maxWidth: 640).frame(maxWidth: .infinity)
             }
+            .background(palette.background).foregroundStyle(palette.text)
             .navigationTitle("Components")
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() }.disabled(preparation.running) } }
             .task { preparation.prepare() }
@@ -737,7 +1209,7 @@ struct DeckComponentSetupView: View {
 }
 
 struct DeckBootSettings: View {
-    @AppStorage(DeckStartupRules.movieKey) private var enabled = true
+    @AppStorage(DeckStartupRules.movieKey) private var enabled = false
     @AppStorage(DeckStartupRules.soundKey) private var sound = true
     @State private var preview = false
     var body: some View {

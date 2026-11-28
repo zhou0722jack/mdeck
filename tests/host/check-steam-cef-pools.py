@@ -82,11 +82,46 @@ int main(void) {
         str(adapter),'-o',str(adapter_binary)],check=True)
     subprocess.run([str(adapter_binary)],check=True)
     print('PASS: production Wine adapter preserves full size/address, propagates failure and rejects/cleans a changed backend result')
+    small_mapped=bytearray(mapped)
+    small_mapped[0x4e0aa:0x4e0aa+64]=bytes(64)
+    small_mapped[0x47bf0:0x47bf0+32]=bytes.fromhex('4157415641554154565755534883ec384c89ce4c89c74889d34989cf448bb424')
+    small_mapped[0xe3780:0xe3780+17]=bytes.fromhex('4889d048b900000000ffffffff4821d148')
+    small_image=folder/'small-mapped.bin'
+    small_image.write_bytes(small_mapped)
+    small_check=folder/'small-check'
+    subprocess.run(['xcrun','clang','-std=gnu11','-Wall','-Wextra','-Werror','-pthread',
+        '-fsanitize=address,undefined','-fno-sanitize-recover=all','-I'+str(NATIVE),str(NATIVE/'steam_cef_guard.c'),
+        str(NATIVE/'steam_cef_pools.c'),str(ROOT/'tests/host/fixtures/SteamCEFSmallPoolsCheck.c'),'-o',str(small_check)],check=True)
+    subprocess.run([str(small_check),str(small_image)],check=True)
     executable=folder/'check'
     subprocess.run(['xcrun','clang','-std=gnu11','-Wall','-Wextra','-Werror','-pthread',
         '-fsanitize=address,undefined','-fno-sanitize-recover=all','-I'+str(NATIVE),str(NATIVE/'steam_cef_guard.c'),
         str(NATIVE/'steam_cef_pools.c'),str(ROOT/'tests/host/fixtures/SteamCEFPoolsCheck.c'),'-o',str(executable)],check=True)
     subprocess.run([str(executable),str(image)],check=True)
+    early=folder/'early-check'
+    (folder/'wine-adopt-under-test.h').write_text(function(source,'static unsigned int ios_steam_cef_adopt_early('))
+    (folder/'wine-cage-under-test.h').write_text('\n'.join(function(source, signature) for signature in [
+        'void *anon_mmap_fixed(', 'static void ios_cage_holdback_init(',
+        'static NTSTATUS ios_steam_cef_complete_cage_hold(', 'unsigned int ios_steam_cef_prepare_cage(',
+        'static unsigned int ios_steam_cef_adopt_cage(']))
+    subprocess.run(['xcrun','clang','-std=gnu11','-Wall','-Wextra','-Werror','-pthread',
+        '-fsanitize=address,undefined','-fno-sanitize-recover=all','-I'+str(NATIVE),'-I'+str(folder),
+        str(NATIVE/'steam_cef_guard.c'),str(NATIVE/'steam_cef_pools.c'),
+        str(ROOT/'tests/host/fixtures/SteamCEFEarlyPoolsCheck.c'),'-o',str(early)],check=True)
+    for scenario in ['rollback','small','handoff']:
+        subprocess.run([str(early),str(image),scenario],check=True)
+    subprocess.run([str(early),str(image),'cage'],check=True)
+    native_early=folder/'native-early-check'
+    subprocess.run(['xcrun','clang','-std=gnu11','-Wall','-Wextra','-Werror','-pthread',
+        '-I'+str(NATIVE),'-I'+str(folder),str(NATIVE/'steam_cef_guard.c'),str(NATIVE/'steam_cef_pools.c'),
+        str(ROOT/'tests/host/fixtures/SteamCEFEarlyPoolsCheck.c'),'-o',str(native_early)],check=True)
+    subprocess.run([str(native_early),str(image),'native'],check=True)
+    query=folder/'early-query-check'
+    subprocess.run(['xcrun','clang','-std=gnu11','-Wall','-Wextra','-Werror','-pthread',
+        '-fsanitize=address,undefined','-fno-sanitize-recover=all','-I'+str(NATIVE),
+        str(NATIVE/'steam_cef_guard.c'),
+        str(ROOT/'tests/host/fixtures/SteamCEFEarlyQueryCheck.c'),'-o',str(query)],check=True)
+    subprocess.run([str(query)],check=True)
     # ASan itself can occupy the fixed high band. Repeat without its shadow
     # mappings to corroborate the actual Mach reservation when the host can.
     executable=folder/'kernel-check'
@@ -104,5 +139,34 @@ int main(void) {
         '-std=gnu11','-fsyntax-only','-D__WINESRC__','-D_NTSYSTEM_','-DWINE_UNIX_LIB',
         '-I'+str(ROOT/'wine/include'),str(syntax)],check=True)
     print('PASS: production Wine adapter types compile against real Wine headers and iOS SDK')
+    entry=(ROOT/'app/Madeira/AppEntryJIT.swift').read_text()
+    entry_adapter=folder/'EntryAdapter.swift'
+    entry_adapter.write_text(entry[:entry.index('struct AppEntryJITStatus: View')])
+    dependencies=folder/'EntryDependencies.swift'
+    dependencies.write_text('''import SwiftUI
+func L(_ key: String) -> String { key }
+func LF(_ key: String, _ arguments: CVarArg...) -> String { String(format:key,arguments:arguments) }
+final class LogStore { static let shared=LogStore(); func log(_ value:String) {} }
+@MainActor final class JITCoordinator {
+    static let shared=JITCoordinator()
+    func enable(completion:@escaping (Result<Void,Error>)->Void) {}
+}
+enum MadeiraConfig { static func all()->[String:String] { [:] } }
+struct GameProfile { init(windowsPath:String) {}; var values:[String:String] { [:] } }
+enum SteamClient { static let settingsWindowsExecutable="steam.exe" }
+enum StikJITHelper {
+    static var ready:Bool { true }; static var poolTaken:Bool { true }
+    static var poolFailure:String? { nil }
+    static func requestedPoolMB(in values:[String:String])->Int { 1 }
+    static func allocatePool(poolSize:Int,configuration:[String:String])->OpaquePointer? { nil }
+    static func bindEntryProbe()->Int64 { 0 }
+}
+func wine_process_is_running()->Int32 { 0 }
+func wineserver_is_running()->Int32 { 0 }
+''')
+    subprocess.run(['xcrun','swiftc','-typecheck','-sdk',sdk,'-target','arm64-apple-ios18.0',
+        '-import-objc-header',str(ROOT/'app/Madeira/JITAllocator.h'),
+        str(dependencies),str(entry_adapter)],check=True)
+    print('PASS: actual startup policy and live Swift adapter typecheck with the production native API header on iPhoneOS')
 print('PASS: actual pinned Valve image verified' if args.official_image else 'PASS: offline public-image fingerprint fixtures verified')
 print('Host kernel/component proof only; Steam/CEF initialization, IPA build and iPad rendering remain UNRUN.')

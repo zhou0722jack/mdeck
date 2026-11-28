@@ -36,6 +36,13 @@ struct DeckSteamCatalog: View {
     let mode: Mode
     let play: (LibraryEntry) -> Void
     let backToLibrary: () -> Void
+    var openStores: (() -> Void)? = nil
+    var openApps: (() -> Void)? = nil
+    var openUpdates: (() -> Void)? = nil
+    var openAddExecutable: (() -> Void)? = nil
+    var openWorkshop: (() -> Void)? = nil
+    var openSteamClient: (() -> Void)? = nil
+    var active: Bool = true
     @ObservedObject private var steam = SteamOwnedLibrary.shared
     @ObservedObject private var clientSignIn = SteamClientSignInSync.shared
     @ObservedObject private var games = SteamGamesModel.shared
@@ -43,8 +50,10 @@ struct DeckSteamCatalog: View {
     @ObservedObject private var appearance = DeckAppearance.shared
     @ObservedObject private var controller = LibraryController.shared
     @Environment(\.deckPalette) private var palette
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduced
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @AppStorage("mdeck.steam.catalog.layout") private var layout = "cards"
     @AppStorage("mdeck.steam.catalog.level") private var level = 2
     @AppStorage("mdeck.steam.catalog.title") private var showTitle = true
@@ -53,6 +62,7 @@ struct DeckSteamCatalog: View {
     @State private var filter: DeckSteamCatalogRules.Filter = .all
     @State private var search = ""
     @State private var selected: Int?
+    @State private var heroID: Int?
     @State private var focused: Int?
     @State private var columns = 1
     @State private var showSignIn = false
@@ -65,6 +75,8 @@ struct DeckSteamCatalog: View {
     @State private var visible: [SteamGamesRules.Item] = []
     @State private var recorded: [Int: SteamGamesRules.Recorded] = [:]
     @State private var downloading: Set<Int> = []
+    @State private var filterFrames: [DeckSteamCatalogRules.Filter: CGRect] = [:]
+    @State private var compactFilterFrames: [DeckSteamCatalogRules.Filter: CGRect] = [:]
     @Namespace private var artwork
 
     private struct GameSelection: Identifiable { let id: Int }
@@ -87,9 +99,29 @@ struct DeckSteamCatalog: View {
         }
         return records
     }
+    private var isLight: Bool { colorScheme == .light }
+    private var fieldBg: Color { isLight ? Color(red: 233 / 255, green: 225 / 255, blue: 211 / 255) : palette.surface }
+    private var warmShadow: Color { Color(red: 58 / 255, green: 42 / 255, blue: 24 / 255) }
+    private var creamBright: Color { Color(red: 255 / 255, green: 253 / 255, blue: 248 / 255) }
+    @ViewBuilder private func glassFilterCapsule(selected: Bool) -> some View {
+        if !selected {
+            Color.clear
+        } else {
+            let fill = isLight ? creamBright : palette.accent.opacity(0.24)
+            let stroke = reduceTransparency ? palette.line : Color.white.opacity(isLight ? 0.85 : 0.22)
+            Capsule()
+                .fill(fill)
+                .overlay(Capsule().stroke(stroke, lineWidth: 1))
+        }
+    }
+    private var heroItem: SteamGamesRules.Item? {
+        visible.first { $0.id == heroID } ?? visible.first
+    }
     private func arrange() {
         visible = DeckSteamCatalogRules.visible(allItems, downloads: downloading, filter: filter,
                                                search: search, sort: sort, recorded: recorded)
+        if let heroID, visible.contains(where: { $0.id == heroID }) { return }
+        self.heroID = visible.first?.id
     }
 
     var body: some View {
@@ -149,11 +181,12 @@ struct DeckSteamCatalog: View {
         .onReceive(steam.$downloads.map { Set($0.keys) }.removeDuplicates()) { ids in
             downloading = ids; arrange()
         }
+        .onChange(of: focused) { _, id in if let id { heroID = id } }
         .onChange(of: search) { _, _ in arrange() }
         .onChange(of: filter) { _, _ in arrange() }
         .onChange(of: sort) { _, _ in arrange() }
         .onReceive(controller.commands) { command in
-            guard !DeckSteamLaunchPreparation.shared.presented, !showSignIn, !showAccountSettings,
+            guard active, !DeckSteamLaunchPreparation.shared.presented, !showSignIn, !showAccountSettings,
                   downloadOptions == nil, settingsEntry == nil, deleteSelection == nil, deletedName == nil,
                   steam.deleting.isEmpty else { return }
             navigate(command)
@@ -162,36 +195,80 @@ struct DeckSteamCatalog: View {
 
     private var grid: some View {
         GeometryReader { geometry in
-            let list = layout == "list"
-            let minimum = DeckSteamCatalogRules.width(layout: layout, level: level)
-            let count = list ? 1 : max(1, Int((geometry.size.width - 34) / (minimum + 10)))
+            let wideLibrary = mode == .library && geometry.size.width > 820
+            if wideLibrary {
+                HStack(spacing: 16) {
+                    heroStage(heroItem, wide: true)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    libraryPanel(geometry: geometry)
+                        .frame(width: min(432, max(352, geometry.size.width * 0.39)))
+                        .frame(maxHeight: .infinity)
+                }
+                .padding(.horizontal, 18).padding(.bottom, 16).padding(.top, 4)
+            } else {
+                standardGrid(geometry: geometry, showCompactHero: mode == .library)
+            }
+        }
+    }
+
+    private func libraryPanel(geometry: GeometryProxy) -> some View {
+        let list = layout == "list"
+        let count = list ? 1 : 3
+        return VStack(spacing: 0) {
+            panelToolbar
             ScrollViewReader { reader in
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        header.modifier(DeckHomeRise(index: 0, enabled: appearance.animations))
-                        filters.modifier(DeckHomeRise(index: 1, enabled: appearance.animations))
-                        if mode == .store {
-                            Text("Download your owned Windows games here. Steam does not need to be running.")
-                                .font(.footnote).foregroundStyle(palette.muted)
-                        }
-                        if !steam.signedIn { signInCard }
-                        if steam.signedIn, let text = clientSignIn.statusText {
-                            Label(text, systemImage: "arrow.triangle.2.circlepath")
-                                .font(.footnote).foregroundStyle(palette.muted)
-                        }
-                        if steam.signedIn && steam.inSession {
-                            Label("Downloads resume after the Windows session ends.", systemImage: "pause.circle")
-                                .font(.footnote).foregroundStyle(palette.muted)
-                        }
-                        if let waiting = steam.cloudWaitingFor {
-                            Label(LF("Preparing Steam Cloud for app %@…", String(waiting)), systemImage: "icloud")
-                                .font(.footnote).foregroundStyle(palette.muted)
-                        }
-                        if steam.refreshing { ProgressView("Refreshing Steam library") }
+                ScrollView(showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        statusNotices
                         if visible.isEmpty && !steam.refreshing { empty }
-                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: count), spacing: 10) {
+                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: count), spacing: 14) {
                             ForEach(visible) { item in
-                                VStack(spacing: 0) {
+                                libraryTile(item, list: list).id(item.id)
+                            }
+                        }
+                    }
+                    .padding(14)
+                }
+                .refreshable { await refresh() }
+                .onChange(of: focused) { _, id in if let id { withAnimation(motion) { reader.scrollTo(id, anchor: .center) } } }
+                .onAppear { columns = count }
+                .onChange(of: count) { _, value in columns = value }
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .background {
+            RoundedRectangle(cornerRadius: 26, style: .continuous)
+                .fill(palette.surface)
+                .shadow(color: warmShadow.opacity(isLight ? 0.10 : 0.20), radius: 12, y: 6)
+        }
+        .overlay(RoundedRectangle(cornerRadius: 26, style: .continuous).stroke(palette.line, lineWidth: 1))
+    }
+
+    private func standardGrid(geometry: GeometryProxy, showCompactHero: Bool) -> some View {
+        let list = layout == "list"
+        let minimum = DeckSteamCatalogRules.width(layout: layout, level: level)
+        let count = list ? 1 : max(showCompactHero ? 3 : 1, Int((geometry.size.width - 34) / (minimum + 10)))
+        return ScrollViewReader { reader in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if showCompactHero {
+                        heroStage(heroItem, wide: false).frame(height: 236)
+                    } else {
+                        header.modifier(DeckHomeRise(index: 0, enabled: appearance.animations))
+                    }
+                    filters.modifier(DeckHomeRise(index: 1, enabled: appearance.animations))
+                    if mode == .store {
+                        Text("Download your owned Windows games here. Steam does not need to be running.")
+                            .font(.footnote).foregroundStyle(palette.muted)
+                    }
+                    statusNotices
+                    if visible.isEmpty && !steam.refreshing { empty }
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: count), spacing: 12) {
+                        ForEach(visible) { item in
+                            VStack(spacing: 0) {
+                                if showCompactHero {
+                                    libraryTile(item, list: list)
+                                } else {
                                     Button { open(item) } label: {
                                         if list { row(item) } else { tile(item) }
                                     }
@@ -202,32 +279,359 @@ struct DeckSteamCatalog: View {
                                             deleteButton(game)
                                         }
                                     }
-                                    if mode == .store {
-                                        action(item, compact: true).padding(.top, 6)
-                                    }
-                                }.id(item.id)
+                                }
+                                if mode == .store {
+                                    action(item, compact: true).padding(.top, 6)
+                                }
+                            }.id(item.id)
+                        }
+                    }
+                    .modifier(DeckHomeRise(index: 2, enabled: appearance.animations))
+                    if mode == .store {
+                        Link("Open the official Steam Store", destination: URL(string: "https://store.steampowered.com/")!)
+                        Text("After purchasing or adding a game to your Steam account, refresh here to download it.")
+                            .font(.footnote).foregroundStyle(palette.muted)
+                    }
+                }.padding(geometry.size.width < 600 ? 14 : 20)
+            }
+            .refreshable { await refresh() }
+            .onChange(of: focused) { _, id in if let id { withAnimation(motion) { reader.scrollTo(id, anchor: .center) } } }
+            .onAppear { columns = count }
+            .onChange(of: count) { _, value in columns = value }
+        }
+    }
+
+    @ViewBuilder private var statusNotices: some View {
+        if !steam.signedIn { signInCard }
+        if steam.signedIn, let text = clientSignIn.statusText {
+            Label(text, systemImage: "arrow.triangle.2.circlepath")
+                .font(.footnote).foregroundStyle(palette.muted)
+        }
+        if steam.signedIn && steam.inSession {
+            Label("Downloads resume after the Windows session ends.", systemImage: "pause.circle")
+                .font(.footnote).foregroundStyle(palette.muted)
+        }
+        if let waiting = steam.cloudWaitingFor {
+            Label(LF("Preparing Steam Cloud for app %@…", String(waiting)), systemImage: "icloud")
+                .font(.footnote).foregroundStyle(palette.muted)
+        }
+        if steam.refreshing { ProgressView("Refreshing Steam library") }
+    }
+
+    private func heroStage(_ hero: SteamGamesRules.Item?, wide: Bool) -> some View {
+        let shape = RoundedRectangle(cornerRadius: wide ? 26 : 22, style: .continuous)
+        return ZStack(alignment: .bottomLeading) {
+            Color(red: 26 / 255, green: 22 / 255, blue: 19 / 255)
+            if let hero {
+                SteamGameArtwork(appID: hero.id, backdrop: true)
+                    .id(hero.id)
+                    .transition(.opacity)
+                LinearGradient(
+                    colors: [Color.black.opacity(0.08), Color.black.opacity(0.45), Color.black.opacity(0.88)],
+                    startPoint: .top, endPoint: .bottom
+                )
+                LinearGradient(
+                    colors: [Color.black.opacity(0.54), Color.clear],
+                    startPoint: .leading, endPoint: .trailing
+                )
+                VStack(alignment: .leading, spacing: wide ? 14 : 10) {
+                    heroTopRow(hero, wide: wide)
+                    Spacer(minLength: 8)
+                    VStack(alignment: .leading, spacing: 5) {
+                        if let meta = heroMetaText(hero) {
+                            Text(meta).font(.system(size: wide ? 13 : 11.5, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.86)).lineLimit(1)
+                        }
+                        Text(hero.name)
+                            .font(.system(size: wide ? 34 : 24, weight: .bold))
+                            .foregroundStyle(.white)
+                            .lineLimit(wide ? 2 : 1)
+                            .shadow(color: .black.opacity(0.5), radius: 10, y: 3)
+                    }
+                    heroDock(hero, wide: wide)
+                }
+                .padding(wide ? 20 : 14)
+            } else {
+                ZStack {
+                    if isLight {
+                        LinearGradient(
+                            colors: [creamBright, Color(red: 239 / 255, green: 231 / 255, blue: 216 / 255)],
+                            startPoint: .topLeading, endPoint: .bottomTrailing
+                        )
+                    } else {
+                        Color(red: 26 / 255, green: 22 / 255, blue: 19 / 255)
+                    }
+                    VStack(spacing: 14) {
+                        Image(systemName: "gamecontroller")
+                            .font(.system(size: 46, weight: .ultraLight))
+                            .foregroundStyle(isLight ? palette.text.opacity(0.65) : .white.opacity(0.65))
+                        Text(search.isEmpty ? L("No Steam games in this view.") : L("No games match your search."))
+                            .font(.title3.bold())
+                            .foregroundStyle(isLight ? palette.text : .white)
+                        HStack(spacing: 10) {
+                            if !steam.signedIn {
+                                Button { showSignIn = true } label: { Label("Sign in to Steam", systemImage: "person.crop.circle") }
+                                    .buttonStyle(DeckButtonStyle(primary: true))
+                            } else {
+                                Button { Task { await refresh() } } label: { Label("Refresh Steam library", systemImage: "arrow.clockwise") }
+                                    .buttonStyle(DeckButtonStyle(primary: true))
+                            }
+                            if let openAddExecutable {
+                                Button { openAddExecutable() } label: { Label("Add executable", systemImage: "plus") }
+                                    .buttonStyle(DeckButtonStyle())
                             }
                         }
-                        .modifier(DeckHomeRise(index: 2, enabled: appearance.animations))
-                        if mode == .store {
-                            Link("Open the official Steam Store", destination: URL(string: "https://store.steampowered.com/")!)
-                            Text("After purchasing or adding a game to your Steam account, refresh here to download it.")
-                                .font(.footnote).foregroundStyle(palette.muted)
-                        }
-                    }.padding(geometry.size.width < 600 ? 14 : 22)
+                    }.padding(24)
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .clipShape(shape)
+        .overlay(shape.stroke(palette.line, lineWidth: 1))
+        .background {
+            shape
+                .fill(isLight ? creamBright : Color(red: 26 / 255, green: 22 / 255, blue: 19 / 255))
+                .shadow(color: warmShadow.opacity(isLight ? 0.14 : 0.24), radius: 12, y: 6)
+        }
+    }
+
+    private func heroTopRow(_ hero: SteamGamesRules.Item, wide: Bool) -> some View {
+        let dotColor: Color = steam.downloads[hero.id] != nil ? Color.orange
+            : hero.installed?.installed == true ? Color(red: 16 / 255, green: 185 / 255, blue: 129 / 255)
+            : Color.gray
+        let label = itemStatusText(hero)
+        return HStack(spacing: 8) {
+            HStack(spacing: 7) {
+                Circle().fill(dotColor).frame(width: 7, height: 7)
+                Text("Steam").font(.caption.weight(.semibold))
+                if let label {
+                    Text("·").opacity(0.55)
+                    Text(label).font(.caption.weight(.medium))
+                } else if let s = size(hero) {
+                    Text("·").opacity(0.55)
+                    Text(s).font(.caption.weight(.medium)).monospacedDigit()
                 }
-                .refreshable { await refresh() }
-                .onChange(of: focused) { _, id in if let id { withAnimation(motion) { reader.scrollTo(id, anchor: .center) } } }
-                .onAppear { columns = count }
-                .onChange(of: count) { _, value in columns = value }
+            }
+            .foregroundStyle(palette.text)
+            .padding(.horizontal, 12).frame(height: wide ? 30 : 26)
+            .background(isLight ? creamBright.opacity(0.94) : palette.surface.opacity(0.90), in: Capsule())
+            .overlay(Capsule().stroke(palette.line, lineWidth: 1))
+            Spacer()
+        }
+    }
+
+    private func heroDock(_ hero: SteamGamesRules.Item, wide: Bool) -> some View {
+        let shape = RoundedRectangle(cornerRadius: wide ? 20 : 16, style: .continuous)
+        return HStack(spacing: wide ? 10 : 8) {
+            action(hero)
+            Button { open(hero) } label: {
+                Label(L("Details"), systemImage: "info.circle")
+            }.buttonStyle(DeckButtonStyle())
+            if wide {
+                Divider().frame(height: 24).overlay(palette.line).padding(.horizontal, 2)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(L("Run specs")).font(.caption2).foregroundStyle(palette.muted)
+                    Text(steam.playtime[hero.id]?.summary ?? size(hero) ?? "Metal · DXMT")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(palette.text)
+                        .lineLimit(1)
+                        .monospacedDigit()
+                }
+                Spacer(minLength: 4)
+                if let installed = hero.installed {
+                    Button { settingsEntry = library.steamEntry(installed, title: hero.name) } label: {
+                        Image(systemName: "slider.horizontal.3")
+                            .frame(width: 38, height: 38)
+                            .background(fieldBg, in: Circle())
+                            .overlay(Circle().stroke(palette.line, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(palette.text)
+                    .accessibilityLabel("Game settings")
+                } else {
+                    Button { downloadOptions = GameSelection(id: hero.id) } label: {
+                        Image(systemName: "arrow.down.circle")
+                            .frame(width: 38, height: 38)
+                            .background(fieldBg, in: Circle())
+                            .overlay(Circle().stroke(palette.line, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(palette.text)
+                    .accessibilityLabel("Download options")
+                }
+            }
+        }
+        .padding(wide ? 10 : 7)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background {
+            shape
+                .fill(isLight ? creamBright.opacity(0.96) : palette.surface.opacity(0.92))
+                .shadow(color: warmShadow.opacity(isLight ? 0.10 : 0.20), radius: 8, y: 4)
+        }
+        .overlay(shape.stroke(palette.line, lineWidth: 1))
+    }
+
+    private func heroMetaText(_ item: SteamGamesRules.Item) -> String? {
+        var parts: [String] = []
+        if let pt = steam.playtime[item.id]?.summary { parts.append(pt) }
+        else if item.installed?.installed == true { parts.append(L("Installed")) }
+        else { parts.append(L("Not installed")) }
+        if let s = size(item) { parts.append(s) }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    private func itemStatusText(_ item: SteamGamesRules.Item) -> String? {
+        let state = SteamGamesRules.status(
+            installed: item.installed,
+            transfer: steam.downloads[item.id]?.transfer,
+            updateAvailable: steam.updateAvailable(appID: item.id, installedBuild: games.builds[item.id], installedBranch: games.branches[item.id])
+        )
+        return steam.deleting.contains(item.id) ? L("Deleting game…") : state.badge
+    }
+
+    private var panelToolbar: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass").font(.footnote).foregroundStyle(palette.muted)
+                    TextField("Search Steam games", text: $search).font(.subheadline).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    if !search.isEmpty { Button { search = "" } label: { Image(systemName: "xmark.circle.fill").font(.footnote).foregroundStyle(palette.muted) }.accessibilityLabel("Clear search") }
+                }
+                .padding(.horizontal, 11).frame(height: 36)
+                .background(fieldBg, in: Capsule())
+                .overlay(Capsule().stroke(palette.line, lineWidth: 1))
+                if let openUpdates {
+                    Button(action: openUpdates) {
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: "arrow.down.circle")
+                                .font(.system(size: 14, weight: .semibold))
+                                .frame(width: 34, height: 34)
+                                .background(fieldBg, in: Circle())
+                                .overlay(Circle().stroke(palette.line, lineWidth: 1))
+                            if !steam.downloads.isEmpty {
+                                Text("\(steam.downloads.count)")
+                                    .font(.system(size: 9, weight: .bold).monospacedDigit())
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 4).frame(minWidth: 15, minHeight: 15)
+                                    .background(palette.accent, in: Capsule())
+                                    .offset(x: 4, y: -4)
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain).foregroundStyle(palette.text)
+                    .accessibilityLabel("Download queue")
+                }
+                tools
+            }
+            HStack(spacing: 8) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 3) {
+                        ForEach(DeckSteamCatalogRules.Filter.allCases, id: \.self) { value in
+                            Button { withAnimation(motion) { filter = value } } label: {
+                                Text(filterTitle(value))
+                                    .font(.system(size: 12, weight: filter == value ? .semibold : .medium))
+                                    .foregroundStyle(filter == value ? palette.text : palette.muted)
+                                    .padding(.horizontal, 10).frame(height: 28)
+                                    .background(glassFilterCapsule(selected: filter == value))
+                            }.buttonStyle(.plain).accessibilityAddTraits(filter == value ? .isSelected : [])
+                            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("catalog-filters")) } action: {
+                                if filterFrames[value] != $0 { filterFrames[value] = $0 }
+                            }
+                        }
+                    }
+                    .padding(3)
+                    .coordinateSpace(name: "catalog-filters")
+                    .simultaneousGesture(
+                        DragGesture(minimumDistance: 8, coordinateSpace: .named("catalog-filters"))
+                            .onChanged { drag in
+                                guard let next = filterFrames.min(by: { abs($0.value.midX - drag.location.x) < abs($1.value.midX - drag.location.x) })?.key,
+                                      next != filter else { return }
+                                withAnimation(motion) { filter = next }
+                            }
+                    )
+                }
+                .background(fieldBg, in: Capsule())
+                .overlay(Capsule().stroke(palette.line, lineWidth: 1))
+                Text("\(visible.count)").font(.caption.monospacedDigit()).foregroundStyle(palette.muted)
+            }
+        }
+        .padding(.horizontal, 14).padding(.top, 14).padding(.bottom, 12)
+        .background(isLight ? Color(red: 246 / 255, green: 240 / 255, blue: 230 / 255).opacity(0.75) : Color.clear)
+        .overlay(alignment: .bottom) { Rectangle().fill(palette.line).frame(height: 1) }
+    }
+
+    private func libraryTile(_ item: SteamGamesRules.Item, list: Bool) -> some View {
+        let active = heroItem?.id == item.id
+        return Button {
+            if active { open(item) }
+            else {
+                withAnimation(motion) { heroID = item.id; focused = item.id }
+            }
+        } label: {
+            if list {
+                row(item)
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    ZStack(alignment: .bottom) {
+                        SteamGameArtwork(appID: item.id, backdrop: false)
+                            .opacity(item.installed?.installed == true ? 1 : 0.68)
+                        if let download = steam.downloads[item.id] {
+                            ProgressView(value: download.progress.fraction)
+                                .tint(.white)
+                                .padding(6)
+                        }
+                    }
+                    .aspectRatio(2.0 / 3.0, contentMode: .fit)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(alignment: .topTrailing) { badge(item).padding(5) }
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(palette.line, lineWidth: 1))
+                    .background(fieldBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .padding(3)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 15, style: .continuous)
+                            .stroke(active ? palette.accent : .clear, lineWidth: 2.5)
+                    )
+                    .offset(y: active && !reduced && appearance.animations ? -3 : 0)
+
+                    if showTitle || active || focused == item.id {
+                        Text(item.name)
+                            .font(.system(size: 12, weight: active ? .semibold : .medium))
+                            .foregroundStyle(active ? palette.text : palette.muted)
+                            .lineLimit(1)
+                    }
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(item.name)
+        .accessibilityAddTraits(active ? .isSelected : [])
+        .contextMenu {
+            if let game = item.installed, SteamInstallPaths.isManaged(library: game.library) {
+                deleteButton(game)
             }
         }
     }
 
     private var header: some View {
         ViewThatFits(in: .horizontal) {
-            HStack(spacing: 12) { title; Spacer(); tools }
-            VStack(alignment: .leading, spacing: 12) { title; tools }
+            HStack(spacing: 12) {
+                if mode == .store {
+                    Button(action: backToLibrary) {
+                        Label("Back", systemImage: "chevron.left")
+                    }.buttonStyle(DeckButtonStyle())
+                }
+                title; Spacer(); tools
+            }
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 10) {
+                    if mode == .store {
+                        Button(action: backToLibrary) {
+                            Label("Back", systemImage: "chevron.left")
+                        }.buttonStyle(DeckButtonStyle())
+                    }
+                    title
+                }
+                tools
+            }
         }
     }
 
@@ -240,13 +644,20 @@ struct DeckSteamCatalog: View {
     }
 
     private var tools: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 7) {
+            if let openAddExecutable {
+                Button(action: openAddExecutable) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 14, weight: .semibold))
+                        .frame(width: 34, height: 34)
+                        .background(fieldBg, in: Circle())
+                        .overlay(Circle().stroke(palette.line, lineWidth: 1))
+                }.accessibilityLabel("Add executable")
+            }
             Menu {
                 Picker("Filter", selection: $filter) {
                     ForEach(DeckSteamCatalogRules.Filter.allCases, id: \.self) { value in Text(filterTitle(value)).tag(value) }
                 }
-            } label: { Image(systemName: "line.3.horizontal.decrease") }.accessibilityLabel("Filter")
-            Menu {
                 Picker("Library layout", selection: $layout) {
                     Text("Cards").tag("cards"); Text("Capsules").tag("capsules"); Text("List").tag("list")
                 }
@@ -254,47 +665,77 @@ struct DeckSteamCatalog: View {
                 Button("Smaller cards") { level = max(0, level - 1) }.disabled(level <= 0)
                 Toggle("Show game titles", isOn: $showTitle)
                 Toggle("Show game sizes", isOn: $showSize)
-            } label: { Image(systemName: layout == "list" ? "list.bullet" : "square.grid.2x2") }.accessibilityLabel("Library display")
-            Menu {
                 Picker("Sort by", selection: $sort) {
                     Text("Last played").tag("played"); Text("Name").tag("name"); Text("Folder size").tag("size")
                 }
-            } label: { Image(systemName: "arrow.up.arrow.down") }.accessibilityLabel("Sort by")
-            Button { Task { await refresh() } } label: { Image(systemName: "arrow.clockwise") }.disabled(steam.refreshing).accessibilityLabel("Refresh Steam library")
-            Button { showAccountSettings = true } label: { Image(systemName: "person.crop.circle") }.accessibilityLabel("Steam account and downloads")
-            Button { clientSignIn.rereadInstalledSignIn() } label: {
-                HStack(spacing: 6) {
-                    if clientSignIn.phase == .validating { ProgressView().controlSize(.small) }
-                    else { Image(systemName: "arrow.triangle.2.circlepath") }
-                    Text("Read Steam sign-in").font(.subheadline)
+                Divider()
+                Button { Task { await refresh() } } label: {
+                    Label("Refresh Steam library", systemImage: "arrow.clockwise")
+                }.disabled(steam.refreshing)
+                Button { showAccountSettings = true } label: {
+                    Label("Steam account and downloads", systemImage: "person.crop.circle")
                 }
-            }
-            .disabled(clientSignIn.phase == .validating)
-            .accessibilityLabel("Read Steam sign-in")
-            .accessibilityHint("Recheck the installed Windows Steam sign-in.")
-            .accessibilityIdentifier("steam-reread-installed-signin")
-        }.font(.system(size: 18)).buttonStyle(.borderless).frame(minHeight: 36)
+                Button { clientSignIn.rereadInstalledSignIn() } label: {
+                    Label("Read Steam sign-in", systemImage: "arrow.triangle.2.circlepath")
+                }
+                .disabled(clientSignIn.phase == .validating)
+                .accessibilityIdentifier("steam-reread-installed-signin")
+                if openUpdates != nil || openStores != nil || openApps != nil || openAddExecutable != nil || openWorkshop != nil || openSteamClient != nil {
+                    Divider()
+                    if let openUpdates { Button(L("Download queue")) { openUpdates() } }
+                    if let openStores { Button(L("Steam Store")) { openStores() } }
+                    if let openWorkshop { Button(L("Steam Workshop")) { openWorkshop() } }
+                    if let openApps { Button(L("Local apps")) { openApps() } }
+                    if let openAddExecutable { Button(L("Add executable")) { openAddExecutable() } }
+                    if let openSteamClient { Button(L("Steam client")) { openSteamClient() } }
+                }
+            } label: {
+                Image(systemName: layout == "list" ? "list.bullet" : "slider.horizontal.3")
+                    .font(.system(size: 14, weight: .semibold))
+                    .frame(width: 34, height: 34)
+                    .background(fieldBg, in: Circle())
+                    .overlay(Circle().stroke(palette.line, lineWidth: 1))
+            }.accessibilityLabel("Library display")
+        }.buttonStyle(.plain).foregroundStyle(palette.text)
     }
 
     private var filters: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 10) {
             HStack(spacing: 10) {
-                Image(systemName: "magnifyingglass").foregroundStyle(palette.muted)
-                TextField("Search Steam games", text: $search).textInputAutocapitalization(.never).autocorrectionDisabled()
-                if !search.isEmpty { Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }.accessibilityLabel("Clear search") }
-            }.padding(12).background(palette.surface, in: RoundedRectangle(cornerRadius: 10))
-            ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    Label("Steam", systemImage: "gamecontroller").font(.system(size: 13, weight: .bold))
-                        .padding(.horizontal, 14).padding(.vertical, 9).background(palette.accent.opacity(0.16), in: Capsule())
+                    Image(systemName: "magnifyingglass").foregroundStyle(palette.muted)
+                    TextField("Search Steam games", text: $search).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    if !search.isEmpty { Button { search = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(palette.muted) }.accessibilityLabel("Clear search") }
+                }
+                .padding(.horizontal, 12).frame(height: 38)
+                .background(fieldBg, in: Capsule())
+                .overlay(Capsule().stroke(palette.line, lineWidth: 1))
+                if mode == .library { tools }
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
                     ForEach(DeckSteamCatalogRules.Filter.allCases, id: \.self) { value in
                         Button { withAnimation(motion) { filter = value } } label: {
-                            Text(filterTitle(value)).font(.system(size: 13, weight: .bold))
-                                .padding(.horizontal, 14).padding(.vertical, 9)
-                                .background(filter == value ? palette.accent.opacity(0.16) : palette.surface, in: Capsule())
+                            Text(filterTitle(value)).font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(filter == value ? palette.text : palette.muted)
+                                .padding(.horizontal, 13).padding(.vertical, 8)
+                                .background { if filter == value { glassFilterCapsule(selected: true) } else { Capsule().fill(fieldBg) } }
+                                .overlay(Capsule().stroke(palette.line, lineWidth: 1))
                         }.buttonStyle(.plain).accessibilityAddTraits(filter == value ? .isSelected : [])
+                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("catalog-filters-compact")) } action: {
+                            if compactFilterFrames[value] != $0 { compactFilterFrames[value] = $0 }
+                        }
                     }
                 }
+                .coordinateSpace(name: "catalog-filters-compact")
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 8, coordinateSpace: .named("catalog-filters-compact"))
+                        .onChanged { drag in
+                            guard let next = compactFilterFrames.min(by: { abs($0.value.midX - drag.location.x) < abs($1.value.midX - drag.location.x) })?.key,
+                                  next != filter else { return }
+                            withAnimation(motion) { filter = next }
+                        }
+                )
             }
         }
     }
@@ -308,30 +749,33 @@ struct DeckSteamCatalog: View {
                     Text(text).font(.footnote)
                 }
             }
-        Button { showSignIn = true } label: {
-            HStack(spacing: 12) {
-                Image(systemName: "person.crop.circle.badge.plus").font(.title2)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(clientSignIn.hasPendingAuthorization ? L("Use another sign-in method") : L("Sign in to Steam")).font(.headline)
-                    Text("Sign in once in Windows Steam. Your account will sync here automatically.").font(.footnote).foregroundStyle(palette.muted)
+            Button { showSignIn = true } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "person.crop.circle.badge.plus").font(.title3).foregroundStyle(palette.accent)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(clientSignIn.hasPendingAuthorization ? L("Use another sign-in method") : L("Sign in to Steam")).font(.subheadline.weight(.semibold))
+                        Text("Sign in once in Windows Steam. Your account will sync here automatically.").font(.caption).foregroundStyle(palette.muted)
+                    }
+                    Spacer(); Image(systemName: "chevron.right").font(.caption).foregroundStyle(palette.muted)
                 }
-                Spacer(); Image(systemName: "chevron.right")
-            }.padding(16).background(palette.surface, in: RoundedRectangle(cornerRadius: 12))
-        }.buttonStyle(.plain)
+                .padding(12)
+                .background(fieldBg, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(palette.line, lineWidth: 1))
+            }.buttonStyle(.plain)
         }
     }
 
     private var empty: some View {
         VStack(spacing: 12) {
-            Image(systemName: "rectangle.stack").font(.system(size: 48, weight: .ultraLight)).foregroundStyle(palette.muted)
-            Text(search.isEmpty ? L("No Steam games in this view.") : L("No games match your search.")).font(.headline)
+            Image(systemName: "rectangle.stack").font(.system(size: 42, weight: .ultraLight)).foregroundStyle(palette.muted)
+            Text(search.isEmpty ? L("No Steam games in this view.") : L("No games match your search.")).font(.subheadline.weight(.semibold))
             if steam.signedIn { Button("Refresh Steam library") { Task { await refresh() } }.buttonStyle(DeckButtonStyle()) }
             if mode == .store {
                 Link("Open the official Steam Store", destination: URL(string: "https://store.steampowered.com/")!)
                 Text("After purchasing or adding a game to your Steam account, refresh here to download it.")
                     .font(.footnote).foregroundStyle(palette.muted).multilineTextAlignment(.center)
             }
-        }.frame(maxWidth: .infinity).padding(.vertical, 36)
+        }.frame(maxWidth: .infinity).padding(.vertical, 28)
     }
 
     private func tile(_ item: SteamGamesRules.Item) -> some View {
@@ -347,7 +791,7 @@ struct DeckSteamCatalog: View {
         }
         .aspectRatio(layout == "capsules" ? 5.0 / 7 : 16.0 / 9, contentMode: .fit)
         .overlay(alignment: .topTrailing) { badge(item).padding(6) }
-        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     private func row(_ item: SteamGamesRules.Item) -> some View {
@@ -360,50 +804,187 @@ struct DeckSteamCatalog: View {
                 if let download = steam.downloads[item.id] { ProgressView(value: download.progress.fraction) }
             }
             Spacer(); badge(item)
-        }.padding(8).background(palette.surface, in: RoundedRectangle(cornerRadius: 10))
+        }
+        .padding(10)
+        .background(fieldBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(palette.line, lineWidth: 1))
     }
 
     @ViewBuilder private func badge(_ item: SteamGamesRules.Item) -> some View {
         let state = SteamGamesRules.status(installed: item.installed, transfer: steam.downloads[item.id]?.transfer,
                                           updateAvailable: steam.updateAvailable(appID: item.id, installedBuild: games.builds[item.id], installedBranch: games.branches[item.id]))
         if let text = steam.deleting.contains(item.id) ? L("Deleting game…") : state.badge {
-            Text(text).font(.system(size: 10, weight: .semibold)).padding(.horizontal, 7).padding(.vertical, 4)
-                .foregroundStyle(.white).background(.black.opacity(0.7), in: Capsule())
+            Text(text).font(.system(size: 9.5, weight: .semibold)).padding(.horizontal, 7).padding(.vertical, 4)
+                .foregroundStyle(.white).background(.black.opacity(0.72), in: Capsule())
         }
     }
 
     private func detail(_ item: SteamGamesRules.Item) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                Button { withAnimation(motion) { selected = nil } } label: { Label("Back to games", systemImage: "chevron.left") }.buttonStyle(DeckButtonStyle())
+                Button { withAnimation(motion) { selected = nil } } label: {
+                    Label(L("Back to library"), systemImage: "chevron.left")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(palette.text)
+                        .padding(.horizontal, 14).frame(height: 36)
+                        .background {
+                            Capsule()
+                                .fill(isLight ? creamBright : palette.surface)
+                                .shadow(color: warmShadow.opacity(isLight ? 0.08 : 0), radius: 6, y: 2)
+                        }
+                        .overlay(Capsule().stroke(palette.line, lineWidth: 1))
+                }.buttonStyle(.plain)
+
                 ZStack(alignment: .bottomLeading) {
-                    SteamGameArtwork(appID: item.id, backdrop: true).matchedGeometryEffect(id: item.id, in: artwork)
-                    LinearGradient(colors: [.clear, palette.background.opacity(0.96)], startPoint: .top, endPoint: .bottom)
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text(item.name).font(.system(size: 34, weight: .bold)).lineLimit(3)
-                        HStack { action(item); downloadOptionsButton(item) }
+                    Color(red: 22 / 255, green: 18 / 255, blue: 15 / 255)
+                    SteamGameArtwork(appID: item.id, backdrop: true)
+                        .opacity(0.65)
+                    LinearGradient(
+                        colors: [Color.black.opacity(0.22), Color.black.opacity(0.55), Color.black.opacity(0.92)],
+                        startPoint: .top, endPoint: .bottom
+                    )
+                    LinearGradient(
+                        colors: [Color.black.opacity(0.60), Color.clear],
+                        startPoint: .leading, endPoint: .trailing
+                    )
+                    HStack(alignment: .bottom, spacing: 20) {
+                        SteamGameArtwork(appID: item.id, backdrop: false)
+                            .frame(width: 112, height: 158)
+                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.white.opacity(0.22), lineWidth: 1))
+                            .shadow(color: .black.opacity(0.55), radius: 18, y: 8)
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(item.name)
+                                .font(.system(size: 30, weight: .bold))
+                                .foregroundStyle(.white)
+                                .lineLimit(2)
+                                .shadow(color: .black.opacity(0.45), radius: 8, y: 2)
+                            if let meta = heroMetaText(item) {
+                                Text(meta).font(.subheadline).foregroundStyle(.white.opacity(0.80))
+                            }
+                            HStack(spacing: 10) {
+                                detailPrimaryAction(item)
+                                if let installed = item.installed {
+                                    Button { settingsEntry = library.steamEntry(installed, title: item.name) } label: {
+                                        Label("Game settings", systemImage: "slider.horizontal.3")
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 15).frame(height: 44)
+                                            .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.white.opacity(0.20), lineWidth: 1))
+                                    }.buttonStyle(.plain).disabled(steam.deleting.contains(item.id))
+                                } else {
+                                    downloadOptionsButton(item)
+                                }
+                            }.padding(.top, 4)
+                        }
                     }.padding(22)
-                }.frame(height: 300).clipped().clipShape(RoundedRectangle(cornerRadius: 10))
+                }
+                .frame(minHeight: 244)
+                .clipped()
+                .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(palette.line, lineWidth: 1))
+                .background {
+                    RoundedRectangle(cornerRadius: 24, style: .continuous)
+                        .fill(Color(red: 22 / 255, green: 18 / 255, blue: 15 / 255))
+                        .shadow(color: warmShadow.opacity(isLight ? 0.18 : 0.30), radius: 20, y: 10)
+                }
+
+                let kpis: [(String, String)] = [
+                    ("Steam", "App ID \(item.id)"),
+                    (size(item) ?? "—", L("Installed size")),
+                    (steam.playtime[item.id]?.summary ?? (item.installed?.installed == true ? L("Installed") : L("Not installed")), L("Playtime stats")),
+                    (item.installed?.installed == true ? L("Ready") : L("Not installed"), L("Install status"))
+                ]
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 156), spacing: 12)], spacing: 12) {
+                    ForEach(Array(kpis.enumerated()), id: \.offset) { _, card in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(card.0).font(.system(size: 16, weight: .bold)).foregroundStyle(palette.text).lineLimit(1)
+                            Text(card.1).font(.caption).foregroundStyle(palette.muted).lineLimit(1)
+                        }
+                        .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+                        .background {
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .fill(isLight ? creamBright : palette.surface)
+                                .shadow(color: warmShadow.opacity(isLight ? 0.06 : 0), radius: 10, y: 4)
+                        }
+                        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(palette.line, lineWidth: 1))
+                    }
+                }
+
                 if let download = steam.downloads[item.id] { SteamDownloadStatus(download: download) }
                 if let installed = item.installed {
-                    Button { settingsEntry = library.steamEntry(installed, title: item.name) } label: {
-                        Label("Game settings", systemImage: "slider.horizontal.3")
-                    }.buttonStyle(DeckButtonStyle())
-                        .disabled(steam.deleting.contains(item.id))
-                    if SteamInstallPaths.isManaged(library: installed.library) {
-                        deleteButton(installed).buttonStyle(DeckButtonStyle())
-                        if deletionBlocked {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 12) {
+                            Button { settingsEntry = library.steamEntry(installed, title: item.name) } label: {
+                                Label("Game settings", systemImage: "slider.horizontal.3")
+                            }.buttonStyle(DeckButtonStyle())
+                                .disabled(steam.deleting.contains(item.id))
+                            downloadOptionsButton(item)
+                            if SteamInstallPaths.isManaged(library: installed.library) {
+                                deleteButton(installed).buttonStyle(DeckButtonStyle())
+                            }
+                        }
+                        if SteamInstallPaths.isManaged(library: installed.library), deletionBlocked {
                             Text("End the Windows session before deleting a game.")
                                 .font(.footnote).foregroundStyle(palette.muted)
                         }
                     }
+                    .padding(16).frame(maxWidth: .infinity, alignment: .leading)
+                    .background(isLight ? creamBright : palette.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(palette.line, lineWidth: 1))
                 }
-                if let size = size(item) { Label(size, systemImage: "internaldrive") }
-                if let playtime = steam.playtime[item.id]?.summary { Label(playtime, systemImage: "clock") }
-                SteamGamePreviewContent(appID: item.id)
-                Link("View in the Steam Store", destination: URL(string: "https://store.steampowered.com/app/\(item.id)/")!)
-            }.padding(22).frame(maxWidth: 1100).frame(maxWidth: .infinity)
+                VStack(alignment: .leading, spacing: 12) {
+                    SteamGamePreviewContent(appID: item.id)
+                    Link("View in the Steam Store", destination: URL(string: "https://store.steampowered.com/app/\(item.id)/")!)
+                }
+                .padding(16).frame(maxWidth: .infinity, alignment: .leading)
+                .background(isLight ? creamBright : palette.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(palette.line, lineWidth: 1))
+            }.padding(20).frame(maxWidth: 1100).frame(maxWidth: .infinity)
         }.refreshable { await refresh() }
+    }
+
+    @ViewBuilder private func detailPrimaryAction(_ item: SteamGamesRules.Item) -> some View {
+        if steam.deleting.contains(item.id) {
+            ProgressView("Deleting game…").tint(.white)
+        } else if let download = steam.downloads[item.id] {
+            switch download.state {
+            case .active, .queued:
+                Button { steam.pause(item.id) } label: {
+                    Label("Pause", systemImage: "pause.fill")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(Color(red: 24 / 255, green: 20 / 255, blue: 17 / 255))
+                        .padding(.horizontal, 18).frame(height: 44)
+                        .background(.white, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }.buttonStyle(.plain)
+            case .paused, .failed:
+                Button { steam.install(item.id) } label: {
+                    Label("Resume download", systemImage: "arrow.down.circle")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(Color(red: 24 / 255, green: 20 / 255, blue: 17 / 255))
+                        .padding(.horizontal, 18).frame(height: 44)
+                        .background(.white, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }.buttonStyle(.plain).disabled(!steam.signedIn)
+            }
+        } else if let installed = item.installed, installed.installed {
+            Button { play(library.steamEntry(installed, title: item.name)) } label: {
+                Label("Play", systemImage: "play.fill")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(Color(red: 24 / 255, green: 20 / 255, blue: 17 / 255))
+                    .padding(.horizontal, 20).frame(height: 44)
+                    .background(.white, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .shadow(color: .black.opacity(0.28), radius: 10, y: 4)
+            }.buttonStyle(.plain).disabled(library.launching || !steam.deleting.isEmpty)
+        } else if item.owned != nil {
+            Button { steam.install(item.id) } label: {
+                Label("Download", systemImage: "arrow.down.circle")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(Color(red: 24 / 255, green: 20 / 255, blue: 17 / 255))
+                    .padding(.horizontal, 20).frame(height: 44)
+                    .background(.white, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }.buttonStyle(.plain).disabled(!steam.signedIn)
+        }
     }
 
     private func downloadOptionsButton(_ item: SteamGamesRules.Item) -> some View {

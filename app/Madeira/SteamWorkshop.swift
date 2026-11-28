@@ -628,25 +628,27 @@ struct SteamWorkshopHub: View {
         let others = installed.filter { game in steam.game(game.id)?.workshop != false && !withWorkshop.contains(game) }
         NavigationStack {
             List {
-                if !steam.workshopReady {
-                    Text(steam.signedIn ? L("Not available while a game runs.") : L("Sign in to Steam (Settings › Steam) to use the Workshop."))
-                        .foregroundStyle(.secondary)
-                }
-                if installed.isEmpty {
-                    Text("No Steam games are installed yet.").foregroundStyle(.secondary)
-                }
-                if !withWorkshop.isEmpty {
-                    Section("Games with a Workshop") { ForEach(withWorkshop) { link($0) } }
-                }
-                if !others.isEmpty {
-                    Section {
-                        ForEach(others) { link($0) }
-                    } header: {
-                        Text("Other installed games")
-                    } footer: {
-                        Text("Steam has not said yet whether these games have a Workshop. Pull down on the library to refresh it.")
+                Group {
+                    if !steam.workshopReady {
+                        Text(steam.signedIn ? L("Not available while a game runs.") : L("Sign in to Steam (Settings › Steam) to use the Workshop."))
+                            .foregroundStyle(.secondary)
                     }
-                }
+                    if installed.isEmpty {
+                        Text("No Steam games are installed yet.").foregroundStyle(.secondary)
+                    }
+                    if !withWorkshop.isEmpty {
+                        Section("Games with a Workshop") { ForEach(withWorkshop) { link($0) } }
+                    }
+                    if !others.isEmpty {
+                        Section {
+                            ForEach(others) { link($0) }
+                        } header: {
+                            Text("Other installed games")
+                        } footer: {
+                            Text("Steam has not said yet whether these games have a Workshop. Pull down on the library to refresh it.")
+                        }
+                    }
+                }.listRowBackground(DeckAppearance.shared.palette().surface)
             }
             .modifier(DeckFormSkin())
             .navigationTitle("Steam Workshop").navigationBarTitleDisplayMode(.inline)
@@ -662,7 +664,8 @@ struct SteamWorkshopHub: View {
         let count = model.record(appID).installed.count
         let pending = model.subscribed[appID].map { _ in model.pending(appID).count } ?? 0
         return NavigationLink {
-            Form { SteamWorkshopSections(appID: appID, title: game.name) }
+            Form { SteamWorkshopSections(appID: appID, title: game.name).listRowBackground(DeckAppearance.shared.palette().surface) }
+                .modifier(DeckFormSkin())
                 .navigationTitle(game.name).navigationBarTitleDisplayMode(.inline)
         } label: {
             HStack(spacing: 12) {

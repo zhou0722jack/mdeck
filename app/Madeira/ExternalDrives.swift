@@ -365,28 +365,31 @@ struct ExternalGamesSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                if let found {
-                    if found.isEmpty { Text("No games found. Steam games on this drive show up in the Steam section.").foregroundStyle(.secondary) }
-                    ForEach(found, id: \.self) { url in
-                        let added = isAdded(url)
-                        Button { if chosen.contains(url) { chosen.remove(url) } else { chosen.insert(url) } } label: {
-                            HStack {
-                                VStack(alignment: .leading) {
-                                    Text(url.deletingPathExtension().lastPathComponent)
-                                    Text(String(url.path.dropFirst(root.path.count + 1))).font(.caption).foregroundStyle(.secondary)
+                Group {
+                    if let found {
+                        if found.isEmpty { Text("No games found. Steam games on this drive show up in the Steam section.").foregroundStyle(.secondary) }
+                        ForEach(found, id: \.self) { url in
+                            let added = isAdded(url)
+                            Button { if chosen.contains(url) { chosen.remove(url) } else { chosen.insert(url) } } label: {
+                                HStack {
+                                    VStack(alignment: .leading) {
+                                        Text(url.deletingPathExtension().lastPathComponent)
+                                        Text(String(url.path.dropFirst(root.path.count + 1))).font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    if added { Text("Added").foregroundStyle(.secondary) }
+                                    else if chosen.contains(url) { Image(systemName: "checkmark") }
                                 }
-                                Spacer()
-                                if added { Text("Added").foregroundStyle(.secondary) }
-                                else if chosen.contains(url) { Image(systemName: "checkmark") }
                             }
+                            .disabled(added)
                         }
-                        .disabled(added)
+                    } else {
+                        HStack { ProgressView(); Text("Looking for games") }
                     }
-                } else {
-                    HStack { ProgressView(); Text("Looking for games") }
-                }
-                if let error { Text(error).foregroundStyle(.red) }
+                    if let error { Text(error).foregroundStyle(.red) }
+                }.listRowBackground(DeckAppearance.shared.palette().surface)
             }
+            .modifier(DeckFormSkin())
             .navigationTitle(folder.name)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }

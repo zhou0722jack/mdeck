@@ -72,50 +72,53 @@ struct AllSettingsView: View {
     var body: some View {
         NavigationStack {
             List {
-                Section {
-                    Text("Every other option Madeira reads from madeira.cfg. JIT pool, video memory, the swap tier, the sync engine and eco mode are in Settings › Memory & sync; the Direct3D 9/12 routes, the Vulkan driver and windowed mode in Settings › Graphics. Most options are read when Madeira starts, so close it from the app switcher after a change. Default leaves the option out of the file. Swipe left on a row to reset it.")
-                        .font(.footnote).foregroundStyle(.secondary)
-                    if changed {
-                        Text("Restart Madeira (close it from the app switcher) for changes to apply.").font(.footnote).foregroundStyle(.orange)
-                    }
-                }
-                ForEach(ConfigCatalog.categories, id: \.self) { category in
-                    let options = ConfigCatalog.generated.filter {
-                        $0.category == category && !RuntimeMemorySyncSettings.featuredKeys.contains($0.key) && matches($0)
-                    }
-                    if !options.isEmpty {
-                        Section(L(category)) {
-                            ForEach(options) { ConfigOptionRow(option: $0, value: binding($0.key)) }
-                        }
-                    }
-                }
-                if !otherKeys.isEmpty {
+                Group {
                     Section {
-                        ForEach(otherKeys, id: \.self) { key in
-                            ConfigOptionRow(option: ConfigOption(key: key, title: "", kind: .text, defaultValue: "",
-                                                                 category: "", note: "", choices: [], sources: []),
-                                            value: binding(key))
+                        Text("Every other option Madeira reads from madeira.cfg. JIT pool, video memory, the swap tier, the sync engine and eco mode are in Settings › Memory & sync; the Direct3D 9/12 routes, the Vulkan driver and windowed mode in Settings › Graphics. Most options are read when Madeira starts, so close it from the app switcher after a change. Default leaves the option out of the file. Swipe left on a row to reset it.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                        if changed {
+                            Text("Restart Madeira (close it from the app switcher) for changes to apply.").font(.footnote).foregroundStyle(.orange)
                         }
-                    } header: { Text("Other entries in madeira.cfg") } footer: {
-                        Text("Set in your madeira.cfg but not read by name in Madeira's code, for example FEX options passed as env.FEX_*.")
                     }
-                }
-                Section {
-                    TextField("key, or env.NAME", text: $newKey)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled().font(.body.monospaced())
-                    TextField("value", text: $newValue)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled().font(.body.monospaced())
-                    Button("Add to madeira.cfg") {
-                        let k = newKey.trimmingCharacters(in: .whitespaces)
-                        guard !k.isEmpty, !k.contains("="), !k.hasPrefix("#") else { return }
-                        binding(k).wrappedValue = newValue
-                        newKey = ""; newValue = ""
+                    ForEach(ConfigCatalog.categories, id: \.self) { category in
+                        let options = ConfigCatalog.generated.filter {
+                            $0.category == category && !RuntimeMemorySyncSettings.featuredKeys.contains($0.key) && matches($0)
+                        }
+                        if !options.isEmpty {
+                            Section(L(category)) {
+                                ForEach(options) { ConfigOptionRow(option: $0, value: binding($0.key)) }
+                            }
+                        }
                     }
-                    .disabled(newKey.trimmingCharacters(in: .whitespaces).isEmpty)
-                } header: { Text("Add an entry") } footer: {
-                    Text("For anything not listed, such as env.FEX_TSOENABLED = 1.")
-                }
+                    if !otherKeys.isEmpty {
+                        Section {
+                            ForEach(otherKeys, id: \.self) { key in
+                                ConfigOptionRow(option: ConfigOption(key: key, title: "", kind: .text, defaultValue: "",
+                                                                     category: "", note: "", choices: [], sources: []),
+                                                value: binding(key))
+                            }
+                        } header: { Text("Other entries in madeira.cfg") } footer: {
+                            Text("Set in your madeira.cfg but not read by name in Madeira's code, for example FEX options passed as env.FEX_*.")
+                        }
+                    }
+                    Section {
+                        TextField("key, or env.NAME", text: $newKey)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled().font(.body.monospaced())
+                        TextField("value", text: $newValue)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled().font(.body.monospaced())
+                        Button("Add to madeira.cfg") {
+                            let k = newKey.trimmingCharacters(in: .whitespaces)
+                            guard !k.isEmpty, !k.contains("="), !k.hasPrefix("#") else { return }
+                            binding(k).wrappedValue = newValue
+                            newKey = ""; newValue = ""
+                        }
+                        .disabled(newKey.trimmingCharacters(in: .whitespaces).isEmpty)
+                    } header: { Text("Add an entry") } footer: {
+                        Text("For anything not listed, such as env.FEX_TSOENABLED = 1.")
+                    }
+                }.listRowBackground(DeckAppearance.shared.palette().surface)
             }
+            .modifier(DeckFormSkin())
             .searchable(text: $search, prompt: L("Search options"))
             .navigationTitle("All settings")
             .navigationBarTitleDisplayMode(.inline)

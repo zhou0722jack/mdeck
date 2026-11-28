@@ -418,7 +418,7 @@ struct GestureZonePanel: View {
             Text("Zones always sit under buttons.").font(.caption).foregroundStyle(.white.opacity(0.6))
             HStack {
                 Text(zone.kind == .swipe ? L("Swipe length") : L("Sensitivity")).font(.subheadline)
-                Slider(value: binding(\.sensitivity), in: 0.25...3)
+                DeckLiquidGlassSlider(value: binding(\.sensitivity), in: 0.25...3)
             }
         }
         .padding(14)

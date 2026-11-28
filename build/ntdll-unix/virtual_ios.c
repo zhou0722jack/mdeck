@@ -1852,6 +1852,10 @@ static ULONG_PTR ios_cage_base = 0x7200000000ULL;
 #define IOS_CAGE_BASE      ios_cage_base
 #define IOS_CAGE_REAL_SIZE 0x1ffff0000ULL   /* 8GB - 64KB */
 static int ios_cage_holdback_live;
+/* A verified small-pool helper takes ownership of the complete native hold
+ * before Wine publishes the child. Legacy cage consumers use holdback_live. */
+static int ios_steam_cef_cage_held;
+static int ios_steam_cef_session_active;
 /* Set only after the lower window is carved. The unregistered PROT_NONE
  * remainder stays ours; the original whole-cage grant is then disabled. */
 static int ios_cage_window_tail_live;
@@ -7811,6 +7815,7 @@ static struct list reserved_areas = LIST_INIT(reserved_areas);
  *        4 vprot table, 5 view struct, 6 fixed-map */
 struct ios_af_rec { int stage; int err; unsigned long long addr, size; };
 static __thread struct ios_af_rec ios_af;
+static __thread int ios_tryfixed_mach_result = -1;
 static const char * const ios_af_stage_name[] = {
     "none", "limits/params", "placement-scan", "anon-mmap",
     "vprot-table", "view-struct", "fixed-map" };
@@ -8545,6 +8550,7 @@ static int ios_scan_stop;   /* see ios_scan_stop_name() */
  * address AND its errno, then ask the kernel what actually lives there. */
 static void *ios_scan_fail_addr;
 static int   ios_scan_fail_errno;
+static int   ios_scan_fail_mach_result;
 
 /* Describe what the kernel believes is at addr: the enclosing region, or the
  * hole it falls in. Non-destructive (query only). */
@@ -8639,11 +8645,14 @@ static void ios_va_describe_range( void *addr, ULONG_PTR len, char *buf, size_t 
     vm_region_basic_info_data_64_t info;
     mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
     mach_port_t obj = MACH_PORT_NULL;
+    kern_return_t ret;
 
-    if (mach_vm_region( mach_task_self(), &a, &size, VM_REGION_BASIC_INFO_64,
-                        (vm_region_info_t)&info, &cnt, &obj ) != KERN_SUCCESS)
+    ret = mach_vm_region( mach_task_self(), &a, &size, VM_REGION_BASIC_INFO_64,
+                          (vm_region_info_t)&info, &cnt, &obj );
+    if (obj != MACH_PORT_NULL) mach_port_deallocate( mach_task_self(), obj );
+    if (ret != KERN_SUCCESS)
     {
-        snprintf( buf, buflen, "no-region-above (free to end of VA)" );
+        snprintf( buf, buflen, "region query failed: mach_result=%d", ret );
         return;
     }
     if (a >= end)       /* nothing mapped anywhere in the requested range */
@@ -10215,6 +10224,7 @@ static void ios_exe_win_wait_for_handoff( const struct pe_image_info *info )
 
 static void *anon_mmap_tryfixed( void *start, size_t size, int prot, int flags )
 {
+    ios_tryfixed_mach_result = -1;
     ios_pool_va_warn( "anon_mmap_tryfixed", start, size );
     ios_exe_win_claim( start, size );   /* ml977: hand over the window if this is the one */
     void *ptr;
@@ -10234,6 +10244,7 @@ static void *anon_mmap_tryfixed( void *start, size_t size, int prot, int flags )
     kern_return_t ret = mach_vm_map( mach_task_self(), &result, size, 0, VM_FLAGS_FIXED,
                                      MEMORY_OBJECT_NULL, 0, 0, prot, VM_PROT_ALL, VM_INHERIT_COPY );
 
+    ios_tryfixed_mach_result = ret;
     if (!ret)
     {
         if ((ptr = anon_mmap_fixed( start, size, prot, flags )) == MAP_FAILED)
@@ -11829,7 +11840,9 @@ static ULONG_PTR ios_wow_window_pick( unsigned *guard_owned )
      * MADEIRA_WOW_SPILL_CEF=0 disables this. */
     {
         const char *e = getenv( "MADEIRA_WOW_SPILL_CEF" );
-        if (!(e && e[0] == '0') && ceil <= IOS_WOW_CEF_POOLS_START && floor >= (ULONG_PTR)0x7000000000ULL)
+        int cef_active = __atomic_load_n( &ios_steam_cef_session_active, __ATOMIC_ACQUIRE );
+        int allow_spill = cef_active ? (e && e[0] == '1') : !(e && e[0] == '0');
+        if (allow_spill && ceil <= IOS_WOW_CEF_POOLS_START && floor >= (ULONG_PTR)0x7000000000ULL)
         {
             ios_wow_spill_walk = 1;
             for (cand = IOS_WOW_SPILL_TOP - IOS_WOW_WINDOW_SIZE; cand >= IOS_WOW_CEF_POOLS_START;
@@ -11960,6 +11973,7 @@ static void ios_wow_session_start(void)
 
 /* Tear a dead window down.  Defined next to delete_view(), which it needs. */
 static int ios_wow_window_teardown( ULONG_PTR base, void *dead_peb, unsigned guard_owned );
+static void remove_reserved_area( void *addr, size_t size );
 
 /* How long after a pseudo-process's exit the teardown waits before replacing
  * its window.  Nothing joins a pseudo-process's threads on iOS, so a laggard
@@ -12069,7 +12083,16 @@ static void ios_wow_reclaim_dead_windows(void)
         memset( &ios_wow_windows[i], 0, sizeof(ios_wow_windows[i]) );
         {
             struct ios_wow_placeholder *ph = ios_wow_placeholder_find( base );
-            if (ph) ph->adopted = 0;
+            if (base >= IOS_WOW_CEF_POOLS_START)
+            {
+                if (ph)
+                {
+                    unsigned index = (unsigned)(ph - ios_wow_placeholders);
+                    ios_wow_placeholders[index] = ios_wow_placeholders[--ios_wow_placeholder_count];
+                    memset( &ios_wow_placeholders[ios_wow_placeholder_count], 0, sizeof(ios_wow_placeholders[0]) );
+                }
+            }
+            else if (ph) ph->adopted = 0;
             else
             {
                 /* no placeholder: keep the PROT_NONE reservation as one, so the
@@ -12085,6 +12108,15 @@ static void ios_wow_reclaim_dead_windows(void)
             }
         }
         pthread_mutex_unlock( &ios_wow_mutex );
+        if (base >= IOS_WOW_CEF_POOLS_START)
+        {
+            sigset_t sigset;
+            server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+            remove_reserved_area( (void *)base, IOS_WOW_WINDOW_SIZE );
+            server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+            dprintf( 2, "[wow-window] reclaimed spilled B=%p..%p -> returned to kernel\n",
+                     (void *)base, (void *)(base + IOS_WOW_WINDOW_SIZE) );
+        }
     }
 }
 
@@ -14225,7 +14257,7 @@ static struct wine_rb_entry *find_view_inside_range( void **base_ptr, void **end
  * Try mmaping some expected free memory region, eventually stepping and
  * retrying inside it, and return where it actually succeeded, or NULL.
  */
-/* ml211: ask Mach where the mapping occupying `addr` ends, so the scan can jump over it.
+/* ml211: ask Mach which mapping intersects the candidate, so the scan can jump over it.
  *
  * Wine's rb tree only knows Wine's OWN views (53 in a Steam run), but the [furniture]
  * census found 57347 FOREIGN 16KB Mach regions packed solid from 0x7000000000 to
@@ -14234,11 +14266,11 @@ static struct wine_rb_entry *find_view_inside_range( void **base_ptr, void **end
  * window still had 15.4GB contiguous free the entire time. The address space was never
  * exhausted; the scanner was crawling.
  *
- * Returns 1 and sets *out only when Mach confirms `addr` is inside a mapped region, so
+ * Returns 1 and sets *out only when Mach confirms the candidate overlaps a mapped region, so
  * this can only ever skip provably-occupied space. Anything else returns 0 and the caller
  * falls back to the plain step, which keeps a wrong answer here free of consequence.
  * Forward progress is guaranteed in both directions: bottom-up resumes past the region
- * end (> addr, since the region contains addr), top-down at region base - size (< addr). */
+ * end (> addr), top-down at region base - size (< addr). */
 static int ios_skip_occupied( void *addr, size_t size, size_t align_mask,
                               int top_down, void **out )
 {
@@ -14248,21 +14280,27 @@ static int ios_skip_occupied( void *addr, size_t size, size_t align_mask,
     mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
     mach_port_t obj = MACH_PORT_NULL;
 
-    if (mach_vm_region( mach_task_self(), &rbase, &rsize, VM_REGION_BASIC_INFO_64,
-                        (vm_region_info_t)&info, &cnt, &obj ) != KERN_SUCCESS)
+    kern_return_t ret = mach_vm_region( mach_task_self(), &rbase, &rsize, VM_REGION_BASIC_INFO_64,
+                                       (vm_region_info_t)&info, &cnt, &obj );
+
+    if (obj != MACH_PORT_NULL) mach_port_deallocate( mach_task_self(), obj );
+    if (ret != KERN_SUCCESS || !rsize || !size || a > UINT64_MAX - size)
         return 0;
-    if (rbase > a || !rsize)
-        return 0;         /* addr is in a free hole: mmap failed for some other reason
-                             (iOS refuses certain addresses), so stepping is correct */
+    /* mach_vm_region returns the next mapping when addr is in a hole. That
+     * mapping can still overlap the tail of this request. Skip only when the
+     * entire candidate is known to intersect an occupied range. */
+    if (rbase >= a + size || rbase > UINT64_MAX - rsize || rbase + rsize <= a)
+        return 0;
     if (top_down)
     {
         if (rbase < (mach_vm_address_t)size) return 0;
-        *out = ROUND_ADDR( (char *)(uintptr_t)rbase - size, align_mask );
+        *out = (void *)(uintptr_t)((rbase - size) & ~(mach_vm_address_t)align_mask);
     }
     else
     {
         mach_vm_address_t nxt = rbase + rsize;
 
+        if (nxt > UINT64_MAX - align_mask) return 0;
         *out = (void *)(uintptr_t)((nxt + align_mask) & ~(mach_vm_address_t)align_mask);
     }
     return 1;
@@ -14354,9 +14392,15 @@ static void* try_map_free_area( void *base, void *end, ptrdiff_t step,
             continue;
         }
         if (anon_mmap_tryfixed( start, size, unix_prot, 0 ) != MAP_FAILED) return start;
-        TRACE( "Found free area is already mapped, start %p.\n", start );
         ios_va_scan_tries++;
-        if (!ios_scan_fail_addr) { ios_scan_fail_addr = start; ios_scan_fail_errno = errno; }
+        if (!ios_scan_fail_addr)
+        {
+            ios_scan_fail_addr = start;
+            ios_scan_fail_errno = errno;
+            ios_scan_fail_mach_result = ios_tryfixed_mach_result;
+        }
+        TRACE( "Fixed placement failed, start %p, errno %d, mach result %d.\n",
+               start, errno, ios_tryfixed_mach_result );
 #ifdef WINE_IOS
         /* iOS: mach_vm_map can return KERN_INVALID_ADDRESS (→ ENOMEM) at certain
          * addresses due to ASLR/system mappings.  Keep scanning instead of aborting. */
@@ -14463,6 +14507,7 @@ static void *map_free_area_inner( void *base, void *end, size_t size, int top_do
     ios_scan_stop = first ? 0 : 9;
     ios_scan_fail_addr = NULL;
     ios_scan_fail_errno = 0;
+    ios_scan_fail_mach_result = -1;
 
     if (top_down)
     {
@@ -15618,7 +15663,9 @@ void ios_wow_pressure_tick( unsigned cycle )
         pthread_mutex_lock( &ios_wow_mutex );
         for (i = 0; i < ios_wow_placeholder_count; i++)
         {
-            if (ios_wow_placeholders[i].adopted || ios_wow_slot_at_base( ios_wow_placeholders[i].base ))
+            if ((__atomic_load_n( &ios_steam_cef_session_active, __ATOMIC_ACQUIRE ) &&
+                 ios_wow_placeholders[i].base < IOS_WOW_CEF_POOLS_START) ||
+                ios_wow_placeholders[i].adopted || ios_wow_slot_at_base( ios_wow_placeholders[i].base ))
                 continue;
             base = ios_wow_placeholders[i].base;
             ios_wow_placeholders[i] = ios_wow_placeholders[--ios_wow_placeholder_count];
@@ -18556,6 +18603,41 @@ static int ios_guest_section_is_host_data( const void *base, size_t size )
 #endif
 }
 
+/* Called with virtual_mutex held. Anonymous executable memory must not inherit
+ * an unrelated PE header from a neighboring mapping. */
+static int ios_exec_image_view( const void *base, size_t size, void **image_base, size_t *image_size )
+{
+    struct file_view *view = find_view( base, 0 );
+    IMAGE_DOS_HEADER dos;
+    IMAGE_NT_HEADERS64 nt;
+    uintptr_t start, request = (uintptr_t)base;
+    size_t rounded;
+
+    *image_base = NULL;
+    *image_size = 0;
+    if (!view || !(view->protect & SEC_IMAGE)) return 0;
+    start = (uintptr_t)view->base;
+    if (!size || request < start || size > UINTPTR_MAX - request ||
+        view->size > UINTPTR_MAX - start || view->size < sizeof(dos)) return -1;
+    if (!ios_safe_read( start, &dos, sizeof(dos) ) || dos.e_magic != IMAGE_DOS_SIGNATURE ||
+        dos.e_lfanew < (LONG)sizeof(dos) || (size_t)dos.e_lfanew > view->size ||
+        sizeof(nt) > view->size - (size_t)dos.e_lfanew) return -1;
+    if (!ios_safe_read( start + dos.e_lfanew, &nt, sizeof(nt) ) ||
+        nt.Signature != IMAGE_NT_SIGNATURE ||
+        (nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC &&
+         nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) ||
+        nt.FileHeader.SizeOfOptionalHeader < offsetof( IMAGE_OPTIONAL_HEADER64, SizeOfHeaders ) + sizeof(DWORD) ||
+        !nt.OptionalHeader.SizeOfImage || nt.OptionalHeader.SizeOfImage > view->size ||
+        nt.OptionalHeader.SizeOfHeaders > nt.OptionalHeader.SizeOfImage) return -1;
+    if (start > UINTPTR_MAX - host_page_mask ||
+        nt.OptionalHeader.SizeOfImage > UINTPTR_MAX - start - host_page_mask) return -1;
+    rounded = ROUND_SIZE( view->base, nt.OptionalHeader.SizeOfImage, host_page_mask );
+    if (request - start > rounded || size > rounded - (request - start)) return -1;
+    *image_base = view->base;
+    *image_size = nt.OptionalHeader.SizeOfImage;
+    return 1;
+}
+
 static inline int mprotect_exec( void *base, size_t size, int unix_prot )
 {
 #ifdef WINE_IOS
@@ -19181,13 +19263,11 @@ static inline int mprotect_exec( void *base, size_t size, int unix_prot )
             return mprotect( base, size, unix_prot & ~PROT_EXEC );
         }
 
-        /* Find the PE image base by scanning backward for MZ signature.
-         * We need to copy the ENTIRE image (code + data) to preserve
-         * ADRP-based PC-relative data references. */
+        /* Resolve the actual image view before copying code and data,
+         * preserving ADRP-based references within that image. */
         {
             void *image_base = NULL;
             size_t image_size = 0;
-            char *scan = (char *)base;
             int i;
             /* an unmapped copy chosen for an in-place rebuild
              * (ios_image_reload_mode); used by the pool allocation below */
@@ -19356,122 +19436,13 @@ static inline int mprotect_exec( void *base, size_t size, int unix_prot )
                 }
             }
 
-            /* Scan backward to find MZ header (PE image start). Bound the
-             * scan to a reasonable distance (max 64MB) so anonymous RWX
-             * regions don't trigger long backward walks into unmapped memory.
-             * Also probe each candidate page via mach_vm_region first to
-             * confirm it's mapped before dereferencing. */
-            char *scan_limit = (char *)((uintptr_t)base - 0x4000000);  /* 64MB */
-            if (scan_limit < (char *)0x10000) scan_limit = (char *)0x10000;
-            for (scan = (char *)((uintptr_t)base & ~0x3FFFUL); scan > scan_limit; scan -= 0x4000)
+            if (ios_exec_image_view( base, size, &image_base, &image_size ) < 0)
             {
-                /* Probe page via mach_vm_region to skip unmapped gaps */
-                {
-                    mach_vm_address_t qa = (mach_vm_address_t)scan;
-                    mach_vm_size_t qs = 0;
-                    vm_region_basic_info_data_64_t qinfo;
-                    mach_msg_type_number_t qcnt = VM_REGION_BASIC_INFO_COUNT_64;
-                    mach_port_t qobj = MACH_PORT_NULL;
-                    if (mach_vm_region(mach_task_self(), &qa, &qs,
-                                       VM_REGION_BASIC_INFO_64,
-                                       (vm_region_info_t)&qinfo, &qcnt, &qobj)
-                        != KERN_SUCCESS) break;
-                    /* If mach_vm_region returned a region above scan,
-                     * scan is unmapped — skip ahead to that region's start. */
-                    if ((char *)qa > scan) break;
-                    /* Mapped but not readable (PROT_NONE reservation, or
-                     * exec-only JIT page): dereferencing faults even though
-                     * vm_region reports a region. A PE image is contiguously
-                     * readable, so a non-readable page means we've walked
-                     * below the image — stop the scan. (Seen 2026-07-03:
-                     * X64ReturnInstr's anon-RWX VA sat above a PROT_NONE
-                     * Wine reservation; the scan deref'd it, the resulting
-                     * UNHANDLED faults derailed the whole redirect.) */
-                    if (!(qinfo.protection & VM_PROT_READ)) break;
-                }
-                if (*(unsigned short *)scan == 0x5A4D)  /* MZ */
-                {
-                    unsigned int pe_off = *(unsigned int *)(scan + 0x3C);
-                    if (pe_off < 0x1000 && *(unsigned int *)(scan + pe_off) == 0x00004550)  /* PE\0\0 */
-                    {
-                        image_base = scan;
-                        /* SizeOfImage is at PE + 0x18 (optional header) + 0x38 (PE32+) */
-                        image_size = *(unsigned int *)(scan + pe_off + 0x50);
-                        break;
-                    }
-                }
-            }
-
-            /* ml348: the backward scan finds the NEAREST MZ below, which is not
-             * necessarily the image this page belongs to. A standalone exec
-             * allocation placed just above a module (ml347: a 4KB RWX page at
-             * 0x73e30b0000, 0x40000 past advapi32's SizeOfImage end) was
-             * attributed to that module, so the module got re-copied while the
-             * page itself got neither exec nor a pool alias — left read-only
-             * with no alias, every guest store to it faulted forever (STLR
-             * w0,[x8], 8+ identical faults, thread dead). Range-check the hit;
-             * on failure fall through to the anonymous-RWX path, which carves a
-             * pool slot AND registers the alias the store emulator needs. */
-            /* ml2020: the request is host-page rounded; an image's last host page is the image's */
-            if (image_base &&
-                ((uintptr_t)base < (uintptr_t)image_base ||
-                 (uintptr_t)base + size > (uintptr_t)image_base + ROUND_SIZE( image_base, image_size, host_page_mask )))
-            {
-                dprintf(2, "[jit-pool] exec page %p+0x%lx is OUTSIDE nearest image %p+0x%lx "
-                        "(%s) — treating as anonymous RWX rev=ml348\n",
-                        base, (unsigned long)size, image_base, (unsigned long)image_size,
-                        ios_pe_module_name(image_base, image_size));
-
-                /* iOS-Madeira ml632: MIXED-MAPPING TRIPWIRE.
-                 *
-                 * This test is ALL-OR-NOTHING: if the request is not wholly inside the
-                 * image it is treated as anonymous in its entirety — even the part that
-                 * genuinely overlaps the image. Meanwhile ios_jit_sync_write's IAT sync
-                 * accepts SUBRANGES by numerical containment alone, so the overlapping
-                 * pages end up owned by BOTH registries.
-                 *
-                 * ULTRAKILL died on exactly that: anon alias [0x706e9b0000,0x706e9c0000)
-                 * vs "image" [0x706e990000,0x706e9b4000) — a 16KB overlap — and
-                 * `[iat-sync] region 0x706e9b3000+0x1000: translated 2 pointers` rewrote
-                 * the page holding the bad block's entry at +0x33e0. Control then ran off
-                 * into zero padding and died 0xc06 bytes later.
-                 *
-                 * Report the collision with both mappings' real Mach identity, so a
-                 * genuine PE mapping can be told from a stale/adjacent MZ hit. */
-                {
-                    uintptr_t o_lo = (uintptr_t)base > (uintptr_t)image_base
-                                   ? (uintptr_t)base : (uintptr_t)image_base;
-                    uintptr_t o_hi = ((uintptr_t)base + size) < ((uintptr_t)image_base + image_size)
-                                   ? ((uintptr_t)base + size) : ((uintptr_t)image_base + image_size);
-                    if (o_lo < o_hi)
-                    {
-                        static int mixed_n;
-                        if (mixed_n < 16)
-                        {
-                            mach_vm_address_t qa; mach_vm_size_t qs; 
-                            vm_region_basic_info_data_64_t qi; mach_msg_type_number_t qc;
-                            mach_port_t qo; kern_return_t qk;
-                            unsigned rp = 0, ip = 0;
-                            qa = (mach_vm_address_t)base; qs = 0; qc = VM_REGION_BASIC_INFO_COUNT_64;
-                            qk = mach_vm_region( mach_task_self(), &qa, &qs, VM_REGION_BASIC_INFO_64,
-                                                 (vm_region_info_t)&qi, &qc, &qo );
-                            if (qk == KERN_SUCCESS) rp = qi.protection;
-                            qa = (mach_vm_address_t)image_base; qs = 0; qc = VM_REGION_BASIC_INFO_COUNT_64;
-                            qk = mach_vm_region( mach_task_self(), &qa, &qs, VM_REGION_BASIC_INFO_64,
-                                                 (vm_region_info_t)&qi, &qc, &qo );
-                            if (qk == KERN_SUCCESS) ip = qi.protection;
-                            ++mixed_n;
-                            dprintf(2, "[mixed-map] ml632 #%d COLLISION: request %p+0x%lx (prot=%u) vs image %p+0x%lx "
-                                       "(prot=%u, %s) — OVERLAP [%p,%p) %lu KB claimed by BOTH registries\n",
-                                    mixed_n, base, (unsigned long)size, rp,
-                                    image_base, (unsigned long)image_size, ip,
-                                    ios_pe_module_name(image_base, image_size),
-                                    (void *)o_lo, (void *)o_hi, (unsigned long)((o_hi - o_lo) / 1024));
-                        }
-                    }
-                }
-                image_base = NULL;
-                image_size = 0;
+                dprintf( 2, "[jit-image-copy] invalid image view for %p+0x%lx\n",
+                         base, (unsigned long)size );
+                ios_jit_copy_refused = 1;
+                errno = EFAULT;
+                return -1;
             }
 
             if (!image_base || !image_size)
@@ -19877,7 +19848,16 @@ static inline int mprotect_exec( void *base, size_t size, int unix_prot )
              * This preserves ADRP-based PC-relative references between sections. */
             ios_jit_scan_nonexec( "pre-memcpy", ios_pe_module_name( image_base, image_size ),
                                   (char *)jit_rx_base + offset, image_size );
-            memcpy((char *)jit_rw_base + offset, image_base, image_size);
+            /* A user-space fault here would wait for virtual_mutex through
+             * the exception server while this thread still owns that lock. */
+            if (!ios_safe_read( (uintptr_t)image_base, (char *)jit_rw_base + offset, image_size ))
+            {
+                dprintf( 2, "[jit-image-copy] unreadable image %p+0x%lx; refusing copy\n",
+                         image_base, (unsigned long)image_size );
+                ios_jit_copy_refused = 1;
+                errno = EFAULT;
+                return -1;
+            }
             ios_jit_scan_nonexec( "post-memcpy", ios_pe_module_name( image_base, image_size ),
                                   (char *)jit_rx_base + offset, image_size );
             sys_icache_invalidate((char *)jit_rx_base + offset, image_size);
@@ -22371,6 +22351,36 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
             {
                 TRACE( "got mem in a grown FEX band %p-%p\n", ptr, (char *)ptr + size );
                 goto done;
+            }
+            /* Build 87 [stack-pocket]: when furniture is full for <= 16 MiB
+             * stack/TEB asks (e.g. 1 MiB kernel stack with limit_low=limit_4g),
+             * spill strictly into the lower 4095.94 MiB of slots 0x74 and 0x76
+             * (below the 64 KiB guarded-pool guards, never touching 0x78..0x7f). */
+            if (!ceiling_relaxable && ios_furniture_ceiling && !limit_high &&
+                limit_low <= limit_4g && size <= 0x1000000)
+            {
+                static const struct { ULONG_PTR lo, hi; } stack_pockets[2] = {
+                    { 0x7400000000ULL, 0x74ffff0000ULL },
+                    { 0x7600000000ULL, 0x76ffff0000ULL },
+                };
+                static unsigned long pocket_n;
+                unsigned pi;
+                void *hi_cap = min( user_space_limit, host_addr_space_limit );
+                for (pi = 0; pi < 2 && !ptr; pi++)
+                {
+                    void *p_lo = (void *)stack_pockets[pi].lo;
+                    void *p_hi = (void *)stack_pockets[pi].hi;
+                    if (p_hi > hi_cap) p_hi = hi_cap;
+                    if (p_lo < p_hi && (size_t)((char *)p_hi - (char *)p_lo) >= view_size)
+                        ptr = map_free_area( p_lo, p_hi, host_size, 0, unix_prot, align_mask );
+                }
+                if (ptr)
+                {
+                    if (++pocket_n <= 32 || !(pocket_n % 256))
+                        dprintf( 2, "[stack-pocket] #%lu size=0x%lx limit_low=0x%lx -> %p\n",
+                                 pocket_n, (unsigned long)size, (unsigned long)limit_low, ptr );
+                    goto done;
+                }
             }
 #endif
             if (!ceiling_relaxable)
@@ -26853,7 +26863,7 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
     unsigned int vprot = SEC_IMAGE | SEC_FILE | VPROT_COMMITTED | VPROT_READ | VPROT_EXEC | VPROT_WRITECOPY;
     void *base;
     NTSTATUS status;
-    ULONG_PTR start, end;
+    ULONG_PTR start, end, fallback_high = 0;
     BOOL top_down = (image_info->image_charact & IMAGE_FILE_DLL) &&
                     (image_info->image_flags & IMAGE_FLAGS_ImageDynamicallyRelocated);
 #ifdef WINE_IOS
@@ -26869,6 +26879,10 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
     const ULONG_PTR wow_base = 0;
     const BOOL wow_image = FALSE;
 #endif
+
+    ios_scan_fail_addr = NULL;
+    ios_scan_fail_errno = 0;
+    ios_scan_fail_mach_result = -1;
 
     if (wow_image)
     {
@@ -26932,11 +26946,26 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
     else
     {
         limit_low = max( limit_low, (ULONG_PTR)address_space_start );  /* make sure the DOS area remains free */
-        /* task #35 furniture ceiling: images pack below it (inclusive limit).
-         * Disabled while ios_furniture_ceiling == 0 — see its definition. */
+        /* Keep the initial image search below our furniture ceiling. An
+         * unspecified caller limit also permits a later search above that
+         * ceiling for 64-bit images, bounded by the actual task address map.
+         * Explicit caller limits and translated WoW64 windows stay binding. */
         if (!limit_high)
+        {
             limit_high = ios_furniture_ceiling ? min( (ULONG_PTR)user_space_limit, ios_furniture_ceiling - 1 )
                                                : (ULONG_PTR)user_space_limit;
+            if (ios_furniture_ceiling && is_machine_64bit( image_info->machine ))
+            {
+                ULONG_PTR task_end = min( (ULONG_PTR)user_space_limit, (ULONG_PTR)host_addr_space_limit );
+
+                if (task_end && task_end - 1 > limit_high) fallback_high = task_end - 1;
+            }
+            if (fallback_high && limit_low >= limit_high)
+            {
+                limit_high = fallback_high;
+                fallback_high = 0;
+            }
+        }
     }
 
     /* first try the specified base */
@@ -27038,7 +27067,23 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
 
     /* then any suitable address */
 
-    return map_view( view_ret, NULL, size, top_down ? MEM_TOP_DOWN : 0, vprot, limit_low, limit_high, 0 );
+    status = map_view( view_ret, NULL, size, top_down ? MEM_TOP_DOWN : 0, vprot, limit_low, limit_high, 0 );
+    if (status == STATUS_NO_MEMORY && fallback_high)
+    {
+        ULONG_PTR fallback_low = max( limit_low, limit_high + 1 );
+
+        /* Use the ordinary mapper so existing views, guest windows and
+         * FEX/JIT reservations retain their ownership. Search only the new
+         * high range instead of walking the exhausted low range again. */
+        status = map_view( view_ret, NULL, size, top_down ? MEM_TOP_DOWN : 0,
+                           vprot, fallback_low, fallback_high, 0 );
+        dprintf( 2, "[img-map-fallback] machine=%#x size=%#lx range=%#lx..%#lx "
+                    "status=%#x base=%p\n",
+                 image_info->machine, (unsigned long)size, (unsigned long)fallback_low,
+                 (unsigned long)fallback_high, (unsigned int)status,
+                 status ? NULL : (*view_ret)->base );
+    }
+    return status;
 }
 
 
@@ -27095,9 +27140,20 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
     {
         static unsigned imgfail;
         if (imgfail++ < 64)
+        {
+            char what[256] = "no failed candidate";
+            extern const SECTION_IMAGE_INFORMATION *ios_cur_image_info(void);
+
             ERR( "[img-map-fail] rev=ml366 %s status=%x size=%zx limits=%lx..%lx\n",
                  nt_name ? debugstr_us(nt_name) : "?", status, (size_t)size,
                  (unsigned long)limit_low, (unsigned long)limit_high );
+            if (ios_scan_fail_addr)
+                ios_va_describe_range( ios_scan_fail_addr, size, what, sizeof(what) );
+            dprintf( 2, "[img-map-state] owner_machine=%#x image_machine=%#x "
+                        "scan_first=%p errno=%d mach_result=%d live_range=%s\n",
+                     ios_cur_image_info()->Machine, image_info->machine,
+                     ios_scan_fail_addr, ios_scan_fail_errno, ios_scan_fail_mach_result, what );
+        }
         goto done;
     }
     status = map_image_into_view( view, nt_name, unix_fd, image_info, machine, shared_fd, needs_close );
@@ -27107,10 +27163,14 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
         TEB *teb=NtCurrentTeb();
         RTL_USER_PROCESS_PARAMETERS *pp=teb&&teb->Peb?teb->Peb->ProcessParameters:NULL;
         extern const SECTION_IMAGE_INFORMATION *ios_cur_image_info(void);
-        if (pp && !offset && !strcasecmp(ios_pe_module_name(view->base,view->size),"chrome_elf.dll"))
+        extern ULONG_PTR ios_libcef_base;
+        const char *ios_mod_name = !offset ? ios_pe_module_name(view->base,view->size) : NULL;
+        if (pp && ios_mod_name && !strcasecmp(ios_mod_name,"chrome_elf.dll"))
             ios_steam_cef_pool_image(getenv("MADEIRA_STEAM_RUN_ID"),(uintptr_t)teb->Peb,
             pp->ImagePathName.Buffer,pp->ImagePathName.Length/sizeof(WCHAR),ios_cur_image_info()->Machine,
             view->base,view->size);
+        if (ios_mod_name && !strcasecmp(ios_mod_name,"libcef.dll"))
+            __atomic_store_n(&ios_libcef_base, (ULONG_PTR)view->base, __ATOMIC_RELEASE);
 #endif
         if (offset)
         {
@@ -27499,6 +27559,17 @@ static void ios_log_running_image_identity( void )
              di.dli_fname ? di.dli_fname : "?", (void *)mh, (int)getpid() );
 }
 
+static void ios_cage_holdback_init(void)
+{
+    if (anon_mmap_fixed( (void *)(uintptr_t)IOS_CAGE_BASE, IOS_CAGE_REAL_SIZE, PROT_NONE, 0 ) != MAP_FAILED)
+    {
+        ios_cage_holdback_live = 1;
+        dprintf( 2, "[cage] holdback reserved 0x%llx+0x%llx rev=ml433\n",
+                 (unsigned long long)IOS_CAGE_BASE, (unsigned long long)IOS_CAGE_REAL_SIZE );
+    }
+    else dprintf( 2, "[cage] holdback reserve FAILED (errno %d) rev=ml433\n", errno );
+}
+
 void virtual_init(void)
 {
     const struct preload_info **preload_info = dlsym( RTLD_DEFAULT, "wine_main_preload_info" );
@@ -27583,13 +27654,7 @@ void virtual_init(void)
 
     /* ml433 (#72): hold back the only 8GB-aligned stretch in the guest band
      * before top-down placement can put furniture in it — see IOS_CAGE_BASE. */
-    if (anon_mmap_fixed( (void *)(uintptr_t)IOS_CAGE_BASE, IOS_CAGE_REAL_SIZE, PROT_NONE, 0 ) != MAP_FAILED)
-    {
-        ios_cage_holdback_live = 1;
-        dprintf( 2, "[cage] holdback reserved 0x%llx+0x%llx rev=ml433\n",
-                 (unsigned long long)IOS_CAGE_BASE, (unsigned long long)IOS_CAGE_REAL_SIZE );
-    }
-    else dprintf( 2, "[cage] holdback reserve FAILED (errno %d) rev=ml433\n", errno );
+    ios_cage_holdback_init();
 
     /* Guest windows are reserved lazily; this reserves nothing unless a
      * 32-bit main image was published or MADEIRA_WOW_PLACEHOLDERS=1 (see
@@ -32659,8 +32724,107 @@ static void ios_oversize_commit_failed( const void *addr, SIZE_T size, NTSTATUS 
 #endif
 
 #ifdef WINE_IOS
+/* The early native hold remains mapped throughout handoff. Register the
+ * existing PROT_NONE pages with Wine instead of unmapping and racing a new map. */
+static unsigned int ios_steam_cef_adopt_early(void *context, uint64_t base, uint64_t wanted)
+{
+    struct file_view *view;
+    sigset_t sigset;
+    NTSTATUS status = STATUS_CONFLICTING_ADDRESSES;
+    unsigned int kr;
+    (void)context;
+    server_enter_uninterrupted_section(&virtual_mutex, &sigset);
+    kr = ios_steam_cef_pool_validate_hold(base, wanted);
+    if (!find_view_range((void *)(uintptr_t)base, (size_t)wanted) && kr == KERN_SUCCESS)
+    {
+        status = create_view(&view, (void *)(uintptr_t)base, (size_t)wanted, 0);
+        if (!status) ios_place_note_new(view->base, ROUND_SIZE(0, view->size, host_page_mask));
+    }
+    dprintf(2, "[steam-cef-early] wine view base=0x%llx size=0x%llx native_validation=%u status=%x\n",
+            (unsigned long long)base, (unsigned long long)wanted, kr, (unsigned int)status);
+    server_leave_uninterrupted_section(&virtual_mutex, &sigset);
+    return (unsigned int)status;
+}
+
 /* This calls Wine's fixed-address backend: it must own the whole requested
  * range. It neither overwrites existing views nor grants a shortened pool. */
+/* virtual_mutex is held. Keep the original hold mapped and acquire its real
+ * missing pages before any WebHelper threads can allocate across that edge. */
+static NTSTATUS ios_steam_cef_complete_cage_hold(const char *phase)
+{
+    const uint64_t base = IOS_CAGE_BASE, wanted = 0x200000000ull;
+    struct file_view *overlap = NULL;
+    NTSTATUS status = STATUS_CONFLICTING_ADDRESSES;
+    mach_vm_address_t tail = base + IOS_CAGE_REAL_SIZE;
+    mach_vm_size_t tail_size = wanted - IOS_CAGE_REAL_SIZE;
+    int hold_kr = -1, tail_kr = -1;
+    const char *stage = "inactive";
+
+    if ((!ios_cage_holdback_live && !ios_steam_cef_cage_held) || ios_cage_window_tail_live) goto done;
+    stage = "wine-overlap";
+    if ((overlap = find_view_range((void *)(uintptr_t)base, wanted))) goto done;
+    stage = "native-hold";
+    hold_kr = ios_steam_cef_pool_validate_hold(base, ios_steam_cef_cage_held ? wanted : IOS_CAGE_REAL_SIZE);
+    if (hold_kr != KERN_SUCCESS) goto done;
+    stage = "tail-map";
+    if (!ios_steam_cef_cage_held)
+    {
+        tail_kr = mach_vm_map(mach_task_self(), &tail, tail_size, 0, VM_FLAGS_FIXED,
+                             MEMORY_OBJECT_NULL, 0, 0, VM_PROT_NONE, VM_PROT_ALL, VM_INHERIT_COPY);
+        if (tail_kr != KERN_SUCCESS) goto done;
+        ios_steam_cef_cage_held = 1;
+        ios_cage_holdback_live = 0;
+    }
+    stage = "ready";
+    status = STATUS_SUCCESS;
+done:
+    dprintf(2, "[steam-cef-cage] phase=%s stage=%s base=0x%llx size=0x%llx "
+            "hold_kr=%d tail_kr=%d status=%x hold_live=%d full_held=%d "
+            "overlap=%p+0x%lx\n", phase, stage, (unsigned long long)base,
+            (unsigned long long)wanted, hold_kr, tail_kr, (unsigned int)status,
+            ios_cage_holdback_live, ios_steam_cef_cage_held,
+            overlap ? overlap->base : NULL, overlap ? (unsigned long)overlap->size : 0);
+    return status;
+}
+
+unsigned int ios_steam_cef_prepare_cage(void)
+{
+    sigset_t sigset;
+    NTSTATUS status;
+    server_enter_uninterrupted_section(&virtual_mutex, &sigset);
+    status = ios_steam_cef_complete_cage_hold("before-spawn");
+    server_leave_uninterrupted_section(&virtual_mutex, &sigset);
+    if (status == STATUS_SUCCESS)
+        __atomic_store_n( &ios_steam_cef_session_active, 1, __ATOMIC_RELEASE );
+    return status;
+}
+
+static unsigned int ios_steam_cef_adopt_cage(void *context, uint64_t base, uint64_t wanted)
+{
+    struct file_view *view;
+    sigset_t sigset;
+    NTSTATUS status;
+    (void)context;
+    if (base != IOS_CAGE_BASE || wanted != 0x200000000ull) return STATUS_CONFLICTING_ADDRESSES;
+    server_enter_uninterrupted_section(&virtual_mutex, &sigset);
+    status = ios_steam_cef_complete_cage_hold("adopt");
+    if (!status)
+    {
+        status = create_view(&view, (void *)(uintptr_t)base, wanted, 0);
+        if (!status)
+        {
+            ios_cage_holdback_live = 0;
+            ios_steam_cef_cage_held = 0;
+            ios_place_note_new(view->base, ROUND_SIZE(0, view->size, host_page_mask));
+        }
+    }
+    dprintf(2, "[steam-cef-cage] phase=adopt-view owner=%p base=0x%llx size=0x%llx status=%x hold_live=%d\n",
+            NtCurrentTeb() ? NtCurrentTeb()->Peb : NULL, (unsigned long long)base,
+            (unsigned long long)wanted, (unsigned int)status, ios_cage_holdback_live);
+    server_leave_uninterrupted_section(&virtual_mutex, &sigset);
+    return status;
+}
+
 static unsigned int ios_steam_cef_reserve_full(void *context, uint64_t base, uint64_t wanted)
 {
     void *placed=(void *)(uintptr_t)base;
@@ -32675,6 +32839,243 @@ static unsigned int ios_steam_cef_reserve_full(void *context, uint64_t base, uin
         return STATUS_NO_MEMORY;
     }
     return (unsigned int)status;
+}
+
+ULONG_PTR ios_libcef_base;
+
+#define IOS_STEAM_CEF_GRANT_MAX 32
+#ifndef IOS_STEAM_CEF_REAP_GRACE_MS
+#define IOS_STEAM_CEF_REAP_GRACE_MS 2000ULL
+#endif
+static struct {
+    void *peb;
+    uint64_t base;
+    uint64_t size;
+    int is_cage;
+    int dead;
+    uint64_t dead_at_ms;
+} ios_steam_cef_grants[IOS_STEAM_CEF_GRANT_MAX];
+static int ios_steam_cef_grant_n;
+static int ios_steam_cef_grant_dead_n;
+static pthread_mutex_t ios_steam_cef_grant_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static uint64_t ios_steam_cef_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
+static void ios_steam_cef_grant_add(void *peb, uint64_t base, uint64_t size, int is_cage)
+{
+    int i;
+    if (!peb || !base || !size) return;
+    __atomic_store_n( &ios_steam_cef_session_active, 1, __ATOMIC_RELEASE );
+    pthread_mutex_lock(&ios_steam_cef_grant_lock);
+    for (i = 0; i < ios_steam_cef_grant_n; i++)
+    {
+        if (ios_steam_cef_grants[i].base == base)
+        {
+            if (ios_steam_cef_grants[i].dead && ios_steam_cef_grant_dead_n > 0)
+                ios_steam_cef_grant_dead_n--;
+            ios_steam_cef_grants[i].peb = peb;
+            ios_steam_cef_grants[i].size = size;
+            ios_steam_cef_grants[i].is_cage = is_cage;
+            ios_steam_cef_grants[i].dead = 0;
+            ios_steam_cef_grants[i].dead_at_ms = 0;
+            pthread_mutex_unlock(&ios_steam_cef_grant_lock);
+            return;
+        }
+    }
+    if (ios_steam_cef_grant_n < IOS_STEAM_CEF_GRANT_MAX)
+    {
+        ios_steam_cef_grants[ios_steam_cef_grant_n].peb = peb;
+        ios_steam_cef_grants[ios_steam_cef_grant_n].base = base;
+        ios_steam_cef_grants[ios_steam_cef_grant_n].size = size;
+        ios_steam_cef_grants[ios_steam_cef_grant_n].is_cage = is_cage;
+        ios_steam_cef_grants[ios_steam_cef_grant_n].dead = 0;
+        ios_steam_cef_grants[ios_steam_cef_grant_n].dead_at_ms = 0;
+        ios_steam_cef_grant_n++;
+    }
+    pthread_mutex_unlock(&ios_steam_cef_grant_lock);
+}
+
+static void ios_steam_cef_grant_untrack(uint64_t base)
+{
+    int i;
+    if (!base) return;
+    pthread_mutex_lock(&ios_steam_cef_grant_lock);
+    for (i = 0; i < ios_steam_cef_grant_n; i++)
+    {
+        if (ios_steam_cef_grants[i].base == base)
+        {
+            if (ios_steam_cef_grants[i].dead && ios_steam_cef_grant_dead_n > 0)
+                ios_steam_cef_grant_dead_n--;
+            ios_steam_cef_grants[i] = ios_steam_cef_grants[--ios_steam_cef_grant_n];
+            break;
+        }
+    }
+    pthread_mutex_unlock(&ios_steam_cef_grant_lock);
+}
+
+void ios_steam_cef_grants_mark_dead(void *peb)
+{
+    int i;
+    uint64_t now;
+    if (!peb) return;
+    now = ios_steam_cef_now_ms();
+    pthread_mutex_lock(&ios_steam_cef_grant_lock);
+    for (i = 0; i < ios_steam_cef_grant_n; i++)
+    {
+        if (ios_steam_cef_grants[i].peb == peb && !ios_steam_cef_grants[i].dead)
+        {
+            ios_steam_cef_grants[i].dead = 1;
+            ios_steam_cef_grants[i].dead_at_ms = now;
+            ios_steam_cef_grant_dead_n++;
+        }
+    }
+    pthread_mutex_unlock(&ios_steam_cef_grant_lock);
+}
+
+static void ios_wow_reclaim_settled_spilled_windows(void)
+{
+    extern int ios_thread_registry_range_busy( uintptr_t base, uintptr_t size );
+    unsigned i;
+    time_t now = time( NULL );
+
+    for (i = 0; i < IOS_WOW_MAX_WINDOWS; i++)
+    {
+        ULONG_PTR base;
+        void *dead_peb;
+        unsigned guard_owned;
+
+        pthread_mutex_lock( &ios_wow_mutex );
+        if (!ios_wow_windows[i].base || ios_wow_windows[i].dead != 1 ||
+            ios_wow_windows[i].base < IOS_WOW_CEF_POOLS_START ||
+            !ios_wow_windows[i].released_at || now < ios_wow_windows[i].released_at ||
+            now - ios_wow_windows[i].released_at < IOS_WOW_SETTLE_SEC)
+        {
+            pthread_mutex_unlock( &ios_wow_mutex );
+            continue;
+        }
+        base = ios_wow_windows[i].base;
+        dead_peb = ios_wow_windows[i].dead_peb;
+        guard_owned = ios_wow_windows[i].guard_owned;
+        ios_wow_windows[i].dead = 2;
+        pthread_mutex_unlock( &ios_wow_mutex );
+
+        if (ios_thread_registry_range_busy( base, IOS_WOW_WINDOW_SIZE ))
+        {
+            pthread_mutex_lock( &ios_wow_mutex );
+            ios_wow_windows[i].dead = 1;
+            pthread_mutex_unlock( &ios_wow_mutex );
+            continue;
+        }
+        d3d9_native_window_teardown( (unsigned long)base );
+        if (!ios_wow_window_teardown( base, dead_peb, guard_owned ))
+        {
+            pthread_mutex_lock( &ios_wow_mutex );
+            ios_wow_windows[i].dead = 1;
+            pthread_mutex_unlock( &ios_wow_mutex );
+            continue;
+        }
+
+        pthread_mutex_lock( &ios_wow_mutex );
+        memset( &ios_wow_windows[i], 0, sizeof(ios_wow_windows[i]) );
+        {
+            struct ios_wow_placeholder *ph = ios_wow_placeholder_find( base );
+            if (ph)
+            {
+                unsigned index = (unsigned)(ph - ios_wow_placeholders);
+                ios_wow_placeholders[index] = ios_wow_placeholders[--ios_wow_placeholder_count];
+                memset( &ios_wow_placeholders[ios_wow_placeholder_count], 0, sizeof(ios_wow_placeholders[0]) );
+            }
+        }
+        pthread_mutex_unlock( &ios_wow_mutex );
+
+        {
+            sigset_t sigset;
+            server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+            remove_reserved_area( (void *)base, IOS_WOW_WINDOW_SIZE );
+            server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+        }
+        dprintf( 2, "[wow-window] reclaimed settled spilled B=%p..%p -> returned to kernel\n",
+                 (void *)base, (void *)(base + IOS_WOW_WINDOW_SIZE) );
+    }
+}
+
+void ios_steam_cef_reap_dead(void)
+{
+    void *cur_peb = NtCurrentTeb() ? NtCurrentTeb()->Peb : NULL;
+    ios_wow_reclaim_settled_spilled_windows();
+    for (;;)
+    {
+        void *peb = NULL;
+        uint64_t base = 0, size = 0, now_ms = ios_steam_cef_now_ms();
+        int i, is_cage = 0, found = 0, rehold_kr = -1;
+        MEMORY_BASIC_INFORMATION mbi;
+        NTSTATUS st = STATUS_MEMORY_NOT_ALLOCATED;
+        const char *stage = "query";
+        sigset_t sigset;
+
+        /* virtual_mutex is recursive. Keep its outer acquisition across the
+         * ordinary query/free calls and cage re-hold, so Wine allocators cannot
+         * occupy the cage between releasing its view and restoring the hold. */
+        server_enter_uninterrupted_section(&virtual_mutex, &sigset);
+        pthread_mutex_lock(&ios_steam_cef_grant_lock);
+        for (i = 0; i < ios_steam_cef_grant_n; i++)
+        {
+            if (!ios_steam_cef_grants[i].dead) continue;
+            if (ios_steam_cef_grants[i].peb == cur_peb) continue;
+            if (now_ms < ios_steam_cef_grants[i].dead_at_ms + IOS_STEAM_CEF_REAP_GRACE_MS) continue;
+            peb = ios_steam_cef_grants[i].peb;
+            base = ios_steam_cef_grants[i].base;
+            size = ios_steam_cef_grants[i].size;
+            is_cage = ios_steam_cef_grants[i].is_cage;
+            found = 1;
+            break;
+        }
+        pthread_mutex_unlock(&ios_steam_cef_grant_lock);
+        if (!found)
+        {
+            server_leave_uninterrupted_section(&virtual_mutex, &sigset);
+            return;
+        }
+
+        st = NtQueryVirtualMemory(NtCurrentProcess(), (void *)(ULONG_PTR)base, MemoryBasicInformation,
+                                  &mbi, sizeof(mbi), NULL);
+        if (!st && (uint64_t)(ULONG_PTR)mbi.AllocationBase == base && mbi.State != MEM_FREE)
+        {
+            void *b = (void *)(ULONG_PTR)base;
+            SIZE_T s = 0;
+            stage = "release";
+            st = NtFreeVirtualMemory(NtCurrentProcess(), &b, &s, MEM_RELEASE);
+        }
+        else if (!st)
+        {
+            stage = "already-released";
+        }
+        if (!st) ios_steam_cef_grant_untrack(base);
+        if (!st && is_cage && base == IOS_CAGE_BASE && size == 0x200000000ULL)
+        {
+            stage = "rehold-blocked";
+            if (!ios_steam_cef_cage_held && !ios_cage_holdback_live && !ios_cage_window_tail_live &&
+                !find_view_range((void *)(uintptr_t)IOS_CAGE_BASE, 0x200000000ULL))
+            {
+                mach_vm_address_t addr = IOS_CAGE_BASE;
+                rehold_kr = mach_vm_map(mach_task_self(), &addr, 0x200000000ULL, 0, VM_FLAGS_FIXED,
+                                        MEMORY_OBJECT_NULL, 0, 0, VM_PROT_NONE, VM_PROT_ALL, VM_INHERIT_COPY);
+                if (rehold_kr == KERN_SUCCESS) ios_steam_cef_cage_held = 1;
+                stage = rehold_kr == KERN_SUCCESS ? "rehold-ready" : "rehold-failed";
+            }
+        }
+        dprintf(2, "[steam-cef-reap] stage=%s peb=%p base=0x%llx size=0x%llx is_cage=%d free_st=0x%x rehold_kr=%d cage_held=%d\n",
+                stage, peb, (unsigned long long)base, (unsigned long long)size, is_cage,
+                (unsigned int)st, rehold_kr, ios_steam_cef_cage_held);
+        server_leave_uninterrupted_section(&virtual_mutex, &sigset);
+        /* Failed releases retain their ledger entry and can be retried. */
+        if (st) return;
+    }
 }
 #endif
 
@@ -32828,11 +33229,28 @@ NTSTATUS WINAPI NtAllocateVirtualMemory( HANDLE process, PVOID *ret, ULONG_PTR z
             RTL_USER_PROCESS_PARAMETERS *pp=teb&&teb->Peb?teb->Peb->ProcessParameters:NULL;
             extern const SECTION_IMAGE_INFORMATION *ios_cur_image_info(void);
             uint64_t placed;
-            if (pp && ios_steam_cef_pool_reserve(getenv("MADEIRA_STEAM_RUN_ID"),(uintptr_t)teb->Peb,
+            if (pp && ios_steam_cef_grant_dead_n) ios_steam_cef_reap_dead();
+            if (pp && ios_steam_cef_cage_request(getenv("MADEIRA_STEAM_RUN_ID"),(uintptr_t)teb->Peb,
+                pp->ImagePathName.Buffer,pp->ImagePathName.Length/sizeof(WCHAR),ios_cur_image_info()->Machine,
+                (uintptr_t)*ret,*size_ptr,type,protect,(uintptr_t)host_addr_space_limit) &&
+                !ios_steam_cef_adopt_cage(NULL,IOS_CAGE_BASE,*size_ptr))
+            {
+                ios_steam_cef_grant_add(teb->Peb, IOS_CAGE_BASE, *size_ptr, 1);
+                *ret=(void *)(uintptr_t)IOS_CAGE_BASE;
+                st=STATUS_SUCCESS;
+                goto steam_cef_allocated;
+            }
+            if (pp && (ios_steam_cef_pool_take_early(getenv("MADEIRA_STEAM_RUN_ID"),(uintptr_t)teb->Peb,
                 pp->ImagePathName.Buffer,pp->ImagePathName.Length/sizeof(WCHAR),ios_cur_image_info()->Machine,
                 (uintptr_t)*ret,*size_ptr,type,protect,(uintptr_t)host_addr_space_limit,
-                ios_steam_cef_reserve_full,NULL,&placed))
+                ios_steam_cef_adopt_early,NULL,&placed) ||
+                ios_steam_cef_pool_reserve(getenv("MADEIRA_STEAM_RUN_ID"),(uintptr_t)teb->Peb,
+                pp->ImagePathName.Buffer,pp->ImagePathName.Length/sizeof(WCHAR),ios_cur_image_info()->Machine,
+                (uintptr_t)*ret,*size_ptr,type,protect,(uintptr_t)host_addr_space_limit,
+                ios_steam_cef_reserve_full,NULL,&placed)))
             {
+                ios_steam_cef_grant_add(teb->Peb, placed, *size_ptr,
+                                        (*size_ptr == 0x200000000ULL && placed == IOS_CAGE_BASE));
                 *ret=(void *)(uintptr_t)placed;
                 st=STATUS_SUCCESS;
                 goto steam_cef_allocated;
@@ -33255,11 +33673,25 @@ NTSTATUS WINAPI NtAllocateVirtualMemory( HANDLE process, PVOID *ret, ULONG_PTR z
                      * rounds before settling — consistent with a ±2GB reach
                      * check (acceptable floor ~0x7162000000). Start inside the
                      * window so the first grant sticks. */
+                    ULONG_PTR libcef = __atomic_load_n( &ios_libcef_base, __ATOMIC_ACQUIRE );
+                    ULONG_PTR cr_low = 0x7180000000ULL, cr_high = 0x71c0000000ULL;
+                    if (libcef >= 0x7000000000ULL)
+                    {
+                        ULONG_PTR slot_floor = libcef & ~0xffffffffULL;
+                        ULONG_PTR reach_floor = libcef > 0x60000000ULL ? (libcef - 0x60000000ULL) : 0;
+                        ULONG_PTR dyn_low = slot_floor > reach_floor ? slot_floor : reach_floor;
+                        if (dyn_low + cwant <= libcef)
+                        {
+                            cr_low = dyn_low;
+                            cr_high = libcef - 1;
+                        }
+                    }
                     NTSTATUS cst = allocate_virtual_memory( ret, size_ptr, type, protect,
-                                                            0x7180000000ULL, 0x71c0000000ULL, 0, 0 );
+                                                            cr_low, cr_high, 0, 0 );
                     if (cr_logs < 16)
-                        dprintf(2, "[coderange] #%u tid=%04x size=0x%lx cycles=%u -> %s %p rev=ml462\n",
+                        dprintf(2, "[coderange] #%u tid=%04x size=0x%lx cycles=%u win=0x%lx..0x%lx -> %s %p rev=b87\n",
                                 cr_logs, ctid, (unsigned long)cwant, cyc,
+                                (unsigned long)cr_low, (unsigned long)cr_high,
                                 cst ? "zone FULL, falling through" : "near-builtins zone", *ret);
                     cr_logs++;
                     if (!cst) { st = cst; ios_steered = 1; }
@@ -35576,6 +36008,7 @@ NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *si
     SIZE_T size = *size_ptr;
 #ifdef WINE_IOS
     int sc_rehold = 0;
+    const int ios_steam_cef_full_release = type == MEM_RELEASE && !size;
 #endif
 
     TRACE("%p %p %08lx %x\n", process, addr, size, type );
@@ -35899,6 +36332,8 @@ NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *si
         *addr_ptr = base;
         *size_ptr = size;
 #ifdef WINE_IOS
+        if (ios_steam_cef_full_release)
+            ios_steam_cef_grant_untrack( (uint64_t)(ULONG_PTR)base );
         if ((type & MEM_RELEASE) && ios_thin_live_n) ios_thin_released( base );
 #endif
     }

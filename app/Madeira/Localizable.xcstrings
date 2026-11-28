@@ -1,203 +1,696 @@
 {
   "sourceLanguage": "en",
   "strings": {
-    "CEF dual code segments (experimental)": {"extractionState": "manual", "localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "CEF 双段代码缓存（实验性）"}}}},
-    "The dual code segments setting could not be saved.": {"extractionState": "manual", "localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "无法保存 CEF 双段代码缓存设置。"}}}},
-    "CEF retired cache migration (experimental)": {"extractionState": "manual", "localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "CEF 旧缓存主动迁移（实验性）"}}}},
-    "The retired cache migration setting could not be saved.": {"extractionState": "manual", "localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "无法保存 CEF 旧缓存主动迁移设置。"}}}},
-    "Previous generation code reuse (experimental)": {"extractionState": "manual", "localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "上一代代码复用（实验性）"}}}},
-    "The generation reuse setting could not be saved.": {"extractionState": "manual", "localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "无法保存上一代代码复用设置。"}}}},
-    "Keep the previous translated-code generation for the Steam interface. Off by default; may use additional memory. Independent of diagnostics. Takes effect on the next Steam launch.": {"extractionState": "manual", "localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "为 Steam 界面保留上一代已翻译代码。默认关闭，可能增加内存占用；与诊断日志独立，下次启动 Steam 生效。"}}}},
-    "DFE temporary storage reuse": {"extractionState": "manual", "localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "DFE 临时存储复用"}}}},
-    "The DFE optimization setting could not be saved.": {"extractionState": "manual", "localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "无法保存 DFE 优化设置。"}}}},
-    "Reuse temporary storage during code translation. On by default; turn it off to compare performance. Independent of diagnostic logging. Takes effect on the next Steam launch; games following this profile inherit the choice.": {"extractionState": "manual", "localizations": {"zh-Hans": {"stringUnit": {"state": "translated", "value": "复用代码翻译期间的临时存储。默认开启，可关闭后对比性能。与诊断日志独立，下次启动 Steam 生效；使用此全局配置的游戏也会继承该选项。"}}}},
+    "Contiguous address space": {
+      "extractionState": "manual",
+      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "连续虚拟地址扫描" } } }
+    },
+    "Scan 4 / 8 / 16 GiB ranges": {
+      "extractionState": "manual",
+      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "查找 4 / 8 / 16 GiB 连续地址段" } } }
+    },
+    "Scanning address space…": {
+      "extractionState": "manual",
+      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "正在扫描地址空间…" } } }
+    },
+    "Shows virtual address space in this Madeira process. Each aligned block is briefly reserved without committing pages, then released. Results may overlap and reflect different instants. Addresses show an exclusive end. Scan before and after starting Steam to compare.": {
+      "extractionState": "manual",
+      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "扫描当前 Madeira 进程的虚拟地址空间。逐块临时预留对齐区域，不提交内存页面，验证后立即释放。结果可能互相覆盖，且对应各自的验证时刻。地址区间不包含终点。可在启动 Steam 前后分别扫描并比较。" } } }
+    },
+    "An address scan is already running.": {
+      "extractionState": "manual",
+      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "已有地址扫描正在进行。" } } }
+    },
+    "Address query failed; results are incomplete.": {
+      "extractionState": "manual",
+      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "地址查询失败，结果不完整。" } } }
+    },
+    "Reservation checks stopped; results are incomplete.": {
+      "extractionState": "manual",
+      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "预留验证已停止，结果不完整。" } } }
+    },
+    "A temporary reservation could not be released. Close Madeira fully to release it.": {
+      "extractionState": "manual",
+      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "一块临时预留区域释放失败，完全关闭 Madeira 可将其释放。" } } }
+    },
+    "Scan result": {
+      "extractionState": "manual",
+      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "扫描结果" } } }
+    },
+    "Copy result": {
+      "extractionState": "manual",
+      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "复制结果" } } }
+    },
+    "Share result": {
+      "extractionState": "manual",
+      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "分享结果" } } }
+    },
+    "%d GiB aligned ranges (%d)": {
+      "extractionState": "manual",
+      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "%d GiB 对齐可预留区域（%d）" } } }
+    },
+    "Unmapped gaps of at least 4 GiB": {
+      "extractionState": "manual",
+      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "至少 4 GiB 的未映射连续空洞" } } }
+    },
+    "No verified range found.": {
+      "extractionState": "manual",
+      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "未找到验证成功的区域。" } } }
+    },
+    "No gap of at least 4 GiB found.": {
+      "extractionState": "manual",
+      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "未发现至少 4 GiB 的连续空洞。" } } }
+    },
+    "Failed reservation checks (%d)": {
+      "extractionState": "manual",
+      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "预留验证失败记录（%d）" } } }
+    },
+    "CEF dual code segments (experimental)": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CEF 双段代码缓存（实验性）"
+          }
+        }
+      }
+    },
+    "The dual code segments setting could not be saved.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法保存 CEF 双段代码缓存设置。"
+          }
+        }
+      }
+    },
+    "CEF retired cache migration (experimental)": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CEF 旧缓存主动迁移（实验性）"
+          }
+        }
+      }
+    },
+    "The retired cache migration setting could not be saved.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法保存 CEF 旧缓存主动迁移设置。"
+          }
+        }
+      }
+    },
+    "Previous generation code reuse (experimental)": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上一代代码复用（实验性）"
+          }
+        }
+      }
+    },
+    "The generation reuse setting could not be saved.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法保存上一代代码复用设置。"
+          }
+        }
+      }
+    },
+    "Keep the previous translated-code generation for the Steam interface. Off by default; may use additional memory. Independent of diagnostics. Takes effect on the next Steam launch.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "为 Steam 界面保留上一代已翻译代码。默认关闭，可能增加内存占用；与诊断日志独立，下次启动 Steam 生效。"
+          }
+        }
+      }
+    },
+    "DFE temporary storage reuse": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "DFE 临时存储复用"
+          }
+        }
+      }
+    },
+    "The DFE optimization setting could not be saved.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法保存 DFE 优化设置。"
+          }
+        }
+      }
+    },
+    "Reuse temporary storage during code translation. On by default; turn it off to compare performance. Independent of diagnostic logging. Takes effect on the next Steam launch; games following this profile inherit the choice.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "复用代码翻译期间的临时存储。默认开启，可关闭后对比性能。与诊断日志独立，下次启动 Steam 生效；使用此全局配置的游戏也会继承该选项。"
+          }
+        }
+      }
+    },
     "Compilation reason logging": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "编译原因日志" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "编译原因日志"
+          }
+        }
+      }
     },
     "Stop compilation reason logging": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "停止编译原因日志" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "停止编译原因日志"
+          }
+        }
+      }
     },
     "The compilation logging setting could not be saved.": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "无法保存编译原因日志设置。" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法保存编译原因日志设置。"
+          }
+        }
+      }
     },
     "Off by default. On the next Steam launch, log first observed compilations, changed code and matching code compiled into a new generation for up to 45 seconds. Independent of CEF hotspot capture; unavailable history is reported as unknown.": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "默认关闭。下次启动 Steam 后，记录首次观察到的编译、代码内容变化，以及相同内容编入新一代的情况，最多持续 45 秒。独立于 CEF 热点检测；历史信息不足时显示为无法判定。" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "默认关闭。下次启动 Steam 后，记录首次观察到的编译、代码内容变化，以及相同内容编入新一代的情况，最多持续 45 秒。独立于 CEF 热点检测；历史信息不足时显示为无法判定。"
+          }
+        }
+      }
     },
     "The cache lookup setting could not be saved.": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "无法保存缓存查找设置。" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法保存缓存查找设置。"
+          }
+        }
+      }
     },
     "Code cache lookup optimization (experimental)": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "缓存查找优化（试验）" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "缓存查找优化（试验）"
+          }
+        }
+      }
     },
     "Changes how translated code is found without increasing cache capacity. Off by default; takes effect on the next Steam launch. Turn it off to compare performance. Steam games following this profile inherit the choice.": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "改善已翻译代码的查找方式，缓存容量不变。默认关闭，下次启动 Steam 生效；可关闭后对比性能。使用此全局配置的 Steam 游戏也会继承该选项。" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "改善已翻译代码的查找方式，缓存容量不变。默认关闭，下次启动 Steam 生效；可关闭后对比性能。使用此全局配置的 Steam 游戏也会继承该选项。"
+          }
+        }
+      }
     },
     "Also records translation and code cache timings once per second, and identifies Windows modules for sampled JIT blocks. Timings include waiting and nested work; they are not CPU time.": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "同时每秒汇总翻译和代码缓存耗时，并识别采样到的 JIT 代码块所对应的 Windows 模块。计时包含等待和子阶段，不等于 CPU 时间。" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同时每秒汇总翻译和代码缓存耗时，并识别采样到的 JIT 代码块所对应的 Windows 模块。计时包含等待和子阶段，不等于 CPU 时间。"
+          }
+        }
+      }
     },
     "CEF hotspot capture": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "CEF 热点检测" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CEF 热点检测"
+          }
+        }
+      }
     },
     "Stop CEF hotspot capture": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "停止 CEF 热点检测" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "停止 CEF 热点检测"
+          }
+        }
+      }
     },
     "Off by default. On the next Steam start, wait 15 seconds, then sample selected busy CEF and unnamed native threads for up to 30 seconds. Sampling briefly pauses each selected thread; the main thread is excluded. Stops at its sampling budget, when the app becomes inactive, or when the session ends. Sample counts are not CPU percentages.": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "默认关闭。下次启动 Steam 后先等待 15 秒，再对选中的 CEF 忙线程和未命名原生线程采样，最多持续 30 秒。采样会短暂暂停选中线程，不采样主线程。达到采样预算、App 失去活动状态或会话结束时自动停止。样本数量不代表 CPU 占比。" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "默认关闭。下次启动 Steam 后先等待 15 秒，再对选中的 CEF 忙线程和未命名原生线程采样，最多持续 30 秒。采样会短暂暂停选中线程，不采样主线程。达到采样预算、App 失去活动状态或会话结束时自动停止。样本数量不代表 CPU 占比。"
+          }
+        }
+      }
     },
     "Steam performance diagnostics": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "Steam 专用性能检测" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Steam 专用性能检测"
+          }
+        }
+      }
     },
     "Measure Steam window updates, image copying, main-thread queue waits and layer submission once a second. Cursor updates are separate. Off by default; takes effect the next time Steam starts. These are not display FPS or GPU timings.": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "每秒汇总 Steam 窗口更新、图像复制、主线程排队和图层提交耗时，光标单独统计。默认关闭，下次启动 Steam 生效；记录的是更新与提交，不代表屏幕帧率或 GPU 耗时。" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每秒汇总 Steam 窗口更新、图像复制、主线程排队和图层提交耗时，光标单独统计。默认关闭，下次启动 Steam 生效；记录的是更新与提交，不代表屏幕帧率或 GPU 耗时。"
+          }
+        }
+      }
     },
     "Steam allocation and retry diagnostics": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "Steam 分配与重试检测" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Steam 分配与重试检测"
+          }
+        }
+      }
     },
     "Measure allocation requests, address conflicts, retries and low-address fallback once a second, grouped by thread and request size. Independent of window diagnostics and CPU performance logging. Off by default; takes effect the next time Steam starts.": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "每秒汇总分配请求、地址冲突、内部重试和低地址回退耗时，按线程及申请大小分组。与窗口检测及 CPU 性能日志分别控制。默认关闭，下次启动 Steam 生效。" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每秒汇总分配请求、地址冲突、内部重试和低地址回退耗时，按线程及申请大小分组。与窗口检测及 CPU 性能日志分别控制。默认关闭，下次启动 Steam 生效。"
+          }
+        }
+      }
     },
     "Performance logging": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "性能日志" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "性能日志"
+          }
+        }
+      }
     },
     "The performance logging setting could not be saved.": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "无法保存性能日志设置，请重试。" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法保存性能日志设置，请重试。"
+          }
+        }
+      }
     },
     "Collect lightweight CPU, thread, memory and supported frame statistics. Takes effect the next time Steam starts. Extended logging and live logs are separate.": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "记录轻量 CPU、线程、内存及支持的帧统计，下次启动 Steam 时生效。扩展日志和实时日志分别控制。" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "记录轻量 CPU、线程、内存及支持的帧统计，下次启动 Steam 时生效。扩展日志和实时日志分别控制。"
+          }
+        }
+      }
     },
     "Delete game": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "删除游戏" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除游戏"
+          }
+        }
+      }
     },
     "Delete game?": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "删除游戏？" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除游戏？"
+          }
+        }
+      }
     },
     "Deleting game…": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "正在删除游戏…" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在删除游戏…"
+          }
+        }
+      }
     },
     "Game deleted": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "游戏已删除" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "游戏已删除"
+          }
+        }
+      }
     },
     "Delete %@? Game files, mods and saves inside its install folder, and local game settings will be deleted. Saves stored elsewhere and Steam account ownership are kept.": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "确定删除“%@”吗？将删除游戏安装文件、安装目录内的模组和存档，以及本地游戏设置。保留安装目录外的存档和 Steam 账号中的游戏所有权。" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "确定删除“%@”吗？将删除游戏安装文件、安装目录内的模组和存档，以及本地游戏设置。保留安装目录外的存档和 Steam 账号中的游戏所有权。"
+          }
+        }
+      }
     },
     "%@ has been removed from this device. You can download it again from your Steam library.": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "已从此设备删除“%@”。你可以在 Steam 游戏库中重新下载。" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已从此设备删除“%@”。你可以在 Steam 游戏库中重新下载。"
+          }
+        }
+      }
     },
     "End the Windows session before deleting a game.": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "请先结束 Windows 运行会话，再删除游戏。" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请先结束 Windows 运行会话，再删除游戏。"
+          }
+        }
+      }
     },
     "Another Steam app uses this install folder. Uninstall it through Windows Steam.": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "另一个 Steam 应用也在使用此安装目录，请在 Windows Steam 中卸载，避免删除共享文件。" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "另一个 Steam 应用也在使用此安装目录，请在 Windows Steam 中卸载，避免删除共享文件。"
+          }
+        }
+      }
     },
     "The installed Steam account selection could not be read safely. Open that Steam client and select your account, then try again.": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "无法可靠读取已安装 Steam 的当前账号，请在该 Steam 客户端中选择账号后重试。" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法可靠读取已安装 Steam 的当前账号，请在该 Steam 客户端中选择账号后重试。"
+          }
+        }
+      }
     },
     "Read Steam sign-in": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "读取 Steam 登录" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "读取 Steam 登录"
+          }
+        }
+      }
     },
     "Recheck the installed Windows Steam sign-in.": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "重新读取已安装的 Windows Steam 登录信息。" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重新读取已安装的 Windows Steam 登录信息。"
+          }
+        }
+      }
     },
     "Steam sign-in sync is disabled. Enable it before reading the installed Steam sign-in.": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "Steam 登录同步已关闭，请先启用同步，再读取已安装 Steam 的登录信息。" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Steam 登录同步已关闭，请先启用同步，再读取已安装 Steam 的登录信息。"
+          }
+        }
+      }
     },
     "No selected account was found in the installed Steam. Sign in there once, then try again.": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "未找到已安装 Steam 的当前账号，请先在 Windows Steam 中登录一次，再重试。" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未找到已安装 Steam 的当前账号，请先在 Windows Steam 中登录一次，再重试。"
+          }
+        }
+      }
     },
     "No installed Windows Steam client was found. Start Steam once to prepare it.": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "未找到已安装的 Windows Steam，请先启动 Steam 完成准备。" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未找到已安装的 Windows Steam，请先启动 Steam 完成准备。"
+          }
+        }
+      }
     },
     "The installed Steam account was found, but no reusable authorization is available. Open Windows Steam to restore its sign-in, end the Windows session, then try again.": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "已找到 Steam 账号记录，但没有可复用的登录授权。请打开 Windows Steam 恢复登录，结束 Windows 会话后重试。" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已找到 Steam 账号记录，但没有可复用的登录授权。请打开 Windows Steam 恢复登录，结束 Windows 会话后重试。"
+          }
+        }
+      }
     },
     "Installed Steam sign-in reread successfully.": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "已重新读取并验证 Steam 登录。" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已重新读取并验证 Steam 登录。"
+          }
+        }
+      }
     },
     "32-bit": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "32 位" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "32 位"
+          }
+        }
+      }
     },
     "64-bit": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "64 位" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "64 位"
+          }
+        }
+      }
     },
     "Experimental feature": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "试验性功能" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "试验性功能"
+          }
+        }
+      }
     },
     "Selected": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "已选中" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已选中"
+          }
+        }
+      }
     },
     "Not selected": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "未选中" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未选中"
+          }
+        }
+      }
     },
     "Downloading and verifying Steam…": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "正在下载并校验 Steam…" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在下载并校验 Steam…"
+          }
+        }
+      }
     },
     "Downloading 32-bit Steam (%@ of %@)…": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "正在下载 32 位 Steam（%@/%@）…" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在下载 32 位 Steam（%@/%@）…"
+          }
+        }
+      }
     },
     "The 32-bit Steam client could not be verified. Retry the download.": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "无法验证 32 位 Steam 客户端，请重新下载。" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法验证 32 位 Steam 客户端，请重新下载。"
+          }
+        }
+      }
     },
     "Steam architecture changed. Start Steam again.": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "Steam 位数已更改，请重新启动 Steam。" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Steam 位数已更改，请重新启动 Steam。"
+          }
+        }
+      }
     },
     "The 64-bit Steam web interface could not reserve its required continuous address space. Automatic restarts have stopped for this session. Close the session and share the log.": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "64 位 Steam 网页组件无法预留所需的连续地址空间，本次会话已停止自动重启。请关闭会话并分享日志。" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "64 位 Steam 网页组件无法预留所需的连续地址空间，本次会话已停止自动重启。请关闭会话并分享日志。"
+          }
+        }
+      }
     },
     "Downloading and verifying 64-bit Steam…": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "正在下载并校验 64 位 Steam…" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在下载并校验 64 位 Steam…"
+          }
+        }
+      }
     },
     "The 64-bit Steam client could not be verified. Retry the download.": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "无法校验 64 位 Steam 客户端，请重新下载。" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法校验 64 位 Steam 客户端，请重新下载。"
+          }
+        }
+      }
     },
     "The Steam client is still 32-bit. Retry preparing the 64-bit client.": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "Steam 客户端仍为 32 位，请重新准备 64 位客户端。" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Steam 客户端仍为 32 位，请重新准备 64 位客户端。"
+          }
+        }
+      }
     },
     "The Steam desktop launch could not be prepared.": {
       "extractionState": "manual",
@@ -56391,7 +56884,10 @@
     "Preparing components": {
       "localizations": {
         "zh-Hans": {
-          "stringUnit": { "state": "translated", "value": "准备组件" }
+          "stringUnit": {
+            "state": "translated",
+            "value": "准备组件"
+          }
         }
       },
       "extractionState": "manual"
@@ -56399,7 +56895,10 @@
     "Preparing Steam": {
       "localizations": {
         "zh-Hans": {
-          "stringUnit": { "state": "translated", "value": "正在准备 Steam" }
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在准备 Steam"
+          }
         }
       },
       "extractionState": "manual"
@@ -56407,7 +56906,10 @@
     "Return to library": {
       "localizations": {
         "zh-Hans": {
-          "stringUnit": { "state": "translated", "value": "返回主界面" }
+          "stringUnit": {
+            "state": "translated",
+            "value": "返回主界面"
+          }
         }
       },
       "extractionState": "manual"
@@ -56415,7 +56917,10 @@
     "Missing components download together. Steam starts when all four are ready.": {
       "localizations": {
         "zh-Hans": {
-          "stringUnit": { "state": "translated", "value": "将同时下载缺失的组件。四项全部就绪后，自动继续启动 Steam。" }
+          "stringUnit": {
+            "state": "translated",
+            "value": "将同时下载缺失的组件。四项全部就绪后，自动继续启动 Steam。"
+          }
         }
       },
       "extractionState": "manual"
@@ -56423,7 +56928,10 @@
     "Wine Mono, Visual C++, Wine Gecko and Madeira Dock are checked and downloaded together when you start Steam.": {
       "localizations": {
         "zh-Hans": {
-          "stringUnit": { "state": "translated", "value": "点击“启动 Steam”时，会统一检查 Wine Mono、Visual C++、Wine Gecko 和 Madeira Dock，并同时下载缺失的组件。" }
+          "stringUnit": {
+            "state": "translated",
+            "value": "点击“启动 Steam”时，会统一检查 Wine Mono、Visual C++、Wine Gecko 和 Madeira Dock，并同时下载缺失的组件。"
+          }
         }
       },
       "extractionState": "manual"
@@ -56431,7 +56939,10 @@
     "Closing the Steam session…": {
       "localizations": {
         "zh-Hans": {
-          "stringUnit": { "state": "translated", "value": "正在关闭 Steam 会话…" }
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在关闭 Steam 会话…"
+          }
         }
       },
       "extractionState": "manual"
@@ -56439,7 +56950,10 @@
     "Component details": {
       "localizations": {
         "zh-Hans": {
-          "stringUnit": { "state": "translated", "value": "组件详情" }
+          "stringUnit": {
+            "state": "translated",
+            "value": "组件详情"
+          }
         }
       },
       "extractionState": "manual"
@@ -56447,7 +56961,10 @@
     "Downloading and verifying components…": {
       "localizations": {
         "zh-Hans": {
-          "stringUnit": { "state": "translated", "value": "正在下载并验证组件…" }
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在下载并验证组件…"
+          }
         }
       },
       "extractionState": "manual"
@@ -56455,7 +56972,10 @@
     "First frame": {
       "localizations": {
         "zh-Hans": {
-          "stringUnit": { "state": "translated", "value": "首帧" }
+          "stringUnit": {
+            "state": "translated",
+            "value": "首帧"
+          }
         }
       },
       "extractionState": "manual"
@@ -56463,7 +56983,10 @@
     "JIT was not enabled. Steam has not started.": {
       "localizations": {
         "zh-Hans": {
-          "stringUnit": { "state": "translated", "value": "JIT 尚未启用，Steam 未启动。" }
+          "stringUnit": {
+            "state": "translated",
+            "value": "JIT 尚未启用，Steam 未启动。"
+          }
         }
       },
       "extractionState": "manual"
@@ -56471,7 +56994,10 @@
     "Preparing JIT and starting Steam…": {
       "localizations": {
         "zh-Hans": {
-          "stringUnit": { "state": "translated", "value": "正在准备 JIT 并启动 Steam…" }
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在准备 JIT 并启动 Steam…"
+          }
         }
       },
       "extractionState": "manual"
@@ -56479,7 +57005,10 @@
     "Ready": {
       "localizations": {
         "zh-Hans": {
-          "stringUnit": { "state": "translated", "value": "已就绪" }
+          "stringUnit": {
+            "state": "translated",
+            "value": "已就绪"
+          }
         }
       },
       "extractionState": "manual"
@@ -56487,7 +57016,10 @@
     "Some components could not be prepared. Retry the missing downloads.": {
       "localizations": {
         "zh-Hans": {
-          "stringUnit": { "state": "translated", "value": "部分组件未能准备完成，请重试缺失的下载。" }
+          "stringUnit": {
+            "state": "translated",
+            "value": "部分组件未能准备完成，请重试缺失的下载。"
+          }
         }
       },
       "extractionState": "manual"
@@ -56495,7 +57027,10 @@
     "Starting Steam": {
       "localizations": {
         "zh-Hans": {
-          "stringUnit": { "state": "translated", "value": "正在启动 Steam" }
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在启动 Steam"
+          }
         }
       },
       "extractionState": "manual"
@@ -56503,7 +57038,10 @@
     "Starting Steam installer": {
       "localizations": {
         "zh-Hans": {
-          "stringUnit": { "state": "translated", "value": "正在启动 Steam 安装程序" }
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在启动 Steam 安装程序"
+          }
         }
       },
       "extractionState": "manual"
@@ -56511,7 +57049,10 @@
     "Steam closed before its first frame appeared. Check the session log.": {
       "localizations": {
         "zh-Hans": {
-          "stringUnit": { "state": "translated", "value": "Steam 在显示首帧之前已关闭，请检查本次运行日志。" }
+          "stringUnit": {
+            "state": "translated",
+            "value": "Steam 在显示首帧之前已关闭，请检查本次运行日志。"
+          }
         }
       },
       "extractionState": "manual"
@@ -56519,7 +57060,10 @@
     "Steam could not start": {
       "localizations": {
         "zh-Hans": {
-          "stringUnit": { "state": "translated", "value": "Steam 启动失败" }
+          "stringUnit": {
+            "state": "translated",
+            "value": "Steam 启动失败"
+          }
         }
       },
       "extractionState": "manual"
@@ -56527,7 +57071,10 @@
     "Steam could not start. Check the log.": {
       "localizations": {
         "zh-Hans": {
-          "stringUnit": { "state": "translated", "value": "Steam 无法启动，请检查日志。" }
+          "stringUnit": {
+            "state": "translated",
+            "value": "Steam 无法启动，请检查日志。"
+          }
         }
       },
       "extractionState": "manual"
@@ -56535,7 +57082,10 @@
     "Steam is taking longer than expected. Still waiting for its first frame…": {
       "localizations": {
         "zh-Hans": {
-          "stringUnit": { "state": "translated", "value": "Steam 启动时间较长，仍在等待其首帧画面…" }
+          "stringUnit": {
+            "state": "translated",
+            "value": "Steam 启动时间较长，仍在等待其首帧画面…"
+          }
         }
       },
       "extractionState": "manual"
@@ -56543,7 +57093,10 @@
     "Waiting for Steam's first frame…": {
       "localizations": {
         "zh-Hans": {
-          "stringUnit": { "state": "translated", "value": "正在等待 Steam 的首帧画面…" }
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在等待 Steam 的首帧画面…"
+          }
         }
       },
       "extractionState": "manual"
@@ -56551,7 +57104,10 @@
     "Waiting for the Steam installer's first frame…": {
       "localizations": {
         "zh-Hans": {
-          "stringUnit": { "state": "translated", "value": "正在等待 Steam 安装程序的首帧画面…" }
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在等待 Steam 安装程序的首帧画面…"
+          }
         }
       },
       "extractionState": "manual"
@@ -56559,7 +57115,10 @@
     "JIT is ready. A separate 16 KiB probe runs every 5 seconds until Steam starts.": {
       "localizations": {
         "zh-Hans": {
-          "stringUnit": { "state": "translated", "value": "JIT 已就绪。启动 Steam 前，每 5 秒复用独立的 16 KiB 缓冲区进行探测并清空代码。" }
+          "stringUnit": {
+            "state": "translated",
+            "value": "JIT 已就绪。启动 Steam 前，每 5 秒复用独立的 16 KiB 缓冲区进行探测并清空代码。"
+          }
         }
       },
       "extractionState": "manual"
@@ -56567,63 +57126,153 @@
     "JIT requested at app entry. Waiting for the selected method…": {
       "localizations": {
         "zh-Hans": {
-          "stringUnit": { "state": "translated", "value": "已在进入 App 时请求 JIT，正在等待所选方式就绪…" }
+          "stringUnit": {
+            "state": "translated",
+            "value": "已在进入 App 时请求 JIT，正在等待所选方式就绪…"
+          }
         }
       },
       "extractionState": "manual"
     },
     "Steam could not create its initial update window and exited (-104). The app has stopped waiting for its first frame. Close the session and share the log.": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "Steam 无法创建初始更新窗口，已退出（-104）。App 已停止等待首帧，请关闭当前会话并分享日志。" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Steam 无法创建初始更新窗口，已退出（-104）。App 已停止等待首帧，请关闭当前会话并分享日志。"
+          }
+        }
+      }
     },
     "Region not allocated": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "该区域未分配" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "该区域未分配"
+          }
+        }
+      }
     },
     "Probe returned %@": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "探测返回 %@" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "探测返回 %@"
+          }
+        }
+      }
     },
     "JIT region %@": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "JIT %@ 区" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "JIT %@ 区"
+          }
+        }
+      }
     },
     "Code per region": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "每区探测代码" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每区探测代码"
+          }
+        }
+      }
     },
     "8 bytes": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "8 字节" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "8 字节"
+          }
+        }
+      }
     },
     "JIT is ready. Existing A/B/C memory is probed every 5 seconds until Steam starts.": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "JIT 已就绪。启动 Steam 前，每 5 秒直接探测现有 A、B、C 区。" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "JIT 已就绪。启动 Steam 前，每 5 秒直接探测现有 A、B、C 区。"
+          }
+        }
+      }
     },
     "Each round borrows 8 bytes in existing A/B/C memory, executes code and restores the original bytes. No probe memory is allocated or reserved; probing stops before Steam starts.": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "每轮在现有 A、B、C 区各借用 8 字节执行代码，随后恢复原始内容。不新增或预留探测内存；启动 Steam 前停止探测。" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每轮在现有 A、B、C 区各借用 8 字节执行代码，随后恢复原始内容。不新增或预留探测内存；启动 Steam 前停止探测。"
+          }
+        }
+      }
     },
     "Unallocated regions remain untested. Green requires A, B and C to return 42.": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "未分配的区域不参与执行。只有 A、B、C 三区均返回 42，活性状态才显示绿色。" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未分配的区域不参与执行。只有 A、B、C 三区均返回 42，活性状态才显示绿色。"
+          }
+        }
+      }
     },
     "Allocated regions passed; some regions are unavailable": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "已分配区域探测通过，部分区域尚未分配" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已分配区域探测通过，部分区域尚未分配"
+          }
+        }
+      }
     },
     "The A/B/C JIT probe failed (%@). Check the log before retrying JIT.": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "A、B、C 区 JIT 探测失败（%@），请查看日志后再重试 JIT。" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A、B、C 区 JIT 探测失败（%@），请查看日志后再重试 JIT。"
+          }
+        }
+      }
     },
     "The JIT probe could not restore the borrowed code. Close and reopen mdeck before starting Steam.": {
       "extractionState": "manual",
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "JIT 探测未能恢复借用位置的原始内容，请彻底关闭并重新打开 mdeck 后再启动 Steam。" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "JIT 探测未能恢复借用位置的原始内容，请彻底关闭并重新打开 mdeck 后再启动 Steam。"
+          }
+        }
+      }
     },
     "The JIT memory pool could not be prepared. Close and reopen mdeck, then enable JIT again.": {
       "localizations": {
         "zh-Hans": {
-          "stringUnit": { "state": "translated", "value": "JIT 内存池准备失败，请彻底关闭并重新打开 mdeck，然后重新启用 JIT。" }
+          "stringUnit": {
+            "state": "translated",
+            "value": "JIT 内存池准备失败，请彻底关闭并重新打开 mdeck，然后重新启用 JIT。"
+          }
         }
       },
       "extractionState": "manual"
@@ -56631,7 +57280,10 @@
     "The JIT pool was prepared at app entry with a %@ MB executable window. Set the required exe-window-mb in Steam runtime config and reopen mdeck before starting this program.": {
       "localizations": {
         "zh-Hans": {
-          "stringUnit": { "state": "translated", "value": "JIT 池已在进入 App 时按 %@ MB 的程序加载窗口准备。请在 Steam 运行配置中设置所需的 exe-window-mb，彻底关闭并重新打开 mdeck 后再启动此程序。" }
+          "stringUnit": {
+            "state": "translated",
+            "value": "JIT 池已在进入 App 时按 %@ MB 的程序加载窗口准备。请在 Steam 运行配置中设置所需的 exe-window-mb，彻底关闭并重新打开 mdeck 后再启动此程序。"
+          }
         }
       },
       "extractionState": "manual"
@@ -56639,7 +57291,10 @@
     "The JIT probe could not release its temporary memory. Close and reopen Madeira before starting Steam.": {
       "localizations": {
         "zh-Hans": {
-          "stringUnit": { "state": "translated", "value": "JIT 探测未能释放临时内存，请彻底关闭并重新打开 Madeira 后再启动 Steam。" }
+          "stringUnit": {
+            "state": "translated",
+            "value": "JIT 探测未能释放临时内存，请彻底关闭并重新打开 Madeira 后再启动 Steam。"
+          }
         }
       },
       "extractionState": "manual"
@@ -56647,7 +57302,10 @@
     "The entry JIT probe is paused while the app is inactive.": {
       "localizations": {
         "zh-Hans": {
-          "stringUnit": { "state": "translated", "value": "App 不在前台，JIT 定时探测已暂停。" }
+          "stringUnit": {
+            "state": "translated",
+            "value": "App 不在前台，JIT 定时探测已暂停。"
+          }
         }
       },
       "extractionState": "manual"
@@ -56655,7 +57313,10 @@
     "The entry JIT probe stopped. Check JIT settings and the log.": {
       "localizations": {
         "zh-Hans": {
-          "stringUnit": { "state": "translated", "value": "JIT 定时探测已停止，请检查 JIT 设置和日志。" }
+          "stringUnit": {
+            "state": "translated",
+            "value": "JIT 定时探测已停止，请检查 JIT 设置和日志。"
+          }
         }
       },
       "extractionState": "manual"
@@ -56663,7 +57324,10 @@
     "The independent JIT probe failed (%@). Check the log before retrying JIT.": {
       "localizations": {
         "zh-Hans": {
-          "stringUnit": { "state": "translated", "value": "独立 JIT 探测失败（%@），请检查日志后再重试 JIT。" }
+          "stringUnit": {
+            "state": "translated",
+            "value": "独立 JIT 探测失败（%@），请检查日志后再重试 JIT。"
+          }
         }
       },
       "extractionState": "manual"
@@ -56671,7 +57335,10 @@
     "Waiting for JIT. Run Madeira's script in StikDebug if using external mode.": {
       "localizations": {
         "zh-Hans": {
-          "stringUnit": { "state": "translated", "value": "正在等待 JIT。使用外部方式时，请在 StikDebug 中运行 Madeira 脚本。" }
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在等待 JIT。使用外部方式时，请在 StikDebug 中运行 Madeira 脚本。"
+          }
         }
       },
       "extractionState": "manual"
@@ -56757,31 +57424,94 @@
       }
     },
     "Sign in once in Windows Steam. Your account will sync here automatically.": {
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "在 Windows Steam 中登录一次，账号授权就会自动同步到这里。" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在 Windows Steam 中登录一次，账号授权就会自动同步到这里。"
+          }
+        }
+      }
     },
     "Waiting for Windows Steam to finish saving the sign-in…": {
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "正在等待 Windows Steam 保存登录信息…" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在等待 Windows Steam 保存登录信息…"
+          }
+        }
+      }
     },
     "Syncing the Steam sign-in…": {
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "正在同步 Steam 登录授权…" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在同步 Steam 登录授权…"
+          }
+        }
+      }
     },
     "Steam sign-in sync is waiting and will retry automatically.": {
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "Steam 登录授权尚未同步，稍后会自动重试。" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Steam 登录授权尚未同步，稍后会自动重试。"
+          }
+        }
+      }
     },
     "Steam sign-in could not be synced. Open Windows Steam and try again.": {
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "Steam 授权同步未成功，请打开 Windows Steam 后重试。" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Steam 授权同步未成功，请打开 Windows Steam 后重试。"
+          }
+        }
+      }
     },
     "Downloads resume after the Windows session ends.": {
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "结束 Windows 会话后，将恢复游戏库加载与下载。" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "结束 Windows 会话后，将恢复游戏库加载与下载。"
+          }
+        }
+      }
     },
     "Waiting for Windows Steam sign-in authorization…": {
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "等待 Windows Steam 的登录授权消息…" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待 Windows Steam 的登录授权消息…"
+          }
+        }
+      }
     },
     "Authorization received. End the Windows session to finish signing in here.": {
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "已收到授权，结束 Windows 会话后会自动完成 App 登录。" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已收到授权，结束 Windows 会话后会自动完成 App 登录。"
+          }
+        }
+      }
     },
     "Use another sign-in method": {
-      "localizations": { "zh-Hans": { "stringUnit": { "state": "translated", "value": "使用其他方式登录" } } }
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用其他方式登录"
+          }
+        }
+      }
     },
     "Double-tap to skip the animation.": {
       "localizations": {
@@ -56789,6 +57519,477 @@
           "stringUnit": {
             "state": "translated",
             "value": "双击跳过动画。"
+          }
+        }
+      }
+    },
+    "Porcelain": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "奶白"
+          }
+        }
+      }
+    },
+    "Recently played": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最近游玩"
+          }
+        }
+      }
+    },
+    "View all": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看全部"
+          }
+        }
+      }
+    },
+    "Details": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "详情"
+          }
+        }
+      }
+    },
+    "Steam games": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Steam 游戏"
+          }
+        }
+      }
+    },
+    "Playtime": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "游玩时长"
+          }
+        }
+      }
+    },
+    "Not signed in": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未登录"
+          }
+        }
+      }
+    },
+    "Local apps": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本地应用"
+          }
+        }
+      }
+    },
+    "Download queue": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "下载队列"
+          }
+        }
+      }
+    },
+    "No recent Steam games yet": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂无最近游玩的 Steam 游戏"
+          }
+        }
+      }
+    },
+    "Sign in or install a Steam game to see it here.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "登录 Steam 或安装游戏后将在此显示。"
+          }
+        }
+      }
+    },
+    "Back": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "返回"
+          }
+        }
+      }
+    },
+    "Runtime layers, translation and graphics tuning": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "运行层、指令转译与图形调优"
+          }
+        }
+      }
+    },
+    "Runtime ready": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "运行环境就绪"
+          }
+        }
+      }
+    },
+    "JIT ready": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "JIT 已就绪"
+          }
+        }
+      }
+    },
+    "Launching…": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在启动…"
+          }
+        }
+      }
+    },
+    "Running": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "运行中"
+          }
+        }
+      }
+    },
+    "Cloud saves": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "云存档"
+          }
+        }
+      }
+    },
+    "Starting game": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在启动游戏"
+          }
+        }
+      }
+    },
+    "STEAM CLIENT · WINDOWS": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "STEAM CLIENT · WINDOWS 桌面客户端"
+          }
+        }
+      }
+    },
+    "Core runtimes": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "三大必备运行库"
+          }
+        }
+      }
+    },
+    "Checked in parallel when launching Steam or a game": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "启动 Steam 或游戏时并行校验与准备"
+          }
+        }
+      }
+    },
+    "Quick settings": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "运行与硬件快捷设置"
+          }
+        }
+      }
+    },
+    "Desktop tools": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "桌面与容器工具"
+          }
+        }
+      }
+    },
+    "Container & local apps": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "桌面容器、本地应用与快捷配置"
+          }
+        }
+      }
+    },
+    "Run specs": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "运行规格"
+          }
+        }
+      }
+    },
+    "Online": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在线"
+          }
+        }
+      }
+    },
+    "Account & downloads": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "账号与下载"
+          }
+        }
+      }
+    },
+    "Back to library": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "返回游戏库"
+          }
+        }
+      }
+    },
+    "Install status": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "安装状态"
+          }
+        }
+      }
+    },
+    "Installed size": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本地占用"
+          }
+        }
+      }
+    },
+    "Playtime stats": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "累计游玩"
+          }
+        }
+      }
+    },
+    "Offline launch supported": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "支持离线启动"
+          }
+        }
+      }
+    },
+    "Steam Client": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Steam 客户端"
+          }
+        }
+      }
+    },
+    "Browse and configure files": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "配置与运行环境管理"
+          }
+        }
+      }
+    },
+    "Select a game": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择一款游戏"
+          }
+        }
+      }
+    },
+    "No Steam account linked yet": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂未登录 Steam"
+          }
+        }
+      }
+    },
+    "Manage local Windows executables": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "管理本地添加的 .exe / .bat"
+          }
+        }
+      }
+    },
+    "View container & JIT logs": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看容器、DXMT 与 JIT 输出"
+          }
+        }
+      }
+    },
+    "Open Steam account & downloads": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开 Steam 账户与下载设置"
+          }
+        }
+      }
+    },
+    "Configure external drives": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "外置硬盘与扫描"
+          }
+        }
+      }
+    },
+    "Configure": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "配置"
+          }
+        }
+      }
+    },
+    "Runtimes & graphics": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "运行库与图形性能"
+          }
+        }
+      }
+    },
+    "Manage Windows container & files": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "管理容器文件与存储盘符"
           }
         }
       }

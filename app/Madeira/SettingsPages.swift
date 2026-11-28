@@ -101,9 +101,11 @@ struct SettingsPagesList: View {
                             NavigationLink { SettingsPageView(page: page, startDock: startDock) } label: { row(page) }
                         }
                     } header: { if let title = group.0 { Text(title) } }
+                        .listRowBackground(DeckAppearance.shared.palette().surface)
                 }
             }
         }
+        .modifier(DeckFormSkin())
     }
 
     @ViewBuilder private func row(_ page: SettingsPages.Page) -> some View {
@@ -186,6 +188,7 @@ struct SettingsPageView: View {
         case .appearance: appearance
         case .advanced:
             Section {
+                AddressSpaceScanLink()
                 // ClaudeHelp.swift: the fixes guide, logs and madeira.cfg to a chat.
                 ClaudeHelpButton(entry: nil)
             } header: { Text("Diagnostics") } footer: {

@@ -21,6 +21,7 @@ These patches are for Madeira only and are not to be sent to FEX-Emu.
 | `0008-compile-front-end-fast-paths.patch` | Bounded flat storage reuse for decoder visited-address membership; reuse an already-found IR direct-jump target. The companion ordinary RA merge early rejection is consolidated in 0006 to avoid overlapping entry hunks. Special rewrites, decode ordering and SMC semantics remain intact. See `docs/steam-compile-fastpaths.md`. |
 | `0009-dual-code-segment-indirect-exits.patch` | Experimental CEF shared-L3 dual segments: an indirect exit crossing the segment boundary goes through the dispatcher. The allocator/emitter and PE settings live in 0005; L3 tags and link checks live in 0007. `apply.sh` installs `DualCodeSegments.h`. See [Steam CEF dual code segments](../../docs/steam-dual-code-segments.md). |
 | `0010-dual-segment-reference-diagnostics.patch` | Emits per-owner current-code and signal-frame reference counts during the existing code-buffer sweep, and correlates append-budget denial and release with the owning dual segment. Diagnostic only; it does not change the release or migration policy. |
+| `0012-lock-diagnostic-return-address.patch` | Records the compiler-owned immediate return address for lock diagnostics. ARM64EC may carry a guest RBP in the parent frame link, so diagnostic code must not walk that link. The other three diagnostic address slots are zero. |
 
 A patch must apply on the current FEX pin. When the pin moves, rebase the
 patches onto it (or drop a patch the new pin already covers).

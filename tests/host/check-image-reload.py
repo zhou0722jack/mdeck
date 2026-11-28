@@ -58,7 +58,7 @@ assert 'ios_jit_mappings[slot].owner_peb = child_peb;' in child
 assert child.index('ios_jit_mappings[slot].unmapped = 0;') < child.index('ios_jit_mappings[slot].pe_base = m->pe_base;')
 
 early = native[native.index('/* Check if this image was already copied to JIT pool */'):]
-early = early[:early.index('/* Scan backward to find MZ header')]
+early = early[:early.index('if (ios_exec_image_view( base, size, &image_base, &image_size ) < 0)')]
 # the reload test runs only for an entry that passed ml352's MZ/SizeOfImage check
 assert early.index('STALE containment rev=ml352') < early.index('if (ios_jit_mappings[i].unmapped)') \
     < early.index('ERR("iOS JIT: %p already in mapping')

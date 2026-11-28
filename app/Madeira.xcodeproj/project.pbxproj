@@ -7,6 +7,8 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		AD8600010000000000000001 /* AddressSpaceScan.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD8600020000000000000001 /* AddressSpaceScan.swift */; };
+		AD8600010000000000000002 /* AddressSpaceScan.c in Sources */ = {isa = PBXBuildFile; fileRef = AD8600020000000000000002 /* AddressSpaceScan.c */; };
 		D3C000000000000000000102 /* DeckStartup.swift in Sources */ = {isa = PBXBuildFile; fileRef = D3C000000000000000000202 /* DeckStartup.swift */; };
 		D3C000000000000000000103 /* BootAnimation in Resources */ = {isa = PBXBuildFile; fileRef = D3C000000000000000000203 /* BootAnimation */; };
 		D3C000000000000000000101 /* DeckDesign.swift in Sources */ = {isa = PBXBuildFile; fileRef = D3C000000000000000000201 /* DeckDesign.swift */; };
@@ -93,6 +95,7 @@
 		A1DE5A010000000000000101 /* DesktopApplications.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1DE5A010000000000000201 /* DesktopApplications.swift */; };
 		A1DE5A020000000000000101 /* SteamClientSignInSync.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1DE5A020000000000000201 /* SteamClientSignInSync.swift */; };
 		A1DE5A020000000000000102 /* SteamClient64Bootstrap.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1DE5A020000000000000202 /* SteamClient64Bootstrap.swift */; };
+		A1DE5A020000000000000105 /* SteamCEFPoolPatch.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1DE5A020000000000000205 /* SteamCEFPoolPatch.swift */; };
 		A1DE5A020000000000000104 /* SteamClient32Bootstrap.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1DE5A020000000000000204 /* SteamClient32Bootstrap.swift */; };
 		A1DE5A020000000000000103 /* SteamClientRuntimeFailure.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1DE5A020000000000000203 /* SteamClientRuntimeFailure.swift */; };
 		9F580A013E294829B675A102 /* BundledInstallers in Resources */ = {isa = PBXBuildFile; fileRef = 9F580A013E294829B675A202 /* BundledInstallers */; };
@@ -302,6 +305,9 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		AD8600020000000000000001 /* AddressSpaceScan.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AddressSpaceScan.swift; sourceTree = "<group>"; };
+		AD8600020000000000000002 /* AddressSpaceScan.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = AddressSpaceScan.c; sourceTree = "<group>"; };
+		AD8600020000000000000003 /* AddressSpaceScan.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = AddressSpaceScan.h; sourceTree = "<group>"; };
 		D3C000000000000000000202 /* DeckStartup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeckStartup.swift; sourceTree = "<group>"; };
 		D3C000000000000000000203 /* BootAnimation */ = {isa = PBXFileReference; lastKnownFileType = folder; path = BootAnimation; sourceTree = "<group>"; };
 		D3C000000000000000000201 /* DeckDesign.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeckDesign.swift; sourceTree = "<group>"; };
@@ -393,6 +399,7 @@
 		A1DE5A010000000000000201 /* DesktopApplications.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopApplications.swift; sourceTree = "<group>"; };
 		A1DE5A020000000000000201 /* SteamClientSignInSync.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SteamClientSignInSync.swift; sourceTree = "<group>"; };
 		A1DE5A020000000000000202 /* SteamClient64Bootstrap.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SteamClient64Bootstrap.swift; sourceTree = "<group>"; };
+		A1DE5A020000000000000205 /* SteamCEFPoolPatch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SteamCEFPoolPatch.swift; sourceTree = "<group>"; };
 		A1DE5A020000000000000204 /* SteamClient32Bootstrap.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SteamClient32Bootstrap.swift; sourceTree = "<group>"; };
 		A1DE5A020000000000000203 /* SteamClientRuntimeFailure.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SteamClientRuntimeFailure.swift; sourceTree = "<group>"; };
 		9F580A013E294829B675A202 /* BundledInstallers */ = {isa = PBXFileReference; lastKnownFileType = folder; path = "BundledInstallers"; sourceTree = "<group>"; };
@@ -653,6 +660,9 @@
 				A2000978 /* LogSummary.swift */,
 				A2000530 /* Onboarding.swift */,
 				A2000540 /* ConfigCatalog.swift */,
+				AD8600020000000000000001 /* AddressSpaceScan.swift */,
+				AD8600020000000000000002 /* AddressSpaceScan.c */,
+				AD8600020000000000000003 /* AddressSpaceScan.h */,
 				A2000541 /* ConfigCatalog.generated.swift */,
 				A2000531 /* SteamGames.swift */,
 				A2007B02 /* ItchAPI.swift */,
@@ -735,6 +745,7 @@
 				A1DE5A010000000000000201 /* DesktopApplications.swift */,
 				A1DE5A020000000000000201 /* SteamClientSignInSync.swift */,
 				A1DE5A020000000000000202 /* SteamClient64Bootstrap.swift */,
+				A1DE5A020000000000000205 /* SteamCEFPoolPatch.swift */,
 				A1DE5A020000000000000204 /* SteamClient32Bootstrap.swift */,
 				A1DE5A020000000000000203 /* SteamClientRuntimeFailure.swift */,
 				9F580A013E294829B675A202 /* BundledInstallers */,
@@ -1145,6 +1156,8 @@
 				A1000978 /* LogSummary.swift in Sources */,
 				A1000530 /* Onboarding.swift in Sources */,
 				A1000540 /* ConfigCatalog.swift in Sources */,
+				AD8600010000000000000001 /* AddressSpaceScan.swift in Sources */,
+				AD8600010000000000000002 /* AddressSpaceScan.c in Sources */,
 				A1000541 /* ConfigCatalog.generated.swift in Sources */,
 				A1000531 /* SteamGames.swift in Sources */,
 				A1007B02 /* SwiftItch/ItchAPI.swift in Sources */,
@@ -1220,6 +1233,7 @@
 				A1DE5A010000000000000101 /* DesktopApplications.swift in Sources */,
 				A1DE5A020000000000000101 /* SteamClientSignInSync.swift in Sources */,
 				A1DE5A020000000000000102 /* SteamClient64Bootstrap.swift in Sources */,
+				A1DE5A020000000000000105 /* SteamCEFPoolPatch.swift in Sources */,
 				A1DE5A020000000000000104 /* SteamClient32Bootstrap.swift in Sources */,
 				A1DE5A020000000000000103 /* SteamClientRuntimeFailure.swift in Sources */,
 				A1000524 /* DockInstallers.swift in Sources */,
@@ -1419,7 +1433,7 @@
 				CODE_SIGN_ENTITLEMENTS = Madeira/Madeira.entitlements;
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 51;
+				CURRENT_PROJECT_VERSION = 87;
 				DEVELOPMENT_TEAM = V8NU3FX3TL;
 				GENERATE_INFOPLIST_FILE = NO;
 				HEADER_SEARCH_PATHS = (
@@ -1471,7 +1485,7 @@
 				"OTHER_LDFLAGS[sdk=iphoneos*]" = ("$(inherited)", "$(MADEIRA_VULKAN_LDFLAGS)");
 				CODE_SIGN_ENTITLEMENTS = Madeira/Madeira.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 51;
+				CURRENT_PROJECT_VERSION = 87;
 				DEVELOPMENT_TEAM = V8NU3FX3TL;
 				GENERATE_INFOPLIST_FILE = NO;
 				HEADER_SEARCH_PATHS = (
@@ -1521,7 +1535,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 51;
+				CURRENT_PROJECT_VERSION = 87;
 				DEVELOPMENT_TEAM = V8NU3FX3TL;
 				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = "$(SRCROOT)/Frameworks/StikJIT.xcframework/ios-arm64";
 				GENERATE_INFOPLIST_FILE = NO;
@@ -1552,7 +1566,7 @@
 			buildSettings = {
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 51;
+				CURRENT_PROJECT_VERSION = 87;
 				DEVELOPMENT_TEAM = V8NU3FX3TL;
 				"FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]" = "$(SRCROOT)/Frameworks/StikJIT.xcframework/ios-arm64";
 				GENERATE_INFOPLIST_FILE = NO;

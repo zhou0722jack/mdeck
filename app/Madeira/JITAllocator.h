@@ -154,4 +154,10 @@ void madeira_early_pool_intruder(unsigned long *base, unsigned long *size, unsig
 void madeira_early_region_placeholder(int region, unsigned long *base, unsigned long *size);
 int madeira_early_region_release(int region, unsigned long *base, unsigned long *size);
 
+/* Four full-size CEF address holds prepared after the entry JIT pool, before
+ * Wine starts. Native ntdll registers these mappings directly on first use. */
+int madeira_steam_cef_prepare_pools(void);
+int madeira_steam_cef_prepare_pools_logged(void (*log)(const char *message));
+int madeira_steam_cef_prepared_pool_count(void);
+
 #endif // JIT_ALLOCATOR_H

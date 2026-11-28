@@ -34,6 +34,10 @@ func LF(_ key: String, _ arguments: CVarArg...) -> String { String(format: key, 
 @MainActor func wineserver_is_running() -> Int32 { StartupFixture.sessionRunning ? 1 : 0 }
 
 struct DeckLocalCoverEntry { var coverFile: String? }
+@MainActor final class SteamOwnedLibrary: ObservableObject {
+    static let shared = SteamOwnedLibrary()
+    @Published var downloads: [Int: Int] = [:]
+}
 @MainActor final class LibraryModel: ObservableObject {
     static let shared = LibraryModel()
     @Published var current: UUID?

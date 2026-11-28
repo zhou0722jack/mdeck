@@ -3854,6 +3854,24 @@ static pthread_key_t ios_child_boot_key;
 static int ios_child_boot_key_ok;
 static __thread int ios_child_boot_held;
 
+struct ios_child_startup_state
+{
+    SECTION_IMAGE_INFORMATION image_info;
+    WOW_PEB *wow_peb;
+    int completed;
+};
+
+static void ios_child_restore_startup_state( void *arg )
+{
+    struct ios_child_startup_state *state = arg;
+
+    main_image_info = state->image_info;
+    if (!state->completed || !wow_peb) wow_peb = state->wow_peb;
+    if (!state->completed)
+        dprintf( STDERR_FILENO, "[child-startup] interrupted init restored session machine=%#x\n",
+                 main_image_info.Machine );
+}
+
 static void ios_child_boot_key_dtor( void *held )
 {
     if (!held) return;
@@ -4150,7 +4168,7 @@ DECLSPEC_EXPORT void wine_ios_child_main( int argc, char *argv[], int child_fd_s
          * session — parent threads run concurrently). Everything on THIS
          * thread reads identity owner-aware from here on. */
         {
-            SECTION_IMAGE_INFORMATION session_image_info = main_image_info;
+            struct ios_child_startup_state startup_state = { main_image_info, wow_peb, 0 };
             /* `wow_peb` is a SESSION global, and init_peb()
              * (env_ios.c) only ever WRITES it — for a 32-bit image — so it
              * stays pointing at the previous 32-bit pseudo-process when a
@@ -4167,19 +4185,16 @@ DECLSPEC_EXPORT void wine_ios_child_main( int argc, char *argv[], int child_fd_s
              * re-publishes it for a 32-bit child, and if it comes back NULL
              * this child is 64-bit and the 32-bit sibling's value (still live
              * and blocked in NtCreateUserProcess) is restored. */
-            WOW_PEB *saved_wow_peb = wow_peb;
-
+            /* Terminating this pseudo-process can leave through pthread_exit
+             * inside unix_init_startup_info. Restore globals before the boot
+             * lock's thread destructor allows another child to start. */
+            pthread_cleanup_push( ios_child_restore_startup_state, &startup_state );
             wow_peb = NULL;
             CHILD_STAGE( "unix_init_startup_info" );
             unix_init_startup_info();
-            if (!wow_peb && saved_wow_peb)
-            {
-                dprintf( STDERR_FILENO, "[wow-peb] 64-bit child kept out of the WoW64 branch; "
-                         "restoring the session wow_peb=%p\n", saved_wow_peb );
-                wow_peb = saved_wow_peb;
-            }
             ios_register_proc_ident( child_peb, &main_image_info );
-            main_image_info = session_image_info;
+            startup_state.completed = 1;
+            pthread_cleanup_pop( 1 );
         }
         dprintf(STDERR_FILENO, "[Wine child] PE loaded: Machine=0x%x TransferAddress=%p ImageBase=%p\n",
                 ios_cur_image_info()->Machine, ios_cur_image_info()->TransferAddress, peb->ImageBaseAddress);
@@ -4231,6 +4246,10 @@ DECLSPEC_EXPORT void wine_ios_child_main( int argc, char *argv[], int child_fd_s
          * private second image instead of copying the session image. The
          * fresh image needs no per-child copy (nobody else uses its .data);
          * the standard map pipeline gave it pool/EC/x18 treatment. */
+        dprintf( STDERR_FILENO, "[child-ntdll] owner_machine=%#x session_machine=%#x "
+                 "current_machine=%#x private_ec=%d\n", ios_cur_image_info()->Machine,
+                 main_image_info.Machine, current_machine,
+                 ios_cur_image_info()->Machine == IMAGE_FILE_MACHINE_AMD64 && !is_arm64ec() );
         if (ios_cur_image_info()->Machine == IMAGE_FILE_MACHINE_AMD64 && !is_arm64ec())
         {
             CHILD_STAGE( "load_child_ec_ntdll" );

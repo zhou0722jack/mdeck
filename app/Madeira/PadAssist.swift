@@ -308,13 +308,13 @@ struct PadAssistPage: View {
                 }
                 LabeledContent("Sensitivity") {
                     HStack {
-                        Slider(value: bind(\.sensitivity), in: 0.25...4)
+                        DeckLiquidGlassSlider(value: bind(\.sensitivity), in: 0.25...4)
                         Text(String(format: "%.2g×", settings?.sensitivity ?? 1)).monospacedDigit().frame(width: 44, alignment: .trailing)
                     }
                 }
                 LabeledContent("Anti-dead zone") {
                     HStack {
-                        Slider(value: bind(\.antiDeadzone), in: 0...0.5)
+                        DeckLiquidGlassSlider(value: bind(\.antiDeadzone), in: 0...0.5)
                         Text("\(Int(((settings?.antiDeadzone ?? 0.25) * 100).rounded()))%").monospacedDigit().frame(width: 44, alignment: .trailing)
                     }
                 }
@@ -336,7 +336,7 @@ struct PadAssistPage: View {
             if settings?.turbo.isEmpty == false {
                 LabeledContent("Presses a second") {
                     HStack {
-                        Slider(value: bind(\.turboRate), in: 5...30, step: 1)
+                        DeckLiquidGlassSlider(value: bind(\.turboRate), in: 5...30, step: 1)
                         Text("\(Int(settings?.turboRate ?? 10))").monospacedDigit().frame(width: 44, alignment: .trailing)
                     }
                 }

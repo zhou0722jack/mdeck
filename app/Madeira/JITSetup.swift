@@ -734,92 +734,94 @@ struct JITSetupView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section {
-                    Picker("Method", selection: $coordinator.method) {
-                        ForEach(JITMethod.launcherChoices) { method in
-                            Text(method.title).tag(method)
-                        }
-                    }
-                    .disabled(coordinator.busy)
-                    if coordinator.method == .automatic {
-                        Text(coordinator.automaticDescription)
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    LabeledContent("StikDebug",
-                                   value: StikJITHelper.isAvailable ? L("Installed") : L("Not detected"))
-                    if coordinator.method != .externalScript {
-                        LabeledContent("Built-in helper",
-                                       value: MadeiraBuiltInJIT.isAvailable ? "Available" : "Unavailable")
-                    }
-                } header: {
-                    Text("JIT method")
-                } footer: {
-                    if coordinator.method == .externalScript {
-                        Text("StikDebug runs the script you select. Madeira waits for its attachment and then prepares the game's JIT memory.")
-                    } else {
-                        Text("Automatic uses StikDebug when it is installed. Madeira does not silently change methods after a failure.")
-                    }
-                }
-
-                if coordinator.method == .externalScript {
-                    ExternalJITScriptSection()
-                } else if coordinator.method != .stikDebug {
+                Group {
                     Section {
-                        LabeledContent("Pairing", value: pairingLabel)
-                        if OnDevicePairing.isSupported {
-                            Button(coordinator.pairingSource == .onDevice ? L("Pair in Madeira again") : L("Pair in Madeira")) {
-                                pairing.start()
+                        Picker("Method", selection: $coordinator.method) {
+                            ForEach(JITMethod.launcherChoices) { method in
+                                Text(method.title).tag(method)
                             }
-                            .disabled(pairing.active)
-                            OnDevicePairingPanel()
                         }
-                        Button("Import pairing file") { importing = true }
-                        Link("How to create a pairing file",
-                             destination: URL(string: "https://github.com/StikDebug/StikDebug-Guide/blob/main/pairing_file.md")!)
-                        Button(LocalDevVPN.actionTitle) { LocalDevVPN.open() }
+                        .disabled(coordinator.busy)
+                        if coordinator.method == .automatic {
+                            Text(coordinator.automaticDescription)
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        LabeledContent("StikDebug",
+                                       value: StikJITHelper.isAvailable ? L("Installed") : L("Not detected"))
+                        if coordinator.method != .externalScript {
+                            LabeledContent("Built-in helper",
+                                           value: MadeiraBuiltInJIT.isAvailable ? "Available" : "Unavailable")
+                        }
                     } header: {
-                        Text("Built-in StikJIT")
+                        Text("JIT method")
                     } footer: {
-                        Text(OnDevicePairing.isSupported
-                             ? L("Pair in Madeira or import a pairing file made on a computer, connect LocalDevVPN, then check setup. The pairing file is kept in this device's Keychain.")
-                             : L("Import this device's pairing file, connect LocalDevVPN, then check setup. The pairing file is kept in this device's Keychain. Pairing in Madeira needs iOS 27 or later."))
-                    }
-
-                    Section {
-                        Button("Check setup") { coordinator.prepareBuiltIn() }
-                            .disabled(coordinator.busy || !coordinator.pairingImported)
-                        Button("Enable JIT") { AppEntryJIT.shared.enable() }
-                            .disabled(coordinator.busy || !coordinator.pairingImported)
-                        Button("Reset Developer Disk Image", role: .destructive) {
-                            coordinator.resetDDI()
-                        }.disabled(coordinator.busy)
-                    }
-                } else {
-                    Section {
-                        if StikJITHelper.isAvailable {
-                            Button("Enable JIT with StikDebug") { AppEntryJIT.shared.enable() }
+                        if coordinator.method == .externalScript {
+                            Text("StikDebug runs the script you select. Madeira waits for its attachment and then prepares the game's JIT memory.")
                         } else {
-                            Link("Install StikDebug",
-                                 destination: URL(string: "https://github.com/StikDebug/StikDebug/releases/latest")!)
+                            Text("Automatic uses StikDebug when it is installed. Madeira does not silently change methods after a failure.")
                         }
-                    } footer: {
-                        Text("StikDebug needs a pairing file and an active LocalDevVPN connection. Madeira sends its own script automatically.")
                     }
-                }
 
-                if coordinator.method != .externalScript, coordinator.busy {
-                    Section { HStack { ProgressView(); Text(coordinator.status ?? L("Working…")) } }
-                } else if coordinator.method != .externalScript, let error = coordinator.error {
-                    Section {
-                        Label(error, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red)
-                        if let problem = coordinator.connectionProblem { jitConnectionActions(problem) }
+                    if coordinator.method == .externalScript {
+                        ExternalJITScriptSection()
+                    } else if coordinator.method != .stikDebug {
+                        Section {
+                            LabeledContent("Pairing", value: pairingLabel)
+                            if OnDevicePairing.isSupported {
+                                Button(coordinator.pairingSource == .onDevice ? L("Pair in Madeira again") : L("Pair in Madeira")) {
+                                    pairing.start()
+                                }
+                                .disabled(pairing.active)
+                                OnDevicePairingPanel()
+                            }
+                            Button("Import pairing file") { importing = true }
+                            Link("How to create a pairing file",
+                                 destination: URL(string: "https://github.com/StikDebug/StikDebug-Guide/blob/main/pairing_file.md")!)
+                            Button(LocalDevVPN.actionTitle) { LocalDevVPN.open() }
+                        } header: {
+                            Text("Built-in StikJIT")
+                        } footer: {
+                            Text(OnDevicePairing.isSupported
+                                 ? L("Pair in Madeira or import a pairing file made on a computer, connect LocalDevVPN, then check setup. The pairing file is kept in this device's Keychain.")
+                                 : L("Import this device's pairing file, connect LocalDevVPN, then check setup. The pairing file is kept in this device's Keychain. Pairing in Madeira needs iOS 27 or later."))
+                        }
+
+                        Section {
+                            Button("Check setup") { coordinator.prepareBuiltIn() }
+                                .disabled(coordinator.busy || !coordinator.pairingImported)
+                            Button("Enable JIT") { AppEntryJIT.shared.enable() }
+                                .disabled(coordinator.busy || !coordinator.pairingImported)
+                            Button("Reset Developer Disk Image", role: .destructive) {
+                                coordinator.resetDDI()
+                            }.disabled(coordinator.busy)
+                        }
+                    } else {
+                        Section {
+                            if StikJITHelper.isAvailable {
+                                Button("Enable JIT with StikDebug") { AppEntryJIT.shared.enable() }
+                            } else {
+                                Link("Install StikDebug",
+                                     destination: URL(string: "https://github.com/StikDebug/StikDebug/releases/latest")!)
+                            }
+                        } footer: {
+                            Text("StikDebug needs a pairing file and an active LocalDevVPN connection. Madeira sends its own script automatically.")
+                        }
                     }
-                } else if coordinator.method != .externalScript, let status = coordinator.status {
-                    Section { Label(status, systemImage: "checkmark.circle.fill").foregroundStyle(.green) }
-                }
-                if coordinator.method != .externalScript, let txm = coordinator.txmPresent {
-                    Section { LabeledContent("TXM/SPTM", value: txm ? L("Present") : L("Not present")) }
-                }
+
+                    if coordinator.method != .externalScript, coordinator.busy {
+                        Section { HStack { ProgressView(); Text(coordinator.status ?? L("Working…")) } }
+                    } else if coordinator.method != .externalScript, let error = coordinator.error {
+                        Section {
+                            Label(error, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red)
+                            if let problem = coordinator.connectionProblem { jitConnectionActions(problem) }
+                        }
+                    } else if coordinator.method != .externalScript, let status = coordinator.status {
+                        Section { Label(status, systemImage: "checkmark.circle.fill").foregroundStyle(.green) }
+                    }
+                    if coordinator.method != .externalScript, let txm = coordinator.txmPresent {
+                        Section { LabeledContent("TXM/SPTM", value: txm ? L("Present") : L("Not present")) }
+                    }
+                }.listRowBackground(DeckAppearance.shared.palette().surface)
             }
             .modifier(DeckFormSkin())
             .navigationTitle("JIT setup")

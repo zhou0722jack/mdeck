@@ -598,6 +598,18 @@ extension LibraryCoverCache.Source {
         return Self(key: "steam-\(appID)", urls: urls)
     }
 
+    @MainActor private static var backdropMemo: [Int: [URL]] = [:]
+    @MainActor private static var backdropMemoRevision = -1
+
+    @MainActor static func steamBackdrop(_ appID: Int) -> Self {
+        let account = SteamOwnedLibrary.shared
+        if backdropMemoRevision != account.ownedRevision { backdropMemo.removeAll(); backdropMemoRevision = account.ownedRevision }
+        if let known = backdropMemo[appID] { return Self(key: "steam-backdrop-\(appID)", urls: known) }
+        let urls = SteamGamesRules.backdrops(appID: appID) { account.game($0) }
+        backdropMemo[appID] = urls
+        return Self(key: "steam-backdrop-\(appID)", urls: urls)
+    }
+
     /// A game you added: its chosen cover file, else its store match's. A cover file that cannot be read falls back to the store match's candidates.
     @MainActor static func entry(_ entry: LibraryEntry) -> Self? {
         let steamID = entry.steamID ?? entry.steamAppID

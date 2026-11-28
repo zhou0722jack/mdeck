@@ -1284,7 +1284,7 @@ struct ContentView: View {
         return false
     }
     @State private var devSheet: SettingsSheet?
-    @StateObject private var logStore = LogStore.shared
+    private var logStore: LogStore { LogStore.shared }
     @StateObject private var jitCoordinator = JITCoordinator.shared
     @ObservedObject private var steamPreparation = DeckSteamLaunchPreparation.shared
     @State private var jitStatus: JITStatus = .unknown
@@ -1637,7 +1637,7 @@ struct ContentView: View {
     /// independently and both persist.
     private var pointerSensSlider: some View {
         HStack(spacing: 8) {
-            Slider(value: input.relative ? $input.sensRel : $input.sensAbs, in: 0.10...8.0)
+            DeckLiquidGlassSlider(value: input.relative ? $input.sensRel : $input.sensAbs, in: 0.10...8.0)
             Text(String(format: "%.2f", input.relative ? input.sensRel : input.sensAbs))
                 .font(.system(size: 12, design: .monospaced))
                 .foregroundColor(.secondary)
@@ -2232,38 +2232,44 @@ struct ContentView: View {
     }
 
     private var logConsole: some View {
-        let entries = logStore.entries.sorted(by: { $0.lastTimestamp > $1.lastTimestamp })
-        return List(entries) { entry in
-            HStack(alignment: .top, spacing: 8) {
-                // Timestamp of LAST occurrence
-                Text(timeString(entry.lastTimestamp))
-                    .font(.system(.caption2, design: .monospaced))
-                    .foregroundColor(.secondary)
-                    .frame(width: 64, alignment: .leading)
-                // Level chip
-                Text(entry.level.rawValue)
-                    .font(.system(.caption2, design: .monospaced))
-                    .foregroundColor(colorForLevel(entry.level))
-                    .frame(width: 28, alignment: .leading)
-                // Last raw message (the most recent line that matched this signature)
-                Text(entry.lastRaw)
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundColor(.primary)
-                    .lineLimit(2)
-                // Count badge (only if count > 1)
-                if entry.count > 1 {
-                    Text("×\(entry.count)")
-                        .font(.system(.caption2, design: .monospaced).weight(.semibold))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.secondary.opacity(0.2))
-                        .cornerRadius(4)
+        DeveloperLogConsoleView(timeString: timeString, colorForLevel: colorForLevel)
+    }
+
+    private struct DeveloperLogConsoleView: View {
+        @ObservedObject private var logStore = LogStore.shared
+        let timeString: (Date) -> String
+        let colorForLevel: (LogStore.LogEntry.Level) -> Color
+
+        var body: some View {
+            let entries = logStore.entries.sorted(by: { $0.lastTimestamp > $1.lastTimestamp })
+            List(entries) { entry in
+                HStack(alignment: .top, spacing: 8) {
+                    Text(timeString(entry.lastTimestamp))
+                        .font(.system(.caption2, design: .monospaced))
                         .foregroundColor(.secondary)
+                        .frame(width: 64, alignment: .leading)
+                    Text(entry.level.rawValue)
+                        .font(.system(.caption2, design: .monospaced))
+                        .foregroundColor(colorForLevel(entry.level))
+                        .frame(width: 28, alignment: .leading)
+                    Text(entry.lastRaw)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundColor(.primary)
+                        .lineLimit(2)
+                    if entry.count > 1 {
+                        Text("×\(entry.count)")
+                            .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.secondary.opacity(0.2))
+                            .cornerRadius(4)
+                            .foregroundColor(.secondary)
+                    }
                 }
+                .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
             }
-            .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
+            .listStyle(.plain)
         }
-        .listStyle(.plain)
     }
 
     // ml540: ONE formatter for the whole app, built once on first use.
@@ -4966,7 +4972,7 @@ struct MappingPanel: View {
             }
             HStack(spacing: 8) {
                 Text("Size").font(.system(size: 12))
-                Slider(value: Binding(get: { control.scale }, set: { value in
+                DeckLiquidGlassSlider(value: Binding(get: { control.scale }, set: { value in
                     if let i = m.index(of: control.id), m.controls[i].locked != true {
                         m.controls[i].scale = value
                     }

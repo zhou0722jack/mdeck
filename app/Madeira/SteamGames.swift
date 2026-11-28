@@ -677,56 +677,71 @@ struct SteamSignInCard: View {
 
 // MARK: - Artwork
 
-/// A game's artwork: its candidates in turn until one loads.
+/// A game's artwork backed by the downsampled ImageIO cache in LibraryCoverCache.
 struct SteamGameArtwork: View {
     let appID: Int
     /// A game that is not downloaded: no controller glyph while the artwork loads (the
-    /// card draws its download glyph instead), and a soft circle of blur in the middle
-    /// of the art for that glyph to sit on.
+    /// card draws its download glyph instead), and a soft circle of blur baked into the
+    /// cached cover for that glyph to sit on.
     var notDownloaded = false
     var backdrop = false
-    @ObservedObject private var steam = SteamOwnedLibrary.shared
-    @State private var index = 0
+    @State private var loaded: UIImage?
+
+    private var source: LibraryCoverCache.Source {
+        var src = backdrop ? LibraryCoverCache.Source.steamBackdrop(appID) : .steam(appID)
+        src.spot = notDownloaded
+        return src
+    }
+
+    private var expectedVariant: String {
+        let base = backdrop ? "steam-backdrop-\(appID)" : "steam-\(appID)"
+        return notDownloaded ? base + "|spot" : base
+    }
+
+    private var targetPixelWidth: Int { backdrop ? 960 : 384 }
 
     var body: some View {
-        let urls = backdrop ? SteamGamesRules.backdrops(appID: appID) { steam.game($0) }
-            : SteamGamesRules.artwork(appID: appID) { steam.game($0) }
-        GeometryReader { geometry in
-            ZStack {
-                Color(uiColor: .secondarySystemFill)
-                if !notDownloaded {
+        let variant = expectedVariant
+        let bucket = LibraryCoverCache.bucket(targetPixelWidth)
+        let resolved = loaded ?? LibraryCoverCache.shared.bestResident(variant, near: bucket)
+        Color(uiColor: .secondarySystemFill)
+            .overlay {
+                if resolved == nil && !notDownloaded {
                     Image(systemName: "gamecontroller.fill").font(.largeTitle).foregroundStyle(.secondary)
                 }
-                AsyncImage(url: index < urls.count ? urls[index] : nil) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image.resizable().scaledToFill()
-                            .frame(width: geometry.size.width, height: geometry.size.height).clipped()
-                            .overlay { if notDownloaded { SteamArtworkBlurSpot(image: image, size: geometry.size) } }
-                    case .failure:
-                        Color.clear.onAppear { if index + 1 < urls.count { index += 1 } }
-                    default:
-                        Color.clear
-                    }
+            }
+            .overlay {
+                if let resolved {
+                    Image(uiImage: resolved)
+                        .resizable()
+                        .scaledToFill()
                 }
             }
-            .frame(width: geometry.size.width, height: geometry.size.height).clipped()
-        }
-        .accessibilityHidden(true)
-        .task(id: appID) { index = 0 }
+            .clipped()
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .task(id: "\(appID)-\(backdrop)-\(notDownloaded)") {
+                let current = source
+                if let hit = LibraryCoverCache.shared.image(for: current, pixelWidth: targetPixelWidth) {
+                    loaded = hit.image
+                } else {
+                    loaded = nil
+                }
+            }
+            .onReceive(LibraryCoverCache.shared.batches) { keys in
+                guard keys.contains(expectedVariant) else { return }
+                let current = source
+                if let hit = LibraryCoverCache.shared.image(for: current, pixelWidth: targetPixelWidth) {
+                    loaded = hit.image
+                }
+            }
     }
 }
 
-/// A soft circle of progressive blur in the middle of a game's artwork, under a
-/// not-downloaded game's download glyph. There is no variable blur for views, so
-/// it stacks copies of the same loaded image, each blurred more and masked to a
-/// smaller radial fade: the blur ramps from the centre out to the sharp artwork
-/// with no edge. Sizes follow the artwork's shorter side, so a list thumbnail gets
-/// the same look as a grid card.
+/// Retained progressive blur helper declaration (grid artwork now uses baked spots from LibraryCoverCache).
 private struct SteamArtworkBlurSpot: View {
     let image: Image
     let size: CGSize
-    /// (blur radius, fade radius) as fractions of the shorter side, outermost first.
     private static let steps: [(blur: CGFloat, radius: CGFloat)] = [(0.008, 0.55), (0.015, 0.42), (0.025, 0.30)]
 
     var body: some View {
@@ -1176,6 +1191,7 @@ struct SteamGameSheet: View {
         NavigationStack {
             Form {
                 Section { SteamGamePreviewContent(appID: appID) }
+                    .listRowBackground(DeckAppearance.shared.palette().surface)
                 if let item {
                     Section {
                         HStack(spacing: 20) {
@@ -1195,61 +1211,65 @@ struct SteamGameSheet: View {
                                     .clipped()
                             )
                     }
-                    if let download = steam.downloads[appID] {
-                        Section("Download") {
-                            SteamDownloadStatus(download: download)
-                            Button("Cancel download", role: .destructive) { confirmCancel = true }
-                            if case .failed = download.state {
-                                Text("Downloaded parts are kept. Try again to continue where it stopped.")
-                                    .font(.caption).foregroundStyle(.secondary)
+                    Group {
+                        if let download = steam.downloads[appID] {
+                            Section("Download") {
+                                SteamDownloadStatus(download: download)
+                                Button("Cancel download", role: .destructive) { confirmCancel = true }
+                                if case .failed = download.state {
+                                    Text("Downloaded parts are kept. Try again to continue where it stopped.")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
                             }
                         }
-                    }
-                    Section {
-                        let choices = drives.steamTargets
-                        if choices.count > 1, item.owned != nil, !games.games.contains(where: { $0.id == appID }) {
-                            Picker("Install on", selection: Binding(get: { target ?? steam.library(for: appID) }, set: { target = $0 })) {
-                                ForEach(choices, id: \.library) { Text($0.name).tag($0.library) }
-                            }
-                            .disabled(steam.downloads[appID] != nil || partial)
-                        }
-                        if item.installed == nil { SteamGameLanguagePicker(appID: appID) }
-                        if item.installed == nil { SteamBranchPicker(appID: appID) }
-                        if item.installed == nil, let game = steam.game(appID) {
-                            if let bytes = game.downloadBytes {
-                                LabeledContent("Download size", value: L("About ") + formatBytes(Int64(clamping: bytes)))
-                            }
-                            if let bytes = game.installBytes {
-                                LabeledContent("Size on this device", value: L("About ") + formatBytes(Int64(clamping: bytes)))
-                            }
-                            if game.downloadBytes == nil && game.installBytes == nil {
-                                Text("Steam states no size for this game. Refresh your Steam library to read it again.")
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
-                        if let freeSpace { LabeledContent("Free space there", value: formatBytes(freeSpace)) }
-                        Text(SteamGameSheet.downloadNote)
-                            .font(.footnote).foregroundStyle(.secondary)
-                    }
-                    if item.installed == nil, SteamOwnedLibrary.dlcEnabled, let dlc = steam.game(appID)?.dlc, !dlc.isEmpty {
                         Section {
-                            SteamDLCRows(appID: appID)
-                        } header: {
-                            Text("DLC")
-                        } footer: {
-                            Text("DLC you own downloads with the game, as in Steam. Turn one off to leave its files out; a change applies when the download next starts or resumes. The sizes above are the game's alone.")
+                            let choices = drives.steamTargets
+                            if choices.count > 1, item.owned != nil, !games.games.contains(where: { $0.id == appID }) {
+                                Picker("Install on", selection: Binding(get: { target ?? steam.library(for: appID) }, set: { target = $0 })) {
+                                    ForEach(choices, id: \.library) { Text($0.name).tag($0.library) }
+                                }
+                                .disabled(steam.downloads[appID] != nil || partial)
+                            }
+                            if item.installed == nil { SteamGameLanguagePicker(appID: appID) }
+                            if item.installed == nil { SteamBranchPicker(appID: appID) }
+                            if item.installed == nil, let game = steam.game(appID) {
+                                if let bytes = game.downloadBytes {
+                                    LabeledContent("Download size", value: L("About ") + formatBytes(Int64(clamping: bytes)))
+                                }
+                                if let bytes = game.installBytes {
+                                    LabeledContent("Size on this device", value: L("About ") + formatBytes(Int64(clamping: bytes)))
+                                }
+                                if game.downloadBytes == nil && game.installBytes == nil {
+                                    Text("Steam states no size for this game. Refresh your Steam library to read it again.")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                            if let freeSpace { LabeledContent("Free space there", value: formatBytes(freeSpace)) }
+                            Text(SteamGameSheet.downloadNote)
+                                .font(.footnote).foregroundStyle(.secondary)
                         }
-                    }
-                    Section {
-                        Link(destination: URL(string: "https://store.steampowered.com/app/\(appID)/")!) {
-                            Label("View in the Steam Store", systemImage: "safari")
+                        if item.installed == nil, SteamOwnedLibrary.dlcEnabled, let dlc = steam.game(appID)?.dlc, !dlc.isEmpty {
+                            Section {
+                                SteamDLCRows(appID: appID)
+                            } header: {
+                                Text("DLC")
+                            } footer: {
+                                Text("DLC you own downloads with the game, as in Steam. Turn one off to leave its files out; a change applies when the download next starts or resumes. The sizes above are the game's alone.")
+                            }
                         }
-                    }
+                        Section {
+                            Link(destination: URL(string: "https://store.steampowered.com/app/\(appID)/")!) {
+                                Label("View in the Steam Store", systemImage: "safari")
+                            }
+                        }
+                    }.listRowBackground(DeckAppearance.shared.palette().surface)
                 } else {
                     ContentUnavailableView(L("Game unavailable"), systemImage: "questionmark.square.dashed",
                                            description: Text("Refresh your Steam library and try again."))
+                        .listRowBackground(DeckAppearance.shared.palette().surface)
                 }
             }
+            .modifier(DeckFormSkin())
             .navigationTitle("Steam").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
             .task(id: "\(String(describing: steam.downloads[appID]?.state))\(target ?? "")") {

@@ -345,31 +345,34 @@ struct IniFilePicker: View {
 
     var body: some View {
         List {
-            if let found {
-                let shown = query.isEmpty ? found : found.filter { $0.localizedCaseInsensitiveContains(query) }
-                if shown.isEmpty {
-                    Text(found.isEmpty ? L("No .ini files in the game's folder or Documents › My Games yet. A game often writes its files the first time it runs.") : L("No file matches."))
-                        .foregroundStyle(.secondary)
-                }
-                ForEach(shown, id: \.self) { file in
-                    Button {
-                        pick(file); dismiss()
-                    } label: {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text((file as NSString).lastPathComponent).foregroundStyle(.primary)
-                                Text(GameIniFiles.label(file, gameFolder: gameFolder)).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                            }
-                            Spacer()
-                            if added.contains(file.lowercased()) { Image(systemName: "checkmark").foregroundStyle(.secondary) }
-                        }
+            Group {
+                if let found {
+                    let shown = query.isEmpty ? found : found.filter { $0.localizedCaseInsensitiveContains(query) }
+                    if shown.isEmpty {
+                        Text(found.isEmpty ? L("No .ini files in the game's folder or Documents › My Games yet. A game often writes its files the first time it runs.") : L("No file matches."))
+                            .foregroundStyle(.secondary)
                     }
-                    .disabled(added.contains(file.lowercased()))
+                    ForEach(shown, id: \.self) { file in
+                        Button {
+                            pick(file); dismiss()
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text((file as NSString).lastPathComponent).foregroundStyle(.primary)
+                                    Text(GameIniFiles.label(file, gameFolder: gameFolder)).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                                }
+                                Spacer()
+                                if added.contains(file.lowercased()) { Image(systemName: "checkmark").foregroundStyle(.secondary) }
+                            }
+                        }
+                        .disabled(added.contains(file.lowercased()))
+                    }
+                } else {
+                    HStack { ProgressView(); Text("Looking for .ini files").foregroundStyle(.secondary) }
                 }
-            } else {
-                HStack { ProgressView(); Text("Looking for .ini files").foregroundStyle(.secondary) }
-            }
+            }.listRowBackground(DeckAppearance.shared.palette().surface)
         }
+        .modifier(DeckFormSkin())
         .searchable(text: $query, prompt: L("File name"))
         .navigationTitle("Add .ini file").navigationBarTitleDisplayMode(.inline)
         .task {
@@ -399,22 +402,25 @@ struct IniFileEditor: View {
 
     var body: some View {
         Form {
-            if let note { Section { Label(note, systemImage: "exclamationmark.triangle").foregroundStyle(.orange) } }
-            if let error { Section { Text(error).foregroundStyle(.red) } }
-            if let document {
-                if document.settings.isEmpty { Section { Text("This file has no settings (key = value lines).").foregroundStyle(.secondary) } }
-                ForEach(document.sections, id: \.name) { group in
-                    let rows = query.isEmpty ? group.settings : group.settings.filter { $0.key.localizedCaseInsensitiveContains(query) || group.name.localizedCaseInsensitiveContains(query) }
-                    if !rows.isEmpty {
-                        Section(group.name.isEmpty ? L("Settings") : "[\(group.name)]") {
-                            ForEach(rows) { setting in row(setting) }
+            Group {
+                if let note { Section { Label(note, systemImage: "exclamationmark.triangle").foregroundStyle(.orange) } }
+                if let error { Section { Text(error).foregroundStyle(.red) } }
+                if let document {
+                    if document.settings.isEmpty { Section { Text("This file has no settings (key = value lines).").foregroundStyle(.secondary) } }
+                    ForEach(document.sections, id: \.name) { group in
+                        let rows = query.isEmpty ? group.settings : group.settings.filter { $0.key.localizedCaseInsensitiveContains(query) || group.name.localizedCaseInsensitiveContains(query) }
+                        if !rows.isEmpty {
+                            Section(group.name.isEmpty ? L("Settings") : "[\(group.name)]") {
+                                ForEach(rows) { setting in row(setting) }
+                            }
                         }
                     }
+                } else if error == nil {
+                    ProgressView()
                 }
-            } else if error == nil {
-                ProgressView()
-            }
+            }.listRowBackground(DeckAppearance.shared.palette().surface)
         }
+        .modifier(DeckFormSkin())
         .searchable(text: $query, prompt: L("Setting or section"))
         .navigationTitle(title).navigationBarTitleDisplayMode(.inline)
         .toolbar {

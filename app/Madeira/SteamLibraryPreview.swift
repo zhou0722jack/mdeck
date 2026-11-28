@@ -132,39 +132,62 @@ struct SteamLibraryPreview: View {
     let play: (LibraryEntry) -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.deckPalette) private var palette
+    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject private var games = SteamGamesModel.shared
     @ObservedObject private var steam = SteamOwnedLibrary.shared
     @ObservedObject private var library = LibraryModel.shared
     @State private var showSettings = false
+    @State private var playButtonFrame: CGRect = .zero
 
     private var ready: Bool {
         games.games.first(where: { $0.id == appID })?.installed == true && steam.downloads[appID] == nil
     }
 
     var body: some View {
+        let isLight = colorScheme == .light
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 22) {
+                VStack(alignment: .leading, spacing: 20) {
                     ZStack(alignment: .bottomLeading) {
+                        Color(red: 26 / 255, green: 22 / 255, blue: 19 / 255)
                         SteamGameArtwork(appID: appID, backdrop: true)
-                        LinearGradient(colors: [.clear, palette.background.opacity(0.96)], startPoint: .top, endPoint: .bottom)
+                        LinearGradient(colors: [Color.black.opacity(0.14), Color.black.opacity(0.88)], startPoint: .top, endPoint: .bottom)
                         VStack(alignment: .leading, spacing: 10) {
-                            Text(entry.title).font(.largeTitle.bold())
+                            Text(entry.title).font(.largeTitle.bold()).foregroundStyle(.white)
                             Label(ready ? L("Installed") : L("Not fully installed"), systemImage: ready ? "checkmark.circle.fill" : "arrow.down.circle")
-                                .font(.subheadline).foregroundStyle(ready ? Color.green : Color.orange)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(ready ? Color(red: 16 / 255, green: 185 / 255, blue: 129 / 255) : Color.orange)
+                                .padding(.horizontal, 11).padding(.vertical, 6)
+                                .background(Color.black.opacity(0.55), in: Capsule())
                         }.padding(22)
-                    }.frame(height: 290).clipped().clipShape(RoundedRectangle(cornerRadius: 18))
+                    }.frame(height: 280).clipped()
+                        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).stroke(Color.primary.opacity(0.10), lineWidth: 1))
+                        .shadow(color: Color(red: 58 / 255, green: 42 / 255, blue: 24 / 255).opacity(isLight ? 0.20 : 0.34), radius: 20, y: 10)
                     HStack(spacing: 12) {
-                        Button { play(entry) } label: { Label("Play", systemImage: "play.fill") }
+                        Button {
+                            DeckSteamLaunchPreparation.shared.recordLaunchOrigin(playButtonFrame)
+                            if entry.startsSteamGameDirectly {
+                                LaunchCurtain.shared.begin(from: playButtonFrame, appID: entry.steamAppID, artwork: nil)
+                            }
+                            play(entry)
+                        } label: { Label("Play", systemImage: "play.fill") }
                             .buttonStyle(DeckButtonStyle(primary: true)).disabled(!ready || library.launching)
+                            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { playButtonFrame = $0 }
                         Button { showSettings = true } label: { Label("Game settings", systemImage: "slider.horizontal.3") }
                             .buttonStyle(DeckButtonStyle())
                     }
                     if let download = steam.downloads[appID] { SteamDownloadStatus(download: download) }
                     Text("Steam starts this game by App ID using the global Steam settings. The Steam client handles sign-in, ownership and first-run dependencies.")
                         .font(.footnote).foregroundStyle(palette.muted)
-                    SteamGamePreviewContent(appID: appID)
-                    if let playtime = steam.playtime[appID]?.summary { Label(playtime, systemImage: "clock") }
+                    VStack(alignment: .leading, spacing: 14) {
+                        SteamGamePreviewContent(appID: appID)
+                        if let playtime = steam.playtime[appID]?.summary { Label(playtime, systemImage: "clock") }
+                    }
+                    .padding(18).frame(maxWidth: .infinity, alignment: .leading)
+                    .background(isLight ? Color(red: 255 / 255, green: 253 / 255, blue: 248 / 255) : Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(isLight ? Color(red: 66 / 255, green: 48 / 255, blue: 28 / 255).opacity(0.12) : Color.primary.opacity(0.08), lineWidth: 1))
+                    .shadow(color: Color(red: 58 / 255, green: 42 / 255, blue: 24 / 255).opacity(isLight ? 0.10 : 0), radius: 16, y: 8)
                 }.padding(22).frame(maxWidth: 1000).frame(maxWidth: .infinity)
             }.background(palette.background).foregroundStyle(palette.text)
                 .navigationTitle("Game preview").navigationBarTitleDisplayMode(.inline)

@@ -294,6 +294,7 @@ echo ""
 echo "Results: $SUCCEEDED succeeded, $FAILED failed"
 if [ -n "$FAILED_FILES" ]; then
     echo "Failed:$FAILED_FILES"
+    exit 1
 fi
 
 echo ""
@@ -318,6 +319,9 @@ ar rcs "$OBJ_DIR/libntdll_unix.a" \
 cef_symbols=$(xcrun nm -gU "$OBJ_DIR/libntdll_unix.a")
 for symbol in ios_steam_cef_allocation_result ios_steam_cef_process_exit ios_steam_cef_spawn_blocked \
               ios_steam_cef_pool_forget ios_steam_cef_pool_image ios_steam_cef_pool_reserve \
+              ios_steam_cef_pool_take_early ios_steam_cef_pool_validate_hold \
+              ios_steam_cef_grants_mark_dead ios_steam_cef_reap_dead \
+              madeira_steam_cef_prepare_pools madeira_steam_cef_prepare_pools_logged madeira_steam_cef_prepared_pool_count \
               ios_steam_hotspot_set_main ios_steam_hotspot_set_active ios_steam_hotspot_configure \
               ios_steam_compile_log_configure ios_steam_compile_log_set_active; do
     if ! grep -Eq "[[:space:]]_${symbol}$" <<<"$cef_symbols"; then

@@ -2717,6 +2717,34 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
             machine = ios_cur_image_info()->Machine;
     }
 #ifdef WINE_IOS
+    if (machine == IMAGE_FILE_MACHINE_AMD64 &&
+        ios_image_name_is(params->ImagePathName.Buffer, params->ImagePathName.Length / sizeof(WCHAR),
+                          "steamwebhelper.exe"))
+        ios_steam_cef_reap_dead();
+#endif
+#ifdef WINE_IOS
+    /* Steam downloads CEF after NSIS exits. Prepare the actual installed pair
+     * here, before its first web helper can map either DLL. The app serializes
+     * concurrent starts and recovers interrupted replacements before return. */
+    {
+        extern int madeira_steam_cef_prepare(const char *unix_name) __attribute__((weak_import));
+        if (machine == IMAGE_FILE_MACHINE_AMD64 && unix_name && madeira_steam_cef_prepare &&
+            ios_image_name_is(params->ImagePathName.Buffer, params->ImagePathName.Length / sizeof(WCHAR),
+                              "steamwebhelper.exe"))
+        {
+            int prepared = madeira_steam_cef_prepare(unix_name);
+            if (prepared < 0)
+            {
+                status = STATUS_UNSUCCESSFUL;
+                goto done;
+            }
+            /* Only the verified small-pool pair needs this full cage. Reserve
+             * the missing tail before spawn_process publishes the child. */
+            if (prepared > 0) ios_steam_cef_prepare_cage();
+        }
+    }
+#endif
+#ifdef WINE_IOS
     /* an aarch64 program is refused in an ARM64EC session (see ec_native_child_refuse) */
     {
         const char *ec_conhost = getenv( "MADEIRA_EC_CONHOST" );
@@ -3946,7 +3974,11 @@ NTSTATUS WINAPI NtTerminateProcess( HANDLE handle, LONG exit_code )
         if (pp) ios_steam_cef_process_exit(getenv("MADEIRA_STEAM_RUN_ID"), (uintptr_t)teb->Peb,
             pp->ImagePathName.Buffer, pp->ImagePathName.Length / sizeof(WCHAR), ios_cur_image_info()->Machine,
             (unsigned int)exit_code);
-        if (teb) ios_steam_cef_pool_forget(getenv("MADEIRA_STEAM_RUN_ID"),(uintptr_t)teb->Peb);
+        if (teb)
+        {
+            ios_steam_cef_pool_forget(getenv("MADEIRA_STEAM_RUN_ID"),(uintptr_t)teb->Peb);
+            ios_steam_cef_grants_mark_dead(teb->Peb);
+        }
     }
     if ((unsigned int)exit_code == 0xE0000008u && handle == NtCurrentProcess())
         ios_term_oom_record( NtCurrentTeb() );
