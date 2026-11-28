@@ -221,11 +221,12 @@ __pycache__/
 /app/Madeira/arm64ec-windows/winevulkan.dll
 /app/Madeira/legal/LICENSE-MoltenVK.txt
 
-# Python host-check caches
-__pycache__/
-
 # Verified runtime component caches
 .runtime-cache/
 # Exact-source GitHub Actions host-check pass receipts
 .ci-checks/
 app/Madeira/BundledInstallers/SteamBootstrap.exe
+
+# Local build outputs and experiment artifacts (IPAs, repack dirs, extracted DLLs)
+/dist/
+/outputs/
