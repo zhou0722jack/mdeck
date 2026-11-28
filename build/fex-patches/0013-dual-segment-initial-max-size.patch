@@ -1,0 +1,18 @@
+diff --git a/FEXCore/Source/Interface/Core/CPUBackend.cpp b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+--- a/FEXCore/Source/Interface/Core/CPUBackend.cpp
++++ b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+@@ -867,7 +867,14 @@ namespace CPU {
+         return Latest;
+       }
+     }
++#if defined(_WIN32)
++    /* mdeck: the dual-segment CEF process starts directly at the maximum so core and
++     * runtime code share ONE direct-branch region from the first block; the optional
++     * second segment is only appended once this one actually fills. */
++    if (FEXCore::Config::Get_ENABLECODECACHINGWIP() || FEXCore::MDeckSegments::Enabled()) {
++#else
+     if (FEXCore::Config::Get_ENABLECODECACHINGWIP()) {
++#endif
+       AllocateNew(MAX_CODE_SIZE);
+     } else {
+       AllocateNew(INITIAL_CODE_SIZE);

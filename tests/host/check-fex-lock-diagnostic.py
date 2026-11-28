@@ -45,11 +45,18 @@ with tempfile.TemporaryDirectory(prefix='mdeck-fex-lock-') as temporary:
         run('xcrun', '--sdk', 'macosx', 'clang++', '-std=c++20', '-O1', '-g',
             '-fno-omit-frame-pointer', '-fno-optimize-sibling-calls', '-fsanitize=address,undefined',
             '-I', ROOT / 'FEX/FEXCore/include', source, '-o', binary)
-        result = subprocess.run([str(binary)], env=dict(os.environ, ASAN_OPTIONS='detect_leaks=0:detect_stack_use_after_return=0'),
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
+        env = dict(os.environ, ASAN_OPTIONS='detect_leaks=0:detect_stack_use_after_return=0')
+        env.pop('MADEIRA_FEX_LOCK_READ_RING', None)
+        result = subprocess.run([str(binary)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
         if label == 'fixed':
             assert result.returncode == 0, result.stdout + result.stderr
+            assert 'PASS lean shared path' in result.stdout, result.stdout
             print(result.stdout.strip())
+            ring = subprocess.run([str(binary)], env=dict(env, MADEIRA_FEX_LOCK_READ_RING='1'), stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True, timeout=60)
+            assert ring.returncode == 0, ring.stdout + ring.stderr
+            assert 'PASS opt-in read-holder ring' in ring.stdout, ring.stdout
+            print(ring.stdout.strip())
         else:
             assert result.returncode != 0, 'Original unsafe frame walk unexpectedly survived'
             assert 'SEGV' in result.stderr or result.returncode < 0, result.stderr

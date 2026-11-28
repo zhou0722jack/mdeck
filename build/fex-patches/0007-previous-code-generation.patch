@@ -395,7 +395,7 @@ diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interfac
    // See ExitFunction in BranchOps.cpp for an assembly level view of the handled cases.
    uintptr_t JumpThunkStartAddress = reinterpret_cast<uintptr_t>(Record) - 0x10;
    uintptr_t CallerAddress = JumpThunkStartAddress + Record->CallerOffset;
-@@ -643,6 +657,21 @@
+@@ -643,6 +657,23 @@
    // Lock here is necessary to prevent simultaneous linking and delinking
    auto lk = Thread->LookupCache->AcquireWriteLock();
  
@@ -403,12 +403,14 @@ diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interfac
 +  if (MDeckSegments::Enabled()) {
 +    const auto& Group = *static_cast<Arm64JITCore*>(Thread->CPUBackend.get())->CurrentCodeBuffer;
 +    const auto SourceSegment = Group.SegmentForAddress(reinterpret_cast<uintptr_t>(Record));
++    const auto TargetSegment = Group.SegmentForAddress(HostCode);
 +    // Resolve first, then validate again under the link/map write lock. SMC,
 +    // unmap or replacement could have removed the entry between those locks.
-+    // Returning the dispatcher prevents both immediate cross-segment entry
-+    // from this thunk and creation of either kind of persistent link below.
-+    if (SourceSegment == MDeckSegments::Segment::Outside || SourceSegment != Group.SegmentForAddress(HostCode) ||
-+        !Thread->LookupCache->Shared->MatchesCodeSegment(GuestRip, HostCode, static_cast<uint8_t>(SourceSegment), lk)) {
++    // Both segments share this group's lifetime, L3 and BlockLinks, so a link
++    // across them is safe: direct b/bl in range, the Record->HostCode thunk beyond.
++    // Only unknown addresses or a stale entry bounce to the dispatcher.
++    if (SourceSegment == MDeckSegments::Segment::Outside || TargetSegment == MDeckSegments::Segment::Outside ||
++        !Thread->LookupCache->Shared->MatchesCodeSegment(GuestRip, HostCode, static_cast<uint8_t>(TargetSegment), lk)) {
 +      Frame->State.rip = GuestRip;
 +      return Frame->Pointers.DispatcherLoopTop;
 +    }

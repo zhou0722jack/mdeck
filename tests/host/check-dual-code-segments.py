@@ -82,13 +82,13 @@ struct MapFixture {
 unsigned allocations, frees, ids;
 bool fail, failLarge;
 void* Allocate(std::size_t size) {
-  assert((size == Bytes || size == MinimumBytes) && Reserved == 1 && ActiveSecondRX == 0);
+  assert((size == Bytes || size == MinimumBytes) && Reserved == 1);
   ++allocations;
   return fail || (failLarge && size == Bytes) ? nullptr : reinterpret_cast<void*>(Tail);
 }
 void Free(void* ptr, std::size_t size) {
   assert(reinterpret_cast<uintptr_t>(ptr) == Tail && (size == Bytes || size == MinimumBytes));
-  assert(Reserved == 1 && ActiveSecondRX == 0);
+  assert(Reserved == 1);
   ++frees;
 }
 uint64_t Id() { return ++ids; }
@@ -122,7 +122,7 @@ int main(int argc, char** argv) {
   assert(!allocations && !ids);
   fail = true;
   assert(current->TryAttach(16, Guard, Allocate, Free, Id) == Append::AllocationFailed);
-  assert(!current->Address() && !ActiveSecondRX && !ActiveSecondShift && !Reserved && !ids && !frees);
+  assert(!current->Address() && !Reserved && !ids && !frees);
   assert(allocations == 2);
   assert(!ReadBudgetOwner().Generation);
   fail = false;
@@ -130,7 +130,7 @@ int main(int argc, char** argv) {
   assert(current->TryAttach(16, Guard, Allocate, Free, Id, {0xe8, 3, 10, 0, First, 0}, ReportRelease) == Append::Added);
   const auto SecondBytes = useFallback ? MinimumBytes : Bytes;
   assert(Tail % Bytes != 0);
-  assert(current->Address() == Tail && ActiveSecondRX == Tail && ActiveSecondShift == (useFallback ? 27u : 28u));
+  assert(current->Address() == Tail);
   assert(current->Capacity() == SecondBytes && current->Generation == 1 && !current->Offset);
   failLarge = false;
   const auto firstOwner = ReadBudgetOwner();
@@ -180,13 +180,13 @@ int main(int argc, char** argv) {
   thread.reset();
   assert(!frees && !released.Generation && exception->Address() == Tail && Reserved == 1);
   exception.reset();
-  assert(frees == 1 && !ActiveSecondRX && !ActiveSecondShift && !Reserved && !ReadBudgetOwner().Generation);
+  assert(frees == 1 && !Reserved && !ReadBudgetOwner().Generation);
   assert(released.Generation == 1 && released.PrimaryRX == First && released.SecondRX == Tail);
   assert(current->TryAttach(16, Guard, Allocate, Free, Id, next, ReportRelease) == Append::Added);
   assert(ReadBudgetOwner().Generation == 2 && ReadBudgetOwner().PrimaryGeneration == 11);
   assert(current->Generation == 2 && current->Offset == 0); // reuse the same VA safely
   current.reset();
-  assert(frees == 2 && allocations == (useFallback ? 5u : 4u) && !ActiveSecondRX && !ActiveSecondShift && !Reserved);
+  assert(frees == 2 && allocations == (useFallback ? 5u : 4u) && !Reserved);
   assert(released.Generation == 2 && released.PrimaryRX == next.PrimaryRX);
 }
 '''.replace('@MAP_METHODS@', map_methods))
@@ -205,13 +205,17 @@ int main(int argc, char** argv) {
     append = backend.split('bool CodeBufferManager::TryAppendCodeSegment(', 1)[1].split('#endif', 1)[0]
     assert append.count('VirtualAlloc(Size, true)') == 1 and 'PoolContains(' in append
     assert 'extra-budget-mib=256 fallback-mib=128' in (src / 'Source/Windows/WOW64/Module.cpp').read_text()
-    assert 'second_bytes={}' in backend and 'ActiveSecondShift' in (src / 'FEXCore/Source/Interface/Core/JIT/BranchOps.cpp').read_text()
+    assert 'second_bytes={}' in backend
+    # Cross-segment L1 hits were once rejected by emitted code; that doubled lookup-cpp work. Never again.
+    assert 'MDeckSegments' not in branch and 'ActiveSecond' not in branch
+    assert not (patches / '0009-dual-code-segment-indirect-exits.patch').exists()
+    get_latest = backend.split('CodeBufferManager::GetLatest() {', 1)[1].split('CodeBufferManager::StartLargerCodeBuffer()', 1)[0]
+    assert 'FEXCore::MDeckSegments::Enabled()' in get_latest and 'AllocateNew(MAX_CODE_SIZE)' in get_latest
+    assert get_latest.index('FEXCore::MDeckSegments::Enabled()') < get_latest.index('AllocateNew(MAX_CODE_SIZE)') < get_latest.index('AllocateNew(INITIAL_CODE_SIZE)')
     header = (patches / 'DualCodeSegments.h').read_text()
-    assert 'alignas(sizeof(uint64_t)) inline uint64_t ActiveSecondShift {};' in header
+    assert 'ActiveSecond' not in header
     assert '__atomic_store_n(&BytesAllocated, AllocationSize, __ATOMIC_RELEASE)' in header
     assert '__atomic_load_n(&BytesAllocated, __ATOMIC_ACQUIRE)' in header
-    assert header.index('__atomic_store_n(&ActiveSecondShift, AllocationSize == Bytes ? 28u : 27u') < header.index('__atomic_store_n(&ActiveSecondRX, Base')
-    assert header.index('__atomic_store_n(&ActiveSecondRX, uintptr_t {}, __ATOMIC_RELEASE)') < header.index('__atomic_store_n(&ActiveSecondShift, uint64_t {}, __ATOMIC_RELEASE)')
     assert '& 63) != 63' in (src / 'FEXCore/Source/Interface/Core/CPUBackend.cpp').read_text()
     assert 'budget_owner={}' in append and 'request_owner={}' in append and 'event=released' in append
     for forbidden in ('LookupCache', 'AllocateNew(', 'IosCodeBufferGenCounter', 'ResetCallRetStack'):
@@ -238,16 +242,13 @@ int main(int argc, char** argv) {
     assert output.index('ActiveCodeGeneration()') < output.index('memcpy(WritePtr(') < output.index('CodeData.MDeckReasonOutput =')
     linker = jit.split('uint64_t Arm64JITCore::ExitFunctionLink(', 1)[1]
     assert linker.index('AcquireWriteLock()') < linker.index('MatchesCodeSegment(') < linker.index('AddBlockLink(')
-    assert 'SourceSegment != Group.SegmentForAddress(HostCode)' in linker
+    assert 'SourceSegment != Group.SegmentForAddress(HostCode)' not in linker
+    assert 'const auto TargetSegment = Group.SegmentForAddress(HostCode);' in linker
+    assert 'TargetSegment == MDeckSegments::Segment::Outside' in linker
+    assert 'MatchesCodeSegment(GuestRip, HostCode, static_cast<uint8_t>(TargetSegment), lk)' in linker
     assert 'BlockEntry {(uintptr_t)HostCode, CodePages, MDeckNormal, MDeckCodeSegment}' in lookup
     assert '->InvalidateRange(Start, Length)' in core
     assert 'MDeckCodeSegment);' in core and 'AddBlockExecutableRange(' in lookup
-    guard = branch.split('if (MDeckSegments::Enabled())', 1)[1].split('ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));', 1)[0]
-    for token in ('&MDeckSegments::ActiveSecondRX', '&MDeckSegments::ActiveSecondShift', 'TMP4', 'ldar(TMP4, TMP4)', 'lsrv(ARMEmitter::Size::i64Bit', 'adr(TMP3, &Here)'):
-        assert token in guard
-    assert 'TMP0' not in guard
-    for forbidden in ('cmp(', 'subs(', 'adds(', 'tst('):
-        assert forbidden not in guard
     for path in ['WOW64', 'ARM64EC']:
         mod = (src / f'Source/Windows/{path}/Module.cpp').read_text()
         assert mod.index('MDeckSegments::Configure(') < mod.index('MDeckPrevious::Configure(') < mod.index('CTX->InitCore();')

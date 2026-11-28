@@ -66,11 +66,6 @@ inline BudgetOwner ReadBudgetOwner() {
   // The unique serial brackets publication. Ignore a release/reattach race.
   return Generation == __atomic_load_n(&PublishedOwner.Generation, __ATOMIC_SEQ_CST) ? Owner : BudgetOwner {};
 }
-// Also read with LDAR in emitted indirect-exit code. Use a naturally aligned
-// integer (not the representation of std::atomic) and pair with release stores.
-alignas(sizeof(uint64_t)) inline uint64_t ActiveSecondShift {};
-alignas(sizeof(uintptr_t)) inline uintptr_t ActiveSecondRX {};
-
 constexpr bool Contains(uintptr_t Base, std::size_t Size, uintptr_t PC) {
   return Base && PC - Base < Size;
 }
@@ -118,10 +113,7 @@ public:
   SecondSegment& operator=(const SecondSegment&) = delete;
   ~SecondSegment() {
     if (const auto Base = Address()) {
-      // No group refs remain. Clear the emitted lookup guard before this VA can
-      // be reused, but don't release the budget until VirtualFree returns.
-      __atomic_store_n(&ActiveSecondRX, uintptr_t {}, __ATOMIC_RELEASE);
-      __atomic_store_n(&ActiveSecondShift, uint64_t {}, __ATOMIC_RELEASE);
+      // No group refs remain. Don't release the budget until VirtualFree returns.
       Release(reinterpret_cast<void*>(Base), BytesAllocated);
       __atomic_store_n(&PublishedOwner.Generation, uint64_t {}, __ATOMIC_SEQ_CST);
       __atomic_store_n(&Reserved, 0u, __ATOMIC_RELEASE);
@@ -160,10 +152,6 @@ public:
       __atomic_store_n(&PublishedOwner.PrimaryRX, Owner.PrimaryRX, __ATOMIC_SEQ_CST);
       __atomic_store_n(&PublishedOwner.SecondRX, Owner.SecondRX, __ATOMIC_SEQ_CST);
       __atomic_store_n(&PublishedOwner.Generation, Owner.Generation, __ATOMIC_SEQ_CST);
-      // The emitted guard must see the physical range before any thread can
-      // publish a guest entry pointing into it.
-      __atomic_store_n(&ActiveSecondShift, AllocationSize == Bytes ? 28u : 27u, __ATOMIC_RELEASE);
-      __atomic_store_n(&ActiveSecondRX, Base, __ATOMIC_RELEASE);
       __atomic_store_n(&RX, Base, __ATOMIC_RELEASE);
       return Append::Added;
     }

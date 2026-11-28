@@ -963,54 +963,108 @@ int madeira_early_region_release(int region, unsigned long *base, unsigned long 
     return result;
 }
 
-/* Find the largest eligible run, reserving a loading margin at its bottom.
- * As in takeLowRegion, a separate lower run can provide that margin. */
-static struct madeira_early_region madeira_early_region_pick(vm_address_t lo, vm_address_t hi,
-                                                             vm_size_t margin)
+/* Scan free page-aligned runs >= min_size in [lo, hi), breaking on any failed census. */
+static size_t madeira_early_free_runs(vm_address_t lo, vm_address_t hi, vm_size_t min_size,
+                                      struct madeira_early_region *runs, size_t max_runs)
 {
-    struct madeira_early_region best = {0, 0};
+    size_t count = 0;
     vm_address_t cursor = lo;
-    int lower_holds_margin = 0;
-    while (cursor < hi) {
+    while (cursor < hi && count < max_runs) {
         vm_address_t at = cursor;
         vm_size_t length = 0;
         vm_region_basic_info_data_64_t info;
-        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_msg_type_number_t count_info = VM_REGION_BASIC_INFO_COUNT_64;
         mach_port_t object = MACH_PORT_NULL;
         kern_return_t kr = vm_region_64(mach_task_self(), &at, &length, VM_REGION_BASIC_INFO_64,
-                                        (vm_region_info_t)&info, &count, &object);
+                                        (vm_region_info_t)&info, &count_info, &object);
         if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
         if (kr != KERN_SUCCESS) break; /* A failed census never invents a free run. */
         vm_address_t end = at < hi ? at : hi;
         vm_address_t start = (cursor + JIT_PAGE_SIZE - 1) & ~(vm_address_t)(JIT_PAGE_SIZE - 1);
         end &= ~(vm_address_t)(JIT_PAGE_SIZE - 1);
-        if (end > start && end - start >= (64ul << 20)) {
-            vm_size_t gap = end - start;
-            vm_size_t keep = lower_holds_margin ? 0 : margin;
-            vm_size_t size = gap > keep ? (gap - keep) & ~(vm_size_t)(JIT_PAGE_SIZE - 1) : 0;
-            if (size >= (64ul << 20) && size > best.size) {
-                best.base = end - size;
-                best.size = size;
-            }
-            if (gap >= margin) lower_holds_margin = 1;
+        if (end > start && end - start >= min_size) {
+            runs[count].base = start;
+            runs[count].size = end - start;
+            count++;
         }
         if (at >= hi || !length || at + length < at || at + length <= cursor) break;
         cursor = at + length;
     }
+    return count;
+}
+
+static int madeira_early_region_map(struct madeira_early_region candidate)
+{
+    if (!candidate.size) return 0;
+    vm_address_t at = candidate.base;
+    if (vm_allocate(mach_task_self(), &at, candidate.size, VM_FLAGS_FIXED) != KERN_SUCCESS) return 0;
+    if (at != candidate.base ||
+        vm_protect(mach_task_self(), at, candidate.size, FALSE, VM_PROT_NONE) != KERN_SUCCESS) {
+        vm_deallocate(mach_task_self(), at, candidate.size);
+        return 0;
+    }
+    return 1;
+}
+
+/* Find the largest eligible run, reserving a loading margin at its bottom.
+ * As in takeLowRegion, a separate lower run can provide that margin. */
+static struct madeira_early_region madeira_early_region_pick(vm_address_t lo, vm_address_t hi,
+                                                             vm_size_t margin)
+{
+    struct madeira_early_region runs[16];
+    size_t count = madeira_early_free_runs(lo, hi, 64ul << 20, runs, sizeof(runs) / sizeof(runs[0]));
+    struct madeira_early_region best = {0, 0};
+    int lower_holds_margin = 0;
+    for (size_t i = 0; i < count; i++) {
+        vm_address_t end = runs[i].base + runs[i].size;
+        vm_size_t gap = runs[i].size;
+        vm_size_t keep = lower_holds_margin ? 0 : margin;
+        vm_size_t size = gap > keep ? (gap - keep) & ~(vm_size_t)(JIT_PAGE_SIZE - 1) : 0;
+        if (size >= (64ul << 20) && size > best.size) {
+            best.base = end - size;
+            best.size = size;
+        }
+        if (gap >= margin) lower_holds_margin = 1;
+    }
     return best;
+}
+
+/* Fallback above-window A pick when an early intruder blocks 0x148000000:
+ * maximize A + largest higher B so pool-pair keeps both runs protected. */
+static struct madeira_early_region madeira_early_pool_fallback_pick(vm_address_t lo, vm_address_t hi)
+{
+    struct madeira_early_region runs[16];
+    size_t count = madeira_early_free_runs(lo, hi, 64ul << 20, runs, sizeof(runs) / sizeof(runs[0]));
+    struct madeira_early_region best = {0, 0};
+    vm_size_t best_pair = 0;
+    for (size_t i = 0; i < count; i++) {
+        vm_size_t size = runs[i].size > (1024ul << 20) ? (1024ul << 20) : runs[i].size;
+        if (size < (128ul << 20)) continue;
+        vm_size_t best_higher = 0;
+        for (size_t j = i + 1; j < count; j++) {
+            if (runs[j].size > best_higher) best_higher = runs[j].size;
+        }
+        vm_size_t pair = size + best_higher;
+        if (pair > best_pair) {
+            best_pair = pair;
+            best.base = runs[i].base;
+            best.size = size;
+        }
+    }
+    return best;
+}
+
+static struct madeira_early_region madeira_early_pool_fallback_claim(vm_address_t lo, vm_address_t hi)
+{
+    struct madeira_early_region candidate = madeira_early_pool_fallback_pick(lo, hi);
+    if (!madeira_early_region_map(candidate)) return (struct madeira_early_region){0, 0};
+    return candidate;
 }
 
 static void madeira_early_region_claim(int region, vm_address_t lo, vm_address_t hi, vm_size_t margin)
 {
     struct madeira_early_region candidate = madeira_early_region_pick(lo, hi, margin);
-    if (!candidate.size) return;
-    vm_address_t at = candidate.base;
-    if (vm_allocate(mach_task_self(), &at, candidate.size, VM_FLAGS_FIXED) != KERN_SUCCESS) return;
-    if (at != candidate.base ||
-        vm_protect(mach_task_self(), at, candidate.size, FALSE, VM_PROT_NONE) != KERN_SUCCESS) {
-        vm_deallocate(mach_task_self(), at, candidate.size);
-        return;
-    }
+    if (!madeira_early_region_map(candidate)) return;
     madeira_early_regions[region - 1] = candidate;
 }
 /* End entry A/B/C hold helpers. */
@@ -1054,6 +1108,11 @@ __attribute__((constructor(101), used)) static void madeira_early_va_claim(void)
             madeira_early_intruder_base = ra; madeira_early_intruder_size = rs;
             madeira_early_intruder_tag = info.user_tag; madeira_early_intruder_prot = (unsigned)info.protection;
         }
+    }
+    if (!madeira_early_pool_size) {
+        struct madeira_early_region fallback = madeira_early_pool_fallback_claim(win + winsz, 0x180000000ul);
+        madeira_early_pool_base = fallback.base;
+        madeira_early_pool_size = fallback.size;
     }
     /* Protect B while UIKit/Metal start, keeping the main stack intact. */
     if (madeira_early_pool_size) {

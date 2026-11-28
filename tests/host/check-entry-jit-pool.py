@@ -24,6 +24,7 @@ helpers = native[native.index('/* Entry A/B/C holds.'):native.index('/* End entr
 assert 'VM_FLAGS_OVERWRITE' not in helpers
 constructor = native[native.index('__attribute__((constructor(101), used)) static void madeira_early_va_claim(void)'):]
 constructor = constructor[:constructor.index('/* ml1249:')]
+assert 'madeira_early_pool_fallback_claim(win + winsz, 0x180000000ul)' in constructor
 assert 'madeira_early_region_claim(MADEIRA_EARLY_REGION_B,' in constructor
 assert 'madeira_early_pool_base + madeira_early_pool_size, 0x180000000ul, 0)' in constructor
 assert 'madeira_early_region_claim(MADEIRA_EARLY_REGION_C,' in constructor
@@ -31,7 +32,11 @@ assert 'madeira_cfg_int("pool-low-margin", 128)' in constructor
 assert 'margin_mb > 4096' in constructor and 'margin_mb < 0' in constructor
 fresh = swift[swift.index('private static func allocateFreshPool('):swift.index('private static func poolRunSize(')]
 assert fresh.index('releaseEarlyRegion(MADEIRA_EARLY_REGION_B, reason: "A/B allocation begins")') < fresh.index('var holes:')
-assert 'if !wantsLow || earlyPoolBase == 0 || !windowHeld' in fresh
+assert 'if !wantsLow || !windowHeld' in fresh
+assert 'releaseEarlyRegion(MADEIRA_EARLY_REGION_C, reason: "no >=256MB run above the window; releasing C for below-window fallback")' in fresh
+assert 'pool-pair fallback needs below-window space' in fresh
+assert 'pageFitHeadroom' in fresh
+assert 're-censused live run' in fresh
 low = function(swift, 'private static func takeLowRegion(')
 assert low.index('releaseEarlyRegion(MADEIRA_EARLY_REGION_C') < low.index('let runs = freeRuns(')
 assert 'guard let best = best, size >= 64 << 20' in low
@@ -174,6 +179,50 @@ int main(void) {
     assert(allocations==1 && frees==1);
     assert(madeira_early_region_release(99,NULL,NULL)==KERN_INVALID_ARGUMENT);
     puts("PASS: query/allocation/protection failures do not publish holds; failed release retains ownership; concurrent release frees once");
+
+    /* Fallback above-window hold (Log 79 shape: intruder at 0x14bd00000 blocks fixed 0x148000000). */
+    reset();
+    low_gap(496*MB);
+    add(0x14bd00000ul, 203*MB, 0); /* 61MB below (<64MB), ends at 0x158800000 */
+    add(0x16b000000ul, 0x92c000ul, 0); /* Main stack leaves 0x158800000+296MB and 0x16b92c000+326MB */
+    add(0x180000000ul, 16*MB, 0);
+    struct madeira_early_region fb = madeira_early_pool_fallback_claim(0x148000000ul, 0x180000000ul);
+    assert(fb.base == 0x158800000ul && fb.size == 296*MB);
+    madeira_early_region_claim(MADEIRA_EARLY_REGION_B, fb.base + fb.size, 0x180000000ul, 0);
+    madeira_early_region_claim(MADEIRA_EARLY_REGION_C, 0x119000000ul, 0x140000000ul, 128*MB);
+    madeira_early_region_placeholder(MADEIRA_EARLY_REGION_B, &base, &size);
+    assert(base == 0x16b92c000ul && size == 0x180000000ul - 0x16b92c000ul);
+    madeira_early_region_placeholder(MADEIRA_EARLY_REGION_C, &base, &size);
+    assert(base == 0x129000000ul && size == 368*MB && allocations == 3 && ports == queries);
+    assert(vm_deallocate(mach_task_self(), fb.base, fb.size) == KERN_SUCCESS);
+    assert(madeira_early_region_release(MADEIRA_EARLY_REGION_B, NULL, NULL) == KERN_SUCCESS);
+    assert(madeira_early_region_release(MADEIRA_EARLY_REGION_C, NULL, NULL) == KERN_SUCCESS && frees == 3);
+
+    /* Three runs: picks the pair that maximizes A+B (296+326 beats 130+326). */
+    reset();
+    add(0x148000000ul, 16*MB, 0);                      /* 0x149000000..+130MB */
+    add(0x149000000ul + 130*MB, 16*MB, 0);            /* 0x152200000..+296MB */
+    add(0x152200000ul + 296*MB, 16*MB, 0);            /* 0x165a00000..+326MB */
+    add(0x165a00000ul + 326*MB, 16*MB, 0);
+    fb = madeira_early_pool_fallback_pick(0x148000000ul, 0x165a00000ul + 326*MB);
+    assert(fb.base == 0x152200000ul && fb.size == 296*MB);
+
+    /* Single >=128MB run above intruder; <128MB or failures yield {0,0} with zero leaks. */
+    reset();
+    add(0x148000000ul, 16*MB, 0);
+    add(0x149000000ul + 160*MB, 16*MB, 0);
+    fb = madeira_early_pool_fallback_claim(0x148000000ul, 0x149000000ul + 160*MB);
+    assert(fb.base == 0x149000000ul && fb.size == 160*MB && allocations == 1);
+    assert(vm_deallocate(mach_task_self(), fb.base, fb.size) == KERN_SUCCESS && frees == 1);
+    for (int scenario = 0; scenario < 4; scenario++) {
+        reset();
+        add(0x148000000ul, 16*MB, 0);
+        add(0x149000000ul + (scenario == 0 ? 127*MB : 256*MB), 16*MB, 0);
+        query_fail = scenario == 1; allocate_fail = scenario == 2; protect_fail = scenario == 3;
+        fb = madeira_early_pool_fallback_claim(0x148000000ul, 0x180000000ul);
+        assert(fb.base == 0 && fb.size == 0 && allocations == frees);
+    }
+    puts("PASS: fallback above-window hold recovers A/B/C on Log-79 intruder layouts and fails cleanly with zero leaks");
     return 0;
 }
 '''

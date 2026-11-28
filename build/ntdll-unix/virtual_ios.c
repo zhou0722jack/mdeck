@@ -27784,6 +27784,54 @@ unsigned long long ios_avail_phys( unsigned long long host_free )
     return value;
 }
 
+/* Cap EC_CODE carve size for non-browser Steam helper processes (e.g. steam.exe,
+ * which consumes ~4 MB yet otherwise expands directly 16 -> 128 MiB and hoards
+ * tail/region-C room away from steamwebhelper.exe). Returns 0 (uncapped) for
+ * everything else, or when MADEIRA_STEAM_CODE_CAP_MB=0. */
+static size_t ios_pool_small_process_code_cap( void )
+{
+    static const char *const names[] = { "steam.exe", "steamservice.exe", "steamerrorreporter.exe" };
+    PEB *peb = ios_jit_current_peb();
+    RTL_USER_PROCESS_PARAMETERS *pp = peb ? peb->ProcessParameters : NULL;
+    const WCHAR *path;
+    size_t len, base = 0, k, n;
+    unsigned i;
+    int matched = 0;
+    const char *e;
+
+    if (!pp || !(path = pp->ImagePathName.Buffer)) return 0;
+    len = pp->ImagePathName.Length / sizeof(WCHAR);
+    for (k = 0; k < len; k++) if (path[k] == '\\' || path[k] == '/') base = k + 1;
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+    {
+        n = strlen( names[i] );
+        if (len - base != n) continue;
+        for (k = 0; k < n; k++)
+        {
+            WCHAR c = path[base + k];
+            if (c >= 'A' && c <= 'Z') c += 32;
+            if (c != (WCHAR)names[i][k]) break;
+        }
+        if (k == n) { matched = 1; break; }
+    }
+    if (!matched) return 0;
+
+    e = getenv( "MADEIRA_STEAM_CODE_CAP_MB" );
+    if (e && *e)
+    {
+        char *end = NULL;
+        unsigned long mb = strtoul( e, &end, 10 );
+        if (end != e && !*end)
+        {
+            if (!mb) return 0;
+            if (mb < 16) mb = 16;
+            if (mb > 256) mb = 256;
+            return (size_t)mb << 20;
+        }
+    }
+    return 32u * 1024 * 1024;
+}
+
 
 /***********************************************************************
  *           get_system_affinity_mask
@@ -34918,6 +34966,25 @@ NTSTATUS WINAPI NtAllocateVirtualMemoryEx( HANDLE process, PVOID *ret, SIZE_T *s
         ios_jit_rx_base_global && ios_jit_rw_base_global &&
         ios_jit_pool_size_global)
     {
+        {
+            size_t proc_cap = ios_pool_small_process_code_cap();
+            if (proc_cap)
+            {
+                if (*size_ptr > ~(size_t)0x3FFF) return STATUS_NO_MEMORY;
+                size_t want_size = (*size_ptr + 0x3FFF) & ~0x3FFFUL;
+                if (want_size > proc_cap)
+                {
+                    static int proc_cap_log_n;
+                    if (proc_cap_log_n < 16)
+                    {
+                        proc_cap_log_n++;
+                        dprintf(2, "[jit-pool] process CAP: refusing 0x%lx (cap 0x%lx) so FEX halves down\n",
+                                (unsigned long)want_size, (unsigned long)proc_cap);
+                    }
+                    return STATUS_NO_MEMORY;
+                }
+            }
+        }
         size_t alloc_size = (*size_ptr + 0x3FFF) & ~0x3FFFUL;
         /* madeira-bcd pool-low: region C (ios_jit_low_rx_global) serves this carve
          * first when it still has room; the pool's budget cap below only applies to

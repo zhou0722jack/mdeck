@@ -1,7 +1,9 @@
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <pthread.h>
@@ -110,6 +112,41 @@ int main() {
     Lock.unlock();
     Lock.lock_shared();
     Lock.unlock_shared();
+#if EXPECT_FIXED
+    {
+        static_assert(alignof(Mutex) == alignof(uint64_t));
+        static_assert(offsetof(Mutex, Futex) >= 128);
+        static_assert(offsetof(Mutex, OwnerTeb) - offsetof(Mutex, Futex) >= 128);
+        *reinterpret_cast<uint32_t*>(Teb + 0x48) = 3;
+        const char* ringEnv = std::getenv("MADEIRA_FEX_LOCK_READ_RING");
+        const bool ringOn = ringEnv && ringEnv[0] == '1' && ringEnv[1] == '\0';
+        auto* depth = reinterpret_cast<uint32_t*>(Teb + 0x16f0);
+        auto* stamp = reinterpret_cast<uint64_t*>(Teb + 0x16f8);
+        auto ringHolds = [&] {
+            unsigned n = 0;
+            for (size_t i = 0; i < 16; i++) n += Lock.ReadHolderTeb[i] == FixtureTeb && Lock.ReadHolderTid[i] == 3;
+            return n;
+        };
+        auto ringEmpty = [&] {
+            for (size_t i = 0; i < 16; i++) assert(Lock.ReadHolderTeb[i] == 0 && Lock.ReadHolderTid[i] == 0);
+        };
+        assert(*depth == 0 && *stamp == 0);
+        Lock.lock_shared();
+        assert(*depth == 1 && *stamp == Lock.IosStampAddress());
+        assert(ringHolds() == (ringOn ? 1u : 0u));
+        assert(Lock.try_lock_shared());
+        assert(*depth == 2 && *stamp == Lock.IosStampAddress());
+        assert(ringHolds() == (ringOn ? 2u : 0u));
+        Lock.unlock_shared();
+        assert(*depth == 1 && *stamp == Lock.IosStampAddress());
+        assert(ringHolds() == (ringOn ? 1u : 0u));
+        Lock.unlock_shared();
+        assert(*depth == 0 && *stamp == 0);
+        ringEmpty();
+        if (!ringOn) std::puts("PASS lean shared path: TEB stamps kept, global read-holder ring untouched");
+        else std::puts("PASS opt-in read-holder ring populated and cleared");
+    }
+#endif
     assert(pthread_attr_destroy(&attributes) == 0);
     assert(munmap(memory, StackBytes + GuardBytes) == 0);
     std::puts("PASS guarded parent frame, production lock/unlock, shared lock and contending waiter");
