@@ -210,6 +210,7 @@ struct DeckNavigation: View {
     var onSelect: ((DeckDestination) -> Void)? = nil
     @Environment(\.deckPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduced
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @ObservedObject private var appearance = DeckAppearance.shared
     @Namespace private var highlight
 
@@ -223,40 +224,49 @@ struct DeckNavigation: View {
         let itemsView = ForEach(DeckDestination.dockCases) { destination in
             let active = selection.dockOwner == destination
             let radius: CGFloat = horizontal ? 14 : 18
+            let tileContent = VStack(spacing: compact || horizontal ? 5 : 10) {
+                Image(systemName: destination.icon)
+                    .font(.system(size: horizontal ? 20 : compact ? 21 : 25, weight: .medium))
+                if horizontal || appearance.railLabels {
+                    Text(destination.title)
+                        .font(.system(size: horizontal ? 11 : compact ? 12 : 14.5, weight: .semibold))
+                        .lineLimit(1)
+                }
+            }
+            .foregroundStyle(active ? palette.onAccent : (palette.isLight ? Color(red: 86 / 255, green: 75 / 255, blue: 62 / 255) : palette.muted))
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay(alignment: .topTrailing) {
+                if destination == .library {
+                    DeckNavigationDownloadBadge(active: active, compact: compact || horizontal, fallbackCount: downloadCount)
+                }
+            }
             Button { choose(destination) } label: {
-                VStack(spacing: compact || horizontal ? 5 : 10) {
-                    Image(systemName: destination.icon)
-                        .font(.system(size: horizontal ? 20 : compact ? 21 : 25, weight: .medium))
-                    if horizontal || appearance.railLabels {
-                        Text(destination.title)
-                            .font(.system(size: horizontal ? 11 : compact ? 12 : 14.5, weight: .semibold))
-                            .lineLimit(1)
-                    }
+                if #available(iOS 26.0, *), !reduceTransparency {
+                    tileContent
+                        .glassEffect(active ? .regular.tint(palette.accent).interactive() : .regular.interactive(),
+                                     in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+                        .glassEffectID(destination, in: highlight)
+                        .contentShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+                } else {
+                    tileContent
+                        .background {
+                            if active {
+                                RoundedRectangle(cornerRadius: radius, style: .continuous)
+                                    .fill(LinearGradient(colors: [palette.second, palette.accent], startPoint: .top, endPoint: .bottom))
+                                    .shadow(color: (palette.isLight ? palette.warmShadow : palette.accent).opacity(palette.isLight ? 0.20 : 0.28), radius: 8, y: 3)
+                                    .matchedGeometryEffect(id: "deck-navigation", in: highlight)
+                            } else if palette.isLight {
+                                RoundedRectangle(cornerRadius: radius, style: .continuous)
+                                    .fill(palette.surface)
+                                    .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(palette.line, lineWidth: 1))
+                            } else {
+                                RoundedRectangle(cornerRadius: radius, style: .continuous)
+                                    .fill(palette.surface.opacity(0.65))
+                                    .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(palette.line, lineWidth: 1))
+                            }
+                        }
+                        .contentShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
                 }
-                .foregroundStyle(active ? palette.onAccent : (palette.isLight ? Color(red: 86 / 255, green: 75 / 255, blue: 62 / 255) : palette.muted))
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background {
-                    if active {
-                        RoundedRectangle(cornerRadius: radius, style: .continuous)
-                            .fill(LinearGradient(colors: [palette.second, palette.accent], startPoint: .top, endPoint: .bottom))
-                            .shadow(color: (palette.isLight ? palette.warmShadow : palette.accent).opacity(palette.isLight ? 0.20 : 0.28), radius: 8, y: 3)
-                            .matchedGeometryEffect(id: "deck-navigation", in: highlight)
-                    } else if palette.isLight {
-                        RoundedRectangle(cornerRadius: radius, style: .continuous)
-                            .fill(palette.surface)
-                            .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(palette.line, lineWidth: 1))
-                    } else {
-                        RoundedRectangle(cornerRadius: radius, style: .continuous)
-                            .fill(palette.surface.opacity(0.65))
-                            .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(palette.line, lineWidth: 1))
-                    }
-                }
-                .overlay(alignment: .topTrailing) {
-                    if destination == .library {
-                        DeckNavigationDownloadBadge(active: active, compact: compact || horizontal, fallbackCount: downloadCount)
-                    }
-                }
-                .contentShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
             }
             .buttonStyle(.plain)
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("deck-nav")) } action: {
@@ -265,17 +275,36 @@ struct DeckNavigation: View {
             .accessibilityLabel(destination.title)
             .accessibilityAddTraits(active ? .isSelected : [])
         }
-        return Group {
+        let tileStack = Group {
             if horizontal {
                 HStack(spacing: 8) { itemsView }
-                    .padding(8)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 76)
             } else {
                 VStack(spacing: compact ? 8 : 12) { itemsView }
-                    .padding(compact ? 8 : 12)
-                    .frame(width: compact ? 88 : (appearance.railLabels ? 184 : 84))
-                    .frame(maxHeight: .infinity)
+            }
+        }
+        return Group {
+            if horizontal {
+                Group {
+                    if #available(iOS 26.0, *), !reduceTransparency {
+                        GlassEffectContainer(spacing: 8) { tileStack }
+                    } else {
+                        tileStack
+                    }
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity)
+                .frame(height: 76)
+            } else {
+                Group {
+                    if #available(iOS 26.0, *), !reduceTransparency {
+                        GlassEffectContainer(spacing: compact ? 8 : 12) { tileStack }
+                    } else {
+                        tileStack
+                    }
+                }
+                .padding(compact ? 8 : 12)
+                .frame(width: compact ? 88 : (appearance.railLabels ? 184 : 84))
+                .frame(maxHeight: .infinity)
             }
         }
         .coordinateSpace(name: "deck-nav")
@@ -344,12 +373,9 @@ struct DeckSteamMarkGlyph: View {
     }
 }
 
-/// Top global chrome matching `mdeck-library.html`: M. mdeck brand mark on left, live status pill on right.
+/// Top global chrome matching `mdeck-library.html`: M. mdeck brand mark on left.
 struct DeckTopBar: View {
-    var statusText: String
-    var statusDotColor: Color
     var onBrandTap: () -> Void
-    var onStatusTap: () -> Void
     @Environment(\.deckPalette) private var palette
 
     var body: some View {
@@ -370,27 +396,6 @@ struct DeckTopBar: View {
             .buttonStyle(.plain)
 
             Spacer(minLength: 8)
-
-            Button(action: onStatusTap) {
-                HStack(spacing: 7) {
-                    Circle()
-                        .fill(statusDotColor)
-                        .frame(width: 8, height: 8)
-                        .shadow(color: statusDotColor.opacity(0.45), radius: 4)
-                    Text(statusText)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(palette.text)
-                        .lineLimit(1)
-                }
-                .padding(.horizontal, 13).frame(height: 32)
-                .background {
-                    Capsule()
-                        .fill(palette.surface)
-                        .shadow(color: palette.isLight ? palette.warmShadow.opacity(0.08) : .clear, radius: 6, y: 2)
-                }
-                .overlay(Capsule().stroke(palette.line, lineWidth: 1))
-            }
-            .buttonStyle(.plain)
         }
         .padding(.horizontal, 20)
         .padding(.top, 10)
@@ -411,47 +416,77 @@ struct DeckMark: View {
     }
 }
 
-struct DeckButtonStyle: ButtonStyle {
+struct DeckButtonStyle: PrimitiveButtonStyle {
     var primary = false
     var steamAccent = false
     @Environment(\.deckPalette) private var palette
-    @Environment(\.isEnabled) private var enabled
-    @Environment(\.accessibilityReduceMotion) private var reduced
-    @State private var hovered = false
 
     func makeBody(configuration: Configuration) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
-        let sky = steamAccent && palette.isLight
-        let creamTop = Color(red: 237 / 255, green: 230 / 255, blue: 216 / 255)
-        let creamBottom = Color(red: 245 / 255, green: 239 / 255, blue: 228 / 255)
-        let pressTint = sky ? Color(red: 22 / 255, green: 135 / 255, blue: 217 / 255) : palette.accent
-        configuration.label
-            .font(.system(size: primary ? 15 : 14, weight: .semibold))
-            .padding(.horizontal, primary ? 20 : 15).frame(minHeight: primary ? 48 : 44)
-            .foregroundStyle(primary ? (sky ? Color.white : palette.onAccent) : palette.text)
-            .background {
-                if primary {
-                    shape.fill(sky
-                               ? LinearGradient(colors: [Color(red: 22 / 255, green: 135 / 255, blue: 217 / 255),
-                                                         Color(red: 29 / 255, green: 87 / 255, blue: 194 / 255)],
-                                                startPoint: .topLeading, endPoint: .bottomTrailing)
-                               : LinearGradient(colors: [palette.second, palette.accent], startPoint: .top, endPoint: .bottom))
-                        .shadow(color: pressTint.opacity(hovered ? 0.30 : 0.16), radius: hovered ? 12 : 7, y: hovered ? 4 : 2)
-                } else if palette.isLight {
-                    shape.fill(configuration.isPressed
-                               ? AnyShapeStyle(palette.raised)
-                               : AnyShapeStyle(LinearGradient(colors: [creamTop, creamBottom], startPoint: .top, endPoint: .bottom)))
-                        .shadow(color: palette.warmShadow.opacity(0.08), radius: 5, y: 2)
-                } else {
-                    shape.fill(configuration.isPressed ? palette.raised : palette.raised.opacity(0.85))
-                }
+        if #available(iOS 26.0, *) {
+            let sky = steamAccent && palette.isLight
+            let accent = sky ? Color(red: 22 / 255, green: 135 / 255, blue: 217 / 255) : palette.accent
+            if primary {
+                Button(configuration)
+                    .font(.system(size: 15, weight: .semibold))
+                    .controlSize(.large)
+                    .buttonStyle(.glassProminent)
+                    .buttonBorderShape(.capsule)
+                    .tint(accent)
+            } else {
+                Button(configuration)
+                    .font(.system(size: 14, weight: .semibold))
+                    .controlSize(.large)
+                    .buttonStyle(.glass)
+                    .buttonBorderShape(.capsule)
             }
-            .overlay(shape.stroke(primary ? Color.clear : palette.line, lineWidth: 1))
-            .scaleEffect(reduced || !DeckAppearance.shared.animations ? 1 : configuration.isPressed ? 0.96 : hovered ? 1.015 : 1)
-            .opacity(enabled ? 1 : 0.42)
-            .onHover { hovered = $0 }
-            .animation(reduced || !DeckAppearance.shared.animations ? nil : .spring(duration: 0.28, bounce: 0.12), value: configuration.isPressed)
-            .animation(reduced || !DeckAppearance.shared.animations ? nil : .easeOut(duration: 0.3), value: hovered)
+        } else {
+            Button(configuration)
+                .buttonStyle(LegacyStyle(primary: primary, steamAccent: steamAccent))
+        }
+    }
+
+    private struct LegacyStyle: ButtonStyle {
+        var primary = false
+        var steamAccent = false
+        @Environment(\.deckPalette) private var palette
+        @Environment(\.isEnabled) private var enabled
+        @Environment(\.accessibilityReduceMotion) private var reduced
+        @State private var hovered = false
+
+        func makeBody(configuration: Configuration) -> some View {
+            let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+            let sky = steamAccent && palette.isLight
+            let creamTop = Color(red: 237 / 255, green: 230 / 255, blue: 216 / 255)
+            let creamBottom = Color(red: 245 / 255, green: 239 / 255, blue: 228 / 255)
+            let pressTint = sky ? Color(red: 22 / 255, green: 135 / 255, blue: 217 / 255) : palette.accent
+            configuration.label
+                .font(.system(size: primary ? 15 : 14, weight: .semibold))
+                .padding(.horizontal, primary ? 20 : 15).frame(minHeight: primary ? 48 : 44)
+                .foregroundStyle(primary ? (sky ? Color.white : palette.onAccent) : palette.text)
+                .background {
+                    if primary {
+                        shape.fill(sky
+                                   ? LinearGradient(colors: [Color(red: 22 / 255, green: 135 / 255, blue: 217 / 255),
+                                                             Color(red: 29 / 255, green: 87 / 255, blue: 194 / 255)],
+                                                    startPoint: .topLeading, endPoint: .bottomTrailing)
+                                   : LinearGradient(colors: [palette.second, palette.accent], startPoint: .top, endPoint: .bottom))
+                            .shadow(color: pressTint.opacity(hovered ? 0.30 : 0.16), radius: hovered ? 12 : 7, y: hovered ? 4 : 2)
+                    } else if palette.isLight {
+                        shape.fill(configuration.isPressed
+                                   ? AnyShapeStyle(palette.raised)
+                                   : AnyShapeStyle(LinearGradient(colors: [creamTop, creamBottom], startPoint: .top, endPoint: .bottom)))
+                            .shadow(color: palette.warmShadow.opacity(0.08), radius: 5, y: 2)
+                    } else {
+                        shape.fill(configuration.isPressed ? palette.raised : palette.raised.opacity(0.85))
+                    }
+                }
+                .overlay(shape.stroke(primary ? Color.clear : palette.line, lineWidth: 1))
+                .scaleEffect(reduced || !DeckAppearance.shared.animations ? 1 : configuration.isPressed ? 0.96 : hovered ? 1.015 : 1)
+                .opacity(enabled ? 1 : 0.42)
+                .onHover { hovered = $0 }
+                .animation(reduced || !DeckAppearance.shared.animations ? nil : .spring(duration: 0.28, bounce: 0.12), value: configuration.isPressed)
+                .animation(reduced || !DeckAppearance.shared.animations ? nil : .easeOut(duration: 0.3), value: hovered)
+        }
     }
 }
 
@@ -461,10 +496,21 @@ struct DeckIconButton: View {
     var action: () -> Void
     @Environment(\.deckPalette) private var palette
     var body: some View {
-        Button(action: action) {
-            Image(systemName: symbol).font(.system(size: 19, weight: .medium))
-                .frame(width: 42, height: 42).contentShape(RoundedRectangle(cornerRadius: 10))
-        }.buttonStyle(.plain).foregroundStyle(palette.muted).accessibilityLabel(title)
+        if #available(iOS 26.0, *) {
+            Button(action: action) {
+                Image(systemName: symbol)
+                    .font(.system(size: 17, weight: .medium))
+                    .frame(width: 24, height: 24)
+            }
+            .buttonStyle(.glass)
+            .buttonBorderShape(.circle)
+            .accessibilityLabel(title)
+        } else {
+            Button(action: action) {
+                Image(systemName: symbol).font(.system(size: 19, weight: .medium))
+                    .frame(width: 42, height: 42).contentShape(RoundedRectangle(cornerRadius: 10))
+            }.buttonStyle(.plain).foregroundStyle(palette.muted).accessibilityLabel(title)
+        }
     }
 }
 
@@ -528,39 +574,59 @@ struct DeckSetupTabs: View {
     @Binding var selected: DeckSetupTab
     @Environment(\.deckPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduced
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.deckSetupTabsVertical) private var vertical
     @Namespace private var indicator
     @State private var tabFrames: [DeckSetupTab: CGRect] = [:]
     var body: some View {
         if vertical {
-            VStack(spacing: 4) {
+            let rows = VStack(spacing: 4) {
                 ForEach(DeckSetupTab.allCases) { tab in
                     let isOn = selected == tab
                     Button {
                         withAnimation(reduced ? nil : .spring(duration: 0.34, bounce: 0.12)) { selected = tab }
                     } label: {
-                        HStack {
+                        let label = HStack {
                             Text(tab.title)
                                 .font(.system(size: 13.5, weight: isOn ? .semibold : .medium))
                             Spacer(minLength: 4)
                         }
                         .padding(.horizontal, 14).padding(.vertical, 12)
                         .foregroundStyle(isOn ? palette.onAccent : palette.muted)
-                        .background {
-                            if isOn {
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .fill(LinearGradient(colors: [palette.second, palette.accent], startPoint: .top, endPoint: .bottom))
-                                    .shadow(color: (palette.isLight ? palette.warmShadow : palette.accent).opacity(0.20), radius: 8, y: 4)
-                                    .matchedGeometryEffect(id: "setup-tab-v", in: indicator)
-                            }
-                        }
                         .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        if #available(iOS 26.0, *), !reduceTransparency {
+                            if isOn {
+                                label
+                                    .glassEffect(.regular.tint(palette.accent).interactive(),
+                                                 in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                    .glassEffectID("setup-tab-v", in: indicator)
+                            } else {
+                                label
+                            }
+                        } else {
+                            label
+                                .background {
+                                    if isOn {
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .fill(LinearGradient(colors: [palette.second, palette.accent], startPoint: .top, endPoint: .bottom))
+                                            .shadow(color: (palette.isLight ? palette.warmShadow : palette.accent).opacity(0.20), radius: 8, y: 4)
+                                            .matchedGeometryEffect(id: "setup-tab-v", in: indicator)
+                                    }
+                                }
+                        }
                     }
                     .buttonStyle(.plain)
                     .accessibilityAddTraits(isOn ? .isSelected : [])
                     .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("deck-setup-tabs-v")) } action: {
                         if tabFrames[tab] != $0 { tabFrames[tab] = $0 }
                     }
+                }
+            }
+            Group {
+                if #available(iOS 26.0, *), !reduceTransparency {
+                    GlassEffectContainer(spacing: 4) { rows }
+                } else {
+                    rows
                 }
             }
             .padding(8)
@@ -580,26 +646,45 @@ struct DeckSetupTabs: View {
             }
             .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(palette.line, lineWidth: 1))
         } else {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 4) {
-                    ForEach(DeckSetupTab.allCases) { tab in
-                        Button {
-                            withAnimation(reduced ? nil : .spring(duration: 0.34, bounce: 0.12)) { selected = tab }
-                        } label: {
-                            Text(tab.title).font(.system(size: 12.5, weight: selected == tab ? .semibold : .medium))
-                                .padding(.horizontal, 15).padding(.vertical, 10)
-                                .foregroundStyle(selected == tab ? palette.text : palette.muted)
+            let strip = HStack(spacing: 4) {
+                ForEach(DeckSetupTab.allCases) { tab in
+                    let isOn = selected == tab
+                    Button {
+                        withAnimation(reduced ? nil : .spring(duration: 0.34, bounce: 0.12)) { selected = tab }
+                    } label: {
+                        let label = Text(tab.title).font(.system(size: 12.5, weight: isOn ? .semibold : .medium))
+                            .padding(.horizontal, 15).padding(.vertical, 10)
+                            .foregroundStyle(isOn ? palette.text : palette.muted)
+                        if #available(iOS 26.0, *), !reduceTransparency {
+                            if isOn {
+                                label
+                                    .glassEffect(.regular.interactive(), in: Capsule())
+                                    .glassEffectID("setup-tab", in: indicator)
+                            } else {
+                                label
+                            }
+                        } else {
+                            label
                                 .background {
-                                    if selected == tab {
+                                    if isOn {
                                         Color.clear
                                             .modifier(DeckLiquidGlassPill())
                                             .matchedGeometryEffect(id: "setup-tab", in: indicator)
                                     }
                                 }
-                        }.buttonStyle(.plain).accessibilityAddTraits(selected == tab ? .isSelected : [])
-                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("deck-setup-tabs")) } action: {
-                            if tabFrames[tab] != $0 { tabFrames[tab] = $0 }
                         }
+                    }.buttonStyle(.plain).accessibilityAddTraits(isOn ? .isSelected : [])
+                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("deck-setup-tabs")) } action: {
+                        if tabFrames[tab] != $0 { tabFrames[tab] = $0 }
+                    }
+                }
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                Group {
+                    if #available(iOS 26.0, *), !reduceTransparency {
+                        GlassEffectContainer(spacing: 4) { strip }
+                    } else {
+                        strip
                     }
                 }
                 .padding(4)
@@ -660,6 +745,7 @@ struct DeckSettingsTiles: View {
                 if page != pages.filter(\.shown).last { Divider().overlay(palette.line).padding(.leading, 61) }
             }
         }
+        .background(palette.surface)
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .background {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
@@ -730,11 +816,15 @@ struct DeckLiquidGlassPill: ViewModifier {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     func body(content: Content) -> some View {
-        let fill = palette.isLight ? palette.surface : palette.accent.opacity(0.24)
-        let stroke = reduceTransparency ? palette.line : Color.white.opacity(palette.isLight ? 0.82 : 0.22)
-        content
-            .background(fill, in: Capsule())
-            .overlay(Capsule().stroke(stroke, lineWidth: 1))
+        if #available(iOS 26.0, *), !reduceTransparency {
+            content.glassEffect(.regular.interactive(), in: Capsule())
+        } else {
+            let fill = palette.isLight ? palette.surface : palette.accent.opacity(0.24)
+            let stroke = reduceTransparency ? palette.line : Color.white.opacity(palette.isLight ? 0.82 : 0.22)
+            content
+                .background(fill, in: Capsule())
+                .overlay(Capsule().stroke(stroke, lineWidth: 1))
+        }
     }
 }
 
@@ -774,6 +864,25 @@ struct DeckLiquidGlassSlider<V: BinaryFloatingPoint>: View {
     }
 
     var body: some View {
+        if #available(iOS 26.0, *) {
+            let doubleBinding = Binding<Double>(
+                get: { Double(value) },
+                set: { value = V($0) }
+            )
+            let doubleRange = Double(range.lowerBound)...Double(range.upperBound)
+            Group {
+                if let step, Double(step) > 0 {
+                    Slider(value: doubleBinding, in: doubleRange, step: Double(step)) { editing in
+                        onEditingChanged?(editing)
+                    }
+                } else {
+                    Slider(value: doubleBinding, in: doubleRange) { editing in
+                        onEditingChanged?(editing)
+                    }
+                }
+            }
+            .frame(minWidth: 110)
+        } else {
         let motionEnabled = appearance.animations && !reduceMotion
         GeometryReader { geometry in
             let thumbW: CGFloat = 38
@@ -842,6 +951,7 @@ struct DeckLiquidGlassSlider<V: BinaryFloatingPoint>: View {
             @unknown default: break
             }
         }
+        }
     }
 
     @ViewBuilder private var thumb: some View {
@@ -885,7 +995,12 @@ struct DeckLiquidGlassSlider<V: BinaryFloatingPoint>: View {
 /// Apple iOS 26 Liquid Glass toggle style with clear lens morphing during touch or horizontal swipe.
 struct DeckLiquidGlassToggleStyle: ToggleStyle {
     func makeBody(configuration: Configuration) -> some View {
-        ToggleRow(configuration: configuration)
+        if #available(iOS 26.0, *) {
+            Toggle(configuration)
+                .toggleStyle(.switch)
+        } else {
+            ToggleRow(configuration: configuration)
+        }
     }
 
     private struct ToggleRow: View {

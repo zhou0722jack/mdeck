@@ -1800,17 +1800,35 @@ final class LibraryModel: ObservableObject {
         }
         let steamHeld = MainActor.assumeIsolated { () -> Bool in
             let steamLoading = DeckSteamLaunchPreparation.shared
-            guard let entry = activeEntry, SteamClient.owns(entry), steamLoading.presented else { return false }
-            steamLoading.observeSetup(SteamClient.preparationStatus())
-            steamLoading.observe(DeckSteamNativeFrames.snapshot())
+            guard let entry = activeEntry, steamLoading.presented else { return false }
+            if SteamClient.owns(entry) {
+                steamLoading.observeSetup(SteamClient.preparationStatus())
+                steamLoading.observe(DeckSteamNativeFrames.snapshot())
+                if entry.steamClientAppID != nil {
+                    steamLoading.observeDirectFrame(ready: madeira_frame_count() >= launchPresent + 3)
+                }
+            } else {
+                let ready = entry.desktop == true
+                    ? (winios_desktop_is_ready() != 0)
+                    : (madeira_frame_count() >= launchPresent + 3 || winios_surface_present_count() > launchSurface)
+                steamLoading.observeDirectFrame(ready: ready)
+            }
             if steamLoading.phase == .revealing && launching {
-                // Expose the actual Steam surface while the topmost loading
+                // Expose the actual Steam or game surface while the topmost loading
                 // layer is still present and fading, never after removing it.
-                showGameView(reason: "steam-target-first-frame")
+                if SteamClient.owns(entry) {
+                    showGameView(reason: "steam-target-first-frame")
+                } else {
+                    showGameView(reason: entry.desktop == true ? "desktop-ready-frame" : "launch-target-first-frame")
+                }
             }
             if !steamLoading.presented {
-                DeckSteamNativeFrames.end()
-                showGameView(reason: "steam-target-first-frame")
+                if SteamClient.owns(entry) {
+                    DeckSteamNativeFrames.end()
+                    showGameView(reason: "steam-target-first-frame")
+                } else {
+                    showGameView(reason: entry.desktop == true ? "desktop-ready-frame" : "launch-target-first-frame")
+                }
             }
             return true
         }
@@ -1992,9 +2010,9 @@ final class LibraryModel: ObservableObject {
         if sawProcess, let next = steamRunRequest() { restartNotice = next }
         else if sawProcess, let report = exitReport() { error = report }
         MainActor.assumeIsolated {
-            if let entry = activeEntry, SteamClient.owns(entry) {
+            if let entry = activeEntry {
                 DeckSteamLaunchPreparation.shared.sessionEnded(error)
-                DeckSteamNativeFrames.end()
+                if SteamClient.owns(entry) { DeckSteamNativeFrames.end() }
             }
         }
         timer?.invalidate(); timer = nil
@@ -3402,6 +3420,11 @@ struct LibraryGroupedGames<LocalCell: View>: View {
         return decoded
     }
 
+    static func image(named coverFile: String?) -> Image? {
+        guard let coverFile, !coverFile.isEmpty else { return nil }
+        return decodeCGImages(names: [coverFile], documents: LibraryModel.documents).first.map { Image(uiImage: UIImage(cgImage: $0)) }
+    }
+
     static func loadImages() async -> [Image] {
         let names = Array(LibraryModel.shared.entries.compactMap(\.coverFile).prefix(16))
         if names == cachedNames, !cachedImages.isEmpty { return cachedImages }
@@ -3472,6 +3495,7 @@ struct LibraryView: View {
     @ObservedObject private var model = LibraryModel.shared
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @ObservedObject private var liquidMetal = LiquidMetalSetting.shared
     var play: (LibraryEntry) -> Void
     var enableJIT: () -> Void
@@ -3559,6 +3583,7 @@ struct LibraryView: View {
                 }
                 }
             }
+            .onChange(of: jit.showSetup) { _, show in if show { deckSettingsPage = nil; settingsSheet = nil } }
             .sheet(isPresented: $deckWorkshop) { SteamWorkshopHub() }
             .sheet(isPresented: $deckSteamAccount) { SteamAccountSettingsView() }
             .sheet(item: $settingsSheet, onDismiss: { settingsRefresh += 1 }) { sheet in
@@ -4131,15 +4156,7 @@ private extension LibraryView {
 
     var deckPage: some View {
         VStack(spacing: 0) {
-            DeckTopBar(
-                statusText: deckTopStatusText,
-                statusDotColor: deckTopStatusColor,
-                onBrandTap: { navigateDeck(to: .library) },
-                onStatusTap: {
-                    if !jitState.enabled { enableJIT() }
-                    else { navigateDeck(to: .diagnostics) }
-                }
-            )
+            DeckTopBar(onBrandTap: { navigateDeck(to: .library) })
             if deckDestination != .library && deckDestination != .steam && deckDestination != .stores { deckHeading }
             ZStack {
                 DeckSteamCatalog(mode: .library, play: play, backToLibrary: {},
@@ -4177,20 +4194,6 @@ private extension LibraryView {
             .clipped()
             .contentShape(Rectangle())
         }
-    }
-
-    private var deckTopStatusText: String {
-        if steamLaunchPreparation.presented || model.launching { return L("Launching…") }
-        if model.current != nil { return L("Running") }
-        if jitState.enabled && EntitlementStatus.cached.increasedMemory { return L("Runtime ready") }
-        if jitState.enabled { return L("JIT ready") }
-        return L("Enable JIT")
-    }
-
-    private var deckTopStatusColor: Color {
-        if steamLaunchPreparation.presented || model.launching { return .orange }
-        if jitState.enabled { return Color(red: 16 / 255, green: 185 / 255, blue: 129 / 255) }
-        return .orange
     }
 
     private var deckHeadingSubtitle: String? {
@@ -4258,12 +4261,12 @@ private extension LibraryView {
             DeckSteamMosaicBackdrop(covers: deckHomeCovers)
                 .allowsHitTesting(false)
             LinearGradient(
-                colors: [Color.black.opacity(0.28), Color.black.opacity(0.56), Color.black.opacity(0.92)],
+                colors: [Color.black.opacity(0.14), Color.black.opacity(0.42), Color.black.opacity(0.90)],
                 startPoint: .top, endPoint: .bottom
             )
             .allowsHitTesting(false)
             LinearGradient(
-                colors: [Color.black.opacity(0.64), Color.clear],
+                colors: [Color.black.opacity(0.46), Color.clear],
                 startPoint: .leading, endPoint: .trailing
             )
             .allowsHitTesting(false)
@@ -4277,27 +4280,36 @@ private extension LibraryView {
                 )
                 Spacer(minLength: 12)
                 DeckSteamStageHeadline(wide: wide, installed: SteamClient.installed, openLibrary: { navigateDeck(to: .library) })
-                deckSteamActions
-                    .padding(wide ? 10 : 8)
-                    .frame(maxWidth: wide ? 540 : .infinity, alignment: .leading)
-                    .background {
-                        RoundedRectangle(cornerRadius: wide ? 20 : 16, style: .continuous)
-                            .fill(
-                                palette.isLight
-                                    ? Color(red: 255 / 255, green: 253 / 255, blue: 248 / 255).opacity(0.96)
-                                    : palette.surface.opacity(0.92)
+                Group {
+                    if #available(iOS 26.0, *), !reduceTransparency {
+                        deckSteamActions
+                            .frame(maxWidth: wide ? 540 : .infinity, alignment: .leading)
+                            .environment(\.colorScheme, .dark)
+                            .environment(\.deckPalette, palette.isLight ? .graphite : palette)
+                    } else {
+                        deckSteamActions
+                            .padding(wide ? 10 : 8)
+                            .frame(maxWidth: wide ? 540 : .infinity, alignment: .leading)
+                            .background {
+                                RoundedRectangle(cornerRadius: wide ? 20 : 16, style: .continuous)
+                                    .fill(
+                                        palette.isLight
+                                            ? Color(red: 255 / 255, green: 253 / 255, blue: 248 / 255).opacity(0.96)
+                                            : palette.surface.opacity(0.92)
+                                    )
+                                    .shadow(color: palette.warmShadow.opacity(palette.isLight ? 0.16 : 0.26), radius: 12, y: 6)
+                            }
+                            .overlay(
+                                RoundedRectangle(cornerRadius: wide ? 20 : 16, style: .continuous)
+                                    .stroke(palette.line, lineWidth: 1)
                             )
-                            .shadow(color: palette.warmShadow.opacity(palette.isLight ? 0.16 : 0.26), radius: 12, y: 6)
                     }
-                    .overlay(
-                        RoundedRectangle(cornerRadius: wide ? 20 : 16, style: .continuous)
-                            .stroke(palette.line, lineWidth: 1)
-                    )
-                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { rect in
-                        if deckDestination == .steam, !rect.isEmpty {
-                            DeckSteamLaunchPreparation.shared.recordLaunchOrigin(rect)
-                        }
+                }
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { rect in
+                    if deckDestination == .steam, !rect.isEmpty {
+                        DeckSteamLaunchPreparation.shared.recordLaunchOrigin(rect)
                     }
+                }
             }
             .padding(wide ? 20 : 14)
         }
@@ -4355,21 +4367,36 @@ private extension LibraryView {
 
     var deckSteamActions: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 10) {
+            let row = HStack(spacing: 10) {
                 Button { play(SteamClient.entry(install: !SteamClient.installed)) } label: {
                     Label("Start Steam", systemImage: "play.fill")
-                }.buttonStyle(DeckButtonStyle(primary: true))
-                HStack(spacing: 4) {
-                    steamArchitectureButton(.x86, title: L("32-bit"))
-                    steamArchitectureButton(.x64, title: L("64-bit"))
+                }.buttonStyle(DeckButtonStyle(primary: true, steamAccent: true))
+                if #available(iOS 26.0, *) {
+                    HStack(spacing: 4) {
+                        steamArchitectureButton(.x86, title: L("32-bit"))
+                        steamArchitectureButton(.x64, title: L("64-bit"))
+                    }
+                    .padding(4)
+                } else {
+                    HStack(spacing: 4) {
+                        steamArchitectureButton(.x86, title: L("32-bit"))
+                        steamArchitectureButton(.x64, title: L("64-bit"))
+                    }
+                    .padding(4)
+                    .background(palette.raised, in: Capsule())
+                    .overlay(Capsule().strokeBorder(palette.line, lineWidth: 1))
                 }
-                .padding(4)
-                .background(palette.raised, in: Capsule())
-                .overlay(Capsule().strokeBorder(palette.line, lineWidth: 1))
                 Spacer(minLength: 4)
                 Button { deckSettingsPage = DeckSettingsRoute(page: .steam) } label: {
                     Label("Steam settings", systemImage: "gearshape")
                 }.buttonStyle(DeckButtonStyle())
+            }
+            Group {
+                if #available(iOS 26.0, *) {
+                    GlassEffectContainer(spacing: 10) { row }
+                } else {
+                    row
+                }
             }
             .disabled(model.launching || model.current != nil || steamLaunchPreparation.presented)
             if steamArchitecture == SteamClient.Architecture.x64.rawValue {
@@ -4385,13 +4412,19 @@ private extension LibraryView {
         return Button {
             steamArchitecture = architecture.rawValue
         } label: {
-            Text(title)
+            let label = Text(title)
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(selected && palette.isLight ? palette.onAccent : (architecture == .x64 ? palette.muted : palette.text))
                 .padding(.horizontal, 12).padding(.vertical, 9)
-                .background(selected ? (palette.isLight ? palette.accent : palette.raised) : Color.clear, in: Capsule())
-                .overlay(Capsule().strokeBorder(selected && !palette.isLight ? palette.muted.opacity(0.7) : Color.clear, lineWidth: 1))
                 .contentShape(Capsule())
+            if #available(iOS 26.0, *) {
+                label
+                    .glassEffect(selected ? .regular.tint(palette.accent.opacity(0.65)).interactive() : .clear.interactive(), in: Capsule())
+            } else {
+                label
+                    .background(selected ? (palette.isLight ? palette.accent : palette.raised) : Color.clear, in: Capsule())
+                    .overlay(Capsule().strokeBorder(selected && !palette.isLight ? palette.muted.opacity(0.7) : Color.clear, lineWidth: 1))
+            }
         }
         .buttonStyle(.plain)
         .accessibilityValue(selected ? L("Selected") : L("Not selected"))
@@ -4428,14 +4461,6 @@ private extension LibraryView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text(L("Quick settings")).font(.caption.weight(.semibold)).foregroundStyle(palette.muted).textCase(.uppercase)
                     DeckSettingsTiles(pages: [.pointer, .display, .graphics, .memory, .drives]) { deckSettingsPage = DeckSettingsRoute(page: $0) }
-                    DeckPendingFeatureButton(title: L("Flathub"), symbol: "square.grid.2x2")
-                        .padding(16)
-                        .background {
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .fill(palette.surface)
-                                .shadow(color: palette.warmShadow.opacity(palette.isLight ? 0.08 : 0), radius: 10, y: 4)
-                        }
-                        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(palette.line, lineWidth: 1))
                 }
                 VStack(alignment: .leading, spacing: 14) {
                     Text(L("Desktop tools")).font(.caption.weight(.semibold)).foregroundStyle(palette.muted).textCase(.uppercase)
@@ -4480,7 +4505,10 @@ private extension LibraryView {
             Text("Installed applications appear on the Windows desktop. Shortcuts are refreshed automatically.")
                 .font(.subheadline).foregroundStyle(palette.muted)
             HStack(spacing: 12) {
-                Button { play(model.entries.first { $0.desktop == true } ?? .desktopEntry) } label: {
+                Button {
+                    DeckSteamLaunchPreparation.shared.recordLaunchOrigin(desktopPlayFrame)
+                    play(model.entries.first { $0.desktop == true } ?? .desktopEntry)
+                } label: {
                     Label("Open desktop", systemImage: "play.fill")
                 }.buttonStyle(DeckButtonStyle(primary: true))
                 .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: {
@@ -4539,10 +4567,15 @@ private extension LibraryView {
                             .buttonStyle(DeckButtonStyle())
                     }
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
+                        let pills = HStack(spacing: 8) {
                             componentPill("Wine Mono", ready: WineMonoModel.available)
                             componentPill("Microsoft Visual C++", ready: VCRedistModel.shared.complete)
                             componentPill("Wine Gecko", ready: WineGeckoModel.available)
+                        }
+                        if #available(iOS 26.0, *) {
+                            GlassEffectContainer(spacing: 8) { pills }
+                        } else {
+                            pills
                         }
                     }
                 }
@@ -4555,7 +4588,7 @@ private extension LibraryView {
                 .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(palette.line, lineWidth: 1))
 
                 Text("Running games").font(.caption.weight(.semibold)).foregroundStyle(palette.muted).textCase(.uppercase)
-                DeckSettingsTiles(pages: [.runtimes, .graphics, .display, .memory, .advanced], focused: deckSettingFocus) { deckSettingsPage = DeckSettingsRoute(page: $0) }
+                DeckSettingsTiles(pages: [.runtimes, .graphics, .display, .memory, .advanced], focused: controller.connected ? deckSettingFocus : nil) { deckSettingsPage = DeckSettingsRoute(page: $0) }
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 10) {
                         Button("Prepare missing components") { deckComponentSetup = true }
@@ -4584,21 +4617,31 @@ private extension LibraryView {
     }
 
     private func componentPill(_ name: String, ready: Bool) -> some View {
-        Button { deckComponentSetup = true } label: {
-            HStack(spacing: 6) {
-                Image(systemName: ready ? "checkmark.circle.fill" : "arrow.down.circle")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(ready ? Color(red: 16 / 255, green: 185 / 255, blue: 129 / 255) : Color.orange)
-                Text(name).font(.caption.weight(.medium)).lineLimit(1)
-                Text(ready ? L("Ready") : L("Not installed"))
-                    .font(.caption2).foregroundStyle(palette.muted).lineLimit(1)
-            }
-            .padding(.horizontal, 10).padding(.vertical, 6)
-            .background(palette.raised, in: Capsule())
-            .overlay(Capsule().stroke(palette.line, lineWidth: 1))
+        let label = HStack(spacing: 6) {
+            Image(systemName: ready ? "checkmark.circle.fill" : "arrow.down.circle")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(ready ? Color(red: 16 / 255, green: 185 / 255, blue: 129 / 255) : Color.orange)
+            Text(name).font(.caption.weight(.medium)).lineLimit(1)
+            Text(ready ? L("Ready") : L("Not installed"))
+                .font(.caption2).foregroundStyle(palette.muted).lineLimit(1)
         }
-        .buttonStyle(.plain)
-        .foregroundStyle(palette.text)
+        return Group {
+            if #available(iOS 26.0, *) {
+                Button { deckComponentSetup = true } label: { label }
+                    .buttonStyle(.glass)
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.small)
+            } else {
+                Button { deckComponentSetup = true } label: {
+                    label
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .background(palette.raised, in: Capsule())
+                        .overlay(Capsule().stroke(palette.line, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(palette.text)
+            }
+        }
     }
 
     var deckSettings: some View {
@@ -4671,7 +4714,7 @@ private extension LibraryView {
                         .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(palette.line, lineWidth: 1))
                     ForEach(Array(SettingsPages.groups.enumerated()), id: \.offset) { _, section in
                         if let title = section.0 { Text(title).font(.caption.weight(.semibold)).foregroundStyle(palette.muted).textCase(.uppercase) }
-                        DeckSettingsTiles(pages: section.1, focused: deckSettingFocus) { deckSettingsPage = DeckSettingsRoute(page: $0) }
+                        DeckSettingsTiles(pages: section.1, focused: controller.connected ? deckSettingFocus : nil) { deckSettingsPage = DeckSettingsRoute(page: $0) }
                     }
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: 10) {
@@ -4872,44 +4915,149 @@ private struct DeckUpdatesDownloadsList: View {
     }
 }
 
-/// Tilted 3x3 diagonal game-cover mosaic backdrop matching the HTML Steam stage canvas.
+private enum DeckHomeCoverItem: Identifiable, Hashable {
+    case steam(Int)
+    case local(UUID)
+    var id: String {
+        switch self {
+        case .steam(let appID): return "steam-\(appID)"
+        case .local(let uuid): return "local-\(uuid.uuidString)"
+        }
+    }
+}
+
+/// Tilted 3-column game-cover mosaic backdrop showing all library games scrolling vertically.
 private struct DeckSteamMosaicBackdrop: View {
-    var covers: [Image]
+    var covers: [Image] = []
+    @ObservedObject private var steam = SteamOwnedLibrary.shared
+    @ObservedObject private var steamGames = SteamGamesModel.shared
+    @ObservedObject private var library = LibraryModel.shared
+    @ObservedObject private var appearance = DeckAppearance.shared
+    @ObservedObject private var motion = DeckMotionActivity.shared
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @State private var began = Date()
+
+    private var allGames: [DeckHomeCoverItem] {
+        var result: [DeckHomeCoverItem] = []
+        var seenSteam: Set<Int> = []
+        func appendSteam(_ appID: Int) {
+            guard appID > 0, seenSteam.insert(appID).inserted else { return }
+            result.append(.steam(appID))
+        }
+        for game in steamGames.games where game.installed { appendSteam(game.id) }
+        for owned in steam.owned { appendSteam(owned.id) }
+        for game in steamGames.games { appendSteam(game.id) }
+        for entry in library.entries {
+            guard entry.desktop != true, entry.bigPicture != true,
+                  entry.id != SteamClient.clientID, entry.id != SteamClient.installerID else { continue }
+            if let appID = entry.steamAppID {
+                appendSteam(appID)
+            } else {
+                result.append(.local(entry.id))
+            }
+        }
+        return result
+    }
+
+    private func columnItems(column: Int, from items: [DeckHomeCoverItem]) -> [DeckHomeCoverItem] {
+        guard !items.isEmpty else { return [] }
+        if items.count >= 3 {
+            return stride(from: column, to: items.count, by: 3).map { items[$0] }
+        }
+        return (0..<items.count).map { items[($0 + column) % items.count] }
+    }
+
+    @ViewBuilder private func coverTile(for item: DeckHomeCoverItem) -> some View {
+        switch item {
+        case .steam(let appID):
+            SteamGameArtwork(appID: appID, backdrop: false)
+        case .local(let entryID):
+            if let entry = library.entries.first(where: { $0.id == entryID }) {
+                LibraryArtwork(entry: entry, backdrop: false)
+            }
+        }
+    }
 
     var body: some View {
+        let games = allGames
+        let animate = !games.isEmpty && motion.active && !reduced && appearance.animations && library.current == nil
         GeometryReader { geo in
-            let cellW = max(110, geo.size.width * 0.42)
-            let cellH = cellW * 1.35
-            VStack(spacing: 12) {
-                ForEach(0..<3, id: \.self) { row in
-                    HStack(spacing: 12) {
-                        ForEach(0..<3, id: \.self) { col in
-                            let idx = row * 3 + col
-                            Group {
-                                if !covers.isEmpty {
-                                    covers[idx % covers.count]
-                                        .resizable()
-                                        .scaledToFill()
-                                } else {
-                                    LinearGradient(
-                                        colors: [Color(red: 38 / 255, green: 30 / 255, blue: 24 / 255),
-                                                 Color(red: 20 / 255, green: 16 / 255, blue: 14 / 255)],
-                                        startPoint: .topLeading, endPoint: .bottomTrailing
-                                    )
+            if games.isEmpty {
+                let cellW = max(110, geo.size.width * 0.42)
+                let cellH = cellW * 1.35
+                VStack(spacing: 12) {
+                    ForEach(0..<3, id: \.self) { row in
+                        HStack(spacing: 12) {
+                            ForEach(0..<3, id: \.self) { col in
+                                let idx = row * 3 + col
+                                Group {
+                                    if !covers.isEmpty {
+                                        covers[idx % covers.count]
+                                            .resizable()
+                                            .scaledToFill()
+                                    } else {
+                                        LinearGradient(
+                                            colors: [Color(red: 38 / 255, green: 30 / 255, blue: 24 / 255),
+                                                     Color(red: 20 / 255, green: 16 / 255, blue: 14 / 255)],
+                                            startPoint: .topLeading, endPoint: .bottomTrailing
+                                        )
+                                    }
                                 }
+                                .frame(width: cellW, height: cellH)
+                                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.white.opacity(0.08), lineWidth: 1))
                             }
-                            .frame(width: cellW, height: cellH)
-                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.white.opacity(0.08), lineWidth: 1))
                         }
                     }
                 }
+                .frame(width: geo.size.width, height: geo.size.height)
+                .rotationEffect(.degrees(-12))
+                .scaleEffect(1.36)
+                .opacity(covers.isEmpty ? 0.85 : 0.42)
+                .frame(width: geo.size.width, height: geo.size.height)
+            } else {
+                let spacing: CGFloat = 12
+                let cellW = max(112, geo.size.width * 0.34)
+                let cellH = cellW * 1.42
+                let pitch = cellH + spacing
+                let wallHeight = max(cellH, geo.size.height * 1.45)
+                let visibleSlots = max(5, Int(ceil(wallHeight / pitch)) + 2)
+                TimelineView(.animation(minimumInterval: 1.0 / 60, paused: !animate)) { timeline in
+                    let elapsed = animate ? max(0, timeline.date.timeIntervalSince(began)) : 0
+                    HStack(alignment: .top, spacing: spacing) {
+                        ForEach(0..<3, id: \.self) { column in
+                            let colItems = columnItems(column: column, from: games)
+                            let goesDown = (column == 1)
+                            let speed: Double = column == 1 ? 16 : (column == 2 ? 22 : 20)
+                            let distance = elapsed * speed
+                            let stepIndex = Int(floor(distance / Double(pitch)))
+                            let frac = CGFloat(distance.truncatingRemainder(dividingBy: Double(pitch)))
+                            let yOffset: CGFloat = goesDown ? (frac - pitch) : -frac
+                            let startIndex = goesDown ? -stepIndex : stepIndex
+
+                            VStack(spacing: spacing) {
+                                if !colItems.isEmpty {
+                                    ForEach(startIndex..<(startIndex + visibleSlots), id: \.self) { logicalIndex in
+                                        let wrapped = ((logicalIndex % colItems.count) + colItems.count) % colItems.count
+                                        let item = colItems[wrapped]
+                                        coverTile(for: item)
+                                            .frame(width: cellW, height: cellH)
+                                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.white.opacity(0.10), lineWidth: 1))
+                                    }
+                                }
+                            }
+                            .offset(y: yOffset)
+                            .frame(width: cellW, height: wallHeight, alignment: .top)
+                        }
+                    }
+                    .frame(width: geo.size.width, height: wallHeight, alignment: .center)
+                    .frame(width: geo.size.width, height: geo.size.height, alignment: .center)
+                    .rotationEffect(.degrees(-12))
+                    .scaleEffect(1.26)
+                    .opacity(0.65)
+                }
             }
-            .frame(width: geo.size.width, height: geo.size.height)
-            .rotationEffect(.degrees(-12))
-            .scaleEffect(1.36)
-            .opacity(covers.isEmpty ? 0.85 : 0.42)
-            .frame(width: geo.size.width, height: geo.size.height)
         }
         .clipped()
         .allowsHitTesting(false)
@@ -4927,57 +5075,91 @@ private struct DeckSteamStageTopRow: View {
     @ObservedObject private var signIn = SteamSignInModel.shared
     @ObservedObject private var steam = SteamOwnedLibrary.shared
     @ObservedObject private var jitState = LibraryJITState.shared
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
         let online = signIn.signedIn || steam.signedIn
         let mem = EntitlementStatus.cached.increasedMemory
-        HStack(spacing: 8) {
-            Button(action: openAccount) {
-                HStack(spacing: 7) {
-                    Circle()
-                        .fill(online ? Color(red: 16 / 255, green: 185 / 255, blue: 129 / 255) : Color.gray)
-                        .frame(width: 7, height: 7)
-                    Text("Steam").font(.caption.weight(.semibold))
-                    Text("·").opacity(0.55)
-                    Text(online ? L("Signed in") : L("Not signed in")).font(.caption.weight(.medium))
-                }
-                .foregroundStyle(Color(red: 34 / 255, green: 28 / 255, blue: 22 / 255))
-                .padding(.horizontal, 12).frame(height: wide ? 30 : 26)
-                .background(Color(red: 255 / 255, green: 253 / 255, blue: 248 / 255).opacity(0.95), in: Capsule())
-                .shadow(color: .black.opacity(0.22), radius: 8, y: 3)
-            }.buttonStyle(.plain)
+        let accountPill = HStack(spacing: 7) {
+            Circle()
+                .fill(online ? Color(red: 16 / 255, green: 185 / 255, blue: 129 / 255) : Color.gray)
+                .frame(width: 7, height: 7)
+            Text("Steam").font(.caption.weight(.semibold))
+            Text("·").opacity(0.55)
+            Text(online ? L("Signed in") : L("Not signed in")).font(.caption.weight(.medium))
+        }
+        .padding(.horizontal, 12).frame(height: wide ? 30 : 26)
+        let jitPill = HStack(spacing: 6) {
+            Circle()
+                .fill(jitState.enabled ? Color(red: 61 / 255, green: 220 / 255, blue: 132 / 255) : Color.orange)
+                .frame(width: 6, height: 6)
+            Text("JIT · Memory+\(x64Selected ? " · 64" : "")")
+                .font(.caption.weight(.semibold))
+        }
+        .padding(.horizontal, 11).frame(height: 30)
+        let cloudPill = HStack(spacing: 6) {
+            Circle()
+                .fill(Color(red: 56 / 255, green: 189 / 255, blue: 248 / 255))
+                .frame(width: 6, height: 6)
+            Text(mem ? L("Cloud saves") : "Steam")
+                .font(.caption.weight(.semibold))
+        }
+        .padding(.horizontal, 11).frame(height: wide ? 30 : 26)
 
-            Spacer(minLength: 6)
+        if #available(iOS 26.0, *), !reduceTransparency {
+            GlassEffectContainer(spacing: 8) {
+                HStack(spacing: 8) {
+                    Button(action: openAccount) {
+                        accountPill
+                            .foregroundStyle(.white)
+                            .glassEffect(.clear.interactive(), in: Capsule())
+                    }.buttonStyle(.plain)
 
-            if wide {
-                Button(action: openJIT) {
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(jitState.enabled ? Color(red: 61 / 255, green: 220 / 255, blue: 132 / 255) : Color.orange)
-                            .frame(width: 6, height: 6)
-                        Text("JIT · Memory+\(x64Selected ? " · 64" : "")")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.white.opacity(0.92))
+                    Spacer(minLength: 6)
+
+                    if wide {
+                        Button(action: openJIT) {
+                            jitPill
+                                .foregroundStyle(.white)
+                                .glassEffect(.clear.interactive(), in: Capsule())
+                        }.buttonStyle(.plain)
                     }
-                    .padding(.horizontal, 11).frame(height: 30)
-                    .background(Color.white.opacity(0.14), in: Capsule())
-                    .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 1))
+
+                    Button(action: openCloud) {
+                        cloudPill
+                            .foregroundStyle(.white)
+                            .glassEffect(.clear.interactive(), in: Capsule())
+                    }.buttonStyle(.plain)
+                }
+            }
+            .environment(\.colorScheme, .dark)
+        } else {
+            HStack(spacing: 8) {
+                Button(action: openAccount) {
+                    accountPill
+                        .foregroundStyle(Color(red: 34 / 255, green: 28 / 255, blue: 22 / 255))
+                        .background(Color(red: 255 / 255, green: 253 / 255, blue: 248 / 255).opacity(0.95), in: Capsule())
+                        .shadow(color: .black.opacity(0.22), radius: 8, y: 3)
+                }.buttonStyle(.plain)
+
+                Spacer(minLength: 6)
+
+                if wide {
+                    Button(action: openJIT) {
+                        jitPill
+                            .foregroundStyle(.white.opacity(0.92))
+                            .background(Color.white.opacity(0.14), in: Capsule())
+                            .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 1))
+                    }.buttonStyle(.plain)
+                }
+
+                Button(action: openCloud) {
+                    cloudPill
+                        .foregroundStyle(.white.opacity(0.92))
+                        .background(Color.white.opacity(0.14), in: Capsule())
+                        .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 1))
                 }.buttonStyle(.plain)
             }
-
-            Button(action: openCloud) {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(Color(red: 56 / 255, green: 189 / 255, blue: 248 / 255))
-                        .frame(width: 6, height: 6)
-                    Text(mem ? L("Cloud saves") : "Steam")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.white.opacity(0.92))
-                }
-                .padding(.horizontal, 11).frame(height: wide ? 30 : 26)
-                .background(Color.white.opacity(0.14), in: Capsule())
-                .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 1))
-            }.buttonStyle(.plain)
         }
     }
 }
@@ -5057,14 +5239,24 @@ private struct DeckSteamAccountHeader: View {
                 .padding(.horizontal, 9).frame(height: 28)
                 .background((online ? Color(red: 16 / 255, green: 185 / 255, blue: 129 / 255) : palette.muted).opacity(0.12), in: Capsule())
 
-                Button(action: openSignIn) {
-                    Text(online ? L("Account & downloads") : L("Sign in"))
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(palette.text)
-                        .padding(.horizontal, 11).frame(height: 28)
-                        .background(palette.surface, in: Capsule())
-                        .overlay(Capsule().stroke(palette.line, lineWidth: 1))
-                }.buttonStyle(.plain)
+                if #available(iOS 26.0, *) {
+                    Button(action: openSignIn) {
+                        Text(online ? L("Account & downloads") : L("Sign in"))
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.glass)
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.small)
+                } else {
+                    Button(action: openSignIn) {
+                        Text(online ? L("Account & downloads") : L("Sign in"))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(palette.text)
+                            .padding(.horizontal, 11).frame(height: 28)
+                            .background(palette.surface, in: Capsule())
+                            .overlay(Capsule().stroke(palette.line, lineWidth: 1))
+                    }.buttonStyle(.plain)
+                }
             }
         }
     }
@@ -5075,6 +5267,7 @@ private struct DeckSteamKPIStrip: View {
     var openLibrary: (() -> Void)? = nil
     @Environment(\.deckPalette) private var palette
     @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @ObservedObject private var steam = SteamOwnedLibrary.shared
     @ObservedObject private var games = SteamGamesModel.shared
 
@@ -5089,7 +5282,7 @@ private struct DeckSteamKPIStrip: View {
         let totalGames = max(steam.owned.count, games.games.count)
         let installedCount = games.games.filter(\.installed).count
         let compact = sizeClass == .compact
-        let strip = HStack(spacing: 0) {
+        let rawStrip = HStack(spacing: 0) {
             kpi(value: "\(totalGames)", label: L("Steam games"), tint: onStage ? .white : palette.text, compact: compact)
             divider
             kpi(value: "\(installedCount)", label: L("Installed"), tint: onStage ? .white : palette.text, compact: compact)
@@ -5097,9 +5290,19 @@ private struct DeckSteamKPIStrip: View {
             kpi(value: totalPlaytimeHours, label: L("Playtime"), tint: onStage ? .white : palette.text, compact: compact)
         }
         .padding(.horizontal, compact ? 12 : 14).padding(.vertical, compact ? 8 : 9)
-        .background(onStage ? Color.white.opacity(0.09) : palette.raised.opacity(palette.isLight ? 0.55 : 0.45),
-                    in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(onStage ? Color.white.opacity(0.14) : palette.line, lineWidth: 1))
+        let strip = Group {
+            if #available(iOS 26.0, *), onStage, !reduceTransparency {
+                rawStrip
+                    .glassEffect(openLibrary != nil ? .clear.interactive() : .clear,
+                                 in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .environment(\.colorScheme, .dark)
+            } else {
+                rawStrip
+                    .background(onStage ? Color.white.opacity(0.09) : palette.raised.opacity(palette.isLight ? 0.55 : 0.45),
+                                in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(onStage ? Color.white.opacity(0.14) : palette.line, lineWidth: 1))
+            }
+        }
         if let openLibrary {
             Button(action: openLibrary) { strip }.buttonStyle(.plain)
         } else {
@@ -5173,25 +5376,51 @@ private struct DeckSteamRecentCard: View {
             HStack(spacing: 8) {
                 Text(L("Recently played")).font(.headline)
                 Spacer()
-                if let openWorkshop {
-                    Button(action: openWorkshop) {
-                        Label(L("Steam Workshop"), systemImage: "square.stack.3d.up")
-                            .font(.caption.weight(.semibold)).foregroundStyle(palette.muted)
-                            .padding(.horizontal, 10).frame(height: 28)
-                            .background(palette.raised, in: Capsule())
-                            .overlay(Capsule().stroke(palette.line, lineWidth: 1))
+                if #available(iOS 26.0, *) {
+                    GlassEffectContainer(spacing: 8) {
+                        HStack(spacing: 8) {
+                            if let openWorkshop {
+                                Button(action: openWorkshop) {
+                                    Label(L("Steam Workshop"), systemImage: "square.stack.3d.up")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .buttonStyle(.glass)
+                                .buttonBorderShape(.capsule)
+                                .controlSize(.small)
+                            }
+                            Button(action: openLibrary) {
+                                HStack(spacing: 4) {
+                                    Text(L("View all"))
+                                    Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
+                                }
+                                .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.glass)
+                            .buttonBorderShape(.capsule)
+                            .controlSize(.small)
+                        }
+                    }
+                } else {
+                    if let openWorkshop {
+                        Button(action: openWorkshop) {
+                            Label(L("Steam Workshop"), systemImage: "square.stack.3d.up")
+                                .font(.caption.weight(.semibold)).foregroundStyle(palette.muted)
+                                .padding(.horizontal, 10).frame(height: 28)
+                                .background(palette.raised, in: Capsule())
+                                .overlay(Capsule().stroke(palette.line, lineWidth: 1))
+                        }.buttonStyle(.plain)
+                    }
+                    Button(action: openLibrary) {
+                        HStack(spacing: 4) {
+                            Text(L("View all"))
+                            Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
+                        }
+                        .font(.caption.weight(.semibold)).foregroundStyle(palette.muted)
+                        .padding(.horizontal, 10).frame(height: 28)
+                        .background(palette.raised, in: Capsule())
+                        .overlay(Capsule().stroke(palette.line, lineWidth: 1))
                     }.buttonStyle(.plain)
                 }
-                Button(action: openLibrary) {
-                    HStack(spacing: 4) {
-                        Text(L("View all"))
-                        Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
-                    }
-                    .font(.caption.weight(.semibold)).foregroundStyle(palette.muted)
-                    .padding(.horizontal, 10).frame(height: 28)
-                    .background(palette.raised, in: Capsule())
-                    .overlay(Capsule().stroke(palette.line, lineWidth: 1))
-                }.buttonStyle(.plain)
             }
             if recentItems.isEmpty {
                 VStack(spacing: 10) {
@@ -5266,19 +5495,19 @@ private struct DeckSteamRecentPoster: View {
                     Button {
                         DeckSteamLaunchPreparation.shared.recordLaunchOrigin(posterFrame)
                         let entry = library.steamEntry(installed, title: item.name)
-                        if entry.startsSteamGameDirectly {
-                            LaunchCurtain.shared.begin(
-                                from: posterFrame,
-                                appID: item.id,
-                                artwork: SteamGamesRules.artwork(appID: item.id) { SteamOwnedLibrary.shared.game($0) }.first
-                            )
-                        }
                         play(entry)
                     } label: {
-                        Image(systemName: "play.fill").font(.caption.bold()).foregroundStyle(.white)
+                        let glyph = Image(systemName: "play.fill").font(.caption.bold()).foregroundStyle(.white)
                             .frame(width: 30, height: 30)
-                            .background(Color(red: 34 / 255, green: 28 / 255, blue: 22 / 255).opacity(0.86), in: Circle())
-                            .overlay(Circle().stroke(Color.white.opacity(0.28), lineWidth: 1))
+                        if #available(iOS 26.0, *) {
+                            glyph
+                                .glassEffect(.clear.interactive(), in: Circle())
+                                .environment(\.colorScheme, .dark)
+                        } else {
+                            glyph
+                                .background(Color(red: 34 / 255, green: 28 / 255, blue: 22 / 255).opacity(0.86), in: Circle())
+                                .overlay(Circle().stroke(Color.white.opacity(0.28), lineWidth: 1))
+                        }
                     }
                     .buttonStyle(.plain)
                     .padding(7)
@@ -5397,6 +5626,7 @@ struct LibraryDetail: View {
     enum Scope { case game, steamGlobal }
     @Environment(\.deckPalette) private var deckPalette
     @Environment(\.accessibilityReduceMotion) private var deckReducedMotion
+    @Environment(\.accessibilityReduceTransparency) private var deckReduceTransparency
     @State private var deckSelectedPage: Page?
     @Namespace private var deckDetailSelection
     @State internal var entry: LibraryEntry
@@ -5409,6 +5639,7 @@ struct LibraryDetail: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var model = LibraryModel.shared
     @ObservedObject private var input = InputSettings.shared
+    @ObservedObject private var steamLaunchPreparation = DeckSteamLaunchPreparation.shared
     @State private var importCover = false
     /// madeira-bcd: this game's own switches as the fork stores them (reloadBCD).
     @State private var bcd = BCDGameValues()
@@ -5542,13 +5773,6 @@ struct LibraryDetail: View {
         }
         leaving = true
         DeckSteamLaunchPreparation.shared.recordLaunchOrigin(playFrame)
-        if entry.steamAppID == nil || entry.startsSteamGameDirectly {
-            let steamCover = entry.coverFile == nil ? entry.steamAppID : nil
-            LaunchCurtain.shared.begin(from: playFrame, appID: steamCover, artwork: steamCover.flatMap { id in
-                SteamGamesRules.artwork(appID: id) { SteamOwnedLibrary.shared.game($0) }.first
-            })
-        }
-        model.prepare(entry)
         let profile = entry
         // Give the pressed state a display turn before saving and handing off.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
@@ -6201,17 +6425,26 @@ struct LibraryDetail: View {
 
     private var deckDetailTabs: some View {
         let visiblePages = pageGroups.flatMap { $0 }
-        return ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 4) {
-                ForEach(visiblePages, id: \.self) { item in
-                    let active = deckSelectedPage == item
-                    Button {
-                        withAnimation(deckReducedMotion ? nil : .spring(response: 0.35, dampingFraction: 0.8)) { deckSelectedPage = item }
-                    } label: {
-                        Label(item.title, systemImage: item.symbol)
-                            .font(.system(size: 13, weight: active ? .semibold : .medium))
-                            .padding(.horizontal, 14).padding(.vertical, 9)
-                            .foregroundStyle(active ? deckPalette.text : deckPalette.muted)
+        let strip = HStack(spacing: 4) {
+            ForEach(visiblePages, id: \.self) { item in
+                let active = deckSelectedPage == item
+                Button {
+                    withAnimation(deckReducedMotion ? nil : .spring(response: 0.35, dampingFraction: 0.8)) { deckSelectedPage = item }
+                } label: {
+                    let label = Label(item.title, systemImage: item.symbol)
+                        .font(.system(size: 13, weight: active ? .semibold : .medium))
+                        .padding(.horizontal, 14).padding(.vertical, 9)
+                        .foregroundStyle(active ? deckPalette.text : deckPalette.muted)
+                    if #available(iOS 26.0, *), !deckReduceTransparency {
+                        if active {
+                            label
+                                .glassEffect(.regular.interactive(), in: Capsule())
+                                .glassEffectID("detail-page", in: deckDetailSelection)
+                        } else {
+                            label
+                        }
+                    } else {
+                        label
                             .background {
                                 if active {
                                     Color.clear
@@ -6219,10 +6452,19 @@ struct LibraryDetail: View {
                                         .matchedGeometryEffect(id: "detail-page", in: deckDetailSelection)
                                 }
                             }
-                    }.buttonStyle(.plain)
-                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("deck-detail-tabs")) } action: {
-                        if detailTabFrames[item] != $0 { detailTabFrames[item] = $0 }
                     }
+                }.buttonStyle(.plain)
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("deck-detail-tabs")) } action: {
+                    if detailTabFrames[item] != $0 { detailTabFrames[item] = $0 }
+                }
+            }
+        }
+        return ScrollView(.horizontal, showsIndicators: false) {
+            Group {
+                if #available(iOS 26.0, *), !deckReduceTransparency {
+                    GlassEffectContainer(spacing: 4) { strip }
+                } else {
+                    strip
                 }
             }
             .padding(4)
@@ -6319,6 +6561,9 @@ struct LibraryDetail: View {
             Button("Remove", role: .destructive) { leaving = true; model.remove(entry.id); dismiss() }
         }
         .onDisappear { if !leaving { model.save(entry) } }
+        .onChange(of: steamLaunchPreparation.presented) { _, visible in
+            if !visible && model.current == nil { leaving = false }
+        }
         .onReceive(LibraryController.shared.commands) { command in
             guard !leaving, !findCover, !importCover, !remove, !confirmReset else { return }
             if command == "back" {

@@ -167,9 +167,6 @@ struct SteamLibraryPreview: View {
                     HStack(spacing: 12) {
                         Button {
                             DeckSteamLaunchPreparation.shared.recordLaunchOrigin(playButtonFrame)
-                            if entry.startsSteamGameDirectly {
-                                LaunchCurtain.shared.begin(from: playButtonFrame, appID: entry.steamAppID, artwork: nil)
-                            }
                             play(entry)
                         } label: { Label("Play", systemImage: "play.fill") }
                             .buttonStyle(DeckButtonStyle(primary: true)).disabled(!ready || library.launching)

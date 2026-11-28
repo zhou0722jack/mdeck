@@ -194,7 +194,11 @@ enum SteamClient {
         if !tokens.contains("-language") && !tokens.contains(where: { $0.hasPrefix("-language=") }) {
             arguments += " -language schinese"
         }
-        if bigPicture { arguments += " -gamepadui" }
+        if appID != nil {
+            arguments += " -silent"
+        } else if bigPicture {
+            arguments += " -gamepadui"
+        }
         if architecture == .x86 {
             // The full matching Win32 client/CEF is already staged. Keep its
             // bootstrapper from migrating to Win64 during this launch.
@@ -239,7 +243,7 @@ enum SteamClient {
             let key = token.replacingOccurrences(of: "\"", with: "").lowercased()
             if key == "-applaunch" { skip = true; continue }
             if key == "-cef-force-32bit" { continue }
-            if ["-bigpicture", "-gamepadui"].contains(key) || key.hasPrefix("steam://") { continue }
+            if ["-bigpicture", "-gamepadui", "-silent"].contains(key) || key.hasPrefix("steam://") { continue }
             kept.append(token)
         }
         return kept.joined(separator: " ")

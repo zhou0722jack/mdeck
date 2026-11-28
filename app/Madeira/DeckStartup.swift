@@ -188,6 +188,14 @@ struct DeckSteamFrame: Equatable {
 }
 
 enum DeckSteamFrameRules {
+    private static let steamAndSystemHelpers: Set<String> = [
+        "steam.exe", "steamwebhelper.exe",
+        "explorer.exe", "conhost.exe", "cmd.exe", "services.exe", "svchost.exe",
+        "wineboot.exe", "winedevice.exe", "plugplay.exe", "rpcss.exe", "tabtip.exe",
+        "steamerrorreporter.exe", "steambootstrap.exe", "steamsetup.exe",
+        "gldriverquery.exe", "gldriverquery64.exe", "vulkandriverquery.exe", "vulkandriverquery64.exe"
+    ]
+
     static func path(_ value: String) -> String {
         var result = value.lowercased().replacingOccurrences(of: "/", with: "\\")
         if result.hasPrefix("\\??\\") || result.hasPrefix("\\\\?\\") { result.removeFirst(4) }
@@ -203,6 +211,21 @@ enum DeckSteamFrameRules {
         let directory = String(expected[...slash])
         return image.hasPrefix(directory) && !image.hasPrefix(directory + "steamapps\\")
             && image.split(separator: "\\").last == "steamwebhelper.exe"
+    }
+
+    static func isInteractiveSteamDialog(_ frame: DeckSteamFrame, target: String) -> Bool {
+        guard accepts(frame, target: target, installer: false) else { return false }
+        let exe = path(frame.image).split(separator: "\\").last
+        if exe == "steamwebhelper.exe" { return frame.width >= 480 && frame.height >= 300 }
+        return frame.width >= 600 && frame.height >= 400
+    }
+
+    static func acceptsExternalGameFrame(_ frame: DeckSteamFrame, steamTarget: String) -> Bool {
+        guard frame.visible, frame.drawn, frame.width >= 160, frame.height >= 100 else { return false }
+        let image = path(frame.image)
+        guard !image.isEmpty, let last = image.split(separator: "\\").last else { return false }
+        let exe = String(last)
+        return !exe.isEmpty && !steamAndSystemHelpers.contains(exe)
     }
 }
 
@@ -252,8 +275,13 @@ struct DeckSteamSetupStatus {
 @MainActor final class DeckSteamLaunchPreparation: ObservableObject {
     static let shared = DeckSteamLaunchPreparation()
     enum Phase: Equatable { case idle, components, starting, installing, waitingForFrame, revealing, failed }
+    enum LaunchKind: Equatable { case steam, steamGame, game, desktop }
     @Published private(set) var presented = false
     @Published private(set) var phase: Phase = .idle
+    @Published private(set) var kind: LaunchKind = .steam
+    @Published private(set) var title: String?
+    @Published private(set) var coverFile: String?
+    @Published private(set) var skipComponents = false
     @Published private(set) var error: String?
     @Published private(set) var installer = false
     @Published private(set) var startedAt = Date()
@@ -274,6 +302,7 @@ struct DeckSteamSetupStatus {
     private var waitingSince = Date()
     private var waitingVisibleSince: Date?
     private var firstFrameSeenAt: Date?
+    private var steamGameSmallPopupSince: Date?
     var revealID: UUID? { phase == .revealing ? requestID : nil }
     var canRetry: Bool { launch != nil && session == nil }
     var awaitingClientImage: Bool {
@@ -285,17 +314,27 @@ struct DeckSteamSetupStatus {
     static let minimumVisibleWait: TimeInterval = 0.7
     static let revealDuration: TimeInterval = 0.45
     static let frameSlowAfter: TimeInterval = 120
+    static let steamGamePopupGrace: TimeInterval = 4.0
 
     init(preparation: DeckComponentPreparation? = nil) {
         self.preparation = preparation ?? .shared
     }
 
-    func request(target: String, installer: Bool, prepareClient: (@MainActor () async throws -> Void)? = nil,
+    func request(target: String, installer: Bool,
+                 kind: LaunchKind = .steam,
+                 title: String? = nil,
+                 coverFile: String? = nil,
+                 skipComponents: Bool = false,
+                 prepareClient: (@MainActor () async throws -> Void)? = nil,
                  launch: @escaping (UUID) -> Void) {
         guard !presented else { return }
         requestID = UUID()
         self.target = target
         self.installer = installer
+        self.kind = kind
+        self.title = title
+        self.coverFile = coverFile
+        self.skipComponents = skipComponents
         self.launch = launch
         self.prepareClient = prepareClient
         error = nil
@@ -306,6 +345,7 @@ struct DeckSteamSetupStatus {
         session = nil
         waitingVisibleSince = nil
         firstFrameSeenAt = nil
+        steamGameSmallPopupSince = nil
         preparationStarted = false
         phase = .components
         presented = true
@@ -341,12 +381,17 @@ struct DeckSteamSetupStatus {
         slow = false
         closing = false
         setupMessage = nil; setupFraction = nil
+        steamGameSmallPopupSince = nil
         phase = .components
         prepare()
     }
 
     private func prepare() {
         let id = requestID
+        if skipComponents {
+            startAfterPreparation(id)
+            return
+        }
         preparation.prepare { [weak self] success in
             guard let self, self.presented, self.phase == .components, self.requestID == id else { return }
             if success {
@@ -382,7 +427,7 @@ struct DeckSteamSetupStatus {
 
     private func startAfterPreparation(_ id: UUID?) {
         phase = .starting
-        LogStore.shared.log("[steam-loading] components ready; starting Steam")
+        LogStore.shared.log("[steam-loading] components ready; starting session")
         if let id { launch?(id) }
     }
 
@@ -401,6 +446,7 @@ struct DeckSteamSetupStatus {
         waitingSince = date
         waitingVisibleSince = nil
         firstFrameSeenAt = nil
+        steamGameSmallPopupSince = nil
         phase = installer ? .installing : .waitingForFrame
         LogStore.shared.log(installer ? "[steam-loading] setup controller started; installer remains covered" : "[steam-loading] waiting for target window first frame")
         return true
@@ -415,7 +461,7 @@ struct DeckSteamSetupStatus {
         if status.stage == .waiting {
             installer = false
             setupMessage = nil; setupFraction = nil
-            waitingSince = date; waitingVisibleSince = nil; firstFrameSeenAt = nil
+            waitingSince = date; waitingVisibleSince = nil; firstFrameSeenAt = nil; steamGameSmallPopupSince = nil
             phase = .waitingForFrame
             LogStore.shared.log("[steam-loading] installer exited; client launched; waiting for Steam image")
         }
@@ -426,18 +472,60 @@ struct DeckSteamSetupStatus {
         waitingVisibleSince = date
     }
 
+    private var slowMessage: String {
+        kind == .steam
+            ? L("Steam is taking longer than expected. Still waiting for its first frame…")
+            : L("The session is taking longer than expected. Still waiting for its first frame…")
+    }
+
+    private func noteFrameSeenAndRevealIfReady(at date: Date, logMessage: String) {
+        if firstFrameSeenAt == nil { firstFrameSeenAt = date }
+        guard let waitingVisibleSince, let firstFrameSeenAt,
+              date.timeIntervalSince(max(waitingVisibleSince, firstFrameSeenAt)) >= Self.minimumVisibleWait else { return }
+        error = nil
+        phase = .revealing
+        LogStore.shared.log(logMessage)
+    }
+
+    func observeDirectFrame(ready: Bool, at date: Date = .now) {
+        guard presented, phase == .waitingForFrame else { return }
+        guard kind == .game || kind == .desktop || kind == .steamGame else { return }
+        if ready {
+            noteFrameSeenAndRevealIfReady(at: date, logMessage: "[steam-loading] target first frame received; revealing session beneath loading layer")
+        } else if (kind == .game || kind == .desktop), !slow, date.timeIntervalSince(waitingSince) >= Self.frameSlowAfter {
+            slow = true
+            error = slowMessage
+        }
+    }
+
     func observe(_ frames: [DeckSteamFrame], at date: Date = .now) {
         guard presented, phase == .waitingForFrame else { return }
-        if frames.contains(where: { DeckSteamFrameRules.accepts($0, target: target, installer: installer) }) {
-            if firstFrameSeenAt == nil { firstFrameSeenAt = date }
-            guard let waitingVisibleSince, let firstFrameSeenAt,
-                  date.timeIntervalSince(max(waitingVisibleSince, firstFrameSeenAt)) >= Self.minimumVisibleWait else { return }
-            error = nil
-            phase = .revealing
-            LogStore.shared.log("[steam-loading] target first frame received; revealing Steam beneath loading layer")
+        let matched: Bool
+        if kind == .steamGame && !installer {
+            let immediate = frames.contains {
+                DeckSteamFrameRules.acceptsExternalGameFrame($0, steamTarget: target)
+                    || DeckSteamFrameRules.isInteractiveSteamDialog($0, target: target)
+            }
+            let smallSteamPopup = !immediate && frames.contains {
+                DeckSteamFrameRules.accepts($0, target: target, installer: false)
+            }
+            if smallSteamPopup {
+                if steamGameSmallPopupSince == nil { steamGameSmallPopupSince = date }
+                let graceElapsed = date.timeIntervalSince(steamGameSmallPopupSince!) >= Self.steamGamePopupGrace
+                matched = graceElapsed
+            } else {
+                steamGameSmallPopupSince = nil
+                matched = immediate
+            }
+        } else {
+            matched = frames.contains(where: { DeckSteamFrameRules.accepts($0, target: target, installer: installer) })
+        }
+
+        if matched {
+            noteFrameSeenAndRevealIfReady(at: date, logMessage: "[steam-loading] target first frame received; revealing Steam beneath loading layer")
         } else if !slow && date.timeIntervalSince(waitingSince) >= Self.frameSlowAfter {
             slow = true
-            error = L("Steam is taking longer than expected. Still waiting for its first frame…")
+            error = slowMessage
         }
     }
 
@@ -467,6 +555,10 @@ struct DeckSteamSetupStatus {
         session = id
         target = SteamClient.windowsExecutable
         installer = false
+        kind = .steam
+        title = nil
+        coverFile = nil
+        skipComponents = false
         closing = false
         slow = false
         setupMessage = nil; setupFraction = nil
@@ -479,12 +571,15 @@ struct DeckSteamSetupStatus {
         guard presented, session != nil else { return }
         if closing { finish(); return }
         session = nil
-        fail(message ?? L("Steam closed before its first frame appeared. Check the session log."))
+        let fallback = kind == .steam
+            ? L("Steam closed before its first frame appeared. Check the session log.")
+            : L("The session closed before its first frame appeared. Check the session log.")
+        fail(message ?? fallback)
     }
 
     func closeRequested() {
         closing = true
-        fail(L("Closing the Steam session…"))
+        fail(kind == .steam ? L("Closing the Steam session…") : L("Closing the session…"))
     }
 
     func returnToLibrary() {
@@ -501,7 +596,12 @@ struct DeckSteamSetupStatus {
         session = nil
         waitingVisibleSince = nil
         firstFrameSeenAt = nil
+        steamGameSmallPopupSince = nil
         phase = .idle
+        kind = .steam
+        title = nil
+        coverFile = nil
+        skipComponents = false
         setupMessage = nil; setupFraction = nil
         presented = false
     }
@@ -736,6 +836,8 @@ private struct DeckLaunchSteamGlyph: View {
 /// Interactive 4-corner sweeping dual-hue dot-wave backdrop and frosted Liquid Glass HUD matching the HTML prototype.
 private struct DeckDotWaveLaunchView<Details: View>: View {
     let phase: DeckSteamLaunchPreparation.Phase
+    let kind: DeckSteamLaunchPreparation.LaunchKind
+    let title: String?
     let installer: Bool
     let error: String?
     let startedAt: Date?
@@ -752,37 +854,93 @@ private struct DeckDotWaveLaunchView<Details: View>: View {
 
     private var animate: Bool { motionEnabled && !reduced && motion.active && phase != .failed }
 
+    private var badgeText: String {
+        switch kind {
+        case .steam: return L("STEAM CLIENT · WINDOWS")
+        case .steamGame: return L("STEAM · DIRECT LAUNCH")
+        case .game: return L("WINDOWS · DIRECT LAUNCH")
+        case .desktop: return L("WINDOWS DESKTOP")
+        }
+    }
+
     private var headlineText: String {
-        switch phase {
-        case .failed:
-            return L("Steam could not start")
-        case .installing:
-            return L("Installing Steam")
-        default:
-            return L("Starting Steam")
+        switch kind {
+        case .steam:
+            switch phase {
+            case .failed: return L("Steam could not start")
+            case .installing: return L("Installing Steam")
+            default: return L("Starting Steam")
+            }
+        case .steamGame:
+            if phase == .failed { return L("Game could not start") }
+            if phase == .installing { return L("Installing Steam") }
+            if let title, !title.isEmpty { return String(format: L("Starting %@"), locale: .current, title) }
+            return L("Starting game")
+        case .game:
+            if phase == .failed { return L("Game could not start") }
+            if let title, !title.isEmpty { return String(format: L("Starting %@"), locale: .current, title) }
+            return L("Starting game")
+        case .desktop:
+            return phase == .failed ? L("Desktop could not start") : L("Starting Windows Desktop")
         }
     }
 
     private var subtitleText: String {
         if phase == .failed {
-            return error ?? L("Steam could not start. Check the log.")
+            return error ?? (kind == .steam
+                ? L("Steam could not start. Check the log.")
+                : L("The session could not start. Check the log."))
         }
         if let setupMessage, !setupMessage.isEmpty {
             return setupMessage
         }
-        switch phase {
-        case .components:
-            return L("Downloading and verifying components…")
-        case .starting:
-            return L("Preparing JIT and starting Steam…")
-        case .installing:
-            return L("Preparing the Steam installation…")
-        case .waitingForFrame:
-            return installer ? L("Waiting for the Steam installer's first frame…") : L("Waiting for Steam's first frame…")
-        case .revealing:
-            return L("Waiting for Steam's first frame…")
-        case .idle, .failed:
-            return error ?? L("Steam could not start. Check the log.")
+        switch kind {
+        case .steam:
+            switch phase {
+            case .components:
+                return L("Downloading and verifying components…")
+            case .starting:
+                return L("Preparing JIT and starting Steam…")
+            case .installing:
+                return L("Preparing the Steam installation…")
+            case .waitingForFrame:
+                return installer ? L("Waiting for the Steam installer's first frame…") : L("Waiting for Steam's first frame…")
+            case .revealing:
+                return L("Waiting for Steam's first frame…")
+            case .idle, .failed:
+                return error ?? L("Steam could not start. Check the log.")
+            }
+        case .steamGame:
+            switch phase {
+            case .components:
+                return L("Downloading and verifying components…")
+            case .starting:
+                return L("Preparing JIT and starting game…")
+            case .installing:
+                return L("Preparing the Steam installation…")
+            case .waitingForFrame, .revealing:
+                return installer ? L("Waiting for the Steam installer's first frame…") : L("Waiting for the game's first frame…")
+            case .idle, .failed:
+                return error ?? L("The session could not start. Check the log.")
+            }
+        case .game:
+            switch phase {
+            case .components, .starting:
+                return L("Preparing JIT and starting game…")
+            case .waitingForFrame, .revealing:
+                return L("Waiting for the game's first frame…")
+            case .installing, .idle, .failed:
+                return error ?? L("The session could not start. Check the log.")
+            }
+        case .desktop:
+            switch phase {
+            case .components, .starting:
+                return L("Preparing JIT and starting desktop…")
+            case .waitingForFrame, .revealing:
+                return L("Waiting for the desktop's first frame…")
+            case .installing, .idle, .failed:
+                return error ?? L("The session could not start. Check the log.")
+            }
         }
     }
 
@@ -918,13 +1076,26 @@ private struct DeckDotWaveLaunchView<Details: View>: View {
                         RoundedRectangle(cornerRadius: 18, style: .continuous)
                             .strokeBorder(Color.white.opacity(0.32), lineWidth: 1)
                     )
-                DeckLaunchSteamGlyph(color: .white)
-                    .frame(width: 28, height: 28)
+                Group {
+                    switch kind {
+                    case .steam, .steamGame:
+                        DeckLaunchSteamGlyph(color: .white)
+                            .frame(width: 28, height: 28)
+                    case .game:
+                        Image(systemName: "gamecontroller.fill")
+                            .font(.system(size: 24, weight: .semibold))
+                            .foregroundStyle(.white)
+                    case .desktop:
+                        Image(systemName: "desktopcomputer")
+                            .font(.system(size: 24, weight: .semibold))
+                            .foregroundStyle(.white)
+                    }
+                }
             }
             .frame(width: 56, height: 56)
 
             VStack(spacing: 6) {
-                Text(L("STEAM CLIENT · WINDOWS"))
+                Text(badgeText)
                     .font(.system(size: 10, weight: .semibold))
                     .tracking(1.6)
                     .foregroundStyle(
@@ -1095,19 +1266,23 @@ struct DeckSteamPreparationView: View {
             let rimOpacity = unfold < 0.995 ? Double(max(0, sin(unfold * .pi))) * 0.65 : 0.0
             let shape = DeckLaunchExpandShape(progress: unfold, origin: resolvedOrigin, startRadius: 22)
 
-            DeckDotWaveLaunchView(phase: launch.phase, installer: launch.installer, error: launch.error,
-                                  startedAt: launch.startedAt, fraction: launch.phase == .installing ? launch.setupFraction :
-                                      (launch.phase == .components && launch.setupMessage != nil ? nil : preparation.loadingFraction),
+            let progressFraction: Double? = launch.skipComponents ? nil : (
+                launch.phase == .installing ? launch.setupFraction :
+                    (launch.phase == .components && launch.setupMessage != nil ? nil : preparation.loadingFraction)
+            )
+            DeckDotWaveLaunchView(phase: launch.phase, kind: launch.kind, title: launch.title,
+                                  installer: launch.installer, error: launch.error,
+                                  startedAt: launch.startedAt, fraction: progressFraction,
                                   setupMessage: launch.setupMessage,
                                   motionEnabled: appearance.animations, originNormalized: originNorm, covers: covers) {
-                if launch.phase == .components || (launch.phase == .failed && !preparation.complete) {
+                if !launch.skipComponents && (launch.phase == .components || (launch.phase == .failed && !preparation.complete)) {
                     DisclosureGroup("Component details") { DeckComponentProgress().padding(.top, 12) }
                         .font(.footnote).frame(maxWidth: 520).padding(.top, 20)
                 }
                 if launch.phase == .failed {
-                    HStack(spacing: 14) {
+                    let failedActions = HStack(spacing: 14) {
                         if launch.canRetry && library.current == nil && !preparation.running {
-                            Button(preparation.complete ? L("Try again") : L("Retry downloads")) {
+                            Button((launch.skipComponents || preparation.complete) ? L("Try again") : L("Retry downloads")) {
                                 clearLaunchAlerts(); launch.retry()
                             }.buttonStyle(DeckButtonStyle(primary: true))
                         }
@@ -1119,16 +1294,26 @@ struct DeckSteamPreparationView: View {
                         } else if !preparation.running {
                             Button("Return to library") { clearLaunchAlerts(); launch.returnToLibrary() }.buttonStyle(DeckButtonStyle())
                         }
-                    }.padding(.top, 22)
-                } else if launch.phase != .components {
-                    HStack(spacing: 14) {
+                    }
+                    if #available(iOS 26.0, *) {
+                        GlassEffectContainer(spacing: 14) { failedActions }.padding(.top, 22)
+                    } else {
+                        failedActions.padding(.top, 22)
+                    }
+                } else if launch.phase != .components || launch.skipComponents {
+                    let runningActions = HStack(spacing: 14) {
                         ShareLink(item: LogStore.shared.logURL) { Label("Share log", systemImage: "square.and.arrow.up") }
                             .buttonStyle(DeckButtonStyle())
                         Button("Cancel") {
                             if library.current != nil { launch.closeRequested(); library.requestQuit() }
                             else { launch.returnToLibrary() }
                         }.buttonStyle(DeckButtonStyle())
-                    }.padding(.top, 22)
+                    }
+                    if #available(iOS 26.0, *) {
+                        GlassEffectContainer(spacing: 14) { runningActions }.padding(.top, 22)
+                    } else {
+                        runningActions.padding(.top, 22)
+                    }
                 }
             }
             .scaleEffect(0.93 + 0.07 * unfold)
@@ -1168,7 +1353,11 @@ struct DeckSteamPreparationView: View {
             if launch.phase == .waitingForFrame { launch.waitingStageShown() }
         }
         .task {
-            covers = DeckSteamLocalCovers.images()
+            var loaded = DeckSteamLocalCovers.images()
+            if let entryCover = DeckSteamLocalCovers.image(named: launch.coverFile) {
+                loaded.insert(entryCover, at: 0)
+            }
+            covers = loaded
             LogStore.shared.log("[steam-loading] artwork motion=\(appearance.animations) application-active=\(DeckMotionActivity.shared.active)")
             launch.beginPreparation()
         }

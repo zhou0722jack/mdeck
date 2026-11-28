@@ -368,6 +368,100 @@ import Foundation
         launch.sessionEnded(nil)
         precondition(!launch.presented)
         print("PASS: a post-reveal CEF failure opens an error layer, ignores other sessions/late frames and preserves explicit close")
+
+        // 1. Direct game launch (skipComponents: true)
+        preparation = fresh()
+        launch = DeckSteamLaunchPreparation(preparation: preparation)
+        requests = []
+        launch.request(target: "C:\\Games\\Direct\\game.exe", installer: false, kind: .game, title: "Direct Game", skipComponents: true) {
+            requests.append($0)
+        }
+        precondition(launch.presented && launch.kind == .game && launch.skipComponents && launch.title == "Direct Game")
+        launch.beginPreparation()
+        precondition(StartupFixture.calls.isEmpty && !preparation.running && launch.phase == .starting && requests.count == 1)
+        precondition(launch.permitsLaunch(requests[0]) && launch.sessionStarted(UUID(), at: fast))
+        precondition(launch.phase == .waitingForFrame)
+        launch.waitingStageShown(at: fast)
+        launch.observeDirectFrame(ready: true, at: fast.addingTimeInterval(0.2))
+        precondition(launch.phase == .waitingForFrame)
+        launch.observeDirectFrame(ready: true, at: fast.addingTimeInterval(0.95))
+        precondition(launch.phase == .revealing)
+        launch.completeReveal(launch.revealID!)
+        precondition(!launch.presented && launch.phase == .idle)
+
+        // 2. Direct desktop launch & failure before frame
+        launch.request(target: "C:\\windows\\explorer.exe", installer: false, kind: .desktop, title: "Desktop", skipComponents: true) { _ in }
+        launch.beginPreparation()
+        precondition(launch.phase == .starting && launch.sessionStarted(UUID(), at: fast))
+        launch.waitingStageShown(at: fast)
+        launch.observeDirectFrame(ready: true, at: fast)
+        launch.observeDirectFrame(ready: true, at: fast.addingTimeInterval(0.75))
+        precondition(launch.phase == .revealing)
+        launch.completeReveal(launch.revealID!)
+        precondition(!launch.presented)
+        launch.request(target: "C:\\windows\\explorer.exe", installer: false, kind: .desktop, title: "Desktop", skipComponents: true) { _ in }
+        launch.beginPreparation()
+        precondition(launch.sessionStarted(UUID(), at: fast))
+        launch.sessionEnded(nil)
+        precondition(launch.presented && launch.phase == .failed && launch.error != "Steam closed before its first frame appeared. Check the session log.")
+        launch.returnToLibrary()
+
+        // 3. Silent Steam game launch: tiny Steam splash stays covered for 4s grace; clearing keeps waiting;
+        //    persistent popup >= 4s, large steamwebhelper dialog, game DXMT frame, and external game GDI window reveal.
+        WineMonoModel.available = true; WineGeckoModel.available = true; VCRedistModel.shared.complete = true
+        launch.request(target: target, installer: false, kind: .steamGame, title: "Silent Steam Game") { _ in }
+        launch.beginPreparation(); await wait(preparation)
+        precondition(launch.phase == .starting && launch.sessionStarted(UUID(), at: fast))
+        launch.waitingStageShown(at: fast)
+        let smallSteam = frame(target, width: 360, height: 140)
+        launch.observe([smallSteam], at: fast.addingTimeInterval(1.0))
+        launch.observe([smallSteam], at: fast.addingTimeInterval(3.5))
+        precondition(launch.phase == .waitingForFrame)
+        // Clearing resets the grace window so a brief transient splash does not trigger later.
+        launch.observe([], at: fast.addingTimeInterval(3.6))
+        launch.observe([smallSteam], at: fast.addingTimeInterval(4.5))
+        precondition(launch.phase == .waitingForFrame)
+        // Persistent small Steam dialog >= 4s reveals after minimumVisibleWait to prevent softlock.
+        launch.observe([smallSteam], at: fast.addingTimeInterval(8.6))
+        launch.observe([smallSteam], at: fast.addingTimeInterval(9.35))
+        precondition(launch.phase == .revealing)
+        launch.completeReveal(launch.revealID!)
+
+        // Interactive large CEF dialog (Steam Guard / Sign-in) reveals after minimumVisibleWait.
+        launch.request(target: target, installer: false, kind: .steamGame, title: "Silent Steam Game") { _ in }
+        launch.beginPreparation(); await wait(preparation)
+        precondition(launch.sessionStarted(UUID(), at: fast))
+        launch.waitingStageShown(at: fast)
+        let largeDialog = frame("C:\\Program Files\\Steam Client\\bin\\cef\\steamwebhelper.exe", width: 720, height: 500)
+        launch.observe([largeDialog], at: fast)
+        launch.observe([largeDialog], at: fast.addingTimeInterval(0.75))
+        precondition(launch.phase == .revealing)
+        launch.completeReveal(launch.revealID!)
+
+        // Direct Metal frame on silent Steam game reveals immediately after minimumVisibleWait.
+        launch.request(target: target, installer: false, kind: .steamGame, title: "Silent Steam Game") { _ in }
+        launch.beginPreparation(); await wait(preparation)
+        precondition(launch.sessionStarted(UUID(), at: fast))
+        launch.waitingStageShown(at: fast)
+        launch.observeDirectFrame(ready: true, at: fast)
+        launch.observeDirectFrame(ready: true, at: fast.addingTimeInterval(0.75))
+        precondition(launch.phase == .revealing)
+        launch.completeReveal(launch.revealID!)
+
+        // External game GDI frame reveals while Steam helpers/explorer remain ignored.
+        precondition(!DeckSteamFrameRules.acceptsExternalGameFrame(frame("C:\\windows\\explorer.exe"), steamTarget: target))
+        precondition(!DeckSteamFrameRules.acceptsExternalGameFrame(frame(target), steamTarget: target))
+        let extGame = frame("C:\\Program Files\\Steam Client\\steamapps\\common\\Game\\game.exe")
+        precondition(DeckSteamFrameRules.acceptsExternalGameFrame(extGame, steamTarget: target))
+        launch.request(target: target, installer: false, kind: .steamGame, title: "Silent Steam Game") { _ in }
+        launch.beginPreparation(); await wait(preparation)
+        precondition(launch.sessionStarted(UUID(), at: fast))
+        launch.waitingStageShown(at: fast)
+        launch.observe([extGame], at: fast)
+        launch.observe([extGame], at: fast.addingTimeInterval(0.75))
+        precondition(launch.phase == .revealing)
+        launch.completeReveal(launch.revealID!)
+        print("PASS: direct game/desktop launches and silent Steam game reveal rules work")
     }
 }
 '''

@@ -68,8 +68,9 @@ assert "GameSetupShareSheet(entry:" in library and "GameSetupApplySheet(setup:" 
 assert "DeckSetupTabs(selected: $deckSetupTab)" in library
 assert "session.current != nil || scenePhase != .active" in design
 assert "DeckBootSettings()" in library
-for label in ["Flathub", "Check for updates"]:
+for label in ["Check for updates"]:
     assert 'DeckPendingFeatureButton(title: L("' + label + '")' in library, label
+assert 'DeckPendingFeatureButton(title: L("Flathub")' not in library
 assert "case .workshop:" in library and "case .iniFiles:" in library
 print("PASS: native routes retain Steam, JIT, Workshop, cloud and shared-setup actions")
 print("No Swift compilation, native build, packaging or device test performed.")

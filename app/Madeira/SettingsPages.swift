@@ -181,7 +181,7 @@ struct SettingsPageView: View {
         case .display: DisplayRateSettings()
         case .memory: RuntimeMemorySyncSettings(open: { sheet = $0 }, refresh: refresh)
         case .pointer: Section("Pointer") { LibraryPointerSettings() }
-        case .jit: JITSettingsSection()
+        case .jit: JITSettingsSection(inlineNavigation: true)
         case .signing: SigningSettingsSection()
         case .saves: SavesSection()
         case .drives: ExternalDrivesSection()

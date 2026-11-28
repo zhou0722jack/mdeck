@@ -278,7 +278,7 @@ func winios_steam_setup_reset(){}
         precondition(present.id==SteamClient.clientID&&present.relativePath.hasSuffix("/Steam.exe"))
         precondition(present.arguments.contains("-no-cef-sandbox")&&present.arguments.contains("-cef-disable-gpu"))
         precondition(present.arguments.contains("-language schinese"))
-        precondition(present.arguments.contains("-gamepadui"))
+        precondition(present.arguments.contains("-gamepadui") && !present.arguments.contains("-silent"))
         var original=LibraryEntry(title:"Fixture game",relativePath:"Games/Fixture",bits:64)
         original.steamAppID=570;original.arguments="-novid -language schinese"
         original.resolution="1920x1080";original.workingDirectory="C:\\Games\\Fixture"
@@ -287,7 +287,7 @@ func winios_steam_setup_reset(){}
         original.config="env.CUSTOM_GAME_SETTING = 1"
         LibraryModel.shared.entries=[original,shared]
         let game=SteamClient.entry(install:false,appID:570)
-        precondition(game.steamClientAppID==570&&game.steamAppID==nil&&game.arguments.contains("-applaunch 570 -novid -language schinese"))
+        precondition(game.steamClientAppID == 570 && game.steamAppID == nil && game.arguments.contains("-silent") && !game.arguments.contains("-gamepadui") && game.arguments.contains("-applaunch 570 -novid -language schinese"))
         precondition(game.title==original.title&&game.resolution==shared.resolution&&game.workingDirectory==nil)
         precondition(SteamClient.entry(install:false).resolution==shared.resolution)
         precondition(SteamClient.entry(install:true).resolution==shared.resolution)
@@ -349,8 +349,9 @@ func winios_steam_setup_reset(){}
         let english=SteamClient.entry(install:false).arguments
         precondition(english.contains("-language \"english\"") && !english.contains("-language schinese"))
         defaults.removeObject(forKey:SteamClient.argumentsKey)
-        defaults.set("-console -cef-force-32bit",forKey:SteamClient.argumentsKey)
-        precondition(!SteamClient.entry(install:false).arguments.contains("-cef-force-32bit"))
+        defaults.set("-console -cef-force-32bit -silent",forKey:SteamClient.argumentsKey)
+        let stripped=SteamClient.entry(install:false).arguments
+        precondition(!stripped.contains("-cef-force-32bit") && !stripped.contains("-silent"))
         defaults.removeObject(forKey:SteamClient.argumentsKey)
         LibraryModel.shared.entries=[]
         try SteamClient.registerLibraries()

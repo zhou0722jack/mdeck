@@ -66,14 +66,18 @@ final class LibraryController: ObservableObject {
     static let shared = LibraryController(); let commands = PassthroughSubject<String, Never>()
 }
 final class DeckAppearance: ObservableObject { static let shared = DeckAppearance(); @Published var animations = true }
-final class DeckSteamLaunchPreparation { static let shared = DeckSteamLaunchPreparation(); var presented = false }
+final class DeckSteamLaunchPreparation {
+    static let shared = DeckSteamLaunchPreparation()
+    var presented = false
+    func recordLaunchOrigin(_ rect: CGRect) {}
+}
 struct Palette {
     var background = Color.black, text = Color.white, muted = Color.gray, accent = Color.green
     var surface = Color.gray.opacity(0.1), line = Color.gray.opacity(0.3)
 }
 struct PaletteKey: EnvironmentKey { static let defaultValue = Palette() }
 extension EnvironmentValues { var deckPalette: Palette { get { self[PaletteKey.self] } set { self[PaletteKey.self] = newValue } } }
-struct DeckButtonStyle: ButtonStyle { var primary = false; func makeBody(configuration: Configuration) -> some View { configuration.label } }
+struct DeckButtonStyle: ButtonStyle { var primary = false; var steamAccent = false; func makeBody(configuration: Configuration) -> some View { configuration.label } }
 struct DeckHomeRise: ViewModifier { let index: Int; let enabled: Bool; func body(content: Content) -> some View { content } }
 struct SteamGameArtwork: View { let appID: Int; var backdrop = false; var body: some View { Color.gray } }
 struct SteamDownloadStatus: View { let download: SteamOwnedLibrary.Download; var body: some View { Color.clear } }

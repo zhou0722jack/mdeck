@@ -2478,7 +2478,9 @@ struct ContentView: View {
         launchAfterJIT = nil
         library.startingJIT = nil
         if !started, steamPreparation.phase == .starting {
-            steamPreparation.fail(L("JIT was not enabled. Steam has not started."))
+            steamPreparation.fail(steamPreparation.kind == .steam
+                ? L("JIT was not enabled. Steam has not started.")
+                : L("JIT was not enabled. The session has not started."))
         }
         guard started, StikJITHelper.ready, library.current == nil, wine_process_is_running() == 0 else {
             logStore.log("[jit-on-play] JIT did not come on: the game was not started")
@@ -2617,7 +2619,12 @@ struct ContentView: View {
                 library.save(SteamClient.settingsEntry)
             }
             let selectedArchitecture = SteamClient.architecture
+            let steamGameID = entry.steamClientAppID
+            let steamCover = steamGameID.flatMap { id in library.entries.first(where: { $0.steamAppID == id })?.coverFile }
             steamPreparation.request(target: SteamClient.windowsExecutable, installer: false,
+                                     kind: steamGameID == nil ? .steam : .steamGame,
+                                     title: steamGameID == nil ? nil : entry.title,
+                                     coverFile: steamCover,
                                      prepareClient: { try await SteamClient.prepareSelectedClient(selectedArchitecture) }) { request in
                 library.error = nil
                 library.restartNotice = nil
@@ -2633,7 +2640,25 @@ struct ContentView: View {
             }
             TouchControlsHost.attach()
         } else {
-            launchPreparedLibraryEntry(entry)
+            if let appID = entry.steamAppID {
+                guard cloudClear(appID, name: entry.title, retry: { launchLibraryEntry(entry) }) else { return }
+            }
+            library.error = nil
+            library.restartNotice = nil
+            library.jitNotice = nil
+            let launchKind: DeckSteamLaunchPreparation.LaunchKind = (entry.desktop == true && entry.bigPicture != true) ? .desktop : .game
+            steamPreparation.request(target: entry.launchWindowsPath, installer: false,
+                                     kind: launchKind, title: entry.title, coverFile: entry.coverFile,
+                                     skipComponents: true) { request in
+                library.error = nil
+                library.restartNotice = nil
+                library.jitNotice = nil
+                launchPreparedLibraryEntry(entry, steamRequest: request)
+                if let message = library.error ?? library.restartNotice ?? library.jitNotice {
+                    steamPreparation.fail(message)
+                }
+            }
+            TouchControlsHost.attach()
         }
     }
 
@@ -2672,7 +2697,7 @@ struct ContentView: View {
         // continues from here once it is on.
         let launch = {
             if let steamRequest, !steamPreparation.permitsLaunch(steamRequest) { return }
-            startLibraryEntry(entry)
+            startLibraryEntry(entry, steamRequest: steamRequest)
         }
         guard jitReadyForLaunch(inLibrary: true, entry: entry.id, then: launch) else { return }
         launch()
@@ -2683,7 +2708,8 @@ struct ContentView: View {
     /// (EpicLibrary.launchArguments), for this launch only. An EA game first gets its
     /// licence, the EA app's environment and Madeira's stand-in for the EA app's local
     /// service (EALibrary.prepareLaunch); every other launch starts without that environment.
-    private func startLibraryEntry(_ entry: LibraryEntry, epicReady: Bool = false, eaReady: Bool = false) {
+    private func startLibraryEntry(_ entry: LibraryEntry, steamRequest: UUID? = nil, epicReady: Bool = false, eaReady: Bool = false) {
+        if let steamRequest, !steamPreparation.permitsLaunch(steamRequest) { return }
         guard SteamOwnedLibrary.shared.deleting.isEmpty else {
             library.preparing = nil
             library.error = L("Wait for the file operation to finish."); return
@@ -2697,7 +2723,7 @@ struct ContentView: View {
             Task { @MainActor in
                 do {
                     try await EALibrary.shared.prepareLaunch(entry)
-                    startLibraryEntry(entry, epicReady: epicReady, eaReady: true)
+                    startLibraryEntry(entry, steamRequest: steamRequest, epicReady: epicReady, eaReady: true)
                 } catch {
                     LogStore.shared.log("[ea-launch] offer=\(offer) not started: \(error.localizedDescription)", level: .error)
                     library.error = LF("This EA game could not be prepared: %@", String(describing: (error.localizedDescription)))
@@ -2710,7 +2736,7 @@ struct ContentView: View {
                 do {
                     let arguments = try await EpicLibrary.shared.launchArguments(appName: app)
                     LibraryEntry.setTransientArguments(arguments, for: entry.id)
-                    startLibraryEntry(entry, epicReady: true)
+                    startLibraryEntry(entry, steamRequest: steamRequest, epicReady: true)
                 } catch {
                     LogStore.shared.log("[epic-launch] app=\(app) not started: no sign-in arguments", level: .error)
                     library.error = LF("This Epic game could not get its sign-in from Epic: %@", String(describing: (error.localizedDescription)))
@@ -2767,7 +2793,7 @@ struct ContentView: View {
             game.lastPlayed = Date(); library.save(game)
         }
         library.begin(entry, remember: entry.steamClientAppID == nil)
-        if SteamClient.owns(entry), steamPreparation.sessionStarted(entry.id) { DeckSteamNativeFrames.begin() }
+        if steamPreparation.sessionStarted(entry.id), SteamClient.owns(entry) { DeckSteamNativeFrames.begin() }
         runWineFullSequence(profile: entry)
     }
 
@@ -4616,7 +4642,7 @@ struct TouchControlsOverlay: View {
                 .font(.system(size: 18, weight: .regular))
                 .foregroundStyle(.white.opacity(dim ? 0.35 : 1.0))
                 .frame(width: 44, height: 44)
-                .background(GlassShape(circle: true))
+                .glassFace(GlassShape(circle: true, interactive: true))
         }
         .buttonStyle(.plain)
     }
@@ -4635,6 +4661,7 @@ struct GlassShape: View {
     /// The touch controls' Solid button style (TouchControlStyle): a plain opaque
     /// disc in place of the glass, the tint as its colour.
     var solid = false
+    var interactive = false
     fileprivate var shape: AnyShape {
         if circle { return AnyShape(Circle()) }
         if capsule { return AnyShape(Capsule()) }
@@ -4655,11 +4682,8 @@ extension View {
         if g.solid {
             self.background(g.shape.fill(g.tint ?? TouchControlStyle.solidFill))
         } else if #available(iOS 26.0, *) {
-            if let tint = g.tint {
-                self.glassEffect(.regular.tint(tint.opacity(0.55)), in: g.shape)
-            } else {
-                self.glassEffect(.regular, in: g.shape)
-            }
+            let base: Glass = g.tint.map { .regular.tint($0.opacity(0.55)) } ?? .regular
+            self.glassEffect(g.interactive ? base.interactive() : base, in: g.shape)
         } else {
             self.background {
                 g.shape.fill(.ultraThinMaterial)

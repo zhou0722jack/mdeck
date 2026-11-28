@@ -30,6 +30,10 @@ final class SteamOwnedLibrary: ObservableObject {
 final class LibraryModel: ObservableObject {
     static let shared = LibraryModel(); @Published var launching = false
 }
+final class DeckSteamLaunchPreparation {
+    static let shared = DeckSteamLaunchPreparation()
+    func recordLaunchOrigin(_ rect: CGRect) {}
+}
 struct SteamGameArtwork: View { let appID: Int; var backdrop = false; var body: some View { Color.gray } }
 struct SteamDownloadStatus: View { let download: SteamOwnedLibrary.Download; var body: some View { Color.clear } }
 struct LibraryDetail: View { let entry: LibraryEntry; let play: (LibraryEntry) -> Void; var body: some View { Color.clear } }
@@ -38,6 +42,7 @@ struct PaletteKey: EnvironmentKey { static let defaultValue = Palette() }
 extension EnvironmentValues { var deckPalette: Palette { get { self[PaletteKey.self] } set { self[PaletteKey.self] = newValue } } }
 struct DeckButtonStyle: ButtonStyle {
     var primary = false
+    var steamAccent = false
     func makeBody(configuration: Configuration) -> some View { configuration.label }
 }
 enum SteamClient {
