@@ -6,8 +6,8 @@
 #include <FEXCore/Utils/IOSJITRegions.h>
 
 namespace FEXCore::MDeckSegments {
-inline constexpr unsigned SizeShift = 27;
-inline constexpr std::size_t Bytes = std::size_t {1} << SizeShift;
+inline constexpr std::size_t MinimumBytes = std::size_t {1} << 27;
+inline constexpr std::size_t Bytes = std::size_t {1} << 28;
 inline unsigned Policy {}; // 0 unconfigured, 1 off, 2 CEF opt-in
 inline Allocator::IOSJIT::Range MainPool {}, LowPool {};
 
@@ -68,6 +68,7 @@ inline BudgetOwner ReadBudgetOwner() {
 }
 // Also read with LDAR in emitted indirect-exit code. Use a naturally aligned
 // integer (not the representation of std::atomic) and pair with release stores.
+alignas(sizeof(uint64_t)) inline uint64_t ActiveSecondShift {};
 alignas(sizeof(uintptr_t)) inline uintptr_t ActiveSecondRX {};
 
 constexpr bool Contains(uintptr_t Base, std::size_t Size, uintptr_t PC) {
@@ -77,9 +78,10 @@ constexpr bool Fits(std::size_t Capacity, std::size_t Offset, std::size_t Count)
   return Offset <= Capacity && Count <= Capacity - Offset;
 }
 enum class Segment : uint8_t { First, Second, Outside };
-constexpr Segment Classify(uintptr_t First, std::size_t FirstUsable, uintptr_t Second, std::size_t Guard, uintptr_t PC) {
+constexpr Segment Classify(uintptr_t First, std::size_t FirstUsable, uintptr_t Second, std::size_t SecondBytes,
+                           std::size_t Guard, uintptr_t PC) {
   if (Contains(First, FirstUsable, PC)) return Segment::First;
-  if (Guard < Bytes && Contains(Second, Bytes - Guard, PC)) return Segment::Second;
+  if (Guard < SecondBytes && Contains(Second, SecondBytes - Guard, PC)) return Segment::Second;
   return Segment::Outside;
 }
 
@@ -99,6 +101,7 @@ class SecondSegment {
   using Free = void (*)(void*, std::size_t);
   using ReleaseReport = void (*)(const BudgetOwner&);
   uintptr_t RX {};
+  std::size_t BytesAllocated {};
   Free Release {};
   ReleaseReport ReportRelease {};
   BudgetOwner Owner {};
@@ -118,7 +121,8 @@ public:
       // No group refs remain. Clear the emitted lookup guard before this VA can
       // be reused, but don't release the budget until VirtualFree returns.
       __atomic_store_n(&ActiveSecondRX, uintptr_t {}, __ATOMIC_RELEASE);
-      Release(reinterpret_cast<void*>(Base), Bytes);
+      __atomic_store_n(&ActiveSecondShift, uint64_t {}, __ATOMIC_RELEASE);
+      Release(reinterpret_cast<void*>(Base), BytesAllocated);
       __atomic_store_n(&PublishedOwner.Generation, uint64_t {}, __ATOMIC_SEQ_CST);
       __atomic_store_n(&Reserved, 0u, __ATOMIC_RELEASE);
       if (ReportRelease) ReportRelease(Owner);
@@ -126,6 +130,7 @@ public:
   }
 
   uintptr_t Address() const { return __atomic_load_n(&RX, __ATOMIC_ACQUIRE); }
+  std::size_t Capacity() const { return __atomic_load_n(&BytesAllocated, __ATOMIC_ACQUIRE); }
   const BudgetOwner& AttachedOwner() const { return Owner; }
 
   template<typename Alloc, typename NewId>
@@ -135,8 +140,15 @@ public:
     if (Guard >= Bytes || !Fits(Bytes - Guard, 0, Required)) return Append::TooLarge;
     unsigned Expected = 0;
     if (!__atomic_compare_exchange_n(&Reserved, &Expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return Append::Budget;
-    if (const auto Base = reinterpret_cast<uintptr_t>(Allocate(Bytes))) {
+    std::size_t AllocationSize = Bytes;
+    auto Base = reinterpret_cast<uintptr_t>(Allocate(AllocationSize));
+    if (!Base && Fits(MinimumBytes - Guard, 0, Required)) {
+      AllocationSize = MinimumBytes;
+      Base = reinterpret_cast<uintptr_t>(Allocate(AllocationSize));
+    }
+    if (Base) {
       Release = FreeRegion;
+      __atomic_store_n(&BytesAllocated, AllocationSize, __ATOMIC_RELEASE);
       ReportRelease = OnRelease;
       Generation = GetId();
       Identity.Generation = Generation;
@@ -150,6 +162,7 @@ public:
       __atomic_store_n(&PublishedOwner.Generation, Owner.Generation, __ATOMIC_SEQ_CST);
       // The emitted guard must see the physical range before any thread can
       // publish a guest entry pointing into it.
+      __atomic_store_n(&ActiveSecondShift, AllocationSize == Bytes ? 28u : 27u, __ATOMIC_RELEASE);
       __atomic_store_n(&ActiveSecondRX, Base, __ATOMIC_RELEASE);
       __atomic_store_n(&RX, Base, __ATOMIC_RELEASE);
       return Append::Added;

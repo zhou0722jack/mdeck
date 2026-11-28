@@ -346,7 +346,10 @@ static size_t ios_pool_code_cap( size_t total, size_t head, size_t tail,
     if (head <= total && tail <= total - head && hole <= total - head - tail &&
         reserve < total - head - tail - hole)
         room = total - head - tail - hole - reserve;
-    while (cap < 128u * 1024 * 1024 && cap * 2 <= room) cap *= 2;
+    /* FEX's MAX_CODE_SIZE remains 128 MiB. Only the CEF dual-segment opt-in
+     * requests 256 MiB; JIT.cpp checks IsInt26 and uses an indirect thunk when
+     * a direct branch would exceed the +/-128 MiB range. */
+    while (cap < 256u * 1024 * 1024 && cap * 2 <= room) cap *= 2;
     return cap;
 }
 
@@ -440,7 +443,7 @@ size_t ios_jit_low_size_global;
 static volatile size_t ios_jit_low_reserved;   /* C's bump: bytes carved from its bottom */
 static int ios_jit_low_full_logged;
 #define IOS_POOL_LOW_MIN       (16u * 1024 * 1024)
-#define IOS_POOL_LOW_CARVE_MAX 0x8000000u         /* TAIL_MAX: FEX's own branch-range limit */
+#define IOS_POOL_LOW_CARVE_MAX 0x10000000u        /* 256 MiB dual-segment opt-in; FEX MAX_CODE_SIZE remains 128 MiB */
 
 /* 1 for an address in region C's RX side / RW side. Lock-free and async-signal-safe:
  * the Mach and signal handlers in signal_arm64_ios.c call these. */

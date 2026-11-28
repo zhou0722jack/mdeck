@@ -72,6 +72,7 @@ assert handle.index('JITPoolMeter.note(raw)') < handle.index('if suppressed { re
 print("PASS: the meter counts with Live logs off")
 with tempfile.TemporaryDirectory(prefix='madeira-jit-meter-') as directory:
     source = Path(directory) / 'main.swift'; binary = Path(directory) / 'check'
-    source.write_text((root / 'app/Madeira/JITPoolMeter.swift').read_text() + '\n' + checks)
+    source.write_text('func LF(_ format: String, _ value: String) -> String { String(format: format, value) }\n' +
+                      (root / 'app/Madeira/JITPoolMeter.swift').read_text() + '\n' + checks)
     subprocess.run([SWIFTC, str(source), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)

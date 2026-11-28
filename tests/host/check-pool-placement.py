@@ -252,9 +252,11 @@ int main(void)
         size_t hole = ios_pool_hole_between(total, head, tail, native_lo, native_hi + 240 * MB);
         size_t room = total > head + tail + hole + 48 * MB ? total - head - tail - hole - 48 * MB : 0;
         size_t old = 16 * MB;
-        while (old < 128 * MB && old * 2 <= room) old *= 2;
+        while (old < 256 * MB && old * 2 <= room) old *= 2;
         CHECK(ios_pool_code_cap(total, head, tail, native_lo, native_hi + 240 * MB, 48 * MB) == old);
     }
+    CHECK(ios_pool_code_cap(512 * MB, 0, 0, 0, 0, 256 * MB) == 256 * MB);
+    CHECK(ios_pool_code_cap(384 * MB, 0, 0, 0, 0, 256 * MB) == 128 * MB);
     puts("PASS: bounded headroom parser and 10,000 default-budget comparisons, including exhausted cursors");
 
     CHECK(!launch_case(0, 48 * MB));

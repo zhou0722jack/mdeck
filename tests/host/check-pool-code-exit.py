@@ -85,7 +85,7 @@ fixture = r'''
 #define FALLBACK_TAIL 2
 #define FALL_THROUGH 3
 #define MEM_RELEASE 0x8000
-#define IOS_POOL_LOW_CARVE_MAX 0x8000000u
+#define IOS_POOL_LOW_CARVE_MAX 0x10000000u
 #define IOS_POOL_REUSE_GRACE_SEC 3
 static time_t fake_now;
 static time_t fake_time(time_t *t) { if (t) *t = fake_now; return fake_now; }
@@ -103,6 +103,7 @@ static pthread_mutex_t ios_tail_carve_lock = PTHREAD_MUTEX_INITIALIZER;
 static uintptr_t owner;
 static int scan_busy, scans, occupied;
 static void *ios_jit_current_peb(void) { return (void *)owner; }
+static uintptr_t ios_wow_base(void) __attribute__((unused));
 static uintptr_t ios_wow_base(void) { return 0; }
 static int ios_tail_carve_scan(const void *base, size_t size, int strict)
 { (void)base; (void)size; CHECK(strict == 1); CHECK(++scans < 64); return scan_busy; }   /* < 64: no retry loop */

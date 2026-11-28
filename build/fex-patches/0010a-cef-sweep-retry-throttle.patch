@@ -1,0 +1,12 @@
+diff --git a/FEXCore/Source/Interface/Core/CPUBackend.cpp b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+--- a/FEXCore/Source/Interface/Core/CPUBackend.cpp
++++ b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+@@ -1047,7 +1047,7 @@
+       if (IosSweepLastSkipped.load(std::memory_order_relaxed) == 0 || IosSweepRetryLeft.load(std::memory_order_relaxed) == 0) {
+         return;
+       }
+-      if ((IosSweepThrottle.fetch_add(1, std::memory_order_relaxed) & 15) != 15) {
++      if ((IosSweepThrottle.fetch_add(1, std::memory_order_relaxed) & 63) != 63) {
+         return;
+       }
+       Retry = true;

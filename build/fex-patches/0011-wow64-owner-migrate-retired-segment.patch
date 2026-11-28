@@ -137,11 +137,11 @@ diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
 @@ -1326,6 +1341,8 @@
      const bool Segments = FEXCore::MDeckSegments::Configure(getenv("MADEIRA_FEX_DUAL_CODE_SEGMENTS"), CEF && Compatible,
          getenv("WINE_IOS_JIT_RX"), getenv("WINE_IOS_JIT_SIZE"), getenv("WINE_IOS_JIT_RW"), getenv("WINE_IOS_JIT_TAIL_REGION"));
--    LogMan::Msg::IFmt("[fex-segments] path=wow64 mode={} target={} compatible={} extra-budget-mib=128",
+-    LogMan::Msg::IFmt("[fex-segments] path=wow64 mode={} target={} compatible={} extra-budget-mib=256 fallback-mib=128",
 -        Segments ? "dual" : "off", CEF ? "cef" : "other", Compatible);
 +    const char* OwnerMigration = Segments ? getenv("MADEIRA_FEX_DUAL_OWNER_MIGRATION") : nullptr;
 +    IosWowOwnerMigrationEnabled = OwnerMigration && OwnerMigration[0] == '1' && OwnerMigration[1] == '\0' && IosWowSweepEnabled();
-+    LogMan::Msg::IFmt("[fex-segments] path=wow64 mode={} target={} compatible={} extra-budget-mib=128 owner-migration={}",
++    LogMan::Msg::IFmt("[fex-segments] path=wow64 mode={} target={} compatible={} extra-budget-mib=256 fallback-mib=128 owner-migration={}",
 +        Segments ? "dual" : "off", CEF ? "cef" : "other", Compatible, IosWowOwnerMigrationEnabled ? "on" : "off");
      LogMan::Msg::IFmt("[fex-prev] path=wow64 mode={} target={} previous-budget-mib=128",
          FEXCore::MDeckPrevious::Configure(getenv("MADEIRA_FEX_PREVIOUS_CODE"), CEF && !Segments) ? "on" : "off", CEF ? "cef" : "other");

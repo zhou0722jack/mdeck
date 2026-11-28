@@ -46,8 +46,8 @@ diff --git a/FEXCore/Source/Interface/Core/CPUBackend.cpp b/FEXCore/Source/Inter
 +    constexpr size_t Guard = FEXCore::Utils::FEX_PAGE_SIZE;
 +    const auto PrimaryRX = reinterpret_cast<uintptr_t>(Group.Ptr);
 +    const auto Result = Group.MDeckSecond.TryAttach(Required, Guard, [](size_t Size) -> void* {
-+      // Exactly one optional attempt using the same EC_CODE carve and headroom
-+      // policy as a regular buffer; no halve-and-retry or general RWX fallback.
++      // Both requested sizes use the same EC_CODE carve and headroom policy
++      // as a regular buffer. Never accept a pool-external address.
 +      auto* P = static_cast<uint8_t*>(FEXCore::Allocator::VirtualAlloc(Size, true));
 +      if (!P) return nullptr;
 +      if (!PoolContains(reinterpret_cast<uintptr_t>(P), Size)) {
@@ -73,10 +73,10 @@ diff --git a/FEXCore/Source/Interface/Core/CPUBackend.cpp b/FEXCore/Source/Inter
 +    }
 +    if (__atomic_fetch_add(&ReportCount, 1u, __ATOMIC_RELAXED) < 32) {
 +      const auto Owner = Result == Append::Budget ? ReadBudgetOwner() : Group.MDeckSecond.AttachedOwner();
-+      LogMan::Msg::IFmt("[fex-segments] append={} primary=0x{:x} second=0x{:x} used={} requested={} pid={:04x} "
++      LogMan::Msg::IFmt("[fex-segments] append={} primary=0x{:x} second=0x{:x} second_bytes={} used={} requested={} pid={:04x} "
 +                       "request_owner={} request_generation={} budget_pid={:04x} budget_owner={} budget_primary_generation={} budget_generation={} "
 +                       "budget_primary=0x{:x} budget_second=0x{:x}",
-+                       AppendName(Result), PrimaryRX, Group.MDeckSecond.Address(), LatestOffset, Required, SegmentBudgetPID(),
++                       AppendName(Result), PrimaryRX, Group.MDeckSecond.Address(), Group.MDeckSecond.Capacity(), LatestOffset, Required, SegmentBudgetPID(),
 +                       MDeckReasonOwner, Group.MDeckReasonGeneration, Owner.PID, Owner.Manager, Owner.PrimaryGeneration,
 +                       Owner.Generation, Owner.PrimaryRX, Owner.SecondRX);
 +    }
@@ -140,7 +140,7 @@ diff --git a/FEXCore/Source/Interface/Core/CPUBackend.h b/FEXCore/Source/Interfa
  
  #include <FEXCore/Utils/CompilerDefs.h>
  #include <FEXCore/Utils/SignalScopeGuards.h>
-@@ -54,6 +58,27 @@
+@@ -54,6 +58,29 @@
    struct CodeBuffer {
      uint8_t* Ptr;
      size_t AllocatedSize; // including guard page; see UsableSize()
@@ -152,7 +152,8 @@ diff --git a/FEXCore/Source/Interface/Core/CPUBackend.h b/FEXCore/Source/Interfa
 +      return reinterpret_cast<uintptr_t>(Ptr);
 +    }
 +    size_t ActiveCodeUsableSize() const {
-+      return MDeckSecond.Address() ? MDeckSegments::Bytes - FEXCore::Utils::FEX_PAGE_SIZE : UsableSize();
++      const auto SecondRX = MDeckSecond.Address();
++      return SecondRX ? MDeckSecond.Capacity() - FEXCore::Utils::FEX_PAGE_SIZE : UsableSize();
 +    }
 +    uint64_t ActiveCodeGeneration() const {
 +      return MDeckSecond.Address() ? MDeckSecond.Generation : MDeckReasonGeneration;
@@ -161,14 +162,15 @@ diff --git a/FEXCore/Source/Interface/Core/CPUBackend.h b/FEXCore/Source/Interfa
 +      return MDeckSecond.Address() ? MDeckSecond.Offset : PrimaryOffset;
 +    }
 +    MDeckSegments::Segment SegmentForAddress(uintptr_t PC) const {
-+      return MDeckSegments::Classify(reinterpret_cast<uintptr_t>(Ptr), UsableSize(),
-+                                     MDeckSecond.Address(), FEXCore::Utils::FEX_PAGE_SIZE, PC);
++      const auto SecondRX = MDeckSecond.Address();
++      return MDeckSegments::Classify(reinterpret_cast<uintptr_t>(Ptr), UsableSize(), SecondRX,
++                                     SecondRX ? MDeckSecond.Capacity() : 0, FEXCore::Utils::FEX_PAGE_SIZE, PC);
 +    }
 +#endif
  
      fextl::unique_ptr<GuestToHostMap> LookupCache;
  
-@@ -82,6 +107,12 @@
+@@ -82,6 +109,12 @@
     */
    class CodeBufferManager {
    public:
@@ -181,7 +183,7 @@ diff --git a/FEXCore/Source/Interface/Core/CPUBackend.h b/FEXCore/Source/Interfa
      // Get the CodeBuffer that was most recently allocated.
      // This is the only CodeBuffer that data may be written to.
      fextl::shared_ptr<CodeBuffer> GetLatest();
-@@ -126,6 +157,11 @@
+@@ -126,6 +159,11 @@
        fextl::map<uint64_t, uint8_t*> EntryPoints;
        // The total size of the codeblock from [BlockBegin, BlockBegin+Size).
        size_t Size;
@@ -193,7 +195,7 @@ diff --git a/FEXCore/Source/Interface/Core/CPUBackend.h b/FEXCore/Source/Interfa
      };
  
      // Header that can live at the start of a JIT block.
-@@ -183,11 +219,11 @@
+@@ -183,11 +221,11 @@
       */
      [[nodiscard]]
      virtual CompiledCode CompileCode(uint64_t Entry, uint64_t Size, bool SingleInst, const FEXCore::IR::IRListView* IR,
@@ -992,7 +994,7 @@ diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.c
 +                            !Get_ENABLELAZYCODECACHINGWIP() && !Get_ENABLECODECACHEVALIDATION();
 +    const bool Segments = FEXCore::MDeckSegments::Configure(getenv("MADEIRA_FEX_DUAL_CODE_SEGMENTS"), CEF && Compatible,
 +        getenv("WINE_IOS_JIT_RX"), getenv("WINE_IOS_JIT_SIZE"), getenv("WINE_IOS_JIT_RW"), getenv("WINE_IOS_JIT_TAIL_REGION"));
-+    LogMan::Msg::IFmt("[fex-segments] path=arm64ec mode={} target={} compatible={} extra-budget-mib=128",
++    LogMan::Msg::IFmt("[fex-segments] path=arm64ec mode={} target={} compatible={} extra-budget-mib=256 fallback-mib=128",
 +        Segments ? "dual" : "off", CEF ? "cef" : "other", Compatible);
 +    LogMan::Msg::IFmt("[fex-prev] path=arm64ec mode={} target={} previous-budget-mib=128",
 +        FEXCore::MDeckPrevious::Configure(getenv("MADEIRA_FEX_PREVIOUS_CODE"), CEF && !Segments) ? "on" : "off", CEF ? "cef" : "other");
@@ -1034,7 +1036,7 @@ diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
 +                            !Get_ENABLELAZYCODECACHINGWIP() && !Get_ENABLECODECACHEVALIDATION();
 +    const bool Segments = FEXCore::MDeckSegments::Configure(getenv("MADEIRA_FEX_DUAL_CODE_SEGMENTS"), CEF && Compatible,
 +        getenv("WINE_IOS_JIT_RX"), getenv("WINE_IOS_JIT_SIZE"), getenv("WINE_IOS_JIT_RW"), getenv("WINE_IOS_JIT_TAIL_REGION"));
-+    LogMan::Msg::IFmt("[fex-segments] path=wow64 mode={} target={} compatible={} extra-budget-mib=128",
++    LogMan::Msg::IFmt("[fex-segments] path=wow64 mode={} target={} compatible={} extra-budget-mib=256 fallback-mib=128",
 +        Segments ? "dual" : "off", CEF ? "cef" : "other", Compatible);
 +    LogMan::Msg::IFmt("[fex-prev] path=wow64 mode={} target={} previous-budget-mib=128",
 +        FEXCore::MDeckPrevious::Configure(getenv("MADEIRA_FEX_PREVIOUS_CODE"), CEF && !Segments) ? "on" : "off", CEF ? "cef" : "other");

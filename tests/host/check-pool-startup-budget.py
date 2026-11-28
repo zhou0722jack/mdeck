@@ -29,7 +29,7 @@ def function(source, signature, closing='\n}'):
 
 ec = native[native.index('size_t alloc_size = (*size_ptr + 0x3FFF) & ~0x3FFFUL;'):]
 ec = ec[:ec.index('size_t reserve_offset, tail_added, tail_skipped = 0;')]
-assert 'int low_ok = ios_jit_low_size_global && !ios_wow_base();' in ec
+assert 'int low_ok = ios_jit_low_size_global != 0;' in ec
 assert ec.count('goto retry_code_carve_reuse;') == 2
 assert ec.count('ios_tail_carve_ready( &ios_tail_carves[') == 2, 'cap lift and reuse share one readiness rule'
 assert 'if (kept_large_carve && !reuse_all_carves)' in ec
@@ -61,7 +61,7 @@ c_fixture = r'''
 #define STATUS_SUCCESS 0
 #define STATUS_NO_MEMORY -1
 #define FALLBACK_TAIL 2
-#define IOS_POOL_LOW_CARVE_MAX 0x8000000u
+#define IOS_POOL_LOW_CARVE_MAX 0x10000000u
 #define IOS_POOL_REUSE_GRACE_SEC 3
 static void *ios_jit_rx_base_global, *ios_jit_rw_base_global;
 static uintptr_t ios_jit_low_rx_global, ios_jit_low_rw_global;
@@ -70,11 +70,10 @@ static volatile size_t ios_jit_low_reserved;
 static size_t jit_pool_offset, ios_jit_tail_reserved, ios_pool_head_reserve;
 static size_t ios_jit_hole_off_eff, ios_jit_hole_end_eff;
 static size_t ios_jit_hole2_off, ios_jit_hole2_end;
-static int ios_jit_low_full_logged, wow, lose_race;
+static int ios_jit_low_full_logged, lose_race;
 static unsigned ios_tail_carve_n;
 static pthread_mutex_t ios_tail_carve_lock = PTHREAD_MUTEX_INITIALIZER;
 ''' + carve_table + r'''
-static uintptr_t ios_wow_base(void) { return wow; }
 static void *ios_jit_current_peb(void) { return (void *)(uintptr_t)1; }
 static int ios_tail_carve_scan(const void *base, size_t size, int strict)
 { (void)base; (void)size; (void)strict; return 0; }
@@ -106,7 +105,7 @@ static void reset(void *memory)
     ios_jit_tail_reserved = ios_jit_hole_off_eff = ios_jit_hole_end_eff = 0;
     ios_jit_hole2_off = ios_jit_hole2_end = 0;
     ios_pool_head_reserve = 128 * MB;
-    ios_jit_low_full_logged = wow = lose_race = 0;
+    ios_jit_low_full_logged = lose_race = 0;
     ios_tail_carve_n = 1;
     ios_tail_carves[0].off = (size_t)(ios_jit_low_rx_global + 2 * MB - (uintptr_t)ios_jit_rx_base_global);
     ios_tail_carves[0].size = 16 * MB;
@@ -209,18 +208,13 @@ int main(void)
     puts("PASS: fitting C to 312MB keeps the helper's 32MB buffer and game startup allocations outside the main pool; 304MB reproduces the fallback");
 
     reset(memory);
-    wow = 1;
-    request = 0x4000;
-    CHECK(allocate(&request, &ret) == FALLBACK_TAIL);
-    CHECK(ios_tail_carves[0].free && ios_jit_low_reserved == used);
-    reset(memory);
     ios_jit_low_size_global = 0;
     ios_tail_carve_n = 0;
     request = 0x4000;
     CHECK(allocate(&request, &ret) == FALLBACK_TAIL);
     CHECK(!ios_jit_tail_reserved && ios_jit_low_reserved == used);
     free(memory);
-    puts("PASS: WoW64 never receives region-C memory; disabling region C retains the normal tail path");
+    puts("PASS: disabling region C retains the normal tail path");
     return 0;
 }
 '''
