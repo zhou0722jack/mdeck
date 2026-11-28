@@ -15,12 +15,17 @@ enum SteamClientSignInRules {
     }
     struct Account: Equatable { let name: String; let subject: UInt64 }
 
+    private static func isSelectedUser(_ user: SteamValue) -> Bool {
+        if let mostRecent = user["mostrecent"]?.string { return mostRecent == "1" }
+        return user["autologin"]?.string == "1" || user["allowautologin"]?.string == "1"
+    }
+
     /// A single explicitly selected account is metadata only. Multiple
     /// MostRecent users are ambiguous and must never choose a login for us.
     static func selectedAccount(loginUsers: Data) -> Account? {
         guard var parser = try? SteamKeyValues(loginUsers), let tree = try? parser.read(),
               let users = tree["users"] else { return nil }
-        let recent = users.fields.filter { $0.value["mostrecent"]?.string == "1" }
+        let recent = users.fields.filter { isSelectedUser($0.value) }
         guard recent.count == 1, let entry = recent.first, let subject = UInt64(entry.key),
               subject >> 32 == 0x01100001, subject & 0xffffffff != 0,
               let name = entry.value["accountname"]?.string, !name.isEmpty, name.utf8.count <= 128,
@@ -29,7 +34,7 @@ enum SteamClientSignInRules {
     }
     static func invalidSelection(loginUsers: Data) -> Bool {
         guard var parser = try? SteamKeyValues(loginUsers), let tree = try? parser.read(), let users = tree["users"] else { return true }
-        let count = users.fields.filter { $0.value["mostrecent"]?.string == "1" }.count
+        let count = users.fields.filter { isSelectedUser($0.value) }.count
         return count > 1 || (count == 1 && selectedAccount(loginUsers: loginUsers) == nil)
     }
 
@@ -78,7 +83,7 @@ enum SteamClientSignInRules {
     static func account(_ candidate: Candidate, loginUsers: Data) -> Account? {
         guard var parser = try? SteamKeyValues(loginUsers), let tree = try? parser.read(),
               let users = tree["users"], let user = users[String(candidate.subject)],
-              user["mostrecent"]?.string == "1", let name = user["accountname"]?.string,
+              isSelectedUser(user), let name = user["accountname"]?.string,
               !name.isEmpty, name.utf8.count <= 128, !name.contains("\0"),
               name == name.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
         return Account(name: name, subject: candidate.subject)
@@ -179,7 +184,9 @@ private enum SteamClientPendingStore {
     private var reportedInvalidCandidate = false
     private var reportedProbeCodes: Set<UInt32> = []
     private var observers: [NSObjectProtocol] = []
-    private var loginURL: URL { LibraryModel.drive.appendingPathComponent(SteamClient.clientDirectory + "/config/loginusers.vdf") }
+    private var loginURL: URL {
+        loginUsersURL(in: LibraryModel.drive.appendingPathComponent(SteamClient.clientDirectory))
+    }
     private var windowsRunning: Bool {
         LibraryModel.shared.current != nil || wine_process_is_running() != 0 || wineserver_is_running() != 0
     }
@@ -289,7 +296,7 @@ private enum SteamClientPendingStore {
                       file.resolvingSymlinksInPath().path.hasPrefix(folder.resolvingSymlinksInPath().path + "/")
                   }) else { continue }
             installed = true
-            let url = folder.appendingPathComponent("config/loginusers.vdf")
+            let url = loginUsersURL(in: folder)
             if let data = readLoginUsers(at: url) {
                 if SteamClientSignInRules.invalidSelection(loginUsers: data) {
                     rereadNotice = L("The installed Steam account selection could not be read safely. Open that Steam client and select your account, then try again.")
@@ -356,6 +363,28 @@ private enum SteamClientPendingStore {
         defer { try? handle.close() }
         guard let data = try? handle.read(upToCount: 4 * 1024 * 1024 + 1), data.count <= 4 * 1024 * 1024 else { return nil }
         return data
+    }
+
+    private func loginUsersURL(in folder: URL) -> URL {
+        let fm = FileManager.default
+        let resolvedFolder = folder.resolvingSymlinksInPath().standardizedFileURL
+        guard let children = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isDirectoryKey]),
+              let config = children.first(where: { $0.lastPathComponent.caseInsensitiveCompare("config") == .orderedSame }),
+              (try? config.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else {
+            return folder.appendingPathComponent("config/loginusers.vdf")
+        }
+        let resolvedConfig = config.resolvingSymlinksInPath().standardizedFileURL
+        guard resolvedConfig.path.hasPrefix(resolvedFolder.path + "/"),
+              let files = try? fm.contentsOfDirectory(at: config, includingPropertiesForKeys: [.isRegularFileKey]),
+              let loginUsers = files.first(where: { $0.lastPathComponent.caseInsensitiveCompare("loginusers.vdf") == .orderedSame }),
+              (try? loginUsers.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
+            return folder.appendingPathComponent("config/loginusers.vdf")
+        }
+        let resolvedLoginUsers = loginUsers.resolvingSymlinksInPath().standardizedFileURL
+        guard resolvedLoginUsers.path.hasPrefix(resolvedConfig.path + "/") else {
+            return folder.appendingPathComponent("config/loginusers.vdf")
+        }
+        return loginUsers
     }
     private func account(for candidate: SteamClientSignInRules.Candidate) -> SteamClientSignInRules.Account? {
         if manualReread && rereadLoginURL == nil { return nil }

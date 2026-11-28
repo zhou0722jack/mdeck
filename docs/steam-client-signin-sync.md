@@ -20,8 +20,11 @@
    候选在回调返回前复制，不持有调用方指针。不改动 DPAPI 的输出、返回值或 LastError。
 3. App 校验完整头部与载荷为 JSON 对象，拒绝无算法或 `none` 算法的候选；仅保留
    声明由 Steam 签发、同时具有 `client` 和 `derive` 用途、未过期的刷新令牌候选。
-   客户端 `config/loginusers.vdf` 只读，用于按令牌 subject 查找
-   `MostRecent=1` 的账户名；该文件和 JWT 自述本身都不是授权凭证。
+   客户端 `config/loginusers.vdf` 只读，用于按令牌 subject 查找所选账户名。
+   Win32 Steam 以 `MostRecent=1` 标记所选账号；Win64 Steam 未提供该字段时，
+   以 `AutoLogin=1` 或 `AllowAutoLogin=1` 识别。若 `MostRecent` 存在则严格使用它，
+   多个账号同时符合时拒绝猜选。查找目录和文件名时忽略大小写，并拒绝越出客户端目录的符号链接。
+   该文件和 JWT 自述本身都不是授权凭证。
 4. Windows/Wine 会话结束后，暂停 App 下载器并释放它原来的 CM 连接。
    使用短期 `SteamSession` 通过 TLS WebSocket 向 Valve CM 提交候选刷新令牌。
    只有真实 ClientLogonResponse 成功、会话认证完成且服务器返回的账号匹配，
@@ -44,7 +47,7 @@ CM 消息由项目既有的 `CMsgClientLogon` 与 `CMsgClientLogonResponse` 实�
 
 两个页面右上角提供“读取 Steam 登录”按钮，共用原有同步器。
 按钮优先检查当前选择的客户端目录；该客户端没有当前账号记录时，再检查另一位数的安装。
-账号记录不可读或出现多个 MostRecent 用户时停止，不据此猜选另一个账号。
+账号记录不可读或出现多个所选用户时停止，不据此猜选另一个账号。
 
 手动操作会重新读取 `loginusers.vdf` 和设备钥匙串中待同步的授权；也可重新验证与该账号
 匹配的现有 App 客户端授权。账号文件只提供账号选择信息，不是可直接导入的登录凭据。

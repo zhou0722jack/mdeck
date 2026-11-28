@@ -148,6 +148,18 @@ extension SteamClientSignInSync {
         precondition(SteamClientSignInRules.candidate(Data(token(expires: .distantPast).utf8)) == nil)
         precondition(SteamClientSignInRules.candidate(Data(repeating: 65, count: 20000)) == nil)
         precondition(SteamClientSignInRules.candidate(Data((refresh + "\0").utf8))?.refresh == refresh)
+        let autoLogin = "\"users\" { \"\(candidate.subject)\" { \"AccountName\" \"fixture_user\" \"AutoLogin\" \"1\" \"RememberPassword\" \"1\" \"timestamp\" \"1\" } }"
+        precondition(SteamClientSignInRules.selectedAccount(loginUsers: Data(autoLogin.utf8))?.subject == candidate.subject)
+        precondition(!SteamClientSignInRules.invalidSelection(loginUsers: Data(autoLogin.utf8)))
+        precondition(SteamClientSignInRules.account(candidate, loginUsers: Data(autoLogin.utf8))?.name == "fixture_user")
+        let allowAutoLogin = autoLogin.replacingOccurrences(of: "AutoLogin", with: "AllowAutoLogin")
+        precondition(SteamClientSignInRules.selectedAccount(loginUsers: Data(allowAutoLogin.utf8))?.subject == candidate.subject)
+        let explicitNotRecent = autoLogin.replacingOccurrences(of: "\"AutoLogin\" \"1\"", with: "\"MostRecent\" \"0\" \"AutoLogin\" \"1\"")
+        precondition(SteamClientSignInRules.selectedAccount(loginUsers: Data(explicitNotRecent.utf8)) == nil)
+        let ambiguousAutoLogin = "\"users\" { \"\(candidate.subject)\" { \"AccountName\" \"first\" \"AutoLogin\" \"1\" } \"\(candidate.subject + 1)\" { \"AccountName\" \"second\" \"AutoLogin\" \"1\" } }"
+        precondition(SteamClientSignInRules.selectedAccount(loginUsers: Data(ambiguousAutoLogin.utf8)) == nil)
+        precondition(SteamClientSignInRules.invalidSelection(loginUsers: Data(ambiguousAutoLogin.utf8)))
+        print("PASS: Win64 AutoLogin/AllowAutoLogin selection preserves explicit MostRecent=0 and rejects ambiguity")
         precondition(SteamClientSignInRules.candidate((refresh + "\0").data(using: .utf16LittleEndian)!)?.refresh == refresh)
         for header in [#"{"alg":"RS256","typ":"JWT"}"#, #"{ "typ": "JWT", "alg": "RS256" }"#,
                        "  {\"typ\":\"JWT\",\"alg\":\"RS256\"}", "\n{\n\"kid\":\"fixture\", \"alg\":\"RS256\", \"typ\":\"JWT\"\n}"] {
@@ -284,6 +296,18 @@ extension SteamClientSignInSync {
         LibraryModel.shared.current = nil; current.testTick(); await settle()
         precondition(current.phase == .synced)
         print("PASS: repeated clicks share one verification; manual reread waits for Windows instead of starting a second CM session")
+
+        let caseVariantClient = root.appendingPathComponent("Program Files/CaseVariant")
+        let caseVariantConfig = caseVariantClient.appendingPathComponent("Config")
+        try FileManager.default.createDirectory(at: caseVariantConfig, withIntermediateDirectories: true)
+        try Data([0x4d,0x5a]).write(to: caseVariantClient.appendingPathComponent("steam.exe"))
+        let caseVariantLogin = caseVariantConfig.appendingPathComponent("LoginUsers.vdf")
+        try autoLogin.write(to: caseVariantLogin, atomically: true, encoding: .utf8)
+        current = fresh(); SteamClient.clientDirectory = "Program Files/CaseVariant"
+        SteamClientPendingStore.values = [candidate]
+        current.rereadInstalledSignIn(); await settle()
+        precondition(current.phase == .synced && SteamSignIn.saved?.refreshToken == refresh)
+        print("PASS: case-varied Config/LoginUsers.vdf resolves and completes CM-verified sync")
 
         let client32 = root.appendingPathComponent("Program Files/Steam Client32")
         try FileManager.default.createDirectory(at: client32.appendingPathComponent("config"), withIntermediateDirectories: true)
