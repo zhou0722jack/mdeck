@@ -1,0 +1,53 @@
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+index cdee6ebb..e87c6b87 100644
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -4793,7 +4793,14 @@ struct ios_shared_futex_queue
+ {
+     void *next, *prev;
+     LONG lock;
+-};
++    volatile LONG waiters;
++} __attribute__((aligned(128)));
++_Static_assert( offsetof(struct ios_shared_futex_queue, next) == 0, "shared futex next offset" );
++_Static_assert( offsetof(struct ios_shared_futex_queue, prev) == 8, "shared futex prev offset" );
++_Static_assert( offsetof(struct ios_shared_futex_queue, lock) == 16, "shared futex lock offset" );
++_Static_assert( offsetof(struct ios_shared_futex_queue, waiters) == 20, "shared futex waiters offset" );
++_Static_assert( sizeof(struct ios_shared_futex_queue) == 128, "shared futex cache line size" );
++_Static_assert( _Alignof(struct ios_shared_futex_queue) == 128, "shared futex cache line alignment" );
+ static struct ios_shared_futex_queue ios_shared_futex_queues[256];
+ static const char ios_futex_shared_marker[] __attribute__((used)) = "ios-futex-shared rev=ml441";
+ void *ios_get_shared_futex_queues(void)
+@@ -4815,7 +4822,7 @@ void *ios_get_shared_futex_queues(void)
+  * writers wait on &Futex, readers on &Futex+2. */
+ static void ios_shared_futex_wake( const void *addr, int all )
+ {
+-    struct ios_q { void *next, *prev; LONG lock; } *q;
++    struct ios_q { void *next, *prev; LONG lock, waiters; } *q;
+     struct ios_e { void *next, *prev; const void *addr; unsigned int tid; } *e;
+     void *head, *cur;
+     unsigned int tids[64];
+diff --git a/dlls/ntdll/unix/system.c b/dlls/ntdll/unix/system.c
+index 8d3d78a1..c26f46bc 100644
+--- a/dlls/ntdll/unix/system.c
++++ b/dlls/ntdll/unix/system.c
+@@ -3298,13 +3298,16 @@ NTSTATUS WINAPI NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class,
+     TRACE( "(0x%08x,%p,0x%08x,%p)\n", class, info, size, ret_size );
+ 
++    struct ios_shared_futex_table { void *queues; ULONG stride, count; };
+     /* iOS-Madeira ml441 (#74): private class — hands every PE ntdll copy the
+      * address of the ONE process-wide futex queue table (unix sync.c), fixing
+      * the per-copy futex_queues split that lost RtlWakeAddress* wakes. */
+-    if ((unsigned int)class == 0xf00d && size == sizeof(void *))
++    if ((unsigned int)class == 0xf00e && size == sizeof(struct ios_shared_futex_table))
+     {
+         extern void *ios_get_shared_futex_queues(void);
+         if (!info) return STATUS_ACCESS_VIOLATION;
+-        *(void **)info = ios_get_shared_futex_queues();
+-        if (ret_size) *ret_size = sizeof(void *);
++        ((struct ios_shared_futex_table *)info)->queues = ios_get_shared_futex_queues();
++        ((struct ios_shared_futex_table *)info)->stride = 128;
++        ((struct ios_shared_futex_table *)info)->count = 256;
++        if (ret_size) *ret_size = sizeof(struct ios_shared_futex_table);
+         return STATUS_SUCCESS;
+     }

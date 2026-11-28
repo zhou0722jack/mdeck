@@ -38,6 +38,7 @@
     "check-previous-code.py",
     "check-dual-code-segments.py",
     "check-fex-l1-index.py",
+    "check-wine-sync-fastpaths.py",
     "check-steam-alloc-stats.py",
     "check-steam-surface-stats.py",
     "check-abc-jit-probe.py",

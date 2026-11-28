@@ -1,0 +1,161 @@
+diff --git a/dlls/ntdll/sync.c b/dlls/ntdll/sync.c
+index b6e0c060..4eab7632 100644
+--- a/dlls/ntdll/sync.c
++++ b/dlls/ntdll/sync.c
+@@ -896,2 +896,2 @@
+-/* env.MADEIRA_SYNC_LEAN = 1 (off by default) drops the diagnostic bookkeeping on
++/* env.MADEIRA_SYNC_DIAGNOSTICS = 1 (off by default) enables the diagnostic bookkeeping on
+  * the SRW lock and WaitOnAddress hot paths: the SRW history ring above (one
+@@ -901,20 +901,24 @@ static const char * const ios_srw_mode_name[4] = { "acqX", "relX", "acqS", "relS
+  * second on a few shared cache lines. Costs: [srw] park dumps lose their holder
+  * history and [xp-api] shows WaitOnAddress/wake1/wakeAll as 0. Locking itself is
+  * unchanged. Read once by the loader, before application threads run. */
+-static BOOL ios_sync_lean;
++static BOOL ios_sync_lean = TRUE;
+ 
+ void sync_init_madeira_lean(void)
+ {
+     UNICODE_STRING name, value;
+     WCHAR buffer[2];
+ 
+-    RtlInitUnicodeString( &name, L"MADEIRA_SYNC_LEAN" );
++    RtlInitUnicodeString( &name, L"MADEIRA_SYNC_DIAGNOSTICS" );
+     value.Buffer = buffer;
+     value.MaximumLength = sizeof(buffer);
+     if (RtlQueryEnvironmentVariable_U( NULL, &name, &value ) ||
+         value.Length != sizeof(WCHAR) || buffer[0] != '1') return;
+-    ios_sync_lean = TRUE;
+-    ERR( "[sync-lean] MADEIRA_SYNC_LEAN=1: SRW history ring and WaitOnAddress counters off\n" );
++    ios_sync_lean = FALSE;
++    RtlInitUnicodeString( &name, L"MADEIRA_SYNC_LEAN" );
++    if (!RtlQueryEnvironmentVariable_U( NULL, &name, &value ) &&
++        value.Length == sizeof(WCHAR) && buffer[0] == '1') ios_sync_lean = TRUE;
++    ERR( "[sync-diag] MADEIRA_SYNC_DIAGNOSTICS=1: diagnostics %s\n",
++         ios_sync_lean ? "disabled by MADEIRA_SYNC_LEAN" : "enabled" );
+ }
+ 
+ static void ios_srw_note( const void *lock, unsigned int mode )
+@@ -957,6 +961,12 @@ void WINAPI RtlAcquireSRWLockExclusive( RTL_SRWLOCK *lock )
+ {
+     union { RTL_SRWLOCK *rtl; struct srw_lock *s; LONG *l; } u = { lock };
+ 
++    if (!InterlockedCompareExchange( u.l, 0x00010001, 0 ))
++    {
++        ios_srw_note( lock, 0 );
++        return;
++    }
++
+     InterlockedExchangeAdd16( &u.s->exclusive_waiters, 2 );
+ 
+     for (;;)
+@@ -1081,7 +1091,7 @@ void WINAPI RtlReleaseSRWLockShared( RTL_SRWLOCK *lock )
+     } while (InterlockedCompareExchange( u.l, new.l, old.l ) != old.l);
+ 
+     ios_srw_note( lock, 3 );
+-    if (!new.s.owners)
++    if (!new.s.owners && new.s.exclusive_waiters)
+         RtlWakeAddressSingle( &u.s->owners );
+ }
+ 
+@@ -1287,7 +1297,19 @@ struct futex_queue
+ {
+     struct list queue;
+     LONG lock;
+-};
++    volatile LONG waiters;
++} __attribute__((aligned(128)));
++
++_Static_assert( offsetof(struct futex_queue, queue) == 0, "futex queue head offset" );
++#ifdef _WIN64
++_Static_assert( offsetof(struct futex_queue, lock) == 16, "futex queue lock offset" );
++_Static_assert( offsetof(struct futex_queue, waiters) == 20, "futex queue waiters offset" );
++#else
++_Static_assert( offsetof(struct futex_queue, lock) == 8, "futex queue lock offset" );
++_Static_assert( offsetof(struct futex_queue, waiters) == 12, "futex queue waiters offset" );
++#endif
++_Static_assert( sizeof(struct futex_queue) == 128, "futex queue cache line size" );
++_Static_assert( _Alignof(struct futex_queue) == 128, "futex queue cache line alignment" );
+ 
+ static struct futex_queue futex_queues[256];
+ 
+@@ -1307,11 +1318,16 @@ static struct futex_queue *ios_get_futex_table(void)
+ {
+-    void *ptr = NULL;
++#ifdef _WIN64
++    struct ios_shared_futex_table { void *queues; ULONG stride, count; } table = {0};
+     ULONG len;
+ 
+     if (ios_shared_queues) return ios_shared_queues;
+-    if (!NtQuerySystemInformation( (SYSTEM_INFORMATION_CLASS)0xf00d, &ptr, sizeof(ptr), &len ) && ptr)
+-        ios_shared_queues = ptr;
++    if (!NtQuerySystemInformation( (SYSTEM_INFORMATION_CLASS)0xf00e, &table, sizeof(table), &len ) &&
++        table.queues && table.stride == sizeof(struct futex_queue) && table.count == ARRAY_SIZE(futex_queues))
++        ios_shared_queues = table.queues;
+     else
+         ios_shared_queues = futex_queues;
+     return ios_shared_queues;
++#else
++    return futex_queues;
++#endif
+ }
+@@ -1395,11 +1422,14 @@ NTSTATUS WINAPI RtlWaitOnAddress( const void *addr, const void *cmp, SIZE_T size
+     entry.tid = GetCurrentThreadId();
+ 
+     spin_lock( &queue->lock );
++    InterlockedIncrement( &queue->waiters );
++    MemoryBarrier();
+ 
+     /* Do the comparison inside of the spinlock, to reduce spurious wakeups. */
+ 
+     if (!compare_addr( addr, cmp, size ))
+     {
++        InterlockedDecrement( &queue->waiters );
+         spin_unlock( &queue->lock );
+         return STATUS_SUCCESS;
+     }
+@@ -1443,7 +1473,10 @@ NTSTATUS WINAPI RtlWaitOnAddress( const void *addr, const void *cmp, SIZE_T size
+     {
+         spin_lock( &queue->lock );
+         if (entry.addr)
++        {
+             list_remove( &entry.entry );
++            InterlockedDecrement( &queue->waiters );
++        }
+         spin_unlock( &queue->lock );
+     }
+ 
+@@ -1469,6 +1502,9 @@ void WINAPI RtlWakeAddressAll( const void *addr )
+ 
+     if (!addr) return;
+ 
++    MemoryBarrier();
++    if (!__atomic_load_n( &queue->waiters, __ATOMIC_ACQUIRE )) return;
++
+     spin_lock( &queue->lock );
+ 
+     if (!queue->queue.next)
+@@ -1480,6 +1516,7 @@ void WINAPI RtlWakeAddressAll( const void *addr )
+         {
+             entry->addr = NULL;
+             list_remove( &entry->entry );
++            InterlockedDecrement( &queue->waiters );
+             if (count == ARRAY_SIZE(tids))
+             {
+                 NtAlertMultipleThreadByThreadId( tids, count, NULL, NULL );
+@@ -1512,6 +1549,9 @@ void WINAPI RtlWakeAddressSingle( const void *addr )
+ 
+     if (!addr) return;
+ 
++    MemoryBarrier();
++    if (!__atomic_load_n( &queue->waiters, __ATOMIC_ACQUIRE )) return;
++
+     spin_lock( &queue->lock );
+ 
+     if (!queue->queue.next)
+@@ -1530,5 +1567,6 @@ void WINAPI RtlWakeAddressSingle( const void *addr )
+              * calls must wake at least two waiters if they exist. */
+             entry->addr = NULL;
+             list_remove( &entry->entry );
++            InterlockedDecrement( &queue->waiters );
+             break;
+         }
