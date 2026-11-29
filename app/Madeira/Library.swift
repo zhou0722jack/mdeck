@@ -5683,6 +5683,7 @@ struct LibraryDetail: View {
     /// Settings › Sync engine, read when the details open: the fastsync switches
     /// below only apply while it is Fastsync.
     @State private var syncEngine = SyncEngine.current
+    @State private var fexBlockCacheStats = FEXBlockCacheStorage.stats()
     /// madeira-bcd: one storage for a game's own options -- where the fork keeps
     /// them and BCDLaunch exports them at every launch (library, Madeira Dock,
     /// Home Screen shortcuts): AVX, NVIDIA and Wine's C++ runtime in LibraryPrefs,
@@ -6292,6 +6293,35 @@ struct LibraryDetail: View {
                 .disabled(model.current != nil || model.startingScreen ||
                           !SteamDualCodeSegmentsSettings.enabled(global: MadeiraConfig.all(), profile: bcd.configText))
                 .accessibilityIdentifier("steam-dual-owner-migration")
+                Toggle("Persistent JIT code cache", isOn: Binding(get: {
+                    FEXBlockCacheSettings.enabled(global: MadeiraConfig.all(), profile: bcd.configText)
+                }, set: { enabled in
+                    let file = GameProfile(windowsPath: entry.windowsPath)
+                    let text = FEXBlockCacheSettings.text(file.text, enabled: enabled)
+                    file.text = text
+                    guard file.text == text else {
+                        error = L("The persistent JIT code cache setting could not be saved."); return
+                    }
+                    reloadBCD()
+                }))
+                .disabled(model.current != nil || model.startingScreen)
+                .accessibilityIdentifier("steam-fex-block-cache")
+                Text("Save translated x86-to-ARM64 code blocks on disk across launches to speed up Steam and game startups. On by default; takes effect on the next Steam launch. Games following this profile inherit the choice.")
+                    .font(.footnote).foregroundStyle(.secondary)
+                LabeledContent("JIT code cache size", value: fexBlockCacheStats.files == 0
+                    ? L("Empty")
+                    : ByteCountFormatter.string(fromByteCount: Int64(clamping: fexBlockCacheStats.bytes), countStyle: .file))
+                    .onAppear { fexBlockCacheStats = FEXBlockCacheStorage.stats() }
+                Button("Clear JIT code cache", role: .destructive) {
+                    do {
+                        try FEXBlockCacheStorage.clear()
+                        fexBlockCacheStats = FEXBlockCacheStorage.stats()
+                    } catch {
+                        self.error = L("The JIT code cache could not be cleared.")
+                    }
+                }
+                .disabled(model.current != nil || model.startingScreen || fexBlockCacheStats.files == 0)
+                .accessibilityIdentifier("steam-fex-block-cache-clear")
             }
             Section("Diagnostics") {
                 Toggle("Compilation reason logging", isOn: Binding(get: {

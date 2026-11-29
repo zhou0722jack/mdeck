@@ -106,6 +106,60 @@ enum SteamDFEScratchSettings {
     }
 }
 
+/// Persistent per-module FEX JIT code cache (default on, stored in Wine AppData).
+enum FEXBlockCacheSettings {
+    static let key = "env.MADEIRA_FEX_BLOCK_CACHE"
+
+    static func enabled(global: [String: String], profile: String) -> Bool {
+        global.merging(MadeiraConfig.parse(profile)) { _, own in own }[key] != "0"
+    }
+
+    static func text(_ previous: String, enabled: Bool) -> String {
+        SteamDualCodeSegmentsSettings.text(previous, enabled: enabled, key: key)
+    }
+}
+
+enum FEXBlockCacheStorage {
+    static let relativePath = "drive_c/users/madeira/AppData/Local/Madeira/FEXBlockCache"
+
+    static func directory(prefix: URL? = MadeiraConfig.documents?.appendingPathComponent("wine", isDirectory: true)) -> URL? {
+        prefix?.appendingPathComponent(relativePath, isDirectory: true)
+    }
+
+    static func stats(prefix: URL? = MadeiraConfig.documents?.appendingPathComponent("wine", isDirectory: true)) -> (bytes: UInt64, files: Int) {
+        guard let dir = directory(prefix: prefix) else { return (0, 0) }
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
+                                                        options: .skipsHiddenFiles) else {
+            return (0, 0)
+        }
+        var totalBytes: UInt64 = 0
+        var count = 0
+        for url in entries {
+            let name = url.lastPathComponent
+            guard name.hasSuffix(".mbc") || name.hasSuffix(".tmp") else { continue }
+            guard let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+                  vals.isRegularFile == true else { continue }
+            totalBytes += UInt64(max(0, vals.fileSize ?? 0))
+            count += 1
+        }
+        return (totalBytes, count)
+    }
+
+    static func clear(prefix: URL? = MadeiraConfig.documents?.appendingPathComponent("wine", isDirectory: true)) throws {
+        guard let dir = directory(prefix: prefix) else { return }
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: dir.path) else { return }
+        let entries = try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isRegularFileKey],
+                                                 options: .skipsHiddenFiles)
+        for url in entries {
+            let name = url.lastPathComponent
+            guard name.hasSuffix(".mbc") || name.hasSuffix(".tmp") else { continue }
+            try fm.removeItem(at: url)
+        }
+    }
+}
+
 /// Steam's software window path has a separate opt-in from CPU/DXMT sampling.
 enum SteamSurfaceLogSettings {
     static let key = "env.MADEIRA_STEAM_SURFACE_STATS"

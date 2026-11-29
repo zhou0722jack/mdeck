@@ -416,6 +416,62 @@ static const char *g_madeira_docs_early = "not-run";
  * screen to say so. The match is on the whole name between commas, so a lock
  * on MADEIRA_EXE does not also catch MADEIRA_EXEC_FOO. Nothing is locked
  * unless a host asks for it. */
+static void prepare_fex_block_cache_dir(NSString *prefix)
+{
+    if (!prefix.length) return;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *cacheDir = [prefix stringByAppendingPathComponent:@"drive_c/users/madeira/AppData/Local/Madeira/FEXBlockCache"];
+    [fm createDirectoryAtPath:cacheDir withIntermediateDirectories:YES attributes:nil error:nil];
+
+    NSURL *dirURL = [NSURL fileURLWithPath:cacheDir isDirectory:YES];
+    NSArray<NSURL *> *entries = [fm contentsOfDirectoryAtURL:dirURL
+                                  includingPropertiesForKeys:@[NSURLFileSizeKey, NSURLContentModificationDateKey, NSURLIsRegularFileKey]
+                                                     options:NSDirectoryEnumerationSkipsHiddenFiles
+                                                       error:nil];
+    if (entries.count) {
+        static const uint64_t kMaxCacheBytes = 512ULL * 1024ULL * 1024ULL;
+        NSMutableArray<NSDictionary *> *mbcFiles = [NSMutableArray array];
+        uint64_t totalBytes = 0;
+        for (NSURL *url in entries) {
+            NSNumber *isReg = nil;
+            [url getResourceValue:&isReg forKey:NSURLIsRegularFileKey error:nil];
+            if (![isReg boolValue]) continue;
+            NSString *name = url.lastPathComponent;
+            if ([name hasSuffix:@".tmp"]) {
+                [fm removeItemAtURL:url error:nil];
+                continue;
+            }
+            if (![name hasSuffix:@".mbc"]) continue;
+            NSNumber *sizeNum = nil;
+            NSDate *mtime = nil;
+            [url getResourceValue:&sizeNum forKey:NSURLFileSizeKey error:nil];
+            [url getResourceValue:&mtime forKey:NSURLContentModificationDateKey error:nil];
+            uint64_t sz = [sizeNum unsignedLongLongValue];
+            totalBytes += sz;
+            [mbcFiles addObject:@{
+                @"url": url,
+                @"size": @(sz),
+                @"date": mtime ?: [NSDate distantPast]
+            }];
+        }
+        if (totalBytes > kMaxCacheBytes) {
+            [mbcFiles sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+                return [a[@"date"] compare:b[@"date"]];
+            }];
+            for (NSDictionary *item in mbcFiles) {
+                if (totalBytes <= kMaxCacheBytes) break;
+                NSURL *u = item[@"url"];
+                uint64_t sz = [item[@"size"] unsignedLongLongValue];
+                if ([fm removeItemAtURL:u error:nil]) {
+                    totalBytes = (totalBytes > sz) ? (totalBytes - sz) : 0;
+                }
+            }
+        }
+    }
+
+    setenv("MADEIRA_FEX_CACHE_DIR", "C:\\users\\madeira\\AppData\\Local\\Madeira\\FEXBlockCache", 0);
+}
+
 static int madeira_env_is_locked(const char *name)
 {
     const char *locked = getenv("MADEIRA_ENV_LOCKED");
@@ -1892,6 +1948,11 @@ static void *wine_process_thread(void *arg) {
                 unsetenv("MADEIRA_STEAM_COMPILE_REASONS");
                 unsetenv("MADEIRA_FEX_L1_HASH"); /* each session reapplies its own profile */
                 unsetenv("MADEIRA_FEX_DFE_REUSE"); /* absent means enabled; do not retain a prior session override */
+                unsetenv("MADEIRA_FEX_BLOCK_CACHE"); /* absent means enabled; do not retain a prior session override */
+                unsetenv("MADEIRA_FEX_CACHE_DIR");
+                if (g_prefix_path && g_prefix_path[0]) {
+                    prepare_fex_block_cache_dir([NSString stringWithUTF8String:g_prefix_path]);
+                }
                 unsetenv("MADEIRA_FEX_PREVIOUS_CODE"); /* opt-in must not leak across sessions */
                 unsetenv("MADEIRA_FEX_DUAL_CODE_SEGMENTS");
                 unsetenv("MADEIRA_FEX_DUAL_OWNER_MIGRATION");

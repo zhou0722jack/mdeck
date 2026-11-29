@@ -58235,6 +58235,83 @@
         "ru": { "stringUnit": { "state": "translated", "value": "Рендерит в разрешении выше и масштабирует через MetalFX или AMD FSR 1.0 (Direct3D 9, 11, 12 и OpenGL)." } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "按上面的分辨率渲染，再通过 MetalFX 或 AMD FSR 1.0 放大（支持 Direct3D 9、11、12 与 OpenGL）。" } }
       }
+    },
+    "Persistent JIT code cache": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": { "stringUnit": { "state": "translated", "value": "Persistenter JIT-Code-Cache" } },
+        "es": { "stringUnit": { "state": "translated", "value": "Caché persistente de código JIT" } },
+        "ko": { "stringUnit": { "state": "translated", "value": "영구 JIT 코드 캐시" } },
+        "pt-BR": { "stringUnit": { "state": "translated", "value": "Cache persistente de código JIT" } },
+        "ru": { "stringUnit": { "state": "translated", "value": "Постоянный кэш кода JIT" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "持久化 JIT 代码缓存" } }
+      }
+    },
+    "The persistent JIT code cache setting could not be saved.": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": { "stringUnit": { "state": "translated", "value": "Die Einstellung für den persistenten JIT-Code-Cache konnte nicht gespeichert werden." } },
+        "es": { "stringUnit": { "state": "translated", "value": "No se pudo guardar la configuración de la caché persistente de código JIT." } },
+        "ko": { "stringUnit": { "state": "translated", "value": "영구 JIT 코드 캐시 설정을 저장할 수 없습니다." } },
+        "pt-BR": { "stringUnit": { "state": "translated", "value": "Não foi possível salvar a configuração do cache persistente de código JIT." } },
+        "ru": { "stringUnit": { "state": "translated", "value": "Не удалось сохранить настройку постоянного кэша кода JIT." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "无法保存持久化 JIT 代码缓存设置。" } }
+      }
+    },
+    "Save translated x86-to-ARM64 code blocks on disk across launches to speed up Steam and game startups. On by default; takes effect on the next Steam launch. Games following this profile inherit the choice.": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": { "stringUnit": { "state": "translated", "value": "Speichert übersetzte x86-zu-ARM64-Codeblöcke über Starts hinweg auf dem Datenträger, um den Start von Steam und Spielen zu beschleunigen. Standardmäßig aktiviert; wird beim nächsten Start von Steam wirksam. Spiele, die diesem Profil folgen, übernehmen die Auswahl." } },
+        "es": { "stringUnit": { "state": "translated", "value": "Guarda bloques de código x86 a ARM64 traducidos en disco entre sesiones para acelerar el inicio de Steam y de los juegos. Activado por defecto; se aplica en el próximo inicio de Steam. Los juegos que siguen este perfil heredan la opción." } },
+        "ko": { "stringUnit": { "state": "translated", "value": "실행 간 번역된 x86-ARM64 코드 블록을 디스크에 저장하여 Steam 및 게임 시작 속도를 높입니다. 기본값은 켜짐이며 다음 Steam 실행 시 적용됩니다. 이 프로필을 따르는 게임도 동일한 설정을 사용합니다." } },
+        "pt-BR": { "stringUnit": { "state": "translated", "value": "Salva blocos de código x86 para ARM64 traduzidos no disco entre execuções para acelerar a inicialização do Steam e dos jogos. Ativado por padrão; entra em vigor na próxima inicialização do Steam. Jogos que seguem este perfil herdam a escolha." } },
+        "ru": { "stringUnit": { "state": "translated", "value": "Сохраняет переведённые блоки кода x86 в ARM64 на диске между запусками, чтобы ускорить запуск Steam и игр. Включено по умолчанию; вступает в силу при следующем запуске Steam. Игры с этим профилем наследуют настройку." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "跨启动在磁盘保存已翻译的 x86 到 ARM64 代码块，大幅缩短 Steam 和游戏的启动及加载时间。默认开启，下次启动 Steam 生效；使用此配置的游戏也会继承该选项。" } }
+      }
+    },
+    "JIT code cache size": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": { "stringUnit": { "state": "translated", "value": "Größe des JIT-Code-Cache" } },
+        "es": { "stringUnit": { "state": "translated", "value": "Tamaño de la caché de código JIT" } },
+        "ko": { "stringUnit": { "state": "translated", "value": "JIT 코드 캐시 크기" } },
+        "pt-BR": { "stringUnit": { "state": "translated", "value": "Tamanho do cache de código JIT" } },
+        "ru": { "stringUnit": { "state": "translated", "value": "Размер кэша кода JIT" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "JIT 代码缓存大小" } }
+      }
+    },
+    "Empty": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": { "stringUnit": { "state": "translated", "value": "Leer" } },
+        "es": { "stringUnit": { "state": "translated", "value": "Vacía" } },
+        "ko": { "stringUnit": { "state": "translated", "value": "비어 있음" } },
+        "pt-BR": { "stringUnit": { "state": "translated", "value": "Vazio" } },
+        "ru": { "stringUnit": { "state": "translated", "value": "Пусто" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "空" } }
+      }
+    },
+    "Clear JIT code cache": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": { "stringUnit": { "state": "translated", "value": "JIT-Code-Cache leeren" } },
+        "es": { "stringUnit": { "state": "translated", "value": "Borrar caché de código JIT" } },
+        "ko": { "stringUnit": { "state": "translated", "value": "JIT 코드 캐시 지우기" } },
+        "pt-BR": { "stringUnit": { "state": "translated", "value": "Limpar cache de código JIT" } },
+        "ru": { "stringUnit": { "state": "translated", "value": "Очистить кэш кода JIT" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "清除 JIT 代码缓存" } }
+      }
+    },
+    "The JIT code cache could not be cleared.": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": { "stringUnit": { "state": "translated", "value": "Der JIT-Code-Cache konnte nicht geleert werden." } },
+        "es": { "stringUnit": { "state": "translated", "value": "No se pudo borrar la caché de código JIT." } },
+        "ko": { "stringUnit": { "state": "translated", "value": "JIT 코드 캐시를 지울 수 없습니다." } },
+        "pt-BR": { "stringUnit": { "state": "translated", "value": "Não foi possível limpar o cache de código JIT." } },
+        "ru": { "stringUnit": { "state": "translated", "value": "Не удалось очистить кэш кода JIT." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "无法清除 JIT 代码缓存。" } }
+      }
     }
   },
   "version": "1.0"
