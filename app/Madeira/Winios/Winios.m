@@ -43,6 +43,15 @@
 #include "../../../build/ntdll-unix/steam_hotspot.h"
 #include "../../../build/ntdll-unix/steam_compile_log.h"
 
+static inline int winios_lean_diag(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("MADEIRA_LEAN_DIAG");
+        v = e && *e && strcmp(e, "0") != 0;
+    }
+    return v;
+}
+
 static pthread_mutex_t steam_setup_progress_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct winios_steam_setup_progress steam_setup_progress = {0, -1, 0};
 void winios_steam_setup_reset(void) {
@@ -1087,6 +1096,7 @@ static void winios_request_game_size(void *hwnd, int cw, int ch) {
 #define WINIOS_EV_KEY   1
 #define WINIOS_EV_TEXT  2
 #define KEYEVENTF_KEYUP 0x0002
+static _Atomic int g_winios_drain_lean;
 typedef struct {
     unsigned int type;       /* WINIOS_EV_MOUSE / WINIOS_EV_KEY */
     int x, y;                /* mouse: coords; key: x = virtual-key code */
@@ -1212,7 +1222,11 @@ static BOOL winios_drain_input(void) {
             continue; /* Clipboard contents must not enter the input log. */
         }
         if (e.type != WINIOS_EV_KEY) {
-            fprintf(stderr, "[winios] drain type=%u x=%d y=%d flags=0x%x\n", e.type, e.x, e.y, e.flags); fflush(stderr);
+            static unsigned drain_n;
+            unsigned dn = ++drain_n;
+            if (!atomic_load_explicit(&g_winios_drain_lean, memory_order_relaxed) || dn <= 16 || (dn % 256) == 0) {
+                fprintf(stderr, "[winios] drain type=%u x=%d y=%d flags=0x%x\n", e.type, e.x, e.y, e.flags); fflush(stderr);
+            }
         }
         if (e.type == WINIOS_EV_KEY)
             winios_drv_post_key((unsigned short)e.x, e.flags);
@@ -1264,13 +1278,18 @@ BOOL winios_pProcessEvents(DWORD mask) {
      * this wine thread (valid TEB — the dump walks win32u internals). */
     static int desk = -1;
     if (desk < 0) desk = ({ const char *d = getenv("MADEIRA_DESKTOP"); d && *d == '1'; });
-    if (desk) {
+    if (desk && !winios_lean_diag()) {
         static double next_tree_dump;
         double now = CACurrentMediaTime();
         if (now >= next_tree_dump) {
             next_tree_dump = now + 5.0;
             winios_dump_window_tree();
         }
+    }
+    static int lean_synced;
+    if (!lean_synced) {
+        atomic_store_explicit(&g_winios_drain_lean, winios_lean_diag(), memory_order_relaxed);
+        lean_synced = 1;
     }
     return winios_drain_input();
 }
@@ -1703,7 +1722,7 @@ static void winios_ensure_compositor(void) {
      * an app-side timer — keeps firing even when all wine threads are
      * stuck (unlike the tree dump, which rides wine's event drain). */
     static dispatch_source_t stack_timer;
-    if (!stack_timer) {
+    if (!stack_timer && !winios_lean_diag()) {
         stack_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
                           dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
         dispatch_source_set_timer(stack_timer, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC),
@@ -2631,8 +2650,10 @@ int winios_surface_present(HWND hwnd, int dx, int dy, int dw, int dh,
         fflush(stderr);
     }
 
-    if (mycnt <= 16 || (mycnt % 200) == 0 ||
-        (sw >= 400 && sh >= 400 && mycnt <= 2000)) {
+    if (winios_lean_diag()
+            ? (mycnt <= 8 || (mycnt % 500) == 0)
+            : (mycnt <= 16 || (mycnt % 200) == 0 ||
+               (sw >= 400 && sh >= 400 && mycnt <= 2000))) {
         /* Observe the actual owned snapshot shown below. A sparse sample of
          * the first four dirty rectangles separates blank source pixels from
          * content lost in composition, including small layered error dialogs.

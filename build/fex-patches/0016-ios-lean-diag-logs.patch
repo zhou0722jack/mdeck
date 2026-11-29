@@ -1,0 +1,199 @@
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 98beb63..892d5a3 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -128,6 +128,14 @@ static volatile uint64_t g_madeira_thr_last_rip[4] = {0,0,0,0};
+ static volatile uint64_t g_cb_total = 0;
+ static volatile uint64_t g_cb_real_compiles = 0;
+ static volatile uint64_t g_cb_bcache_hits = 0;
++static bool IosLeanDiagCoreLogs() {
++  static const bool Active = []() {
++    const char* E = std::getenv("MADEIRA_LEAN_DIAG");
++    return E && *E && (E[0] != '0' || E[1] != '\0');
++  }();
++  return Active;
++}
++static std::atomic<uint32_t> g_ti_ic_threads {0};
+ 
+ #if defined(FEX_IOS_HOST) && defined(_WIN32)
+ /* iOS-Madeira ml460 (#75): pool-tail sweeper, implemented by the ARM64EC
+@@ -509,14 +517,15 @@ void ContextImpl::ExecuteThread(FEXCore::Core::InternalThreadState* Thread) {
+ }
+ 
+ void ContextImpl::InitializeCompiler(FEXCore::Core::InternalThreadState* Thread) {
++  const bool LogInit = !IosLeanDiagCoreLogs() || g_ti_ic_threads.fetch_add(1, std::memory_order_relaxed) < 2u;
+   Thread->OpDispatcher = fextl::make_unique<FEXCore::IR::OpDispatchBuilder>(this, Thread);
+   Thread->OpDispatcher->SetMultiblock(Config.Multiblock);
+-  LogMan::Msg::EFmt("[TI-IC] lookupcache");
++  if (LogInit) LogMan::Msg::EFmt("[TI-IC] lookupcache");
+   Thread->LookupCache = fextl::make_unique<FEXCore::LookupCache>(this);
+-  LogMan::Msg::EFmt("[TI-IC] decoder");
++  if (LogInit) LogMan::Msg::EFmt("[TI-IC] decoder");
+   Thread->FrontendDecoder = fextl::make_unique<FEXCore::Frontend::Decoder>(Thread);
+   Thread->PassManager = fextl::make_unique<FEXCore::IR::PassManager>();
+-  LogMan::Msg::EFmt("[TI-IC] passmanager");
++  if (LogInit) LogMan::Msg::EFmt("[TI-IC] passmanager");
+ 
+   Thread->CurrentFrame->State.L1Pointer = Thread->LookupCache->GetL1Pointer();
+   Thread->CurrentFrame->State.L1Mask = Thread->LookupCache->GetScaledL1PointerMask();
+@@ -532,16 +541,18 @@ void ContextImpl::InitializeCompiler(FEXCore::Core::InternalThreadState* Thread)
+ 
+   // Create CPU backend
+   Thread->PassManager->InsertRegisterAllocationPass(this);
+-  LogMan::Msg::EFmt("[TI-IC] jitcore");
++  if (LogInit) LogMan::Msg::EFmt("[TI-IC] jitcore");
+   Thread->CPUBackend = FEXCore::CPU::CreateArm64JITCore(this, Thread);
+-  LogMan::Msg::EFmt("[TI-IC] jitcore-done");
++  if (LogInit) LogMan::Msg::EFmt("[TI-IC] jitcore-done");
+ 
+   Thread->PassManager->Finalize();
+ }
+ 
+ FEXCore::Core::InternalThreadState*
+ ContextImpl::CreateThread(uint64_t InitialRIP, uint64_t StackPointer, const FEXCore::Core::CPUState* NewThreadState) {
+-  LogMan::Msg::EFmt("[TI-IC] createthread-enter");
++  static std::atomic<uint32_t> CreateEnterCount {0};
++  const bool LogCreate = !IosLeanDiagCoreLogs() || CreateEnterCount.fetch_add(1, std::memory_order_relaxed) < 2u;
++  if (LogCreate) LogMan::Msg::EFmt("[TI-IC] createthread-enter");
+ 
+   /* ml790: ALLOCATE, CHECK, THEN CONSTRUCT.
+    *
+@@ -586,7 +597,7 @@ ContextImpl::CreateThread(uint64_t InitialRIP, uint64_t StackPointer, const FEXC
+   FEXCore::Core::InternalThreadState* Thread = ::new (ThreadMem) FEXCore::Core::InternalThreadState {
+     .CTX = this,
+   };
+-  LogMan::Msg::EFmt("[TI-IC] threadstate-alloc");
++  if (LogCreate) LogMan::Msg::EFmt("[TI-IC] threadstate-alloc");
+   FEXCore::Allocator::VirtualName("FEXMem_ThreadState", Thread, sizeof(*Thread));
+ 
+   Thread->CurrentFrame->State.gregs[X86State::REG_RSP] = StackPointer;
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.cpp b/FEXCore/Source/Interface/Core/LookupCache.cpp
+index 553be2c..aed3064 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.cpp
++++ b/FEXCore/Source/Interface/Core/LookupCache.cpp
+@@ -15,6 +15,7 @@ $end_info$
+ 
+ #ifdef FEX_IOS_HOST
+ #include <atomic>
++#include <cstdlib>
+ #include <cstring>
+ #endif
+ 
+@@ -84,9 +85,15 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
+      * on iOS — pages stay faulting after VirtualAlloc(MEM_COMMIT) returns.
+      * Pre-commit the whole region; physical pages are still demand-faulted
+      * by the kernel. */
+-    LogMan::Msg::EFmt("[TI-IC] lookupcache-alloc size=0x{:x}", TotalCacheSize);
++    static const bool LeanDiag = []() {
++      const char* E = std::getenv("MADEIRA_LEAN_DIAG");
++      return E && *E && (E[0] != '0' || E[1] != '\0');
++    }();
++    static std::atomic<uint32_t> LookupAllocLogCount {0};
++    const bool LogAlloc = !LeanDiag || LookupAllocLogCount.fetch_add(1, std::memory_order_relaxed) < 2u;
++    if (LogAlloc) LogMan::Msg::EFmt("[TI-IC] lookupcache-alloc size=0x{:x}", TotalCacheSize);
+     AllocationBase = reinterpret_cast<uintptr_t>(FEXCore::Allocator::VirtualAlloc(TotalCacheSize, false, true));
+-    LogMan::Msg::EFmt("[TI-IC] lookupcache-alloc -> 0x{:x}", AllocationBase);
++    if (LogAlloc) LogMan::Msg::EFmt("[TI-IC] lookupcache-alloc -> 0x{:x}", AllocationBase);
+ #else
+     AllocationBase = reinterpret_cast<uintptr_t>(FEXCore::Allocator::VirtualAlloc(TotalCacheSize, false, false));
+ #endif
+@@ -147,7 +154,14 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
+    * counts double as the probe for whether the hazard still exists at all. */
+   size_t StaleL2 = L2Enabled ? FEXCore::Allocator::ZeroScrub(reinterpret_cast<void*>(PageMemory), L2TableSize) : 0;
+   size_t StaleL1 = FEXCore::Allocator::ZeroScrub(reinterpret_cast<void*>(L1Pointer), MAX_L1_SIZE);
+-  LogMan::Msg::EFmt("[TI-IC] zero-scrub rev=ml606 l2-stale=0x{:x} l1-stale=0x{:x}", StaleL2, StaleL1);
++  static const bool LeanDiagScrub = []() {
++    const char* E = std::getenv("MADEIRA_LEAN_DIAG");
++    return E && *E && (E[0] != '0' || E[1] != '\0');
++  }();
++  static std::atomic<uint32_t> ZeroScrubLogCount {0};
++  if (!LeanDiagScrub || ZeroScrubLogCount.fetch_add(1, std::memory_order_relaxed) < 2u || StaleL2 || StaleL1) {
++    LogMan::Msg::EFmt("[TI-IC] zero-scrub rev=ml606 l2-stale=0x{:x} l1-stale=0x{:x}", StaleL2, StaleL1);
++  }
+ #endif
+ }
+ 
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index 073d558..4caf682 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -56,6 +56,14 @@ uint64_t InvalidationTracker::OwnedSharedMutex::Self() {
+ // Memory notifications skipped because this thread already held IntervalsLock exclusively. They
+ // must not log or allocate (the allocator is in the middle of mapping or unmapping a page), so
+ // they are counted and reported later from HandleImageMap, outside the lock.
++static bool IosLeanDiagLogs() {
++  static const bool Active = []() {
++    const char* E = std::getenv("MADEIRA_LEAN_DIAG");
++    return E && *E && (E[0] != '0' || E[1] != '\0');
++  }();
++  return Active;
++}
++
+ static std::atomic<uint64_t> NestedNotificationSkips {0};
+ static std::atomic<uint64_t> NestedNotificationSkipsReported {0};
+ 
+@@ -172,8 +180,11 @@ void InvalidationTracker::HandleMemoryProtectionNotification(uint64_t Address, u
+                           ProtInterval.End, AlignedSize >> 20, Prot);
+         return false;
+       }
+-      LogMan::Msg::EFmt("[iOS-xrem] via=protect tracker={} {:#x}-{:#x}", static_cast<void*>(this),
+-                        ProtInterval.Offset, ProtInterval.End);
++      static std::atomic<uint32_t> XremProtectCount {0};
++      if (!IosLeanDiagLogs() || XremProtectCount.fetch_add(1, std::memory_order_relaxed) < 16u) {
++        LogMan::Msg::EFmt("[iOS-xrem] via=protect tracker={} {:#x}-{:#x}", static_cast<void*>(this),
++                          ProtInterval.Offset, ProtInterval.End);
++      }
+       XIntervals.Remove(ProtInterval);
+       RWXIntervals.Remove(ProtInterval);
+       if (DEPDisabled) {
+@@ -238,8 +249,11 @@ void InvalidationTracker::HandleProcessExecuteFlagsChange(ULONG Flags) {
+     }
+   } else {
+     for (const auto& Interval : DEPPromotedIntervals) {
+-      LogMan::Msg::EFmt("[iOS-xrem] via=depflags tracker={} {:#x}-{:#x}", static_cast<void*>(this),
+-                        Interval.Offset, Interval.End);
++      static std::atomic<uint32_t> XremDepCount {0};
++      if (!IosLeanDiagLogs() || XremDepCount.fetch_add(1, std::memory_order_relaxed) < 16u) {
++        LogMan::Msg::EFmt("[iOS-xrem] via=depflags tracker={} {:#x}-{:#x}", static_cast<void*>(this),
++                          Interval.Offset, Interval.End);
++      }
+ #if !defined(ARCHITECTURE_arm64ec)
+       // Untrap before forgetting: a promoted region that held compiled code had write access
+       // removed by ProtectRWXIntervalsInternal (GetTrapProt -> PAGE_READONLY). Dropping the
+@@ -283,8 +297,11 @@ void InvalidationTracker::HandleImageMap(std::string_view Name, uint64_t Address
+        * its own xtajit64 copy and its own tracker) and pair it with the query-side log in
+        * QueryGuestExecutableRange. If the insert and the failing query name different
+        * `this`, the registration is landing in a different process's tracker. */
+-      LogMan::Msg::EFmt("[iOS-xins] tracker={} {} sec={:#x}-{:#x}", static_cast<void*>(this), Name,
+-                        SectionBase, SectionEnd);
++      static std::atomic<uint32_t> XinsCount {0};
++      if (!IosLeanDiagLogs() || XinsCount.fetch_add(1, std::memory_order_relaxed) < 16u) {
++        LogMan::Msg::EFmt("[iOS-xins] tracker={} {} sec={:#x}-{:#x}", static_cast<void*>(this), Name,
++                          SectionBase, SectionEnd);
++      }
+       LastExecutableSectionEnd = std::max(LastExecutableSectionEnd, SectionEnd);
+       if (Section->Characteristics & IMAGE_SCN_MEM_WRITE) {
+         LogMan::Msg::DFmt("Add image SMC interval: {:X} - {:X}", SectionBase, SectionBase + Section->Misc.VirtualSize);
+@@ -476,8 +493,11 @@ InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::Inva
+ 
+   if (Free) {
+     std::unique_lock Lock(IntervalsLock);
+-    LogMan::Msg::EFmt("[iOS-xrem] via=section tracker={} {:#x}-{:#x}", static_cast<void*>(this),
+-                      SectionBase, SectionBase + SectionSize);
++    static std::atomic<uint32_t> XremSectionCount {0};
++    if (!IosLeanDiagLogs() || XremSectionCount.fetch_add(1, std::memory_order_relaxed) < 16u) {
++      LogMan::Msg::EFmt("[iOS-xrem] via=section tracker={} {:#x}-{:#x}", static_cast<void*>(this),
++                        SectionBase, SectionBase + SectionSize);
++    }
+     XIntervals.Remove({SectionBase, SectionBase + SectionSize});
+     RWXIntervals.Remove({SectionBase, SectionBase + SectionSize});
+     ForgetHotSMCPages(SectionBase, SectionBase + SectionSize);
+@@ -511,7 +531,7 @@ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t S
+     // plus a 1-in-64 sample.
+     static std::atomic<uint32_t> AlignedRemoveCount;
+     const auto N = AlignedRemoveCount.fetch_add(1) + 1;
+-    if (N <= 40 || !(N & 63)) {
++    if (IosLeanDiagLogs() ? (N <= 8 || !(N & 1023)) : (N <= 40 || !(N & 63))) {
+       LogMan::Msg::EFmt("[iOS-xrem] via=aligned #{} tracker={} {:#x}-{:#x}", N, static_cast<void*>(this),
+                         AlignedBase, AlignedBase + AlignedSize);
+     }

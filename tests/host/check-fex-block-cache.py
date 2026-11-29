@@ -87,6 +87,10 @@ def run_cpp_unit_tests() -> None:
 #include <fstream>
 #include <string>
 #include <vector>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <FEXCore/Utils/PersistentBlockCache.h>
 
 namespace fs = std::filesystem;
@@ -111,7 +115,28 @@ std::vector<uint8_t> MakeSyntheticCode(uint32_t CodeSize, uint32_t RelocOffLit, 
 }
 
 std::string gTestDir;
+int gIoDepth = 0;
+int gIoEnters = 0;
+int gIoExits = 0;
+bool gExpectIoGuard = false;
+int gFullReads = 0;
+int gWrites = 0;
+bool gFailWrite = false;
+uint64_t gNow = 1000000000ULL;
+uintptr_t TestBeginIO() {
+  ++gIoDepth;
+  ++gIoEnters;
+  return 0x1234u;
+}
+void TestEndIO(uintptr_t Token) {
+  assert(Token == 0x1234u);
+  assert(gIoDepth > 0);
+  --gIoDepth;
+  ++gIoExits;
+}
 bool PosixRead(std::string_view Path, std::vector<uint8_t>& Out) {
+  if (gExpectIoGuard) assert(gIoDepth == 1);
+  ++gFullReads;
   Out.clear();
   std::ifstream In{std::string(Path), std::ios::binary | std::ios::ate};
   if (!In) return false;
@@ -122,6 +147,9 @@ bool PosixRead(std::string_view Path, std::vector<uint8_t>& Out) {
   return static_cast<bool>(In.read(reinterpret_cast<char*>(Out.data()), Sz));
 }
 bool PosixAtomicWrite(std::string_view Dir, std::string_view Name, std::span<const uint8_t> Data) {
+  if (gExpectIoGuard) assert(gIoDepth == 1);
+  if (gFailWrite) return false;
+  ++gWrites;
   fs::create_directories(fs::path(Dir));
   fs::path Dest = fs::path(Dir) / std::string(Name);
   fs::path Tmp = fs::path(Dir) / (std::string(Name) + ".tmp");
@@ -135,10 +163,24 @@ bool PosixAtomicWrite(std::string_view Dir, std::string_view Name, std::span<con
   return true;
 }
 std::string PosixDir() { return gTestDir; }
-uint64_t PosixTime() {
-  static uint64_t T = 1000000000ULL;
-  T += 5000000000ULL;
-  return T;
+uint64_t PosixTime() { return gNow; }
+bool PosixHeader(std::string_view Path, FileHeader& Header) {
+  if (gExpectIoGuard) assert(gIoDepth == 1);
+  std::ifstream In{std::string(Path), std::ios::binary};
+  return static_cast<bool>(In.read(reinterpret_cast<char*>(&Header), sizeof(Header)));
+}
+uintptr_t PosixLock(std::string_view Dir, std::string_view Name) {
+  if (gExpectIoGuard) assert(gIoDepth == 1);
+  fs::create_directories(fs::path(Dir));
+  const auto Path = fs::path(Dir) / (std::string(Name) + ".lock");
+  int Fd = open(Path.c_str(), O_CREAT | O_RDWR, 0600);
+  if (Fd < 0) return 0;
+  if (flock(Fd, LOCK_EX | LOCK_NB)) { close(Fd); return 0; }
+  return static_cast<uintptr_t>(Fd + 1);
+}
+void PosixUnlock(uintptr_t Token) {
+  if (gExpectIoGuard) assert(gIoDepth == 1);
+  close(static_cast<int>(Token - 1));
 }
 } // namespace
 
@@ -147,9 +189,7 @@ int main(int argc, char** argv) {
   gTestDir = argv[1];
 
   // 1. ASLR normalization hash test (Rel32 + Rel64)
-  std::unordered_map<uint32_t, uint32_t> Relocs;
-  Relocs[0x104] = 0; // Rel32
-  Relocs[0x110] = 1; // Rel64
+  std::vector<std::pair<uint32_t, uint32_t>> Relocs {{0x104, 0}, {0x110, 1}};
 
   const uint64_t BaseA = 0x180000000ULL;
   const uint64_t BaseB = 0x7FF912340000ULL;
@@ -170,10 +210,29 @@ int main(int argc, char** argv) {
   assert(HashA != 0);
   assert(HashA == HashB);
 
+  std::vector<std::pair<uint32_t, uint32_t>> EmptyRelocs;
+  assert(ComputeNormalizedGuestHash(GuestA.data(), 0x100, 32, BaseA, &EmptyRelocs) == XXH3_64bits(GuestA.data(), 32));
+  assert(ComputeNormalizedGuestHash(GuestA.data(), 0x200, 32, BaseA, &Relocs) == XXH3_64bits(GuestA.data(), 32));
+  assert(ComputeNormalizedGuestHash(GuestA.data(), 0, 32, BaseA, &Relocs) == XXH3_64bits(GuestA.data(), 32));
+
   // SMC modification invalidates hash
   GuestB[2] = 0xCC;
   const uint64_t HashSmc = ComputeNormalizedGuestHash(GuestB.data(), 0x100, 32, BaseB, &Relocs);
   assert(HashSmc != HashA);
+
+  // 1b. Large-span (>4096 bytes) normalization fallback hash test
+  std::vector<std::pair<uint32_t, uint32_t>> LargeRelocs {{0x1000 + 4100, 0}};
+  std::vector<uint8_t> LargeA(5120, 0x90);
+  std::vector<uint8_t> LargeB(5120, 0x90);
+  uint32_t LargePtrA = static_cast<uint32_t>(BaseA + 0x9000);
+  uint32_t LargePtrB = static_cast<uint32_t>(BaseB + 0x9000);
+  std::memcpy(LargeA.data() + 4100, &LargePtrA, 4);
+  std::memcpy(LargeB.data() + 4100, &LargePtrB, 4);
+  const uint64_t LargeHashA = ComputeNormalizedGuestHash(LargeA.data(), 0x1000, 5120, BaseA, &LargeRelocs);
+  const uint64_t LargeHashB = ComputeNormalizedGuestHash(LargeB.data(), 0x1000, 5120, BaseB, &LargeRelocs);
+  assert(LargeHashA != 0 && LargeHashA == LargeHashB);
+  LargeB[4500] ^= 0x11;
+  assert(ComputeNormalizedGuestHash(LargeB.data(), 0x1000, 5120, BaseB, &LargeRelocs) != LargeHashA);
 
   // 2. ValidateAndPackBlock acceptance & rejections
   auto Code = MakeSyntheticCode(128, 80, 96);
@@ -187,7 +246,7 @@ int main(int argc, char** argv) {
   StagedBlock Sb1;
   assert(ValidateAndPackBlock(BaseA + 0x1000, BaseA + 0x1000, 24, BaseA, BaseA + 0x10000, true,
                               HashA, 128, 64, 0, Code, Eps, Pages, Rels, Sb1));
-  assert(Sb1.Header.BlockFlags == kBlockFlagMonoHacks);
+  assert((Sb1.Header.BlockFlags & kBlockFlagMonoHacks) != 0);
 
   // Reject RELOC_NAMED_THUNK_MOVE (1)
   auto BadRels = Rels;
@@ -207,7 +266,9 @@ int main(int argc, char** argv) {
   assert(!ValidateAndPackBlock(BaseA + 0x1000, BaseA + 0x1000, 24, BaseA, BaseA + 0x10000, false,
                                HashA, 128, 64, 0, Code, Eps, Pages, OobRels, BadSb));
 
-  // 3. Serialize / Parse round-trip + corruption checks (including odd NumCodePages padding)
+  // 3. Serialize / Parse round-trip + compression + corruption checks
+  assert((Sb1.Header.BlockFlags & kBlockFlagCodeCompressed) != 0);
+  assert(Sb1.Header.StoredCodeSize > 0 && Sb1.Header.StoredCodeSize < Sb1.Header.CodeSize);
   StagedBlock Sb2;
   std::vector<RawEntryPoint> Eps2 = {{BaseA + 0x2000, 16}};
   std::vector<uint64_t> Pages2 = {BaseA + 0x2000, BaseA + 0x3000};
@@ -228,8 +289,38 @@ int main(int argc, char** argv) {
   LoadedModuleFile Parsed;
   assert(ParseModuleFile(std::vector<uint8_t>(Serialized), FileId, CfgHash, Parsed));
   assert(Parsed.Blocks.size() == 2);
-  assert(Parsed.Blocks.at(0x1000).EntryPoints.size() == 2);
-  assert(Parsed.Blocks.at(0x2000).CodePageRVAs.size() == 2);
+  auto V0 = Parsed.ViewAt(Parsed.Blocks.at(0));
+  assert(V0.EntryPoints.size() == 2);
+  assert((V0.Header.BlockFlags & kBlockFlagCodeCompressed) != 0);
+  std::vector<uint8_t> RestoredCode(V0.Header.CodeSize);
+  assert(Lz4DecompressBlock(V0.CodeBytes, RestoredCode) && RestoredCode == Code);
+  assert(Parsed.ViewAt(Parsed.Blocks.at(1)).CodePageRVAs.size() == 2);
+
+  assert(sizeof(LoadedModuleFile::BlockIndex) == 8);
+  assert(Parsed.Blocks[0].GuestEntryRVA == 0x1000 && Parsed.Blocks[1].GuestEntryRVA == 0x2000);
+  // An internally built index must exactly match the fully validated disk index.
+  ByteVector IndexedBytes;
+  LoadedModuleFile Indexed;
+  assert(SerializeModuleFile(FileId, CfgHash, nullptr, nullptr, Batch, IndexedBytes, &Indexed.Blocks));
+  Indexed.RawBytes = std::move(IndexedBytes);
+  assert(Indexed.RawBytes == Serialized);
+  for (size_t i = 0; i < Parsed.Blocks.size(); ++i) {
+    assert(Parsed.Blocks[i].RecordOffset == Indexed.Blocks[i].RecordOffset);
+    assert(Indexed.ViewAt(Indexed.Blocks[i]).Header.GuestEntryRVA == Parsed.Blocks[i].GuestEntryRVA);
+  }
+  // Valid checksums do not excuse duplicate or descending guest RVAs.
+  for (uint32_t BadRVA : {0x1000u, 0x800u}) {
+    auto BadOrder = Serialized;
+    auto* H = reinterpret_cast<FileHeader*>(BadOrder.data());
+    auto* B = reinterpret_cast<BlockRecordHeader*>(BadOrder.data() + Parsed.Blocks[1].RecordOffset);
+    B->GuestEntryRVA = BadRVA;
+    B->GuestMinRVA = BadRVA;
+    auto* E = reinterpret_cast<BlockEntryOffset*>(B + 1);
+    E->GuestRVA = BadRVA;
+    H->PayloadCRC = XXH3_64bits(BadOrder.data() + sizeof(FileHeader), H->PayloadSize);
+    LoadedModuleFile Reject;
+    assert(!ParseModuleFile(std::move(BadOrder), FileId, CfgHash, Reject));
+  }
 
   // Corruption rejections
   assert(!ParseModuleFile(std::vector<uint8_t>(Serialized), FileId + 1, CfgHash, Parsed));
@@ -241,9 +332,10 @@ int main(int argc, char** argv) {
   Trunc.resize(Trunc.size() - 4);
   assert(!ParseModuleFile(std::move(Trunc), FileId, CfgHash, Parsed));
 
-  // 4. ModuleCacheStore + multi-process union merge
-  PlatformIOHooks Hooks {&PosixRead, &PosixAtomicWrite, &PosixDir, &PosixTime, nullptr};
+  // 4. ModuleCacheStore + InternalIOGuard + multi-process union merge + saturation
+  PlatformIOHooks Hooks {&PosixRead, &PosixAtomicWrite, &PosixDir, &PosixTime, nullptr, &PosixHeader, &PosixLock, &PosixUnlock};
   auto& Store = ModuleCacheStore::Instance();
+  Store.SetInternalIOGuard(&TestBeginIO, &TestEndIO);
   Store.RegisterPlatformIO(Hooks);
 
   // Seed disk file with Sb1 via external writer (simulating Process A having flushed first)
@@ -255,10 +347,13 @@ int main(int argc, char** argv) {
   assert(PosixAtomicWrite(gTestDir, Name, DiskA));
 
   // Process B loads, hits 0x1000, misses 0x2000, stages Sb2, and flushes — disk retains BOTH Sb1 & Sb2
+  gExpectIoGuard = true;
+  const int EntersBefore = gIoEnters;
   Store.LoadModuleCache(FileId, "SteamClient64.dll", CfgHash);
+  assert(gIoDepth == 0 && gIoEnters == EntersBefore + 1 && gIoExits == gIoEnters);
   auto L1 = Store.Lookup(FileId, CfgHash, 0x1000);
-  assert(L1.Block != nullptr);
-  assert(Store.Lookup(FileId, CfgHash, 0x2000).Block == nullptr);
+  assert(L1.Block.has_value());
+  assert(Store.Lookup(FileId, CfgHash, 0x2000).Block == std::nullopt);
 
   // Simulate Process A concurrently writing an additional Sb3 to disk before Process B flushes
   StagedBlock Sb3;
@@ -269,15 +364,271 @@ int main(int argc, char** argv) {
   std::vector<StagedBlock> ProcA2 = {Sb1, Sb3};
   std::vector<uint8_t> DiskA2;
   assert(SerializeModuleFile(FileId, CfgHash, nullptr, nullptr, ProcA2, DiskA2));
+  gExpectIoGuard = false;
   assert(PosixAtomicWrite(gTestDir, Name, DiskA2));
+  gExpectIoGuard = true;
 
   Store.StageBlock(FileId, CfgHash, std::move(Sb2));
   Store.FlushModule(FileId, CfgHash);
+  assert(gIoDepth == 0 && gIoEnters > EntersBefore + 3 && gIoExits == gIoEnters);
 
   auto L2 = Store.Lookup(FileId, CfgHash, 0x2000);
   auto L3 = Store.Lookup(FileId, CfgHash, 0x4000);
-  assert(L2.Block != nullptr);
-  assert(L3.Block != nullptr);
+  assert(L2.Block.has_value());
+  assert(L3.Block.has_value());
+
+  // Unchanged header avoids a full reread; writer contention keeps staged data.
+  const int ReadsBefore = gFullReads;
+  Store.StageBlock(FileId, CfgHash, StagedBlock(Sb1));
+  gExpectIoGuard = false;
+  const uintptr_t Held = PosixLock(gTestDir, Name);
+  gExpectIoGuard = true;
+  assert(Held);
+  const int WritesBefore = gWrites;
+  Store.FlushModule(FileId, CfgHash);
+  assert(Store.HasFlushDue() && gWrites == WritesBefore);
+  gExpectIoGuard = false;
+  PosixUnlock(Held);
+  gExpectIoGuard = true;
+  Store.FlushModule(FileId, CfgHash);
+  assert(gFullReads == ReadsBefore && gWrites == WritesBefore + 1);
+  Store.StageBlock(FileId, CfgHash, StagedBlock(Sb1));
+  gFailWrite = true;
+  Store.FlushModule(FileId, CfgHash);
+  assert(Store.HasFlushDue() && gWrites == WritesBefore + 1);
+  gFailWrite = false;
+  Store.FlushModule(FileId, CfgHash);
+  assert(gWrites == WritesBefore + 2);
+
+  // Release registry ownership while a reader still owns the previous snapshot.
+  L1 = Store.Lookup(FileId, CfgHash, 0x1000);
+  std::weak_ptr<const LoadedModuleFile> Retained = L1.File;
+  Store.ReleaseAll();
+  assert(!Store.HasFlushDue() && !Store.Lookup(FileId, CfgHash, 0x1000).Block);
+  assert(L1.Block->Header.GuestEntryRVA == 0x1000 && !Retained.expired());
+  L1 = {};
+  assert(Retained.expired());
+
+  // Milestones and the 8-second quiet interval suppress startup writes.
+  const uint64_t TimingId = FileId + 3;
+  Store.LoadModuleCache(TimingId, "timing.dll", CfgHash);
+  for (unsigned i = 0; i < 2047; ++i) Store.StageBlock(TimingId, CfgHash, StagedBlock(Sb1));
+  assert(!Store.HasFlushDue());
+  Store.StageBlock(TimingId, CfgHash, StagedBlock(Sb1));
+  assert(Store.HasFlushDue());
+  const int BeforeTiming = gWrites;
+  Store.FlushDueModules();
+  assert(gWrites == BeforeTiming);
+  gNow += kFlushIntervalNs;
+  Store.FlushDueModules();
+  assert(gWrites == BeforeTiming + 1);
+  for (unsigned i = 0; i < 4095; ++i) Store.StageBlock(TimingId, CfgHash, StagedBlock(Sb1));
+  assert(!Store.HasFlushDue());
+  Store.StageBlock(TimingId, CfgHash, StagedBlock(Sb1));
+  Store.FlushDueModules();
+  assert(gWrites == BeforeTiming + 1);
+  gNow += kFlushIntervalNs;
+  Store.FlushDueModules();
+  assert(gWrites == BeforeTiming + 2);
+  Store.ReleaseAll();
+
+  // Two real OS processes contend for the same read/merge/rename transaction.
+  const uint64_t ForkId = FileId + 4;
+  int Ready[2], Go[2];
+  assert(pipe(Ready) == 0 && pipe(Go) == 0);
+  pid_t Children[2];
+  for (int i = 0; i < 2; ++i) {
+    Children[i] = fork();
+    assert(Children[i] >= 0);
+    if (Children[i] == 0) {
+      Store.LoadModuleCache(ForkId, "fork.dll", CfgHash);
+      Store.StageBlock(ForkId, CfgHash, StagedBlock(i ? Sb3 : Sb1));
+      char Byte = 'x';
+      assert(write(Ready[1], &Byte, 1) == 1);
+      assert(read(Go[0], &Byte, 1) == 1);
+      for (int Attempt = 0; Attempt < 100; ++Attempt) {
+        Store.FlushModule(ForkId, CfgHash);
+        if (Store.Lookup(ForkId, CfgHash, i ? 0x4000 : 0x1000).Block) _exit(0);
+        usleep(1000);
+      }
+      _exit(2);
+    }
+  }
+  char Byte;
+  assert(read(Ready[0], &Byte, 1) == 1 && read(Ready[0], &Byte, 1) == 1);
+  assert(write(Go[1], "xx", 2) == 2);
+  for (auto Child : Children) {
+    int Status;
+    assert(waitpid(Child, &Status, 0) == Child && WIFEXITED(Status) && WEXITSTATUS(Status) == 0);
+  }
+  close(Ready[0]); close(Ready[1]); close(Go[0]); close(Go[1]);
+  Store.LoadModuleCache(ForkId, "fork.dll", CfgHash);
+  assert(Store.Lookup(ForkId, CfgHash, 0x1000).Block && Store.Lookup(ForkId, CfgHash, 0x4000).Block);
+  Store.ReleaseAll();
+
+  // 5. Saturation cap skips subsequent StageBlock / disk churn once >= kSaturatedModuleBytes
+  // Use incompressible pseudo-random bytes so blocks exercise the raw fallback path at full size.
+  const uint64_t SatFileId = 0xDEADBEEF12340001ULL;
+  std::vector<uint8_t> BigCode(256u * 1024u);
+  uint32_t Prng = 0x13579BDFu;
+  for (size_t i = 0; i < BigCode.size(); ++i) {
+    Prng ^= Prng << 13; Prng ^= Prng >> 17; Prng ^= Prng << 5;
+    BigCode[i] = static_cast<uint8_t>(Prng >> 24);
+  }
+  std::vector<StagedBlock> SatBatch;
+  const uint32_t NumBigBlocks = static_cast<uint32_t>((kSaturatedModuleBytes + 256u * 1024u - 1u) / (256u * 1024u)) + 1u;
+  for (uint32_t idx = 0; idx < NumBigBlocks; ++idx) {
+    StagedBlock BigSb;
+    const uint64_t EntryVA = BaseA + 0x10000ULL + static_cast<uint64_t>(idx) * 0x100ULL;
+    std::vector<RawEntryPoint> BigEps = {{EntryVA, 16}};
+    std::vector<uint64_t> BigPages = {BaseA + 0x10000ULL};
+    assert(ValidateAndPackBlock(EntryVA, BaseA + 0x10000ULL, 16, BaseA, BaseA + 0x200000ULL, false,
+                                HashA ^ (idx + 1ULL), static_cast<uint32_t>(BigCode.size()), 64, 0,
+                                BigCode, BigEps, BigPages, {}, BigSb));
+    assert((BigSb.Header.BlockFlags & kBlockFlagCodeCompressed) == 0);
+    assert(BigSb.Header.StoredCodeSize == BigCode.size());
+    SatBatch.push_back(std::move(BigSb));
+  }
+  std::vector<uint8_t> SatDisk;
+  assert(SerializeModuleFile(SatFileId, CfgHash, nullptr, nullptr, SatBatch, SatDisk));
+  assert(SatDisk.size() >= kSaturatedModuleBytes);
+  const std::string SatName = ModuleCacheStore::BuildCacheFileName("libcef.dll", SatFileId, CfgHash);
+  gExpectIoGuard = false;
+  assert(PosixAtomicWrite(gTestDir, SatName, SatDisk));
+  gExpectIoGuard = true;
+  Store.LoadModuleCache(SatFileId, "libcef.dll", CfgHash);
+  assert(Store.Lookup(SatFileId, CfgHash, 0x10000).Block.has_value());
+  const int IoBeforeSatStage = gIoEnters;
+  StagedBlock ExtraSat;
+  std::vector<RawEntryPoint> ExtraEps = {{BaseA + 0x90000ULL, 16}};
+  std::vector<uint64_t> ExtraPages = {BaseA + 0x90000ULL};
+  assert(ValidateAndPackBlock(BaseA + 0x90000ULL, BaseA + 0x90000ULL, 16, BaseA, BaseA + 0x200000ULL, false,
+                              HashA ^ 0x9999, 97, 50, 0, Code2, ExtraEps, ExtraPages, {}, ExtraSat));
+  Store.StageBlock(SatFileId, CfgHash, std::move(ExtraSat));
+  Store.FlushModule(SatFileId, CfgHash);
+  assert(gIoEnters == IoBeforeSatStage);
+  assert(Store.Lookup(SatFileId, CfgHash, 0x90000).Block == std::nullopt);
+  Store.ReleaseAll();
+
+  // 6. LZ4 block compression edge cases + corrupt stream rejections
+  {
+    std::vector<uint8_t> LargeRep(4096, 0x7Au);
+    for (size_t i = 0; i < 300; ++i) LargeRep[i] = static_cast<uint8_t>((i * 29u + 7u) & 0xFFu); // >=270 literals
+    for (size_t i = 300; i < 900; ++i) LargeRep[i] = 0xAAu; // Offset=1 RLE > 270
+    ByteVector Cmp;
+    assert(Lz4CompressBlock(LargeRep, Cmp) && Cmp.size() < LargeRep.size());
+    std::vector<uint8_t> Dec(LargeRep.size());
+    assert(Lz4DecompressBlock(Cmp, Dec) && Dec == LargeRep);
+
+    // Reject truncated, bad-offset, overrun, and trailing-byte streams
+    auto BadTrunc = Cmp;
+    BadTrunc.pop_back();
+    assert(!Lz4DecompressBlock(BadTrunc, Dec));
+    auto BadExtra = Cmp;
+    BadExtra.push_back(0x00);
+    assert(!Lz4DecompressBlock(BadExtra, Dec));
+    std::vector<uint8_t> ZeroOff = {0x10, 0x41, 0x00, 0x00, 0x50, 1, 2, 3, 4, 5};
+    std::vector<uint8_t> Out10(10);
+    assert(!Lz4DecompressBlock(ZeroOff, Out10));
+    std::vector<uint8_t> Tiny(32, 0x11);
+    assert(!Lz4CompressBlock(Tiny, Cmp));
+  }
+
+  // 7. Steady-state medium-DLL flush (64 unique blocks, rate-limited kMaxSteadyFlushesPerTick) + lock-free stats
+  {
+    const std::array<uint64_t, 3> MedIds = {FileId + 100, FileId + 101, FileId + 102};
+    const std::array<const char*, 3> MedNames = {"sdl3.dll", "tier0_s64.dll", "vstdlib_s64.dll"};
+    for (size_t m = 0; m < 3; ++m) {
+      Store.LoadModuleCache(MedIds[m], MedNames[m], CfgHash);
+      for (uint32_t b = 0; b < kSteadyMinStagedBlocks; ++b) {
+        StagedBlock MedSb;
+        const uint64_t VA = BaseA + 0x1000ULL + static_cast<uint64_t>(b) * 0x40ULL;
+        std::vector<RawEntryPoint> MedEps = {{VA, 16}};
+        assert(ValidateAndPackBlock(VA, VA, 12, BaseA, BaseA + 0x20000ULL, false,
+                                    HashA ^ (b + 1ULL) ^ (m << 16), 97, 50, 0, Code2, MedEps, Pages, {}, MedSb));
+        Store.StageBlock(MedIds[m], CfgHash, std::move(MedSb));
+      }
+    }
+    assert(!Store.HasFlushDue());
+    assert(Store.ShouldCheckFlush());
+    const int WritesStart = gWrites;
+    Store.FlushDueModules(); // initializes sweep clock; 0 writes
+    assert(gWrites == WritesStart);
+    gNow += kSteadyFlushDelayNs - 1ULL;
+    Store.FlushDueModules();
+    assert(gWrites == WritesStart);
+    gNow += 1ULL;
+    Store.FlushDueModules(); // flushes 2 of 3 medium DLLs
+    assert(gWrites == WritesStart + 2);
+    Store.FlushDueModules(); // rate-limited by kSteadyRetrySpacingNs
+    assert(gWrites == WritesStart + 2);
+    gNow += kSteadyRetrySpacingNs;
+    Store.FlushDueModules(); // flushes 3rd medium DLL
+    assert(gWrites == WritesStart + 3);
+    assert(!Store.ShouldCheckFlush());
+
+    auto HitEntry = Store.Lookup(MedIds[0], CfgHash, 0x1000);
+    assert(HitEntry.Entry != nullptr && HitEntry.Block.has_value());
+    Store.RecordHit(HitEntry.Entry);
+    Store.RecordHashReject(HitEntry.Entry);
+    auto St = Store.GetStats();
+    assert(St.Hits == 1 && St.HashRejects == 1 && St.Saved == 3u * kSteadyMinStagedBlocks);
+    Store.ReleaseAll();
+  }
+
+  // 8. Adaptive per-module file limit (up to 64 MiB for large PEs) + urgent high-water flush
+  {
+    assert(ComputeModuleFileLimit(0) == 16u * 1024u * 1024u);
+    assert(ComputeModuleFileLimit(10u * 1024u * 1024u) == 16u * 1024u * 1024u);
+    assert(ComputeModuleFileLimit(90u * 1024u * 1024u) == 30u * 1024u * 1024u);
+    assert(ComputeModuleFileLimit(210u * 1024u * 1024u) == 64u * 1024u * 1024u);
+
+    const uint64_t CefId = FileId + 200;
+    const uint64_t CefImageSize = 210u * 1024u * 1024u;
+    gNow = 1000000000ULL;
+    Store.LoadModuleCache(CefId, "libcef.dll", CfgHash, CefImageSize);
+
+    std::vector<uint8_t> BigCode(256u * 1024u);
+    uint32_t Prng = 0x2468ACE1u;
+    for (size_t i = 0; i < BigCode.size(); ++i) {
+      Prng ^= Prng << 13; Prng ^= Prng >> 17; Prng ^= Prng << 5;
+      BigCode[i] = static_cast<uint8_t>(Prng >> 24);
+    }
+
+    // Stage 2 batches of 50 incompressible 256 KiB blocks (~12.5 MiB each, total ~25 MiB > 16 MiB default cap).
+    // Each batch exceeds kUrgentStagedModuleBytes (12 MiB) and must flush after kUrgentFlushIntervalNs (1.5s < 8s).
+    const int WritesBeforeUrgent = gWrites;
+    for (uint32_t batch = 0; batch < 2u; ++batch) {
+      for (uint32_t i = 0; i < 50u; ++i) {
+        const uint32_t idx = batch * 50u + i;
+        StagedBlock BigSb;
+        const uint64_t EntryVA = BaseA + 0x10000ULL + static_cast<uint64_t>(idx) * 0x100ULL;
+        std::vector<RawEntryPoint> BigEps = {{EntryVA, 16}};
+        std::vector<uint64_t> BigPages = {BaseA + 0x10000ULL};
+        assert(ValidateAndPackBlock(EntryVA, BaseA + 0x10000ULL, 16, BaseA, BaseA + 0x200000ULL, false,
+                                    HashA ^ (idx + 0x1001ULL), static_cast<uint32_t>(BigCode.size()), 64, 0,
+                                    BigCode, BigEps, BigPages, {}, BigSb));
+        Store.StageBlock(CefId, CfgHash, std::move(BigSb));
+      }
+      assert(Store.HasFlushDue());
+      gNow += kUrgentFlushIntervalNs - 1ULL;
+      Store.FlushDueModules();
+      assert(gWrites == WritesBeforeUrgent + static_cast<int>(batch));
+      gNow += 1ULL;
+      Store.FlushDueModules();
+      assert(gWrites == WritesBeforeUrgent + static_cast<int>(batch) + 1);
+    }
+
+    Store.ReleaseAll();
+    Store.LoadModuleCache(CefId, "libcef.dll", CfgHash, CefImageSize);
+    for (uint32_t idx : {0u, 49u, 99u}) {
+      const uint32_t Rva = 0x10000u + idx * 0x100u;
+      auto Hit = Store.Lookup(CefId, CfgHash, Rva);
+      assert(Hit.Block.has_value());
+      assert(Hit.File->RawBytes.size() > 16u * 1024u * 1024u);
+    }
+    Store.ReleaseAll();
+  }
 
   return 0;
 }
@@ -300,19 +651,141 @@ int main(int argc, char** argv) {
             subprocess.run([cc, "-O2", "-c", str(xxh), "-o", str(w / "xxhash.o")], check=True)
             subprocess.run([
                 cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-fsanitize=undefined",
+                "-DFEX_PERSISTENT_BLOCK_CACHE_HOST_TEST=1",
                 f"-I{inc_dir}", f"-I{xxh_inc}",
                 str(src), str(w / "xxhash.o"), "-o", str(bin_path),
             ], check=True)
             res = subprocess.run([str(bin_path), str(cache_dir)], capture_output=True, text=True)
+            if res.returncode: print(res.stdout, res.stderr)
             check(res.returncode == 0, "PersistentBlockCache.h C++20/UBSan unit tests (round-trip, ASLR, SMC, merge)")
         else:
             check(False, "host C++ compiler or xxhash.c available")
+
+
+def run_production_relocation_tests(src: Path) -> None:
+    """Compile actual patched PE collection and decoder interval bodies with host adapters."""
+    image = (src / "Source/Windows/Common/ImageTracker.cpp").read_text()
+    begin = image.index("static fextl::vector<std::pair<uint32_t, FEXCore::GuestRelocationType>> LoadImageRelocations(")
+    collection = image[begin:image.index("ImageTracker::ImageTracker(", begin)]
+    frontend = (src / "FEXCore/Source/Interface/Core/Frontend.cpp").read_text()
+    begin = frontend.index("  if (Relocations && !Relocations->empty())")
+    end = frontend.index("{", begin) + 1
+    depth = 1
+    while depth:
+        depth += (frontend[end] == "{") - (frontend[end] == "}")
+        end += 1
+    interval = frontend[begin:end].replace(
+        "const bool OfflineValidation = CTX->GetCodeCache().IsGeneratingCache || EnableCodeCacheValidation;", "")
+    fixture = r'''
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <iterator>
+#include <utility>
+#include <vector>
+namespace fextl { template<class T> using vector = std::vector<T>; }
+namespace FEXCore { enum class GuestRelocationType : uint32_t { Rel32, Rel64, Skip }; }
+using FEXCore::GuestRelocationType;
+using HMODULE = void*;
+using ULONG = uint32_t;
+constexpr uint32_t IMAGE_SCN_MEM_EXECUTE = 0x20000000;
+constexpr int IMAGE_DIRECTORY_ENTRY_BASERELOC = 5;
+constexpr int IMAGE_REL_BASED_ABSOLUTE = 0, IMAGE_REL_BASED_HIGHLOW = 3, IMAGE_REL_BASED_DIR64 = 10;
+struct IMAGE_BASE_RELOCATION { uint32_t VirtualAddress, SizeOfBlock; };
+struct Section { struct { uint32_t VirtualSize; } Misc; uint32_t VirtualAddress, SizeOfRawData, Characteristics; };
+struct ArchImageNtHeaders {
+  struct { uint16_t NumberOfSections; } FileHeader;
+  struct { uint32_t SizeOfImage; } OptionalHeader;
+  Section Sections[2];
+};
+#define IMAGE_FIRST_SECTION(Nt) ((Nt)->Sections)
+std::vector<uint32_t> RawRelocs;
+void* RtlImageDirectoryEntryToData(HMODULE, bool, int, ULONG* Size) {
+  *Size = static_cast<ULONG>(RawRelocs.size() * 4);
+  return RawRelocs.data();
+}
+''' + collection + r'''
+struct DecoderFixture {
+  const std::vector<std::pair<uint32_t, GuestRelocationType>>* Relocations;
+  uint64_t EntryPoint = 0x100000, SectionMinAddress = 0x100000, SectionMaxAddress = 0x110000;
+  bool OfflineValidation = false, BlockUncacheable = false, HitBadRelocation = false;
+  std::pair<uint64_t, bool> Read(uint64_t Address, uint8_t Size, uint64_t Res) {
+''' + interval + r'''
+    return {Res, false};
+  }
+};
+int main() {
+  ArchImageNtHeaders Nt {{2}, {0x5000}, {{{0x1000}, 0x1000, 0x1000, IMAGE_SCN_MEM_EXECUTE},
+                                       {{0x1000}, 0x3000, 0x1000, 0}}};
+  RawRelocs = {0x3000, 12, 0xA0103004, 0x1000, 20, 0x3104A110, 0x34003400, 0x00005200};
+  auto R = LoadImageRelocations(&Nt, 0);
+  assert(R.size() == 4);
+  assert(R[0].first == 0x1104 && R[0].second == GuestRelocationType::Rel32);
+  assert(R[1].first == 0x1110 && R[1].second == GuestRelocationType::Rel64);
+  assert(R[2].first == 0x1200 && R[2].second == GuestRelocationType::Skip);
+  assert(R[3].first == 0x1400 && R[3].second == GuestRelocationType::Skip);
+  Nt.Sections[0].Characteristics = 0;
+  assert(LoadImageRelocations(&Nt, 0).empty());
+  Nt.Sections[0].Characteristics = IMAGE_SCN_MEM_EXECUTE;
+  RawRelocs = {0x1000, 0};
+  assert(LoadImageRelocations(&Nt, 0).empty());
+  std::vector<std::pair<uint32_t, GuestRelocationType>> Relocs {{0x104, GuestRelocationType::Rel32},
+                                                            {0x110, GuestRelocationType::Rel64}};
+  DecoderFixture D {&Relocs};
+  auto V = D.Read(0x100104, 4, 0x102000);
+  assert(V.second && V.first == 0x2000 && !D.BlockUncacheable);
+  V = D.Read(0x100110, 8, 0x104000);
+  assert(V.second && V.first == 0x4000);
+  for (auto [Address, Size] : std::vector<std::pair<uint64_t, uint8_t>>{{0x100105, 2}, {0x100102, 4}, {0x100104, 8}}) {
+    D.BlockUncacheable = false;
+    assert(!D.Read(Address, Size, 0).second && D.BlockUncacheable);
+  }
+  D.BlockUncacheable = false;
+  assert(!D.Read(0x100108, 4, 9).second && !D.BlockUncacheable);
+  D.OfflineValidation = true;
+  D.Read(0x100105, 2, 9);
+  assert(D.HitBadRelocation);
+  Relocs.clear();
+  D.BlockUncacheable = D.HitBadRelocation = false;
+  assert(D.Read(0, 8, 123).first == 123 && !D.BlockUncacheable && !D.HitBadRelocation);
+}
+'''
+    cpp = src.parent / "relocations.cpp"
+    exe = src.parent / "relocations"
+    cpp.write_text(fixture)
+    subprocess.run([shutil.which("clang++"), "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
+                    "-fsanitize=undefined", str(cpp), "-o", str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)
+    check(True, "actual PE filter/sort and decoder interval bodies: code/data, duplicates, Rel32/64, overlap, offline and empty")
 
 
 def run_patch_stack_check() -> None:
     patches = sorted((root / "build/fex-patches").glob("*.patch"))
     check(any(p.name == "0015-ios-persistent-block-cache.patch" for p in patches),
           "0015-ios-persistent-block-cache.patch exists")
+    hdr_text = (root / "build/fex-patches/PersistentBlockCache.h").read_text(encoding="utf-8")
+    check("fextl::FEXAlloc" in hdr_text, "PersistentBlockCache.h uses fextl::FEXAlloc inside FEX")
+    check("thread_local" not in hdr_text and "std::to_string" not in hdr_text and "new ModuleCacheStore" not in hdr_text,
+          "PersistentBlockCache.h avoids thread_local, std::to_string, and global new ModuleCacheStore")
+    p0015_text = (root / "build/fex-patches/0015-ios-persistent-block-cache.patch").read_text(encoding="utf-8")
+    added_lines = "\n".join(line[1:] for line in p0015_text.splitlines() if line.startswith("+") and not line.startswith("+++"))
+    check("ScopedUnicodeString" not in added_lines,
+          "0015 patch adds ZERO ScopedUnicodeString (Wine heap) allocations")
+    check(added_lines.count("SetInternalIOGuard") >= 2 and added_lines.count("InternalBlockCacheIODepth") >= 2,
+          "0015 patch wires SetInternalIOGuard and InternalBlockCacheIODepth in both ARM64EC and WoW64")
+    check("Vector<BlockIndex> Blocks" in hdr_text and "sizeof(BlockIndex) == 8" in hdr_text and
+          "std::lower_bound(File->Blocks.begin()" in hdr_text,
+          "loaded block index uses 8-byte sorted entries and binary lookup")
+    check("Out.Blocks.back().GuestEntryRVA >= View.Header.GuestEntryRVA" in hdr_text,
+          "disk parser rejects duplicate and descending RVAs")
+    check("Relocs->find" not in hdr_text and "std::lower_bound(Relocs->begin()" in hdr_text and
+          "Relocations->find" not in added_lines and "Relocations->contains" not in added_lines,
+          "hash and decoder use interval binary lookup without per-byte hash probes")
+    check("ParseModuleFile(std::move(OutBytes)" not in hdr_text and "OutBytes.reserve(TargetSize)" in hdr_text,
+          "flush reserves final size and builds its index without reparsing or rehashing output")
+    check("ReadHeader" in hdr_text and "TryLockFile" in hdr_text and "RestoreStages" in hdr_text,
+          "flush reuses unchanged snapshots, locks writer transactions and retains failed writes")
     fex_dirty = subprocess.check_output(["git", "-C", str(root / "FEX"), "status", "--porcelain"], text=True).strip()
     check(fex_dirty == "", "FEX submodule working tree is clean")
 
@@ -321,6 +794,7 @@ def run_patch_stack_check() -> None:
         src.mkdir()
         subprocess.run(["git", "init", "-q", str(src)], check=True)
         files = set(re.findall(r"^--- a/(.+)$", "".join(p.read_text() for p in patches), re.M))
+        files.add("FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp")
         for rel in sorted(files):
             dst = src / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
@@ -333,6 +807,56 @@ def run_patch_stack_check() -> None:
                 all_ok = False
                 break
         check(all_ok, f"complete FEX patch stack ({len(patches)} patches) applies cleanly onto FEX HEAD")
+        if all_ok:
+            run_production_relocation_tests(src)
+            base = src / "FEXCore/Source/Interface/Core"
+            emitter = (base / "ArchHelpers/Arm64Emitter.cpp").read_text()
+            reloc = (base / "JIT/Arm64Relocations.cpp").read_text()
+            image = (src / "Source/Windows/Common/ImageTracker.cpp").read_text()
+            mapping = image[image.index("ImageTracker::HandleImageMap("):image.index("void ImageTracker::HandleImageUnmap(")]
+            check("NOPPad = EnableCodeCaching;" in emitter and "PersistentBlockCache::Enabled()" not in emitter and
+                  "PersistentBlockCache::Enabled() ? PadType::DOPAD : PadType::AUTOPAD" in reloc,
+                  "only Guest RIP moves get persistent-cache DOPAD; ordinary AUTOPAD remains unchanged")
+            check("IMAGE_SCN_MEM_EXECUTE" in image and "std::sort(Result.begin()" in image and
+                  mapping.index("LoadImageRelocations(Nt, Address)") < mapping.index("CTX.GetCodeInvalidationMutex()"),
+                  "PE relocation collection filters executable sections, sorts RVAs and runs before invalidation lock")
+            check("fextl::vector<std::pair<uint32_t, GuestRelocationType>> Relocations" in
+                  (src / "FEXCore/include/FEXCore/Core/CodeCache.h").read_text(),
+                  "ExecutableFileInfo stores compact relocations with FEX allocator")
+            check("KnownSection ? *KnownSection" in (base / "Frontend.cpp").read_text() and
+                  "BlockCacheEligible && CacheConfigHash ? &CacheSection : nullptr" in (base / "Core.cpp").read_text(),
+                  "decoder reuses both successful and missing section lookups from CompileCode")
+            for arch in ("ARM64EC", "WOW64"):
+                module = (src / f"Source/Windows/{arch}/Module.cpp").read_text()
+                check(module.index("FlushAllModules();") < module.index("ReleaseAll();"),
+                      f"{arch} process termination flushes then releases cache ownership")
+
+
+def audit_dll(path: Path) -> dict:
+    """Inspect symbols and direct/tail calls in persistent-cache functions."""
+    syms = subprocess.check_output(["/usr/bin/objdump", "-t", str(path)], text=True, errors="replace")
+    cache_syms = [line for line in syms.splitlines() if "PersistentBlockCache" in line]
+    disasm = subprocess.check_output(["/usr/bin/objdump", "-d", str(path)], text=True, errors="replace")
+    function = ""
+    violations = []
+    examined = 0
+    for line in disasm.splitlines():
+        label = re.match(r"^[0-9a-fA-F]+ <(.+)>:$", line)
+        if label:
+            function = label[1]
+            if "PersistentBlockCache" in function:
+                examined += 1
+        if "PersistentBlockCache" not in function:
+            continue
+        target = re.search(r"\b(?:bl|b)\s+[^<]*<([^>]+)>", line)
+        if target and re.match(r"^[#_]*(?:malloc|free|Znwm|RtlAllocateHeap|RtlCreateUnicodeStringFromAsciiz)(?:$|[+@])", target[1]):
+            violations.append({"function": function, "call": line.strip()})
+    return {
+        "fexalloc_symbols": sum("N5fextl8FEXAlloc" in line for line in cache_syms),
+        "stdalloc_symbols": sum("NSt3__19allocator" in line or "SaI" in line for line in cache_syms),
+        "functions_disassembled": examined,
+        "forbidden_direct_calls": violations,
+    }
 
 
 def run_dll_checks() -> None:
@@ -346,6 +870,21 @@ def run_dll_checks() -> None:
         check(machine in expected_machines, f"{label} PE machine {hex(machine) if machine else 'nil'}")
         check("ntdll.dll" in imports, f"{label} imports ntdll.dll")
         check("kernel32.dll" not in imports, f"{label} has ZERO kernel32.dll imports ({imports})")
+        allowed_static = {"ntdll.dll"} | ({"wow64.dll"} if rel.endswith("xtajit.dll") else set())
+        disallowed = [d for d in imports if d not in allowed_static and not re.match(r"^api-ms-win-crt-.*\.dll$", d)]
+        check(not disallowed, f"{label} imports stay within ntdll/crt/wow64 baseline ({imports})")
+        audit = audit_dll(p)
+        check(audit["functions_disassembled"] > 0 and not audit["forbidden_direct_calls"],
+              f"{label} objdump audit: ZERO forbidden direct/tail heap calls ({audit['functions_disassembled']} functions)")
+        objdump = shutil.which("objdump") or "/usr/bin/objdump"
+        if Path(objdump).exists():
+            syms = subprocess.check_output([objdump, "-t", str(p)], text=True, errors="replace")
+            bcache_syms = [l for l in syms.splitlines() if "PersistentBlockCache" in l]
+            check(any("N5fextl8FEXAlloc" in l for l in bcache_syms),
+                  f"{label} instantiates PersistentBlockCache with fextl::FEXAlloc")
+            std_alloc_syms = [l for l in bcache_syms if "NSt3__19allocator" in l]
+            check(len(std_alloc_syms) == 0,
+                  f"{label} has ZERO std::allocator instantiations in PersistentBlockCache ({len(std_alloc_syms)})")
 
 
 def run_app_checks() -> None:
@@ -419,10 +958,11 @@ import Foundation
     check(not missing_loc, f"Localizable.xcstrings has all 6 languages for all 7 new UI keys ({missing_loc})")
 
 
-run_cpp_unit_tests()
-run_patch_stack_check()
-run_dll_checks()
-run_app_checks()
+if __name__ == "__main__":
+    run_cpp_unit_tests()
+    run_patch_stack_check()
+    run_dll_checks()
+    run_app_checks()
 
-print("FAIL" if failures else "PASS")
-sys.exit(1 if failures else 0)
+    print("FAIL" if failures else "PASS")
+    sys.exit(1 if failures else 0)

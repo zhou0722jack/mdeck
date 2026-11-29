@@ -53,6 +53,17 @@ static WCHAR driver_load_error[80];
  * via these extern declarations. Each is __attribute__((weak)) so the
  * driver registers cleanly even before the Obj-C side is implemented —
  * a missing impl resolves to NULL and SET_USER_FUNC falls back. */
+static inline int winios_lean_diag_drv(void)
+{
+    static int v = -1;
+    if (v < 0)
+    {
+        const char *e = getenv( "MADEIRA_LEAN_DIAG" );
+        v = e && *e && strcmp( e, "0" ) != 0;
+    }
+    return v;
+}
+
 extern BOOL winios_pCreateWindow( HWND hwnd ) __attribute__((weak));
 extern BOOL winios_pProcessEvents( DWORD mask ) __attribute__((weak));
 extern int winios_note_desktop_ready( void *hwnd ) __attribute__((weak));
@@ -1477,7 +1488,9 @@ static void winios_drv_window_pos_changed( HWND hwnd, HWND insert_after, HWND ow
         /* ml529: 200 was too tight — the Steam login popup's events land at
          * #190-200, i.e. exactly where the log ran out, which made a
          * swp=0 signature indistinguishable from absence. */
-        if (n <= 1200 || (n % 128) == 0)
+        unsigned pos_cap = winios_lean_diag_drv() ? 32 : 1200;
+        unsigned pos_stride = winios_lean_diag_drv() ? 512 : 128;
+        if (n <= pos_cap || (n % pos_stride) == 0)
         {
             const RECT *v = &new_rects->visible;
             dprintf( 2, "[win-pos] #%u hwnd=%p after=%p flags=%08x vis={%d,%d,%d,%d} "

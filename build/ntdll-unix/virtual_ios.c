@@ -7731,19 +7731,24 @@ int ios_jit_patch_x18(char *text_rw, char *text_rx, size_t text_size,
      * pseudo-process gets its own copy (007c=0x12349e200, 0084=0x12701a200,
      * 008c=0x12ef9a200). Whether a patcher run ever covered that address is
      * exactly what the counts alone cannot say. */
-    if (count > 0 || skipped > 0 || text_size)
-        dprintf(2, "[x18-patch] ml1005 text=%p+%#lx (rw=%p) patched=%d skipped=%d "
-                "tramp=%p+%#lx used=%lu\n",
-                text_rx, (unsigned long)text_size, text_rw, count, skipped,
-                tramp_rx, (unsigned long)tramp_size, (unsigned long)tramp_off);
-    /* dprintf, not ERR: err-virtual is muted, and after the SP-align fix the
-     * split is the thing to check on-device -- no trampoline may touch SP. */
-    if (count > 0)
-        dprintf(2, "[x18-tramp] .text %p: %d patched -- %d via dest reg, %d via x18, "
-                   "%d MOV-direct; 0 use the stack (was: all of them, and x86 hands "
-                   "us an 8-mod-16 SP)\n",
-                text_rx, count, ldr_scratch, x18_scratch,
-                count - ldr_scratch - x18_scratch);
+    {
+        static unsigned x18_log_count;
+        unsigned x18_n = __atomic_add_fetch( &x18_log_count, 1, __ATOMIC_RELAXED );
+        int x18_verbose = !ios_lean_diag_virtual() || x18_n <= 16 || skipped > 0 || lit_skipped > 0;
+        if (x18_verbose && (count > 0 || skipped > 0 || text_size))
+            dprintf(2, "[x18-patch] ml1005 text=%p+%#lx (rw=%p) patched=%d skipped=%d "
+                    "tramp=%p+%#lx used=%lu\n",
+                    text_rx, (unsigned long)text_size, text_rw, count, skipped,
+                    tramp_rx, (unsigned long)tramp_size, (unsigned long)tramp_off);
+        /* dprintf, not ERR: err-virtual is muted, and after the SP-align fix the
+         * split is the thing to check on-device -- no trampoline may touch SP. */
+        if (x18_verbose && count > 0)
+            dprintf(2, "[x18-tramp] .text %p: %d patched -- %d via dest reg, %d via x18, "
+                       "%d MOV-direct; 0 use the stack (was: all of them, and x86 hands "
+                       "us an 8-mod-16 SP)\n",
+                    text_rx, count, ldr_scratch, x18_scratch,
+                    count - ldr_scratch - x18_scratch);
+    }
     /* dprintf, not ERR (err-virtual muted): literal words the x18 matcher
      * WOULD have clobbered — nonzero = a dodged conhost-class boot death. */
     if (lit_skipped)
@@ -8255,6 +8260,29 @@ static inline ULONG_PTR ios_usable_va_floor_get(void)
     {
         ULONG_PTR end = (ULONG_PTR)ios_jit_rw_base_global + sz;
         if (end > (ULONG_PTR)0x7000000000ULL + sz && end < (ULONG_PTR)0x7400000000ULL) return end;
+    }
+    if (!sz)
+    {
+        static int env_checked;
+        static uintptr_t env_rw;
+        static size_t env_sz;
+        if (!env_checked)
+        {
+            const char *rw_s = getenv( "WINE_IOS_JIT_RW" );
+            const char *sz_s = getenv( "WINE_IOS_JIT_SIZE" );
+            if (rw_s && sz_s)
+            {
+                env_rw = (uintptr_t)strtoull( rw_s, NULL, 16 );
+                env_sz = (size_t)strtoull( sz_s, NULL, 16 );
+            }
+            env_checked = 1;
+        }
+        if (env_rw && env_sz)
+        {
+            ULONG_PTR end = (ULONG_PTR)env_rw + env_sz;
+            if (end > (ULONG_PTR)0x7000000000ULL + env_sz && end < (ULONG_PTR)0x7400000000ULL) return end;
+            return (ULONG_PTR)0x7000000000ULL + (ULONG_PTR)env_sz;
+        }
     }
     return (ULONG_PTR)0x7000000000ULL + (ULONG_PTR)(sz ? sz : (896ULL << 20));
 }
@@ -14354,6 +14382,27 @@ static void* try_map_free_area( void *base, void *end, ptrdiff_t step,
             uintptr_t pool_end = 0, pool_base = 0;
             size_t low = ps ? ios_jit_low_size_global : 0;
 
+            if (!ps)
+            {
+                static int env_checked;
+                static uintptr_t env_rx, env_rw;
+                static size_t env_ps;
+                if (!env_checked)
+                {
+                    const char *rx_s = getenv( "WINE_IOS_JIT_RX" );
+                    const char *rw_s = getenv( "WINE_IOS_JIT_RW" );
+                    const char *sz_s = getenv( "WINE_IOS_JIT_SIZE" );
+                    if (rx_s && rw_s && sz_s)
+                    {
+                        env_rx = (uintptr_t)strtoull( rx_s, NULL, 16 );
+                        env_rw = (uintptr_t)strtoull( rw_s, NULL, 16 );
+                        env_ps = (size_t)strtoull( sz_s, NULL, 16 );
+                    }
+                    env_checked = 1;
+                }
+                if (env_ps) { rx = env_rx; rw = env_rw; ps = env_ps; }
+            }
+
             if (ps && rx && a + size > rx && a < rx + ps) { pool_base = rx; pool_end = rx + ps; }
             else if (ps && rw && a + size > rw && a < rw + ps) { pool_base = rw; pool_end = rw + ps; }
             /* madeira-bcd pool-low: region C's RX side, and on the RW side the whole
@@ -14396,6 +14445,34 @@ static void* try_map_free_area( void *base, void *end, ptrdiff_t step,
         }
         if (anon_mmap_tryfixed( start, size, unix_prot, 0 ) != MAP_FAILED) return start;
         ios_va_scan_tries++;
+#ifdef __APPLE__
+        if (ios_tryfixed_mach_result == KERN_INVALID_ADDRESS)
+        {
+            static mach_vm_address_t ios_min_addr;
+            static int ios_min_inited;
+            if (!ios_min_inited)
+            {
+                task_vm_info_data_t vmi;
+                mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
+                if (task_info( mach_task_self(), TASK_VM_INFO, (task_info_t)&vmi, &cnt ) == KERN_SUCCESS &&
+                    vmi.min_address >= 0x100000000ULL)
+                    ios_min_addr = vmi.min_address;
+                ios_min_inited = 1;
+            }
+            if (ios_min_addr && (uintptr_t)start < ios_min_addr)
+            {
+                if (step < 0) break;
+                if (step > 0)
+                {
+                    void *jumped = (void *)(uintptr_t)((ios_min_addr + (size_t)step - 1) & ~((uintptr_t)step - 1));
+                    if ((char *)jumped + size > (char *)end || jumped <= start) break;
+                    ios_va_scan_skips++;
+                    start = jumped;
+                    continue;
+                }
+            }
+        }
+#endif
         if (!ios_scan_fail_addr)
         {
             ios_scan_fail_addr = start;
@@ -31650,10 +31727,11 @@ static void ios_vm_note_alloc( void *base, SIZE_T size, ULONG type, ULONG protec
     static int log_all = -1;
     static unsigned long special_logged;
     int special = viol || zbits;
+    unsigned alloc_limit = ios_lean_diag_virtual() ? 32 : 3000;
     if (log_all < 0) { const char *e = getenv( "MADEIRA_VALLOC_LOG_ALL" ); log_all = e && e[0] == '1'; }
     if (!log_all && !covers && is_wow64()) return;
     if (b < 0x100000000ull && !viol && !zbits) return;
-    if (covers || (special && (log_all || special_logged < 200)) || (!special && ios_vm_alloc_logged < 3000))
+    if (covers || (special && (log_all || special_logged < 200)) || (!special && ios_vm_alloc_logged < alloc_limit))
     {
         if (special && !covers && ++special_logged == 200)
             dprintf( 2, "[valloc] limited/violating allocations: first 200 logged, the rest are not "
@@ -31675,8 +31753,9 @@ static void ios_vm_note_free( void *base, SIZE_T size, ULONG type )
 {
     UINT64 b = (UINT64)(ULONG_PTR)base, w = ios_vm_watch();
     int hits = (w && b <= w && (size == 0 || w < b + size));
+    unsigned limit = ios_lean_diag_virtual() ? 32 : 3000;
     if (b < 0x100000000ull) return;
-    if (hits || ios_vm_free_logged < 3000)
+    if (hits || ios_vm_free_logged < limit)
     {
         ios_vm_free_logged++;
         dprintf( 2, "[vfree] ml842 %s base=0x%llx size=0x%llx type=0x%x tid=%04x\n",

@@ -1950,20 +1950,18 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
         const WCHAR *ip = params->ImagePathName.Buffer;
         int ip_len = params->ImagePathName.Length / sizeof(WCHAR);
         unsigned b;
-        /* ml1357: the full Windows Steam client (steam.exe, started by the in-session
-         * launcher or a library entry) runs its own crash reporter, hardware survey and
-         * GPU probes. These names were refused because, before ml937, a helper's crash or
-         * self-terminate took the whole app down; now each ends only its own
-         * pseudo-process. When the PARENT is steam.exe they may start (Dock sessions
-         * host Valve's client in dockhost.exe, so their spawns keep the gate).
-         * hardwareupdater (pool churn) and the web helper's --type= children (a second
-         * CEF instance, see below) stay refused. env.MADEIRA_PROC_GATE_STEAM=0 refuses
-         * them all as before. */
+        /* ml1357: the full Windows Steam client (steam.exe) spawns crash reporter,
+         * hardware survey and GPU probes (steamerrorreporter, gldriverquery*,
+         * vulkandriverquery*, steamsysinfo). On iOS these probes crash (0xc0000005 /
+         * 0xc0000135) or burn 2.5-4s of [va-scan] + conhost churn on every Steam
+         * startup without providing usable driver data. Default off (refused with
+         * STATUS_ACCESS_DENIED); set env.MADEIRA_PROC_GATE_STEAM=1 to allow them
+         * when the parent is steam.exe. */
         int full_client_parent = 0;
         {
             const char *g = getenv( "MADEIRA_PROC_GATE_STEAM" );
             const RTL_USER_PROCESS_PARAMETERS *cur = NtCurrentTeb()->Peb->ProcessParameters;
-            if (!(g && g[0] == '0') && cur && cur->ImagePathName.Buffer &&
+            if (g && g[0] == '1' && cur && cur->ImagePathName.Buffer &&
                 ios_image_name_is( cur->ImagePathName.Buffer, cur->ImagePathName.Length / sizeof(WCHAR),
                                    "steam.exe" ))
                 full_client_parent = 1;
@@ -1991,8 +1989,7 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
                 }
                 if (hit)
                     dprintf( 2, "[proc-gate] ml1357 allowing %s: started by the full Steam client "
-                             "(steam.exe), whose own helpers run in this session "
-                             "(env.MADEIRA_PROC_GATE_STEAM=0 refuses them as before)\n",
+                             "(steam.exe) with env.MADEIRA_PROC_GATE_STEAM=1\n",
                              debugstr_us( &params->ImagePathName ) );
                 continue;
             }

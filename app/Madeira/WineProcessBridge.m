@@ -1571,6 +1571,46 @@ static int madeira_split_launch_args(const char *input, char *storage, size_t st
     return (int)argc;
 }
 
+static const char *madeira_probe_env_raw(const char *name) {
+    return getenv(name);
+}
+
+static NSString *madeira_dir_fingerprint(NSString *dir, BOOL checkEntryMtimes) {
+    if (!dir.length) return @"none";
+    const char *cpath = dir.fileSystemRepresentation;
+    struct stat dst;
+    if (stat(cpath, &dst) != 0 || !S_ISDIR(dst.st_mode)) return @"missing";
+    DIR *dp = opendir(cpath);
+    if (!dp) return @"unreadable";
+    int count = 0;
+    long long max_ns = (long long)dst.st_mtimespec.tv_sec * 1000000000LL + (long long)dst.st_mtimespec.tv_nsec;
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        if (de->d_name[0] == '.' && (de->d_name[1] == '\0' || (de->d_name[1] == '.' && de->d_name[2] == '\0')))
+            continue;
+        count++;
+        if (checkEntryMtimes) {
+            char full[PATH_MAX];
+            if (snprintf(full, sizeof(full), "%s/%s", cpath, de->d_name) < (int)sizeof(full)) {
+                struct stat est;
+                if (lstat(full, &est) == 0) {
+                    long long ns = (long long)est.st_mtimespec.tv_sec * 1000000000LL + (long long)est.st_mtimespec.tv_nsec;
+                    if (ns > max_ns) max_ns = ns;
+                }
+            }
+        }
+    }
+    closedir(dp);
+    return [NSString stringWithFormat:@"%d:%lld", count, max_ns];
+}
+
+static BOOL madeira_link_matches_prefix(NSFileManager *fm, NSString *dst, NSString *expectedDir) {
+    if (![fm fileExistsAtPath:dst]) return NO;
+    NSString *target = [fm destinationOfSymbolicLinkAtPath:dst error:nil];
+    if (!target) return NO;
+    return [target hasPrefix:[expectedDir stringByAppendingString:@"/"]];
+}
+
 static void *wine_process_thread(void *arg) {
     @autoreleasepool {
         /* Perf: the guest main thread runs ON this pthread. Promote to
@@ -2282,13 +2322,79 @@ static void *wine_process_thread(void *arg) {
         dprintf(STDERR_FILENO, "[WineProc] Target exe: %s (bundle=%s)\n", madeira_exe, bundle_subdir);
 
         // Ensure Wine prefix has system32 directory with DLLs from bundle
-        {
-            NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
-            NSString *dllSource = [bundlePath stringByAppendingPathComponent:[NSString stringWithUTF8String:bundle_subdir]];
-            NSString *prefix = [NSString stringWithUTF8String:g_prefix_path];
-            NSString *sys32Dir = [prefix stringByAppendingPathComponent:@"drive_c/windows/system32"];
-            NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
+        NSString *dllSource = [bundlePath stringByAppendingPathComponent:[NSString stringWithUTF8String:bundle_subdir]];
+        NSString *prefix = [NSString stringWithUTF8String:g_prefix_path];
+        NSString *sys32Dir = [prefix stringByAppendingPathComponent:@"drive_c/windows/system32"];
+        NSFileManager *fm = [NSFileManager defaultManager];
 
+        NSString *docsDir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+        NSString *vcrtDocsDir = [docsDir stringByAppendingPathComponent:@"vcruntime"];
+        NSString *vcrt32DocsDir = [docsDir stringByAppendingPathComponent:@"vcruntime32"];
+        const char *stampWineVcrt = madeira_probe_env_raw("MADEIRA_WINE_VCRT");
+        const char *stampMfcEnv = madeira_probe_env_raw("MADEIRA_MFC");
+        const char *stampGlSwitch = madeira_probe_env_raw("MADEIRA_OPENGL");
+        const char *stampVcrt32Off = madeira_probe_env_raw("MADEIRA_VCREDIST_X86");
+        NSString *dllFarmStamp = [NSString stringWithFormat:
+            @"stamp_v=1\n"
+            @"bundle=%@\n"
+            @"arm64ec=%d\n"
+            @"i386=%d\n"
+            @"d3d9_wined3d=%d\n"
+            @"vulkan_lib=%@\n"
+            @"vkd3d=%d\n"
+            @"dxvk=%d\n"
+            @"wine_vcrt=%d\n"
+            @"mfc_off=%d\n"
+            @"gl_on=%d\n"
+            @"vcrt32_off=%d\n"
+            @"fp_ec=%@\n"
+            @"fp_aa64=%@\n"
+            @"fp_i386=%@\n"
+            @"fp_vcrt_b=%@\n"
+            @"fp_vcrt_d=%@\n"
+            @"fp_vcrt32_d=%@\n"
+            @"fp_gl=%@\n",
+            bundlePath,
+            use_arm64ec ? 1 : 0,
+            has_i386_set ? 1 : 0,
+            madeira_d3d9_wined3d_wanted() ? 1 : 0,
+            madeira_vulkan_library(bundlePath) ?: @"",
+            madeira_d3d12_vkd3d_wanted() ? 1 : 0,
+            madeira_d3d11_dxvk_wanted() ? 1 : 0,
+            (stampWineVcrt && stampWineVcrt[0] == '1') ? 1 : 0,
+            (stampMfcEnv && stampMfcEnv[0] == '0') ? 1 : 0,
+            (stampGlSwitch && stampGlSwitch[0] == '1') ? 1 : 0,
+            (stampVcrt32Off && stampVcrt32Off[0] == '0') ? 1 : 0,
+            madeira_dir_fingerprint([bundlePath stringByAppendingPathComponent:@"arm64ec-windows"], NO),
+            madeira_dir_fingerprint([bundlePath stringByAppendingPathComponent:@"aarch64-windows"], NO),
+            madeira_dir_fingerprint([bundlePath stringByAppendingPathComponent:@"i386-windows"], NO),
+            madeira_dir_fingerprint([bundlePath stringByAppendingPathComponent:@"x86_64-vcruntime"], NO),
+            madeira_dir_fingerprint(vcrtDocsDir, YES),
+            madeira_dir_fingerprint(vcrt32DocsDir, YES),
+            madeira_dir_fingerprint([bundlePath stringByAppendingPathComponent:@"x86_64-opengl"], NO)];
+        NSString *dllFarmStampPath = [prefix stringByAppendingPathComponent:@".madeira-dll-farm-stamp"];
+        NSString *existingFarmStamp = [NSString stringWithContentsOfFile:dllFarmStampPath
+                                                                encoding:NSUTF8StringEncoding error:nil];
+        BOOL dllFarmUpToDate = (existingFarmStamp && [existingFarmStamp isEqualToString:dllFarmStamp]);
+        if (dllFarmUpToDate) {
+            NSString *winDir = [prefix stringByAppendingPathComponent:@"drive_c/windows"];
+            BOOL wbemIsDir = NO;
+            dllFarmUpToDate =
+                madeira_link_matches_prefix(fm, [sys32Dir stringByAppendingPathComponent:@"ntdll.dll"], dllSource) &&
+                madeira_link_matches_prefix(fm, [winDir stringByAppendingPathComponent:@"sysx64/ntdll.dll"],
+                                            [bundlePath stringByAppendingPathComponent:@"arm64ec-windows"]) &&
+                madeira_link_matches_prefix(fm, [winDir stringByAppendingPathComponent:@"sysaa64/ntdll.dll"],
+                                            [bundlePath stringByAppendingPathComponent:@"aarch64-windows"]) &&
+                [fm fileExistsAtPath:[sys32Dir stringByAppendingPathComponent:@"wbem"] isDirectory:&wbemIsDir] && wbemIsDir;
+            if (dllFarmUpToDate && has_i386_set) {
+                dllFarmUpToDate = madeira_link_matches_prefix(
+                    fm, [winDir stringByAppendingPathComponent:@"syswow64/ntdll.dll"],
+                    [bundlePath stringByAppendingPathComponent:@"i386-windows"]);
+            }
+        }
+
+        if (!dllFarmUpToDate) {
             [fm createDirectoryAtPath:sys32Dir withIntermediateDirectories:YES attributes:nil error:nil];
 
             NSArray *dlls = [fm contentsOfDirectoryAtPath:dllSource error:nil];
@@ -2384,11 +2490,18 @@ static void *wine_process_thread(void *arg) {
                 madeira_seed_winsxs_x86(fm, prefix, bundlePath);
                 madeira_overlay_vcruntime32(fm, prefix);   /* VCRedist.swift's Microsoft x86 runtime */
             }
+            if (madeira_d3d9_wined3d_wanted())
+                madeira_link_d3d9_wined3d(fm, prefix, bundlePath, has_i386_set);
+        } else {
+            if (madeira_d3d9_wined3d_wanted()) {
+                setenv("MADEIRA_D3D9", "wined3d", 1);
+                setenv("MADEIRA_GL_EXTENSIONS_MAX", "0", 0);
+            }
+            dprintf(STDERR_FILENO, "[WineProc] DLL farm up-to-date (stamp hit; skipped bulk symlink rebuild for %s)\n", bundle_subdir);
+        }
             madeira_ensure_wine_inf_dirs(fm, prefix, has_i386_set);
             madeira_link_wine_mono(fm, prefix, bundlePath);
             madeira_link_wine_gecko(fm, prefix);
-            if (madeira_d3d9_wined3d_wanted())
-                madeira_link_d3d9_wined3d(fm, prefix, bundlePath, has_i386_set);
             madeira_setup_vulkan(fm, prefix, bundlePath, use_arm64ec);
 
             /* ml719: REPAIR THE SHELL FOLDERS. They ship as symlinks to the BUILD
@@ -2483,6 +2596,7 @@ static void *wine_process_thread(void *arg) {
                         [[names.array componentsJoinedByString:@", "] UTF8String], made);
             }
 
+            if (!dllFarmUpToDate) {
             // Layer Microsoft's real VC++ Runtime DLLs ON TOP of the ARM64EC
             // bundle (only for x86_64 guests). These overwrite Wine's stub
             // builtins — Wine then loads the real MS x86_64 implementation
@@ -2630,7 +2744,8 @@ static void *wine_process_thread(void *arg) {
                 dprintf(STDERR_FILENO, "[WineProc] OpenGL: %s (%d Mesa DLLs linked over the builtin)\n",
                         glOn ? "Mesa on D3D12" : "Wine builtin (MADEIRA_OPENGL=0)", glLinked);
             }
-        }
+            [dllFarmStamp writeToFile:dllFarmStampPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            }
 
         // Build the launch path for Wine's PE loader.
         // If MADEIRA_EXE contains a backslash or starts with a drive letter
