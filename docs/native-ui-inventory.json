@@ -432,7 +432,6 @@
         "Library layout",
         "Liquid metal",
         "Live logs",
-        "MetalFX upscaling",
         "New library grid",
         "OK",
         "Paste from Clipboard",
@@ -457,6 +456,8 @@
         "Sync engine",
         "Touch controls",
         "Updates",
+        "Upscaling factor",
+        "Upscaling method",
         "Use developer interface",
         "Zoom haptics"
       ]

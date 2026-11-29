@@ -43,6 +43,7 @@ extern void madeira_prepare_desktop_applications(const char *prefix) __attribute
 extern void winios_surface_stats_configure(int enabled);
 extern void winios_allocation_stats_configure(int enabled);
 extern void ios_steam_hotspot_configure(int enabled);
+extern void madeira_fsr_reset_session(void);
 extern void ios_steam_compile_log_configure(int enabled);
 
 /* Write end of the pipe on fd 0, or -1 when stdin was left alone. The app's
@@ -1928,6 +1929,8 @@ static void *wine_process_thread(void *arg) {
                     "MADEIRA_DINPUT_PAD",        /* ml1240: the game's "XInput and DirectInput" */
                     "MADEIRA_FEX_AVX",           /* ml1184: the game's "AVX and AVX2" */
                     "MADEIRA_FRAMEGEN",          /* ml1184: the game's "Frame generation" */
+                    "MADEIRA_UPSCALE_BACKEND",   /* per-game "Upscaling method" (MetalFX / FSR 1.0 / MetalFX + FSR Sharp) */
+                    "MADEIRA_FSR_SHARPNESS",     /* per-game "FSR sharpness" */
                     "DXMT_ENABLE_NVEXT", "DXMT_WSI_MONITOR_IDENTITY", "DXMT_WSI_MODE_TABLE",   /* the game's "Report an NVIDIA GPU" */
                     "MADEIRA_GPU_VENDOR", "MADEIRA_GPU_DEVICE", "MADEIRA_GPU_NAME",   /* the game's "Graphics card the game sees" */
                 };
@@ -2770,6 +2773,9 @@ static void *wine_process_thread(void *arg) {
         unsetenv("MADEIRA_SRV_FGETPATH");
         g_madeira_srv_fgetpath = 0;
         unsetenv("MADEIRA_FEX_AVX"); unsetenv("MADEIRA_FRAMEGEN");   /* ml1184 */
+        unsetenv("MADEIRA_UPSCALE_BACKEND"); unsetenv("MADEIRA_FSR_SHARPNESS");
+        unsetenv("MADEIRA_UPSCALE_FACTOR");
+        madeira_fsr_reset_session();
         unsetenv("DXMT_ENABLE_NVEXT"); unsetenv("DXMT_WSI_MONITOR_IDENTITY"); unsetenv("DXMT_WSI_MODE_TABLE");
         unsetenv("MADEIRA_GPU_VENDOR"); unsetenv("MADEIRA_GPU_DEVICE"); unsetenv("MADEIRA_GPU_NAME");
         /* madeira-bcd: the server's per-launch switches end with the session */

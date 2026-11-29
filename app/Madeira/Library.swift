@@ -244,7 +244,8 @@ struct LibraryEntry: Codable, Identifiable {
     /// installation metadata always remain attached to the original game.
     mutating func inheritRuntimeSettings(from source: LibraryEntry) {
         resolution = source.resolution; display = source.display; fpsMode = source.fpsMode
-        metalFXUpscale = source.metalFXUpscale; frameGeneration = source.frameGeneration
+        metalFXUpscale = source.metalFXUpscale; upscaleBackend = source.upscaleBackend
+        fsrSharpness = source.fsrSharpness; frameGeneration = source.frameGeneration
         reducedX87 = source.reducedX87; fullX87 = source.fullX87
         liveLogs = source.liveLogs; performance = source.performance; touchControls = source.touchControls
         controls = source.controls; controlLayout = source.controlLayout; zones = source.zones
@@ -368,9 +369,14 @@ struct LibraryEntry: Codable, Identifiable {
     /// Experimental MetalFX frame interpolation between the game's frames
     /// (DXMT's present path, MADEIRA_FRAMEGEN); nil = off.
     var frameGeneration: Bool?
-    /// MetalFX spatial upscaling factor (Display › MetalFX upscaling: 1.5 or 2;
+    /// MetalFX / FSR spatial upscaling factor (Display › MetalFX upscaling: 1.5 or 2;
     /// nil = off), passed on as this game's `metalfx-upscale` line.
     var metalFXUpscale: Double?
+    /// Upscaling backend when `metalFXUpscale` is active: nil/"metalfx" = Apple MetalFX,
+    /// "fsr1" = AMD FSR 1.0 (EASU + RCAS), "metalfx+rcas" = MetalFX + FSR 1.0 sharpening.
+    var upscaleBackend: String?
+    /// AMD FSR 1.0 RCAS sharpening slider in 0...1 (nil = 0.8 default).
+    var fsrSharpness: Double?
     /// ml1298: a reservation of 64 GB or more that the address space cannot hold
     /// is served with a real 16 GB part (ntdll's ios_oversize_reserve), passed on
     /// as this game's `oversize-reserve` line; nil = off, such a reservation fails.
@@ -826,6 +832,20 @@ struct LibraryEntry: Codable, Identifiable {
         // Set or unset, so a previous session's choice never stays.
         if avx == true { setenv("MADEIRA_FEX_AVX", "1", 1) } else { unsetenv("MADEIRA_FEX_AVX") }
         if frameGeneration == true { setenv("MADEIRA_FRAMEGEN", "1", 1) } else { unsetenv("MADEIRA_FRAMEGEN") }
+        if metalFXUpscale != nil,
+           let backend = upscaleBackend,
+           ["metalfx", "fsr1", "metalfx+rcas"].contains(backend) {
+            setenv("MADEIRA_UPSCALE_BACKEND", backend, 1)
+        } else {
+            unsetenv("MADEIRA_UPSCALE_BACKEND")
+        }
+        if metalFXUpscale != nil,
+           let sharpness = fsrSharpness,
+           (0...1).contains(sharpness) {
+            setenv("MADEIRA_FSR_SHARPNESS", String(format: "%.2f", sharpness), 1)
+        } else {
+            unsetenv("MADEIRA_FSR_SHARPNESS")
+        }
         // "Report an NVIDIA GPU": DXMT's vendor extension (DXGI vendor 10DE,
         // NVAPI), with DXGI's output carrying user32's monitor and mode list so
         // the game finds its monitor on the adapter. The device id goes into
@@ -5906,10 +5926,43 @@ struct LibraryDetail: View {
             // Every setting here is the Desktop's too: its programs present through
             // the same path, and its launch applies them like a game's
             // (applyEnvironment, gameConfigText). check-frontend holds the parity.
-            Picker("MetalFX upscaling", selection: $entry.metalFXUpscale) {
-                Text("Off").tag(Double?.none)
-                Text("1.5×").tag(Double?.some(1.5))
-                Text("2×").tag(Double?.some(2))
+            Picker("Upscaling method", selection: Binding(
+                get: { entry.metalFXUpscale == nil ? "off" : (entry.upscaleBackend ?? "metalfx") },
+                set: {
+                    if $0 == "off" {
+                        entry.metalFXUpscale = nil
+                        entry.upscaleBackend = nil
+                    } else {
+                        if entry.metalFXUpscale == nil { entry.metalFXUpscale = 1.5 }
+                        entry.upscaleBackend = ($0 == "metalfx") ? nil : $0
+                    }
+                }
+            )) {
+                Text("Off").tag("off")
+                Text("MetalFX").tag("metalfx")
+                Text("AMD FSR 1.0").tag("fsr1")
+                Text("MetalFX + FSR Sharp").tag("metalfx+rcas")
+            }
+            if entry.metalFXUpscale != nil {
+                Picker("Upscaling factor", selection: Binding(
+                    get: { entry.metalFXUpscale ?? 1.5 },
+                    set: { entry.metalFXUpscale = $0 }
+                )) {
+                    Text("1.5×").tag(1.5)
+                    Text("2×").tag(2.0)
+                }
+                if entry.upscaleBackend == "fsr1" || entry.upscaleBackend == "metalfx+rcas" {
+                    LabeledContent("FSR sharpness") {
+                        DeckLiquidGlassSlider(
+                            value: Binding(
+                                get: { entry.fsrSharpness ?? 0.8 },
+                                set: { entry.fsrSharpness = abs($0 - 0.8) < 0.01 ? nil : $0 }
+                            ),
+                            in: 0...1,
+                            step: 0.05
+                        )
+                    }
+                }
             }
             Toggle("Frame generation (experimental)", isOn: Binding(get: { entry.frameGeneration ?? false }, set: { entry.frameGeneration = $0 ? true : nil }))
             if entry.frameGeneration == true {
@@ -5917,7 +5970,7 @@ struct LibraryDetail: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
         } header: { Text("Display") } footer: {
-            Text("MetalFX renders at the resolution above and upscales it (Direct3D 11 and 12).")
+            Text("Renders at the resolution above and upscales it with MetalFX or AMD FSR 1.0 (Direct3D 9, 11, 12 and OpenGL).")
         }
         Section {
             FPSChoice(mode: $entry.fpsMode)

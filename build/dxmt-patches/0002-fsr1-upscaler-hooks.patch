@@ -1,0 +1,210 @@
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 8592f89..a8f5778 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -96,6 +96,26 @@ extern void ios_frame_gpu(unsigned long long gpu_ns, unsigned long long inflight
+ extern void ios_frame_note_display(int panel_hz, int intent_hz, int mode);
+ extern void ios_frame_limiter(unsigned long long ns);
+ 
++#if TARGET_OS_IOS
++extern int madeira_fsr_supports_spatial_scaler(id<MTLDevice> device) __attribute__((weak));
++extern void *madeira_fsr_new_spatial_scaler(id<MTLDevice> device, MTLPixelFormat color_fmt,
++                                            MTLPixelFormat output_fmt, NSUInteger in_w,
++                                            NSUInteger in_h, NSUInteger out_w,
++                                            NSUInteger out_h) __attribute__((weak));
++extern int madeira_fsr_encode_spatial_scale(id<MTLCommandBuffer> cb, id scaler,
++                                            id<MTLTexture> color, id<MTLTexture> output,
++                                            id<MTLFence> fence) __attribute__((weak));
++extern void madeira_fsr_layer_set_props(CAMetalLayer *layer, id<MTLDevice> device,
++                                        CGFloat *io_width, CGFloat *io_height,
++                                        BOOL *io_framebuffer_only) __attribute__((weak));
++extern int madeira_fsr_layer_get_logical_size(CAMetalLayer *layer, double *out_width,
++                                              double *out_height) __attribute__((weak));
++extern id madeira_fsr_wrap_next_drawable(CAMetalLayer *layer,
++                                         id<CAMetalDrawable> realDrawable) __attribute__((weak));
++extern id<CAMetalDrawable> madeira_fsr_unwrap_and_encode(id<MTLCommandBuffer> cb,
++                                                         id drawable) __attribute__((weak));
++#endif
++
+ /* Command buffers committed minus command buffers retired: the honest GPU
+  * queue depth, which is the number the `[frame]` line reports as qdepth.  Both
+  * ends are visible from this file and from nowhere else -- DXMT's own
+@@ -4022,10 +4042,15 @@ _MTLCommandBuffer_presentDrawable(void *obj) {
+   /* ml1050: this call IS the frame boundary on the encode thread. */
+   if (madeira_frame_hooks_on())
+     ios_frame_encode_present(0);
+-  madeira_frame_mark_drawable((id)params->arg);
++  id<CAMetalDrawable> drawable = (id<CAMetalDrawable>)params->arg;
++#if TARGET_OS_IOS
++  if (madeira_fsr_unwrap_and_encode)
++    drawable = madeira_fsr_unwrap_and_encode((id<MTLCommandBuffer>)params->handle, drawable);
++#endif
++  madeira_frame_mark_drawable((id)drawable);
+   /* Frame generation presents both frames itself (madeira_fg_present). */
+   if (mode != 2 && madeira_fg_enabled() &&
+-      madeira_fg_present((id<MTLCommandBuffer>)params->handle, (id<CAMetalDrawable>)params->arg)) {
++      madeira_fg_present((id<MTLCommandBuffer>)params->handle, drawable)) {
+     madeira_log_present_cadence("presentFramegen", 0.0);
+     return STATUS_SUCCESS;
+   }
+@@ -4035,10 +4060,10 @@ _MTLCommandBuffer_presentDrawable(void *obj) {
+      * limiter's and the only quantisation left is the panel's own. */
+     ios_frame_limiter(madeira_present_limit_to(mode == 3 ? (1.0 / 30.0) : mode == 4 ? (1.0 / 40.0) : (1.0 / 60.0)));
+     madeira_log_present_cadence(mode == 3 ? "presentLimited30" : mode == 4 ? "presentLimited40" : "presentLimited60", 0.0);
+-    [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg];
++    [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)drawable];
+   } else if (mode == 1) {
+     madeira_log_present_cadence("presentDrawable60", 0.0);
+-    [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg
++    [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)drawable
+                                      afterMinimumDuration:(1.0 / 60.0)];
+   } else if (mode == 3) {
+     /* Device feedback (2026-09-15): a real 30fps cap, exact same mechanism
+@@ -4046,22 +4071,22 @@ _MTLCommandBuffer_presentDrawable(void *obj) {
+      * drawable on THIS present path, so this is a genuine cap independent
+      * of whatever CADisplayLink/ProMotionIntent is doing on the Swift side. */
+     madeira_log_present_cadence("presentDrawable30", 0.0);
+-    [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg
++    [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)drawable
+                                      afterMinimumDuration:(1.0 / 30.0)];
+   } else if (mode == 4) {
+     /* The same at 40: the drawable pool gives back-pressure, so the game
+      * itself runs at the cap. */
+     madeira_log_present_cadence("presentDrawable40", 0.0);
+-    [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg
++    [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)drawable
+                                      afterMinimumDuration:(1.0 / 40.0)];
+   } else if (mode == 2) {
+     /* Frame-skip gating lives in _MetalLayer_nextDrawable (nil return);
+      * only real, ≥18ms-spaced frames reach here. */
+     madeira_log_present_cadence("presentRaw", 0.0);
+-    [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg];
++    [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)drawable];
+   } else {
+     madeira_log_present_cadence("presentDrawable", 0.0);
+-    [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg];
++    [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)drawable];
+   }
+   return STATUS_SUCCESS;
+ }
+@@ -4070,8 +4095,13 @@ static NTSTATUS
+ _MTLCommandBuffer_presentDrawableAfterMinimumDuration(void *obj) {
+   struct unixcall_generic_obj_obj_double_noret *params = obj;
+   madeira_log_present_cadence("presentDrawableAfterMinDuration", params->arg1);
+-  madeira_frame_mark_drawable((id)params->arg0);
+-  [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg0
++  id<CAMetalDrawable> drawable = (id<CAMetalDrawable>)params->arg0;
++#if TARGET_OS_IOS
++  if (madeira_fsr_unwrap_and_encode)
++    drawable = madeira_fsr_unwrap_and_encode((id<MTLCommandBuffer>)params->handle, drawable);
++#endif
++  madeira_frame_mark_drawable((id)drawable);
++  [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)drawable
+                                    afterMinimumDuration:params->arg1];
+   return STATUS_SUCCESS;
+ }
+@@ -4248,8 +4278,19 @@ _MTLDevice_newTemporalScaler(void *obj) {
+ static NTSTATUS
+ _MTLDevice_newSpatialScaler(void *obj) {
+   struct unixcall_mtldevice_newfxspatialscaler *params = obj;
+-  MTLFXSpatialScalerDescriptor *desc = [[MTLFXSpatialScalerDescriptor alloc] init];
+   const struct WMTFXSpatialScalerInfo *info = params->info.ptr;
++#if TARGET_OS_IOS
++  if (madeira_fsr_new_spatial_scaler) {
++    params->ret = (obj_handle_t)madeira_fsr_new_spatial_scaler(
++        (id<MTLDevice>)params->device,
++        to_metal_pixel_format(info->color_format),
++        to_metal_pixel_format(info->output_format),
++        info->input_width, info->input_height,
++        info->output_width, info->output_height);
++    return STATUS_SUCCESS;
++  }
++#endif
++  MTLFXSpatialScalerDescriptor *desc = [[MTLFXSpatialScalerDescriptor alloc] init];
+   desc.colorTextureFormat = to_metal_pixel_format(info->color_format);
+   desc.outputTextureFormat = to_metal_pixel_format(info->output_format);
+   desc.inputWidth = info->input_width;
+@@ -4290,6 +4331,17 @@ static NTSTATUS
+ _MTLCommandBuffer_encodeSpatialScale(void *obj) {
+   struct unixcall_mtlcommandbuffer_spatial_scale *params = obj;
+   id<MTLCommandBuffer> cmdbuf = (id<MTLCommandBuffer>)params->cmdbuf;
++#if TARGET_OS_IOS
++  if (madeira_fsr_encode_spatial_scale &&
++      madeira_fsr_encode_spatial_scale(
++          cmdbuf,
++          (id)params->scaler,
++          (id<MTLTexture>)params->color,
++          (id<MTLTexture>)params->output,
++          (id<MTLFence>)params->fence)) {
++    return STATUS_SUCCESS;
++  }
++#endif
+   id<MTLFXSpatialScaler> scaler = (id<MTLFXSpatialScaler>)params->scaler;
+   scaler.colorTexture = (id<MTLTexture>)params->color;
+   scaler.outputTexture = (id<MTLTexture>)params->output;
+@@ -4413,7 +4465,12 @@ _MetalLayer_nextDrawable(void *obj) {
+    * its full 1s timeout — the observed ~1 present/s black-screen pacing. */
+   struct timespec t0, t1;
+   clock_gettime(CLOCK_MONOTONIC, &t0);
+-  params->ret = (obj_handle_t)[(CAMetalLayer *)params->handle nextDrawable];
++  id<CAMetalDrawable> drawable = [(CAMetalLayer *)params->handle nextDrawable];
++#if TARGET_OS_IOS
++  if (drawable && madeira_fsr_wrap_next_drawable)
++    drawable = madeira_fsr_wrap_next_drawable((CAMetalLayer *)params->handle, drawable);
++#endif
++  params->ret = (obj_handle_t)drawable;
+   clock_gettime(CLOCK_MONOTONIC, &t1);
+   double ms = (t1.tv_sec - t0.tv_sec) * 1000.0 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+   /* ml1050: THE number that separates "the pipeline is slow" from "the display
+@@ -4439,6 +4496,12 @@ _MetalLayer_nextDrawable(void *obj) {
+ static NTSTATUS
+ _MTLDevice_supportsFXSpatialScaler(void *obj) {
+   struct unixcall_generic_obj_uint64_ret *params = obj;
++#if TARGET_OS_IOS
++  if (madeira_fsr_supports_spatial_scaler) {
++    params->ret = madeira_fsr_supports_spatial_scaler((id<MTLDevice>)params->handle);
++    return STATUS_SUCCESS;
++  }
++#endif
+   params->ret = [MTLFXSpatialScalerDescriptor supportsDevice:(id<MTLDevice>)params->handle];
+   return STATUS_SUCCESS;
+ }
+@@ -4464,14 +4527,20 @@ _MetalLayer_setProps(void *obj) {
+   CAMetalLayer *layer = (CAMetalLayer *)params->handle;
+   const struct WMTLayerProps *props = params->arg.ptr;
+   execute_on_main(^{
++    CGFloat dw = props->drawable_width, dh = props->drawable_height;
++    BOOL fb_only = madeira_fg_enabled() ? NO : props->framebuffer_only;   /* frame generation / upscaler reads the drawable */
++#if TARGET_OS_IOS
++    if (madeira_fsr_layer_set_props)
++      madeira_fsr_layer_set_props(layer, (id<MTLDevice>)props->device, &dw, &dh, &fb_only);
++#endif
+     layer.device = (id<MTLDevice>)props->device;
+     layer.opaque = props->opaque;
+-    layer.framebufferOnly = madeira_fg_enabled() ? NO : props->framebuffer_only;   /* frame generation reads the drawable */
++    layer.framebufferOnly = fb_only;
+     layer.contentsScale = props->contents_scale;
+ #if !TARGET_OS_IOS
+     layer.displaySyncEnabled = props->display_sync_enabled;
+ #endif
+-    layer.drawableSize = CGSizeMake(props->drawable_width, props->drawable_height);
++    layer.drawableSize = CGSizeMake(dw, dh);
+     layer.pixelFormat = to_metal_pixel_format(props->pixel_format);
+   });
+   return STATUS_SUCCESS;
+@@ -4520,6 +4589,15 @@ _MetalLayer_getProps(void *obj) {
+ #endif
+   props->drawable_height = layer.drawableSize.height;
+   props->drawable_width = layer.drawableSize.width;
++#if TARGET_OS_IOS
++  if (madeira_fsr_layer_get_logical_size) {
++    double lw = 0, lh = 0;
++    if (madeira_fsr_layer_get_logical_size(layer, &lw, &lh)) {
++      props->drawable_width = lw;
++      props->drawable_height = lh;
++    }
++  }
++#endif
+   props->pixel_format = layer.pixelFormat;
+   return STATUS_SUCCESS;
+ }

@@ -3105,17 +3105,19 @@ struct ContentView: View {
                     logStore.log("DXMT config: \(parts.joined(separator: ";")) via \(source) (\(parts.count) option\(parts.count == 1 ? "" : "s"))")
                 }
             }
-            // MetalFX spatial upscaling (metalfx-upscale; Game details › MetalFX
-            // upscaling writes it to the game's own lines). The D3D12 runtime reads
-            // the key itself; D3D11 games get DXMT's MetalFX swapchain at the same
-            // factor (DXMT takes 1 to 2).
+            // Spatial upscaling (metalfx-upscale; Game details › MetalFX upscaling).
+            // Exported to DXMT (D3D11), madeira-d3d12 (D3D12), and MadeiraFSR1 (all APIs incl. D3D9/GL).
             if let txt = MadeiraConfig.gameValue("metalfx-upscale") ?? MadeiraConfig.get("metalfx-upscale"),
                let factor = Double(txt), factor >= 1.1 {
+                let clamped = min(factor, 2.5)
                 setenv("DXMT_METALFX_SPATIAL_SWAPCHAIN", "1", 1)
+                setenv("MADEIRA_UPSCALE_FACTOR", String(format: "%.3g", clamped), 1)
                 dxmtOptions.append("d3d11.metalSpatialUpscaleFactor=\(min(factor, 2))")
-                logStore.log("MetalFX upscaling: \(txt)x via metalfx-upscale")
+                let backend = getenv("MADEIRA_UPSCALE_BACKEND").map { String(cString: $0) } ?? "metalfx"
+                logStore.log("Spatial upscaling: \(txt)x via metalfx-upscale (backend=\(backend))")
             } else {
                 unsetenv("DXMT_METALFX_SPATIAL_SWAPCHAIN")
+                unsetenv("MADEIRA_UPSCALE_FACTOR")
             }
             // A library entry's "Report an NVIDIA GPU" (LibraryEntry.applyEnvironment):
             // DXGI's device id is the GeForce RTX 3060 win32u registers as the

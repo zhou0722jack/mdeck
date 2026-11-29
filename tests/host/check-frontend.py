@@ -671,7 +671,7 @@ for gate in re.finditer(r'\bif\b[^{\n]*(?:entry\.desktop != true|entry\.usesLaun
     controls = {c if c.endswith('"') or '"' not in c else c.rstrip('"') for c in controls}
     if not any(marker in gated for marker in desktop_out) or {c for c in controls if not any(c.startswith(a) for a in desktop_controls)}:
         hidden.append(gated.strip().splitlines()[0][:80])
-check(not hidden and 'Picker("MetalFX upscaling"' in form_body,
+check(not hidden and 'Picker("Upscaling method"' in form_body,
       'Desktop details: every setting a game has, only program-specific sections left out (gated: %s)' % hidden)
 check('LabeledContent("Control opacity")' in detail and 'LabeledContent("Control size")' in detail,
       'game details: control opacity and size sliders')

@@ -38,6 +38,7 @@
 #include <stdint.h>
 
 #include "../IOSDisplayShim.h"
+#import "MadeiraFSR1.h"
 
 #define GL_RING 3
 
@@ -162,6 +163,7 @@ typedef struct {
     id<MTLRenderPipelineState> pipeline;
     MTLPixelFormat pipeline_format;
     id<MTLSamplerState> sampler;
+    id fsr_scaler;
     unsigned long frames;
 }
 @end
@@ -186,6 +188,7 @@ static void slots_release(MadeiraGLPresenter *p, BOOL delete_gl) {
         s->last = nil;
     }
     p->width = p->height = 0;
+    p->fsr_scaler = nil;
 }
 
 static BOOL slots_create(MadeiraGLPresenter *p, EAGLContext *ctx, int w, int h) {
@@ -325,24 +328,33 @@ static double gl_cap_frame_time(void) {
 // Draw slot `s` (its IOSurface, rows bottom-up) onto the presenter's layer.
 static BOOL present_slot(MadeiraGLPresenter *p, GLSlot *s, void *hwnd) {
     CAMetalLayer *layer = p->layer;
-    CGSize want = CGSizeMake(p->width, p->height);
+    int out_w = p->width, out_h = p->height;
+    BOOL upscaling = madeira_fsr_compute_output_size(p->width, p->height, &out_w, &out_h) != 0;
+    CGSize want = CGSizeMake(out_w, out_h);
+    if (upscaling && layer.framebufferOnly) layer.framebufferOnly = NO;
     if (!CGSizeEqualToSize(layer.drawableSize, want)) layer.drawableSize = want;
-    if (!pipeline_ensure(p, layer.pixelFormat)) return NO;
+    if (!upscaling && !pipeline_ensure(p, layer.pixelFormat)) return NO;
     id<CAMetalDrawable> drawable = [layer nextDrawable];
     if (!drawable) return NO;
 
-    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
-    rp.colorAttachments[0].texture = drawable.texture;
-    rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-
     id<MTLCommandBuffer> cb = [p->queue commandBuffer];
-    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
-    [enc setRenderPipelineState:p->pipeline];
-    [enc setFragmentTexture:s->mtl_tex atIndex:0];
-    [enc setFragmentSamplerState:p->sampler atIndex:0];
-    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-    [enc endEncoding];
+    BOOL encoded_upscale = upscaling &&
+        madeira_fsr_encode_gl(p->device, cb, s->mtl_tex, drawable.texture,
+                              p->width, p->height, out_w, out_h, &p->fsr_scaler) != 0;
+    if (!encoded_upscale) {
+        if (!pipeline_ensure(p, layer.pixelFormat)) return NO;
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = drawable.texture;
+        rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+        [enc setRenderPipelineState:p->pipeline];
+        [enc setFragmentTexture:s->mtl_tex atIndex:0];
+        [enc setFragmentSamplerState:p->sampler atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+    }
     // The session's FPS limit (madeira_set_vsync_locked, DXMT's vsync mode), applied
     // the way DXMT applies it: the drawable is held for the frame time, and the
     // layer's drawable pool then holds the game to the cap.
@@ -355,7 +367,9 @@ static BOOL present_slot(MadeiraGLPresenter *p, GLSlot *s, void *hwnd) {
     madeira_frame_mark((__bridge const void *)layer);
 
     if (++p->frames == 1 || p->frames % 600 == 0)
-        GLLOG("hwnd %p: %lu frames presented (%dx%d)", hwnd, p->frames, p->width, p->height);
+        GLLOG("hwnd %p: %lu frames presented (%dx%d -> %dx%d%s)",
+              hwnd, p->frames, p->width, p->height, out_w, out_h,
+              encoded_upscale ? ", upscaled" : "");
     return YES;
 }
 

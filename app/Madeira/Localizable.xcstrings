@@ -58158,6 +58158,83 @@
         "ru": { "stringUnit": { "state": "translated", "value": "Не удалось запустить сеанс. Проверьте журнал." } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "会话未能启动，请查看日志。" } }
       }
+    },
+    "Upscaling method": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": { "stringUnit": { "state": "translated", "value": "Hochskalierungsmethode" } },
+        "es": { "stringUnit": { "state": "translated", "value": "Método de reescalado" } },
+        "ko": { "stringUnit": { "state": "translated", "value": "업스케일링 방식" } },
+        "pt-BR": { "stringUnit": { "state": "translated", "value": "Método de upscaling" } },
+        "ru": { "stringUnit": { "state": "translated", "value": "Способ масштабирования" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "超分方式" } }
+      }
+    },
+    "Upscaling factor": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": { "stringUnit": { "state": "translated", "value": "Skalierungsfaktor" } },
+        "es": { "stringUnit": { "state": "translated", "value": "Factor de reescalado" } },
+        "ko": { "stringUnit": { "state": "translated", "value": "업스케일링 배율" } },
+        "pt-BR": { "stringUnit": { "state": "translated", "value": "Fator de upscaling" } },
+        "ru": { "stringUnit": { "state": "translated", "value": "Коэффициент масштабирования" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "超分倍率" } }
+      }
+    },
+    "MetalFX": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": { "stringUnit": { "state": "translated", "value": "MetalFX" } },
+        "es": { "stringUnit": { "state": "translated", "value": "MetalFX" } },
+        "ko": { "stringUnit": { "state": "translated", "value": "MetalFX" } },
+        "pt-BR": { "stringUnit": { "state": "translated", "value": "MetalFX" } },
+        "ru": { "stringUnit": { "state": "translated", "value": "MetalFX" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "MetalFX" } }
+      }
+    },
+    "AMD FSR 1.0": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": { "stringUnit": { "state": "translated", "value": "AMD FSR 1.0" } },
+        "es": { "stringUnit": { "state": "translated", "value": "AMD FSR 1.0" } },
+        "ko": { "stringUnit": { "state": "translated", "value": "AMD FSR 1.0" } },
+        "pt-BR": { "stringUnit": { "state": "translated", "value": "AMD FSR 1.0" } },
+        "ru": { "stringUnit": { "state": "translated", "value": "AMD FSR 1.0" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "AMD FSR 1.0" } }
+      }
+    },
+    "MetalFX + FSR Sharp": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": { "stringUnit": { "state": "translated", "value": "MetalFX + FSR-Schärfung" } },
+        "es": { "stringUnit": { "state": "translated", "value": "MetalFX + nitidez FSR" } },
+        "ko": { "stringUnit": { "state": "translated", "value": "MetalFX + FSR 선명도" } },
+        "pt-BR": { "stringUnit": { "state": "translated", "value": "MetalFX + nitidez FSR" } },
+        "ru": { "stringUnit": { "state": "translated", "value": "MetalFX + резкость FSR" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "MetalFX + FSR 锐化" } }
+      }
+    },
+    "FSR sharpness": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": { "stringUnit": { "state": "translated", "value": "FSR-Schärfe" } },
+        "es": { "stringUnit": { "state": "translated", "value": "Nitidez FSR" } },
+        "ko": { "stringUnit": { "state": "translated", "value": "FSR 선명도" } },
+        "pt-BR": { "stringUnit": { "state": "translated", "value": "Nitidez FSR" } },
+        "ru": { "stringUnit": { "state": "translated", "value": "Резкость FSR" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "FSR 锐度" } }
+      }
+    },
+    "Renders at the resolution above and upscales it with MetalFX or AMD FSR 1.0 (Direct3D 9, 11, 12 and OpenGL).": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": { "stringUnit": { "state": "translated", "value": "Rendert in der Auflösung oben und skaliert mit MetalFX oder AMD FSR 1.0 hoch (Direct3D 9, 11, 12 und OpenGL)." } },
+        "es": { "stringUnit": { "state": "translated", "value": "Renderiza a la resolución de arriba y reescala con MetalFX o AMD FSR 1.0 (Direct3D 9, 11, 12 y OpenGL)." } },
+        "ko": { "stringUnit": { "state": "translated", "value": "위의 해상도로 렌더링한 뒤 MetalFX 또는 AMD FSR 1.0으로 업스케일합니다(Direct3D 9, 11, 12 및 OpenGL)." } },
+        "pt-BR": { "stringUnit": { "state": "translated", "value": "Renderiza na resolução acima e faz o upscale com MetalFX ou AMD FSR 1.0 (Direct3D 9, 11, 12 e OpenGL)." } },
+        "ru": { "stringUnit": { "state": "translated", "value": "Рендерит в разрешении выше и масштабирует через MetalFX или AMD FSR 1.0 (Direct3D 9, 11, 12 и OpenGL)." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "按上面的分辨率渲染，再通过 MetalFX 或 AMD FSR 1.0 放大（支持 Direct3D 9、11、12 与 OpenGL）。" } }
+      }
     }
   },
   "version": "1.0"
