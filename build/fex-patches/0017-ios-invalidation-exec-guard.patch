@@ -1,0 +1,104 @@
+Windows/iOS: guard empty section unmap, intersect-gate XIntervals removal, and log MBI on [iOS-xquery] MISS
+
+1. Guard InvalidationTracker::InvalidateContainingSection against MEM_FREE or null
+   AllocationBase returned by NtQueryVirtualMemory during concurrent/double unmaps so
+   SectionBase=0 cannot wipe executable intervals below Address.
+2. In InvalidateContainingSection(..., Free=true) and InvalidateAlignedInterval(..., Free=true),
+   check XIntervals.Intersect(...) before removing or logging [iOS-xrem] so ordinary heap
+   frees/decommits do not exhaust the [iOS-xrem] log budget.
+3. On [iOS-xquery] MISS in ARM64EC/Module.cpp, query the OS page state via NtQueryVirtualMemory
+   so logs distinguish genuine XIntervals drift from freed/decommitted guest code pages.
+
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index e7c150e..e657ffa 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -898,8 +898,14 @@ public:
+       static uint32_t QueryFailCount = 0;
+       if (QueryFailCount < 12) {
+         QueryFailCount++;
+-        LogMan::Msg::EFmt("[iOS-xquery] MISS tracker={} addr={:#x} rev={:#x}",
+-                          static_cast<void*>(&*InvalidationTracker), Address, IosJitReverseTranslate(Address));
++        MEMORY_BASIC_INFORMATION Info {};
++        const NTSTATUS MbiStatus = NtQueryVirtualMemory(
++          NtCurrentProcess(), reinterpret_cast<void*>(Address), MemoryBasicInformation, &Info, sizeof(Info), nullptr);
++        LogMan::Msg::EFmt(
++          "[iOS-xquery] MISS tracker={} addr={:#x} rev={:#x} mbi_st={:#x} state={:#x} prot={:#x} alloc_base={:#x} region_sz={:#x}",
++          static_cast<void*>(&*InvalidationTracker), Address, IosJitReverseTranslate(Address),
++          static_cast<uint32_t>(MbiStatus), static_cast<uint32_t>(Info.State), static_cast<uint32_t>(Info.Protect),
++          reinterpret_cast<uint64_t>(Info.AllocationBase), static_cast<uint64_t>(Info.RegionSize));
+       }
+     }
+ #endif
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index 4caf682..14c9144 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -479,6 +479,9 @@ InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::Inva
+   if (NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(Address), MemoryBasicInformation, &Info, sizeof(Info), nullptr)) {
+     return {Address, 0};
+   }
++  if (Info.State == MEM_FREE || !Info.AllocationBase) {
++    return {Address, 0};
++  }
+ 
+   const auto SectionBase = reinterpret_cast<uint64_t>(Info.AllocationBase);
+   auto SectionSize = reinterpret_cast<uint64_t>(Info.BaseAddress) + Info.RegionSize - SectionBase;
+@@ -493,14 +496,17 @@ InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::Inva
+ 
+   if (Free) {
+     std::unique_lock Lock(IntervalsLock);
+-    static std::atomic<uint32_t> XremSectionCount {0};
+-    if (!IosLeanDiagLogs() || XremSectionCount.fetch_add(1, std::memory_order_relaxed) < 16u) {
+-      LogMan::Msg::EFmt("[iOS-xrem] via=section tracker={} {:#x}-{:#x}", static_cast<void*>(this),
+-                        SectionBase, SectionBase + SectionSize);
++    const FEXCore::IntervalList<uint64_t>::Interval SectionInterval {SectionBase, SectionBase + SectionSize};
++    if (XIntervals.Intersect(SectionInterval)) {
++      static std::atomic<uint32_t> XremSectionCount {0};
++      if (!IosLeanDiagLogs() || XremSectionCount.fetch_add(1, std::memory_order_relaxed) < 32u) {
++        LogMan::Msg::EFmt("[iOS-xrem] via=section tracker={} {:#x}-{:#x}", static_cast<void*>(this),
++                          SectionBase, SectionBase + SectionSize);
++      }
++      XIntervals.Remove(SectionInterval);
++      RWXIntervals.Remove(SectionInterval);
++      ForgetHotSMCPages(SectionBase, SectionBase + SectionSize);
+     }
+-    XIntervals.Remove({SectionBase, SectionBase + SectionSize});
+-    RWXIntervals.Remove({SectionBase, SectionBase + SectionSize});
+-    ForgetHotSMCPages(SectionBase, SectionBase + SectionSize);
+   }
+ 
+   return {SectionBase, SectionSize};
+@@ -524,20 +530,19 @@ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t S
+ 
+   if (Free) {
+     std::unique_lock Lock(IntervalsLock);
+-    // ml437 (#74): this fires on EVERY guest free/decommit (the ml201 probe is
+-    // unconditional) — ml436 logged 4,234 lines of ordinary heap decommit
+-    // churn, drowning the log and costing a dprintf syscall per free. The
+-    // signal (which path removes a tracked range) is preserved by the first 40
+-    // plus a 1-in-64 sample.
+-    static std::atomic<uint32_t> AlignedRemoveCount;
+-    const auto N = AlignedRemoveCount.fetch_add(1) + 1;
+-    if (IosLeanDiagLogs() ? (N <= 8 || !(N & 1023)) : (N <= 40 || !(N & 63))) {
+-      LogMan::Msg::EFmt("[iOS-xrem] via=aligned #{} tracker={} {:#x}-{:#x}", N, static_cast<void*>(this),
+-                        AlignedBase, AlignedBase + AlignedSize);
++    const FEXCore::IntervalList<uint64_t>::Interval FreeInterval {AlignedBase, AlignedBase + AlignedSize};
++    if (XIntervals.Intersect(FreeInterval)) {
++      // ml437 (#74): only executable-interval frees reach here; keep an informative sample.
++      static std::atomic<uint32_t> AlignedRemoveCount;
++      const auto N = AlignedRemoveCount.fetch_add(1) + 1;
++      if (IosLeanDiagLogs() ? (N <= 32 || !(N & 63)) : (N <= 64 || !(N & 63))) {
++        LogMan::Msg::EFmt("[iOS-xrem] via=aligned #{} tracker={} {:#x}-{:#x}", N, static_cast<void*>(this),
++                          AlignedBase, AlignedBase + AlignedSize);
++      }
++      XIntervals.Remove(FreeInterval);
++      RWXIntervals.Remove(FreeInterval);
++      ForgetHotSMCPages(AlignedBase, AlignedBase + AlignedSize);
+     }
+-    XIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
+-    RWXIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
+-    ForgetHotSMCPages(AlignedBase, AlignedBase + AlignedSize);
+   }
+ }
+ 

@@ -27152,16 +27152,52 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
     {
         ULONG_PTR fallback_low = max( limit_low, limit_high + 1 );
 
-        /* Use the ordinary mapper so existing views, guest windows and
-         * FEX/JIT reservations retain their ownership. Search only the new
-         * high range instead of walking the exhausted low range again. */
-        status = map_view( view_ret, NULL, size, top_down ? MEM_TOP_DOWN : 0,
-                           vprot, fallback_low, fallback_high, 0 );
-        dprintf( 2, "[img-map-fallback] machine=%#x size=%#lx range=%#lx..%#lx "
-                    "status=%#x base=%p\n",
-                 image_info->machine, (unsigned long)size, (unsigned long)fallback_low,
-                 (unsigned long)fallback_high, (unsigned int)status,
-                 status ? NULL : (*view_ret)->base );
+#ifdef WINE_IOS
+        /* Keep emergency high-address DLLs/EXEs out of CEF's 4 GiB aligned pool
+         * slots (0x78..0x7c) when a Steam CEF session is active by trying the
+         * non-CEF-slot 0x74/0x76 pockets first (below their 64 KiB guards). */
+        if (__atomic_load_n( &ios_steam_cef_session_active, __ATOMIC_ACQUIRE ))
+        {
+            static const struct { ULONG_PTR lo, hi; } cef_img_pockets[2] = {
+                { 0x7400000000ULL, 0x74ffff0000ULL - 1 },
+                { 0x7600000000ULL, 0x76ffff0000ULL - 1 },
+            };
+            unsigned pi;
+
+            for (pi = 0; pi < 2 && status == STATUS_NO_MEMORY; pi++)
+            {
+                ULONG_PTR p_lo = max( fallback_low, cef_img_pockets[pi].lo );
+                ULONG_PTR p_hi = min( fallback_high, cef_img_pockets[pi].hi );
+
+                if (p_lo <= p_hi && (!size || size - 1 <= p_hi - p_lo))
+                {
+                    status = map_view( view_ret, NULL, size, top_down ? MEM_TOP_DOWN : 0,
+                                       vprot, p_lo, p_hi, 0 );
+                    if (!status)
+                    {
+                        dprintf( 2, "[img-map-fallback] pocket=%u machine=%#x size=%#lx range=%#lx..%#lx "
+                                    "status=%#x base=%p\n",
+                                 pi, image_info->machine, (unsigned long)size,
+                                 (unsigned long)p_lo, (unsigned long)p_hi,
+                                 (unsigned int)status, (*view_ret)->base );
+                    }
+                }
+            }
+        }
+#endif
+        if (status == STATUS_NO_MEMORY)
+        {
+            /* Use the ordinary mapper so existing views, guest windows and
+             * FEX/JIT reservations retain their ownership. Search only the new
+             * high range instead of walking the exhausted low range again. */
+            status = map_view( view_ret, NULL, size, top_down ? MEM_TOP_DOWN : 0,
+                               vprot, fallback_low, fallback_high, 0 );
+            dprintf( 2, "[img-map-fallback] machine=%#x size=%#lx range=%#lx..%#lx "
+                        "status=%#x base=%p\n",
+                     image_info->machine, (unsigned long)size, (unsigned long)fallback_low,
+                     (unsigned long)fallback_high, (unsigned int)status,
+                     status ? NULL : (*view_ret)->base );
+        }
     }
     return status;
 }
@@ -33207,6 +33243,67 @@ void ios_steam_cef_reap_dead(void)
         if (st) return;
     }
 }
+
+void ios_steam_cef_reap_dead_wait(uint64_t max_wait_ms)
+{
+    void *cur_peb = NtCurrentTeb() ? NtCurrentTeb()->Peb : NULL;
+    uint64_t start_ms, deadline_ms;
+    int logged = 0, prev_ready_dead = -1;
+
+    ios_steam_cef_reap_dead();
+    if (!max_wait_ms) return;
+    if (max_wait_ms > IOS_STEAM_CEF_REAP_GRACE_MS + 100ULL)
+        max_wait_ms = IOS_STEAM_CEF_REAP_GRACE_MS + 100ULL;
+    start_ms = ios_steam_cef_now_ms();
+    deadline_ms = start_ms + max_wait_ms;
+
+    for (;;)
+    {
+        uint64_t now_ms = ios_steam_cef_now_ms();
+        uint64_t min_ready_ms = UINT64_MAX;
+        uint64_t wait_ms;
+        int i, pending = 0, ready = 0;
+
+        pthread_mutex_lock(&ios_steam_cef_grant_lock);
+        for (i = 0; i < ios_steam_cef_grant_n; i++)
+        {
+            uint64_t ready_ms;
+            if (!ios_steam_cef_grants[i].dead) continue;
+            if (ios_steam_cef_grants[i].peb == cur_peb) continue;
+            pending++;
+            ready_ms = ios_steam_cef_grants[i].dead_at_ms + IOS_STEAM_CEF_REAP_GRACE_MS;
+            if (now_ms >= ready_ms) ready++;
+            else if (ready_ms < min_ready_ms) min_ready_ms = ready_ms;
+        }
+        pthread_mutex_unlock(&ios_steam_cef_grant_lock);
+
+        if (!pending) break;
+        if (ready > 0)
+        {
+            if (prev_ready_dead == ready) break;
+            prev_ready_dead = ready;
+            ios_steam_cef_reap_dead();
+            continue;
+        }
+        prev_ready_dead = -1;
+        if (now_ms >= deadline_ms) break;
+        wait_ms = (min_ready_ms > now_ms) ? (min_ready_ms - now_ms) : 1ULL;
+        if (wait_ms > deadline_ms - now_ms) wait_ms = deadline_ms - now_ms;
+        if (!logged)
+        {
+            logged = 1;
+            dprintf(2, "[steam-cef-reap-wait] waiting %llu ms for %d dead CEF grant(s) to clear %llu ms grace\n",
+                    (unsigned long long)wait_ms, pending, (unsigned long long)IOS_STEAM_CEF_REAP_GRACE_MS);
+        }
+        {
+            struct timespec ts;
+            ts.tv_sec = (time_t)(wait_ms / 1000ULL);
+            ts.tv_nsec = (long)((wait_ms % 1000ULL) * 1000000ULL);
+            nanosleep(&ts, NULL);
+        }
+        ios_steam_cef_reap_dead();
+    }
+}
 #endif
 
 #ifdef WINE_IOS
@@ -33359,31 +33456,49 @@ NTSTATUS WINAPI NtAllocateVirtualMemory( HANDLE process, PVOID *ret, ULONG_PTR z
             RTL_USER_PROCESS_PARAMETERS *pp=teb&&teb->Peb?teb->Peb->ProcessParameters:NULL;
             extern const SECTION_IMAGE_INFORMATION *ios_cur_image_info(void);
             uint64_t placed;
-            if (pp && ios_steam_cef_grant_dead_n) ios_steam_cef_reap_dead();
-            if (pp && ios_steam_cef_cage_request(getenv("MADEIRA_STEAM_RUN_ID"),(uintptr_t)teb->Peb,
-                pp->ImagePathName.Buffer,pp->ImagePathName.Length/sizeof(WCHAR),ios_cur_image_info()->Machine,
-                (uintptr_t)*ret,*size_ptr,type,protect,(uintptr_t)host_addr_space_limit) &&
-                !ios_steam_cef_adopt_cage(NULL,IOS_CAGE_BASE,*size_ptr))
+            if (pp)
             {
-                ios_steam_cef_grant_add(teb->Peb, IOS_CAGE_BASE, *size_ptr, 1);
-                *ret=(void *)(uintptr_t)IOS_CAGE_BASE;
-                st=STATUS_SUCCESS;
-                goto steam_cef_allocated;
-            }
-            if (pp && (ios_steam_cef_pool_take_early(getenv("MADEIRA_STEAM_RUN_ID"),(uintptr_t)teb->Peb,
-                pp->ImagePathName.Buffer,pp->ImagePathName.Length/sizeof(WCHAR),ios_cur_image_info()->Machine,
-                (uintptr_t)*ret,*size_ptr,type,protect,(uintptr_t)host_addr_space_limit,
-                ios_steam_cef_adopt_early,NULL,&placed) ||
-                ios_steam_cef_pool_reserve(getenv("MADEIRA_STEAM_RUN_ID"),(uintptr_t)teb->Peb,
-                pp->ImagePathName.Buffer,pp->ImagePathName.Length/sizeof(WCHAR),ios_cur_image_info()->Machine,
-                (uintptr_t)*ret,*size_ptr,type,protect,(uintptr_t)host_addr_space_limit,
-                ios_steam_cef_reserve_full,NULL,&placed)))
-            {
-                ios_steam_cef_grant_add(teb->Peb, placed, *size_ptr,
-                                        (*size_ptr == 0x200000000ULL && placed == IOS_CAGE_BASE));
-                *ret=(void *)(uintptr_t)placed;
-                st=STATUS_SUCCESS;
-                goto steam_cef_allocated;
+                const char *cef_run = getenv("MADEIRA_STEAM_RUN_ID");
+                const uint16_t *cef_img = pp->ImagePathName.Buffer;
+                size_t cef_chars = pp->ImagePathName.Length / sizeof(WCHAR);
+                unsigned int cef_machine = ios_cur_image_info()->Machine;
+                int cef_try;
+                for (cef_try = 0; cef_try < 2; cef_try++)
+                {
+                    if (ios_steam_cef_grant_dead_n) ios_steam_cef_reap_dead();
+                    if (ios_steam_cef_cage_request(cef_run,(uintptr_t)teb->Peb,
+                        cef_img,cef_chars,cef_machine,
+                        (uintptr_t)*ret,*size_ptr,type,protect,(uintptr_t)host_addr_space_limit) &&
+                        !ios_steam_cef_adopt_cage(NULL,IOS_CAGE_BASE,*size_ptr))
+                    {
+                        ios_steam_cef_grant_add(teb->Peb, IOS_CAGE_BASE, *size_ptr, 1);
+                        *ret=(void *)(uintptr_t)IOS_CAGE_BASE;
+                        st=STATUS_SUCCESS;
+                        goto steam_cef_allocated;
+                    }
+                    if (ios_steam_cef_pool_take_early(cef_run,(uintptr_t)teb->Peb,
+                        cef_img,cef_chars,cef_machine,
+                        (uintptr_t)*ret,*size_ptr,type,protect,(uintptr_t)host_addr_space_limit,
+                        ios_steam_cef_adopt_early,NULL,&placed) ||
+                        ios_steam_cef_pool_reserve(cef_run,(uintptr_t)teb->Peb,
+                        cef_img,cef_chars,cef_machine,
+                        (uintptr_t)*ret,*size_ptr,type,protect,(uintptr_t)host_addr_space_limit,
+                        ios_steam_cef_reserve_full,NULL,&placed))
+                    {
+                        ios_steam_cef_grant_add(teb->Peb, placed, *size_ptr,
+                                                (*size_ptr == 0x200000000ULL && placed == IOS_CAGE_BASE));
+                        *ret=(void *)(uintptr_t)placed;
+                        st=STATUS_SUCCESS;
+                        goto steam_cef_allocated;
+                    }
+                    if (cef_try == 0 && ios_steam_cef_grant_dead_n &&
+                        ios_steam_cef_win64_helper(cef_img, cef_chars, cef_machine))
+                    {
+                        ios_steam_cef_reap_dead_wait(IOS_STEAM_CEF_REAP_GRACE_MS + 50ULL);
+                        continue;
+                    }
+                    break;
+                }
             }
         }
         /* ml125 [bigres]: settle the furniture attribution WITHOUT an FEX build.

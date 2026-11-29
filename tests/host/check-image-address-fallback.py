@@ -49,6 +49,7 @@ struct pe_image_info {
 struct file_view { void *base; };
 static void *address_space_start, *user_space_limit, *host_addr_space_limit;
 static ULONG_PTR ios_furniture_ceiling, guest_base;
+static int ios_steam_cef_session_active;
 static void *ios_scan_fail_addr;
 static int ios_scan_fail_errno, ios_scan_fail_mach_result, ios_exe_win_stripped_request;
 static struct { unsigned stage; int err; uint64_t addr, size; } ios_af;
@@ -115,18 +116,23 @@ static void reset(void)
     host_addr_space_limit = user_space_limit;
     ios_furniture_ceiling = 0x73ffff0000ull;
     guest_base = 0;
+    ios_steam_cef_session_active = 0;
     available = 0x7400000000ull;
     available_size = 0x1000000;
     blocked_start = blocked_end = 0;
     backend_error = 0;
     call_count = 0;
 }
-static NTSTATUS load(struct pe_image_info *image, ULONG_PTR low, ULONG_PTR high)
+static NTSTATUS load_size(struct pe_image_info *image, size_t size, ULONG_PTR low, ULONG_PTR high)
 {
     struct file_view *view = NULL;
-    NTSTATUS status = map_image_view(&view, image, 0x423000, low, high, 0, 0);
+    NTSTATUS status = map_image_view(&view, image, size, low, high, 0, 0);
     if (!status) assert(view && view->base == result_view.base);
     return status;
+}
+static NTSTATUS load(struct pe_image_info *image, ULONG_PTR low, ULONG_PTR high)
+{
+    return load_size(image, 0x423000, low, high);
 }
 int main(void)
 {
@@ -217,6 +223,74 @@ int main(void)
     assert(mach_vm_deallocate(mach_task_self(), arena + blockers, mapped_size) == KERN_SUCCESS);
     assert(mach_vm_deallocate(mach_task_self(), arena, blockers) == KERN_SUCCESS);
     puts("PASS real Mach high-address placement preserves both occupied slots and writes the new image span");
+
+    /* Build 98: when a Win64 Steam CEF session is active, fallback images prefer
+     * the non-CEF-slot 0x74 and 0x76 pockets (below 64 KiB guards) before 0x78..0x7c. */
+    native_mode = 0;
+    reset();
+    ios_steam_cef_session_active = 1;
+    available = 0x7410000000ull;
+    available_size = 0x800000000ull;
+    assert(load_size(&image, 0x0d400000, 0, 0) == STATUS_SUCCESS);
+    assert(call_count == 4);
+    assert(calls[3].low == 0x7400000000ull && calls[3].high == 0x74ffff0000ull - 1);
+    assert((ULONG_PTR)result_view.base == 0x7410000000ull);
+
+    /* Guarded-pool guard pages at 0x74ffff0000 / 0x76ffff0000 must never be entered by pockets. */
+    reset();
+    ios_steam_cef_session_active = 1;
+    available = 0x74ffff0000ull;
+    available_size = 0x10000000ull;
+    assert(load_size(&image, 0x0d400000, 0, 0) == STATUS_SUCCESS);
+    assert(call_count == 6);
+    assert(calls[3].low == 0x7400000000ull && calls[3].high == 0x74ffff0000ull - 1);
+    assert(calls[4].low == 0x7600000000ull && calls[4].high == 0x76ffff0000ull - 1);
+    assert(calls[5].low == ios_furniture_ceiling && calls[5].high == 0x7fffffffffull);
+    assert((ULONG_PTR)result_view.base == 0x74ffff0000ull);
+
+    reset();
+    ios_steam_cef_session_active = 1;
+    available = 0x76ffff0000ull;
+    available_size = 0x10000000ull;
+    assert(load_size(&image, 0x0d400000, 0, 0) == STATUS_SUCCESS);
+    assert(call_count == 6);
+    assert(calls[4].low == 0x7600000000ull && calls[4].high == 0x76ffff0000ull - 1);
+    assert(calls[5].low == ios_furniture_ceiling && calls[5].high == 0x7fffffffffull);
+    assert((ULONG_PTR)result_view.base == 0x76ffff0000ull);
+
+    /* Pocket 0 full -> lands in pocket 1 (0x7600000000..0x76fffeffff). */
+    reset();
+    ios_steam_cef_session_active = 1;
+    available = 0x7400000000ull;
+    available_size = 0x800000000ull;
+    blocked_start = 0x7400000000ull;
+    blocked_end = 0x7500000000ull;
+    assert(load_size(&image, 0x0d400000, 0, 0) == STATUS_SUCCESS);
+    assert(call_count == 5);
+    assert(calls[4].low == 0x7600000000ull && calls[4].high == 0x76ffff0000ull - 1);
+    assert((ULONG_PTR)result_view.base == 0x7600000000ull);
+
+    /* Both pockets full -> still falls back to full range (0x7b) without failing. */
+    reset();
+    ios_steam_cef_session_active = 1;
+    available = 0x7bef2b0000ull;
+    available_size = 0x10000000ull;
+    assert(load_size(&image, 0x0d400000, 0, 0) == STATUS_SUCCESS);
+    assert(call_count == 6);
+    assert(calls[5].low == ios_furniture_ceiling && calls[5].high == 0x7fffffffffull);
+    assert((ULONG_PTR)result_view.base == 0x7bef2b0000ull);
+
+    /* host_addr_space_limit clamps pocket high cleanly. */
+    reset();
+    ios_steam_cef_session_active = 1;
+    available = 0x7400000000ull;
+    available_size = 0x100000000ull;
+    host_addr_space_limit = (void *)0x7450000000ull;
+    assert(load_size(&image, 0x0d400000, 0, 0) == STATUS_SUCCESS);
+    assert(call_count == 4);
+    assert(calls[3].low == 0x7400000000ull && calls[3].high == 0x744fffffffull);
+    assert((ULONG_PTR)result_view.base == 0x7400000000ull);
+    puts("PASS CEF session fallback prefers 0x74/0x76 pockets below guards before 0x78..0x7f");
 }
 '''
 

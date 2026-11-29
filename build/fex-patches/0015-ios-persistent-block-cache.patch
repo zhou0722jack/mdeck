@@ -159,7 +159,7 @@ index 1fda79c..98beb63 100644
      if (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_MTRACK && SyscallHandler) {
        for (auto CodePage : BlockInfo->CodePages) {
          if (SyscallHandler->IsHotSMCCodePage(CodePage)) {
-@@ -1256,9 +1261,96 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+@@ -1256,9 +1261,101 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
      .StartAddr = Thread->FrontendDecoder->DecodedMinAddress,
      .Length = Thread->FrontendDecoder->DecodedMaxAddress - Thread->FrontendDecoder->DecodedMinAddress,
      .NeedsAddGuestCodeRanges = !HasCustomIR,
@@ -176,6 +176,7 @@ index 1fda79c..98beb63 100644
 +  }
 +
 +  FEXCore::PersistentBlockCache::ConfigFingerprint Fp {};
++  std::memset(&Fp, 0, sizeof(Fp));
 +  Fp.FormatVersion = FEXCore::PersistentBlockCache::kFormatVersion;
 +  Fp.JITCodeHeaderSize = static_cast<uint32_t>(sizeof(FEXCore::CPU::CPUBackend::JITCodeHeader)) ^
 +                         (static_cast<uint32_t>(sizeof(FEXCore::Core::CpuStateFrame)) << 16);
@@ -204,6 +205,10 @@ index 1fda79c..98beb63 100644
 +  Flags |= (FEXCore::CPU::IosEcReturnWithRet != 0 ? 1u : 0u) << 13;
 +#endif
 +  Flags |= (Config.TSCScale != 0 ? 1u : 0u) << 14;
++#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
++  Flags |= (FEXCore::CPU::IosCallRetStackElided != 0 ? 1u : 0u) << 15;
++  Flags |= (FEXCore::Core::IosGuestBranchTraceEnabled != 0 ? 1u : 0u) << 16;
++#endif
 +  Fp.Flags = Flags;
 +
 +  uint64_t FeatBits = 0;
@@ -256,7 +261,7 @@ index 1fda79c..98beb63 100644
  ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst) {
    MDECK_STEAM_SCOPE(SF_COMPILE);
    // [iOS-Madeira] verbose CompileCode logs suppressed — flooding log faster than splash
-@@ -1274,10 +1366,127 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
+@@ -1274,10 +1371,127 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
      }
    }
  
@@ -386,7 +391,7 @@ index 1fda79c..98beb63 100644
    Reason.Stage(SR_OTHER);
    if (!IRView) {
      // OpDispatcher IR already released in this case.
-@@ -1311,11 +1520,16 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
+@@ -1311,11 +1525,16 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
    auto DebugData = fextl::make_unique<FEXCore::Core::DebugData>();
  
    // If the trap flag is set we generate single instruction blocks that each check to generate a single step exception.
@@ -405,7 +410,7 @@ index 1fda79c..98beb63 100644
    Reason.Stage(SR_OTHER);
    if (Reason.Active()) {
      Reason.Output(MDECK_REASON_OUTPUT(CompiledCode));
-@@ -1324,6 +1538,41 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
+@@ -1324,6 +1543,41 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
          CompiledCode.BlockBegin && ReasonEntry != CompiledCode.EntryPoints.end() && ReasonEntry->second ? SR_GENERATED : SR_FAILED);
    }
  
@@ -447,7 +452,7 @@ index 1fda79c..98beb63 100644
    /* ml623: the final arm of the capture -- the host bytes actually emitted for the
     * target instruction, bounded to [its HostEntryOffset, the next one). This is the
     * arm that separates "the emitter dropped it" from "SMC/cache/alias lifetime rewrote
-@@ -2033,12 +2282,15 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+@@ -2033,12 +2287,15 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
         * pointer), the emitted probe reads the iOS-emulated zero page and
         * silently misses every time — no crash, pure 60us tax per lookup. */
        auto* T = Frame ? Frame->Thread : nullptr;
@@ -467,7 +472,7 @@ index 1fda79c..98beb63 100644
                          g_cb_hot_rip, g_cb_hot_rip_count,
                          Frame ? Frame->State.L1Pointer : 0,
                          Frame ? Frame->State.L1Mask : 0,
-@@ -2264,9 +2516,6 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+@@ -2264,9 +2521,6 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
    (void)FromDispatcher;
  #endif
  
@@ -477,7 +482,7 @@ index 1fda79c..98beb63 100644
    // Accumulate a JIT count now, as even if another thread raced us, it should count as a compile.
    FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedJITCount, 1);
  
-@@ -2283,6 +2532,12 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+@@ -2283,6 +2537,12 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
      FEXCore::Utils::WritePriorityMutex::IosAdjustUnpublishedCompileDepth(-1);
    }
  #endif
@@ -490,7 +495,7 @@ index 1fda79c..98beb63 100644
    auto CodePtr = CompiledCode.EntryPoints[GuestRIP];
    /* iOS-Madeira diag (Thumper desktop ILL 2026-07-06): three crashes branched
     * to BlockTail+0x18 instead of a code entry — the published entry itself
-@@ -2366,11 +2621,17 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+@@ -2366,11 +2626,17 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
    if (NeedsAddGuestCodeRanges) {
      // Track in the guest to host map all entrypoints for all pages the compiled block touches, if any page didn't previously
      // contain code, inform the frontend so it can setup SMC detection.
@@ -513,7 +518,7 @@ index 1fda79c..98beb63 100644
          SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
        }
      }
-@@ -2407,6 +2668,24 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+@@ -2407,6 +2673,24 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
    }
  #endif
  

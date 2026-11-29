@@ -2717,7 +2717,10 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
     if (machine == IMAGE_FILE_MACHINE_AMD64 &&
         ios_image_name_is(params->ImagePathName.Buffer, params->ImagePathName.Length / sizeof(WCHAR),
                           "steamwebhelper.exe"))
+    {
         ios_steam_cef_reap_dead();
+        ios_steam_cef_reap_dead_wait(2050ULL);
+    }
 #endif
 #ifdef WINE_IOS
     /* Steam downloads CEF after NSIS exits. Prepare the actual installed pair

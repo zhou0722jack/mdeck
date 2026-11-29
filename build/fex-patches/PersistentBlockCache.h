@@ -33,6 +33,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -155,7 +156,10 @@ struct ConfigFingerprint {
   uint32_t Flags = 0;
   uint64_t HostFeatureBits = 0;
   uint8_t GitHash[20] = {};
+  uint32_t Reserved = 0;
 };
+static_assert(sizeof(ConfigFingerprint) == 64);
+static_assert(std::has_unique_object_representations_v<ConfigFingerprint>);
 
 inline uint64_t ComputeConfigHash(const ConfigFingerprint& Fp) {
   return XXH3_64bits(&Fp, sizeof(Fp));

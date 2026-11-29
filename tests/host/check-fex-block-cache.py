@@ -85,7 +85,9 @@ def run_cpp_unit_tests() -> None:
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <new>
 #include <string>
+#include <type_traits>
 #include <vector>
 #include <fcntl.h>
 #include <sys/file.h>
@@ -276,10 +278,26 @@ int main(int argc, char** argv) {
   assert(ValidateAndPackBlock(BaseA + 0x2000, BaseA + 0x2000, 18, BaseA, BaseA + 0x10000, false,
                               HashA ^ 0x1234, 97, 50, 0, Code2, Eps2, Pages2, {}, Sb2));
 
+  static_assert(sizeof(ConfigFingerprint) == 64);
+  static_assert(std::has_unique_object_representations_v<ConfigFingerprint>);
+  alignas(ConfigFingerprint) uint8_t RawStackA[sizeof(ConfigFingerprint)];
+  alignas(ConfigFingerprint) uint8_t RawStackB[sizeof(ConfigFingerprint)];
+  std::memset(RawStackA, 0xAA, sizeof(RawStackA));
+  std::memset(RawStackB, 0x55, sizeof(RawStackB));
+  auto* StackFpA = ::new (RawStackA) ConfigFingerprint {};
+  auto* StackFpB = ::new (RawStackB) ConfigFingerprint {};
+  StackFpA->HostType = 3;
+  StackFpB->HostType = 3;
+  StackFpA->MaxInstPerBlock = 500;
+  StackFpB->MaxInstPerBlock = 500;
+  assert(std::memcmp(StackFpA, StackFpB, sizeof(ConfigFingerprint)) == 0);
+  assert(ComputeConfigHash(*StackFpA) == ComputeConfigHash(*StackFpB));
+
   ConfigFingerprint Fp {};
   Fp.HostType = 3;
   Fp.MaxInstPerBlock = 500;
   const uint64_t CfgHash = ComputeConfigHash(Fp);
+  assert(CfgHash == ComputeConfigHash(*StackFpA));
   const uint64_t FileId = 0xCAFEBABE12345678ULL;
 
   std::vector<StagedBlock> Batch = {Sb1, Sb2};
@@ -786,6 +804,8 @@ def run_patch_stack_check() -> None:
           "flush reserves final size and builds its index without reparsing or rehashing output")
     check("ReadHeader" in hdr_text and "TryLockFile" in hdr_text and "RestoreStages" in hdr_text,
           "flush reuses unchanged snapshots, locks writer transactions and retains failed writes")
+    check("std::has_unique_object_representations_v<ConfigFingerprint>" in hdr_text and "uint32_t Reserved = 0;" in hdr_text,
+          "ConfigFingerprint has explicit 64-byte layout with zero padding bytes")
     fex_dirty = subprocess.check_output(["git", "-C", str(root / "FEX"), "status", "--porcelain"], text=True).strip()
     check(fex_dirty == "", "FEX submodule working tree is clean")
 
@@ -823,9 +843,24 @@ def run_patch_stack_check() -> None:
             check("fextl::vector<std::pair<uint32_t, GuestRelocationType>> Relocations" in
                   (src / "FEXCore/include/FEXCore/Core/CodeCache.h").read_text(),
                   "ExecutableFileInfo stores compact relocations with FEX allocator")
+            core_text = (base / "Core.cpp").read_text()
             check("KnownSection ? *KnownSection" in (base / "Frontend.cpp").read_text() and
-                  "BlockCacheEligible && CacheConfigHash ? &CacheSection : nullptr" in (base / "Core.cpp").read_text(),
+                  "BlockCacheEligible && CacheConfigHash ? &CacheSection : nullptr" in core_text,
                   "decoder reuses both successful and missing section lookups from CompileCode")
+            check("std::memset(&Fp, 0, sizeof(Fp));" in core_text and
+                  "IosCallRetStackElided" in core_text and
+                  "IosGuestBranchTraceEnabled" in core_text,
+                  "GetPersistentBlockCacheConfigHash zeroes ConfigFingerprint and folds iOS JIT flags")
+            inv_text = (src / "Source/Windows/Common/InvalidationTracker.cpp").read_text()
+            check("Info.State == MEM_FREE || !Info.AllocationBase" in inv_text and
+                  "XIntervals.Intersect(SectionInterval)" in inv_text and
+                  "XIntervals.Intersect(FreeInterval)" in inv_text,
+                  "InvalidationTracker guards empty section unmap and intersect-gates XIntervals removal")
+            arm_mod = (src / "Source/Windows/ARM64EC/Module.cpp").read_text()
+            miss_idx = arm_mod.index("[iOS-xquery] MISS")
+            xquery_miss = arm_mod[max(0, miss_idx - 400) : miss_idx + 400]
+            check("NtQueryVirtualMemory" in xquery_miss and "mbi_st=" in xquery_miss,
+                  "[iOS-xquery] MISS queries page MBI state via NtQueryVirtualMemory")
             for arch in ("ARM64EC", "WOW64"):
                 module = (src / f"Source/Windows/{arch}/Module.cpp").read_text()
                 check(module.index("FlushAllModules();") < module.index("ReleaseAll();"),
