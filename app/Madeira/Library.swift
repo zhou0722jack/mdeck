@@ -369,13 +369,19 @@ struct LibraryEntry: Codable, Identifiable {
     /// Experimental MetalFX frame interpolation between the game's frames
     /// (DXMT's present path, MADEIRA_FRAMEGEN); nil = off.
     var frameGeneration: Bool?
-    /// MetalFX / FSR spatial upscaling factor (Display › MetalFX upscaling: 1.5 or 2;
-    /// nil = off), passed on as this game's `metalfx-upscale` line.
+    /// Supported `MADEIRA_UPSCALE_BACKEND` identifiers.
+    static let supportedUpscaleBackends: Set<String> = [
+        "metalfx", "fsr1", "metalfx+rcas", "bilinear", "nearest", "area", "bicubic", "lanczos", "nis",
+    ]
+    /// MetalFX / FSR / custom spatial upscaling factor (1.0 = 1× filter-only for
+    /// bilinear/nearest; 1.5 or 2.0 = spatial upscale; nil = off). Values >= 1.1
+    /// are passed on as this game's `metalfx-upscale` line.
     var metalFXUpscale: Double?
-    /// Upscaling backend when `metalFXUpscale` is active: nil/"metalfx" = Apple MetalFX,
-    /// "fsr1" = AMD FSR 1.0 (EASU + RCAS), "metalfx+rcas" = MetalFX + FSR 1.0 sharpening.
+    /// Scaling / upscaling backend when `metalFXUpscale` is active:
+    /// nil/"metalfx", "fsr1", "metalfx+rcas", "bilinear", "nearest", "area",
+    /// "bicubic", "lanczos", or "nis".
     var upscaleBackend: String?
-    /// AMD FSR 1.0 RCAS sharpening slider in 0...1 (nil = 0.8 default).
+    /// Sharpness slider for AMD FSR 1.0 RCAS or NVIDIA NIS in 0...1 (nil = 0.8 default).
     var fsrSharpness: Double?
     /// ml1298: a reservation of 64 GB or more that the address space cannot hold
     /// is served with a real 16 GB part (ntdll's ios_oversize_reserve), passed on
@@ -386,7 +392,7 @@ struct LibraryEntry: Codable, Identifiable {
     /// stand for, then its own config, which wins where both set a key.
     var gameConfigText: String? {
         var lines: [String] = []
-        if let metalFXUpscale { lines.append("metalfx-upscale = \(metalFXUpscale)") }
+        if let metalFXUpscale, metalFXUpscale >= 1.1 { lines.append("metalfx-upscale = \(metalFXUpscale)") }
         if largeReservations == true { lines.append("oversize-reserve = 1") }
         if let config, !config.isEmpty { lines.append(config) }
         return lines.isEmpty ? nil : lines.joined(separator: "\n")
@@ -834,7 +840,7 @@ struct LibraryEntry: Codable, Identifiable {
         if frameGeneration == true { setenv("MADEIRA_FRAMEGEN", "1", 1) } else { unsetenv("MADEIRA_FRAMEGEN") }
         if metalFXUpscale != nil,
            let backend = upscaleBackend,
-           ["metalfx", "fsr1", "metalfx+rcas"].contains(backend) {
+           Self.supportedUpscaleBackends.contains(backend) {
             setenv("MADEIRA_UPSCALE_BACKEND", backend, 1)
         } else {
             unsetenv("MADEIRA_UPSCALE_BACKEND")
@@ -5933,15 +5939,24 @@ struct LibraryDetail: View {
                     if $0 == "off" {
                         entry.metalFXUpscale = nil
                         entry.upscaleBackend = nil
+                    } else if $0 == "bilinear" || $0 == "nearest" {
+                        if entry.metalFXUpscale == nil { entry.metalFXUpscale = 1.0 }
+                        entry.upscaleBackend = $0
                     } else {
-                        if entry.metalFXUpscale == nil { entry.metalFXUpscale = 1.5 }
+                        if (entry.metalFXUpscale ?? 0) < 1.1 { entry.metalFXUpscale = 1.5 }
                         entry.upscaleBackend = ($0 == "metalfx") ? nil : $0
                     }
                 }
             )) {
                 Text("Off").tag("off")
-                Text("MetalFX").tag("metalfx")
+                Text("Bilinear").tag("bilinear")
+                Text("Nearest").tag("nearest")
+                Text("Area").tag("area")
+                Text("Bicubic").tag("bicubic")
+                Text("Lanczos").tag("lanczos")
+                Text("NVIDIA NIS").tag("nis")
                 Text("AMD FSR 1.0").tag("fsr1")
+                Text("MetalFX").tag("metalfx")
                 Text("MetalFX + FSR Sharp").tag("metalfx+rcas")
             }
             if entry.metalFXUpscale != nil {
@@ -5949,19 +5964,25 @@ struct LibraryDetail: View {
                     get: { entry.metalFXUpscale ?? 1.5 },
                     set: { entry.metalFXUpscale = $0 }
                 )) {
+                    if entry.upscaleBackend == "bilinear" || entry.upscaleBackend == "nearest" {
+                        Text("1× (Filter only)").tag(1.0)
+                    }
                     Text("1.5×").tag(1.5)
                     Text("2×").tag(2.0)
                 }
-                if entry.upscaleBackend == "fsr1" || entry.upscaleBackend == "metalfx+rcas" {
-                    LabeledContent("FSR sharpness") {
-                        DeckLiquidGlassSlider(
-                            value: Binding(
-                                get: { entry.fsrSharpness ?? 0.8 },
-                                set: { entry.fsrSharpness = abs($0 - 0.8) < 0.01 ? nil : $0 }
-                            ),
-                            in: 0...1,
-                            step: 0.05
-                        )
+                if entry.upscaleBackend == "fsr1" || entry.upscaleBackend == "metalfx+rcas" || entry.upscaleBackend == "nis" {
+                    let sharpnessBinding = Binding(
+                        get: { entry.fsrSharpness ?? 0.8 },
+                        set: { entry.fsrSharpness = abs($0 - 0.8) < 0.01 ? nil : $0 }
+                    )
+                    if entry.upscaleBackend == "nis" {
+                        LabeledContent("NIS sharpness") {
+                            DeckLiquidGlassSlider(value: sharpnessBinding, in: 0...1, step: 0.05)
+                        }
+                    } else {
+                        LabeledContent("FSR sharpness") {
+                            DeckLiquidGlassSlider(value: sharpnessBinding, in: 0...1, step: 0.05)
+                        }
                     }
                 }
             }
@@ -5971,7 +5992,7 @@ struct LibraryDetail: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
         } header: { Text("Display") } footer: {
-            Text("Renders at the resolution above and upscales it with MetalFX or AMD FSR 1.0 (Direct3D 9, 11, 12 and OpenGL).")
+            Text("Renders at the resolution above and scales or upscales it across Direct3D 9, 11, 12 and OpenGL (1× applies Bilinear or Nearest filter directly).")
         }
         Section {
             FPSChoice(mode: $entry.fpsMode)

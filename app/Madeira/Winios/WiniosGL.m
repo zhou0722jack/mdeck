@@ -163,6 +163,7 @@ typedef struct {
     id<MTLRenderPipelineState> pipeline;
     MTLPixelFormat pipeline_format;
     id<MTLSamplerState> sampler;
+    id<MTLSamplerState> nearest_sampler;
     id fsr_scaler;
     unsigned long frames;
 }
@@ -277,6 +278,14 @@ static BOOL pipeline_ensure(MadeiraGLPresenter *p, MTLPixelFormat format) {
         sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
         p->sampler = [p->device newSamplerStateWithDescriptor:sd];
     }
+    if (!p->nearest_sampler) {
+        MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+        sd.minFilter = MTLSamplerMinMagFilterNearest;
+        sd.magFilter = MTLSamplerMinMagFilterNearest;
+        sd.sAddressMode = MTLSamplerAddressModeClampToEdge;
+        sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
+        p->nearest_sampler = [p->device newSamplerStateWithDescriptor:sd];
+    }
     return YES;
 }
 
@@ -351,7 +360,9 @@ static BOOL present_slot(MadeiraGLPresenter *p, GLSlot *s, void *hwnd) {
         id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
         [enc setRenderPipelineState:p->pipeline];
         [enc setFragmentTexture:s->mtl_tex atIndex:0];
-        [enc setFragmentSamplerState:p->sampler atIndex:0];
+        id<MTLSamplerState> samp = (madeira_fsr_prefers_nearest_filter() && p->nearest_sampler)
+                                       ? p->nearest_sampler : p->sampler;
+        [enc setFragmentSamplerState:samp atIndex:0];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [enc endEncoding];
     }

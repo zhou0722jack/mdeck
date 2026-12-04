@@ -1,8 +1,11 @@
 /* GPL-3.0-or-later WITH the Madeira Converter Exception, version 1. */
-// MadeiraFSR1.m — Unified Metal spatial upscaler implementing:
+// MadeiraFSR1.m — Unified Metal spatial upscaler & scaling filters:
 //   1. Native Apple MetalFX Spatial (`MTLFXSpatialScaler`),
 //   2. AMD FidelityFX FSR 1.0 (12-tap EASU + 5-tap RCAS) Metal 3.0 compute,
-//   3. Hybrid MetalFX Spatial + AMD FSR 1.0 RCAS sharpening.
+//   3. Hybrid MetalFX Spatial + AMD FSR 1.0 RCAS sharpening,
+//   4. Classic & directional filters: Bilinear, Nearest Neighbor, Pixel-Area
+//      Box Integration, Catmull-Rom Bicubic, Lanczos-3, and NVIDIA NIS
+//      edge-aware scaling + adaptive sharpening.
 //
 // Hooks cleanly across:
 //   - Direct3D 12 & Direct3D 11/10 (winemetal spatial scaler thunks),
@@ -24,23 +27,39 @@ typedef NS_ENUM(NSInteger, MadeiraUpscaleBackend) {
     MadeiraUpscaleBackendMetalFX = 0,
     MadeiraUpscaleBackendFSR1 = 1,
     MadeiraUpscaleBackendMetalFXRCAS = 2,
+    MadeiraUpscaleBackendBilinear = 3,
+    MadeiraUpscaleBackendNearest = 4,
+    MadeiraUpscaleBackendArea = 5,
+    MadeiraUpscaleBackendBicubic = 6,
+    MadeiraUpscaleBackendLanczos = 7,
+    MadeiraUpscaleBackendNIS = 8,
 };
 
 // ---- Dynamic environment configuration ------------------------------------
 // Never cached permanently in static dispatch_once state so consecutive launches
 // in the same iOS process pick up per-game UI choices cleanly.
 
-static MadeiraUpscaleBackend current_backend_for_device(id<MTLDevice> device) {
+static MadeiraUpscaleBackend parse_backend_env(void) {
     const char *env = getenv("MADEIRA_UPSCALE_BACKEND");
-    MadeiraUpscaleBackend want = MadeiraUpscaleBackendMetalFX;
-    if (env && env[0]) {
-        if (strcmp(env, "fsr1") == 0) {
-            want = MadeiraUpscaleBackendFSR1;
-        } else if (strcmp(env, "metalfx+rcas") == 0) {
-            want = MadeiraUpscaleBackendMetalFXRCAS;
-        }
-    }
-    if (want != MadeiraUpscaleBackendFSR1) {
+    if (!env || !env[0]) return MadeiraUpscaleBackendMetalFX;
+    if (strcmp(env, "fsr1") == 0) return MadeiraUpscaleBackendFSR1;
+    if (strcmp(env, "metalfx+rcas") == 0) return MadeiraUpscaleBackendMetalFXRCAS;
+    if (strcmp(env, "bilinear") == 0) return MadeiraUpscaleBackendBilinear;
+    if (strcmp(env, "nearest") == 0) return MadeiraUpscaleBackendNearest;
+    if (strcmp(env, "area") == 0) return MadeiraUpscaleBackendArea;
+    if (strcmp(env, "bicubic") == 0) return MadeiraUpscaleBackendBicubic;
+    if (strcmp(env, "lanczos") == 0) return MadeiraUpscaleBackendLanczos;
+    if (strcmp(env, "nis") == 0) return MadeiraUpscaleBackendNIS;
+    return MadeiraUpscaleBackendMetalFX;
+}
+
+static BOOL is_compute_only_backend(MadeiraUpscaleBackend b) {
+    return b != MadeiraUpscaleBackendMetalFX && b != MadeiraUpscaleBackendMetalFXRCAS;
+}
+
+static MadeiraUpscaleBackend current_backend_for_device(id<MTLDevice> device) {
+    MadeiraUpscaleBackend want = parse_backend_env();
+    if (!is_compute_only_backend(want)) {
         if (!device || ![MTLFXSpatialScalerDescriptor supportsDevice:device]) {
             want = MadeiraUpscaleBackendFSR1;
         }
@@ -52,8 +71,27 @@ static const char *backend_name(MadeiraUpscaleBackend backend) {
     switch (backend) {
     case MadeiraUpscaleBackendFSR1: return "fsr1";
     case MadeiraUpscaleBackendMetalFXRCAS: return "metalfx+rcas";
-    default: return "metalfx";
+    case MadeiraUpscaleBackendBilinear: return "bilinear";
+    case MadeiraUpscaleBackendNearest: return "nearest";
+    case MadeiraUpscaleBackendArea: return "area";
+    case MadeiraUpscaleBackendBicubic: return "bicubic";
+    case MadeiraUpscaleBackendLanczos: return "lanczos";
+    case MadeiraUpscaleBackendNIS: return "nis";
+    case MadeiraUpscaleBackendMetalFX: return "metalfx";
     }
+    return "metalfx";
+}
+
+int madeira_fsr_explicit_filter_mode(void) {
+    const char *env = getenv("MADEIRA_UPSCALE_BACKEND");
+    if (!env || !env[0]) return -1;
+    if (strcmp(env, "nearest") == 0) return 1;
+    if (strcmp(env, "bilinear") == 0) return 0;
+    return -1;
+}
+
+int madeira_fsr_prefers_nearest_filter(void) {
+    return madeira_fsr_explicit_filter_mode() == 1 ? 1 : 0;
 }
 
 static double current_upscale_factor(void) {
@@ -66,7 +104,7 @@ static double current_upscale_factor(void) {
     return v;
 }
 
-static float current_fsr_sharpness(void) {
+static float current_ui_sharpness(void) {
     const char *env = getenv("MADEIRA_FSR_SHARPNESS");
     double ui = 0.8;
     if (env && env[0]) {
@@ -78,9 +116,17 @@ static float current_fsr_sharpness(void) {
             ui = parsed;
         }
     }
+    return (float)ui;
+}
+
+static float current_fsr_sharpness(void) {
     // AMD FidelityFX FSR 1.0 stop mapping: stops in [0, 2], sharp = exp2(-stops).
-    double stops = (1.0 - ui) * 2.0;
+    double stops = (1.0 - (double)current_ui_sharpness()) * 2.0;
     return (float)exp2(-stops);
+}
+
+static float current_nis_sharpness(void) {
+    return current_ui_sharpness();
 }
 
 int madeira_fsr_compute_output_size(int in_w, int in_h, int *out_w, int *out_h) {
@@ -117,6 +163,16 @@ static NSString *const kFSR1ShaderSource =
      "\n"
      "struct FSR1RCASParams {\n"
      "    uint2 size;\n"
+     "    float sharpness;\n"
+     "    uint pad;\n"
+     "};\n"
+     "\n"
+     "struct MadeiraScaleParams {\n"
+     "    uint2 inSize;\n"
+     "    uint2 outSize;\n"
+     "    float2 scale;\n"
+     "    uint flipY;\n"
+     "    uint srcIsSRGB;\n"
      "    float sharpness;\n"
      "    uint pad;\n"
      "};\n"
@@ -344,6 +400,259 @@ static NSString *const kFSR1ShaderSource =
      "                             sampler s [[sampler(0)]]) {\n"
      "    return t.sample(s, in.uv);\n"
      "}\n"
+     "\n"
+     "static inline float4 cubic_weights(float t) {\n"
+     "    float t2 = t * t;\n"
+     "    float t3 = t2 * t;\n"
+     "    return float4(\n"
+     "        -0.5f * t + t2 - 0.5f * t3,\n"
+     "        1.0f - 2.5f * t2 + 1.5f * t3,\n"
+     "        0.5f * t + 2.0f * t2 - 1.5f * t3,\n"
+     "        -0.5f * t2 + 0.5f * t3\n"
+     "    );\n"
+     "}\n"
+     "\n"
+     "static inline float lanczos3_weight(float x) {\n"
+     "    float ax = fabs(x);\n"
+     "    if (ax < 1e-4f) return 1.0f;\n"
+     "    if (ax >= 3.0f) return 0.0f;\n"
+     "    float px = 3.14159265f * ax;\n"
+     "    float px3 = px * (1.0f / 3.0f);\n"
+     "    return (sin(px) / px) * (sin(px3) / px3);\n"
+     "}\n"
+     "\n"
+     "static inline float catmull_rom_1d(float ax) {\n"
+     "    if (ax >= 2.0f) return 0.0f;\n"
+     "    float x2 = ax * ax;\n"
+     "    float x3 = x2 * ax;\n"
+     "    if (ax < 1.0f) return 1.5f * x3 - 2.5f * x2 + 1.0f;\n"
+     "    return -0.5f * x3 + 2.5f * x2 - 4.0f * ax + 2.0f;\n"
+     "}\n"
+     "\n"
+     "static inline float3 sample_4x4_bilinear(thread const float3 (&c)[4][4], float2 p4) {\n"
+     "    float2 q = clamp(p4, float2(0.0f), float2(2.9999f));\n"
+     "    int2 b = int2(floor(q));\n"
+     "    float2 f = q - float2(b);\n"
+     "    float3 top = mix(c[b.y][b.x], c[b.y][b.x + 1], f.x);\n"
+     "    float3 bot = mix(c[b.y + 1][b.x], c[b.y + 1][b.x + 1], f.x);\n"
+     "    return mix(top, bot, f.y);\n"
+     "}\n"
+     "\n"
+     "kernel void scale_nearest(texture2d<float, access::read> src [[texture(0)]],\n"
+     "                          texture2d<float, access::write> dst [[texture(1)]],\n"
+     "                          constant MadeiraScaleParams &p [[buffer(0)]],\n"
+     "                          uint2 gid [[thread_position_in_grid]]) {\n"
+     "    if (gid.x >= p.outSize.x || gid.y >= p.outSize.y) return;\n"
+     "    int2 coord = clamp(int2(floor((float2(gid) + 0.5f) * p.scale)), int2(0), int2(p.inSize) - int2(1));\n"
+     "    dst.write(fsr_load(src, coord, p.inSize, p.flipY, p.srcIsSRGB), gid);\n"
+     "}\n"
+     "\n"
+     "kernel void scale_bilinear(texture2d<float, access::read> src [[texture(0)]],\n"
+     "                           texture2d<float, access::write> dst [[texture(1)]],\n"
+     "                           constant MadeiraScaleParams &p [[buffer(0)]],\n"
+     "                           uint2 gid [[thread_position_in_grid]]) {\n"
+     "    if (gid.x >= p.outSize.x || gid.y >= p.outSize.y) return;\n"
+     "    float2 pp = (float2(gid) + 0.5f) * p.scale - 0.5f;\n"
+     "    float2 fp = floor(pp);\n"
+     "    float2 sub = pp - fp;\n"
+     "    int2 base = int2(fp);\n"
+     "    float4 c00 = fsr_load(src, base + int2(0, 0), p.inSize, p.flipY, p.srcIsSRGB);\n"
+     "    float4 c10 = fsr_load(src, base + int2(1, 0), p.inSize, p.flipY, p.srcIsSRGB);\n"
+     "    float4 c01 = fsr_load(src, base + int2(0, 1), p.inSize, p.flipY, p.srcIsSRGB);\n"
+     "    float4 c11 = fsr_load(src, base + int2(1, 1), p.inSize, p.flipY, p.srcIsSRGB);\n"
+     "    float4 col = mix(mix(c00, c10, sub.x), mix(c01, c11, sub.x), sub.y);\n"
+     "    dst.write(col, gid);\n"
+     "}\n"
+     "\n"
+     "kernel void scale_area(texture2d<float, access::read> src [[texture(0)]],\n"
+     "                       texture2d<float, access::write> dst [[texture(1)]],\n"
+     "                       constant MadeiraScaleParams &p [[buffer(0)]],\n"
+     "                       uint2 gid [[thread_position_in_grid]]) {\n"
+     "    if (gid.x >= p.outSize.x || gid.y >= p.outSize.y) return;\n"
+     "    float2 srcMin = float2(gid) * p.scale;\n"
+     "    float2 srcMax = (float2(gid) + 1.0f) * p.scale;\n"
+     "    int2 maxCoord = int2(p.inSize) - int2(1);\n"
+     "    int x0 = clamp(int(floor(srcMin.x)), 0, maxCoord.x);\n"
+     "    int y0 = clamp(int(floor(srcMin.y)), 0, maxCoord.y);\n"
+     "    int x1 = max(x0, min(clamp(int(ceil(srcMax.x)) - 1, 0, maxCoord.x), x0 + 7));\n"
+     "    int y1 = max(y0, min(clamp(int(ceil(srcMax.y)) - 1, 0, maxCoord.y), y0 + 7));\n"
+     "    float4 acc = float4(0.0f);\n"
+     "    float wSum = 0.0f;\n"
+     "    for (int y = y0; y <= y1; y++) {\n"
+     "        float wy = max(0.0f, min(float(y + 1), srcMax.y) - max(float(y), srcMin.y));\n"
+     "        for (int x = x0; x <= x1; x++) {\n"
+     "            float wx = max(0.0f, min(float(x + 1), srcMax.x) - max(float(x), srcMin.x));\n"
+     "            float w = wx * wy;\n"
+     "            acc += fsr_load(src, int2(x, y), p.inSize, p.flipY, p.srcIsSRGB) * w;\n"
+     "            wSum += w;\n"
+     "        }\n"
+     "    }\n"
+     "    float4 col = (wSum > 1e-6f) ? (acc / wSum) : fsr_load(src, int2(x0, y0), p.inSize, p.flipY, p.srcIsSRGB);\n"
+     "    dst.write(col, gid);\n"
+     "}\n"
+     "\n"
+     "kernel void scale_bicubic(texture2d<float, access::read> src [[texture(0)]],\n"
+     "                          texture2d<float, access::write> dst [[texture(1)]],\n"
+     "                          constant MadeiraScaleParams &p [[buffer(0)]],\n"
+     "                          uint2 gid [[thread_position_in_grid]]) {\n"
+     "    if (gid.x >= p.outSize.x || gid.y >= p.outSize.y) return;\n"
+     "    float2 pp = (float2(gid) + 0.5f) * p.scale - 0.5f;\n"
+     "    float2 fp = floor(pp);\n"
+     "    float2 sub = pp - fp;\n"
+     "    int2 base = int2(fp);\n"
+     "    float4 wx4 = cubic_weights(sub.x);\n"
+     "    float4 wy4 = cubic_weights(sub.y);\n"
+     "    float wx[4] = { wx4.x, wx4.y, wx4.z, wx4.w };\n"
+     "    float wy[4] = { wy4.x, wy4.y, wy4.z, wy4.w };\n"
+     "    float3 acc = float3(0.0f);\n"
+     "    float3 min16 = float3(1e9f);\n"
+     "    float3 max16 = float3(-1e9f);\n"
+     "    float a11 = 1.0f, a21 = 1.0f, a12 = 1.0f, a22 = 1.0f;\n"
+     "    for (int r = 0; r < 4; r++) {\n"
+     "        for (int k = 0; k < 4; k++) {\n"
+     "            float4 c = fsr_load(src, base + int2(k - 1, r - 1), p.inSize, p.flipY, p.srcIsSRGB);\n"
+     "            acc += c.rgb * (wx[k] * wy[r]);\n"
+     "            min16 = min(min16, c.rgb);\n"
+     "            max16 = max(max16, c.rgb);\n"
+     "            if (r == 1 && k == 1) a11 = c.a;\n"
+     "            if (r == 1 && k == 2) a21 = c.a;\n"
+     "            if (r == 2 && k == 1) a12 = c.a;\n"
+     "            if (r == 2 && k == 2) a22 = c.a;\n"
+     "        }\n"
+     "    }\n"
+     "    float3 rgb = clamp(acc, min16, max16);\n"
+     "    float alpha = clamp(mix(mix(a11, a21, sub.x), mix(a12, a22, sub.x), sub.y), 0.0f, 1.0f);\n"
+     "    dst.write(float4(rgb, alpha), gid);\n"
+     "}\n"
+     "\n"
+     "kernel void scale_lanczos(texture2d<float, access::read> src [[texture(0)]],\n"
+     "                          texture2d<float, access::write> dst [[texture(1)]],\n"
+     "                          constant MadeiraScaleParams &p [[buffer(0)]],\n"
+     "                          uint2 gid [[thread_position_in_grid]]) {\n"
+     "    if (gid.x >= p.outSize.x || gid.y >= p.outSize.y) return;\n"
+     "    float2 pp = (float2(gid) + 0.5f) * p.scale - 0.5f;\n"
+     "    float2 fp = floor(pp);\n"
+     "    float2 sub = pp - fp;\n"
+     "    int2 base = int2(fp);\n"
+     "    float wx[6];\n"
+     "    float wy[6];\n"
+     "    for (int i = 0; i < 6; i++) {\n"
+     "        wx[i] = lanczos3_weight(float(i - 2) - sub.x);\n"
+     "        wy[i] = lanczos3_weight(float(i - 2) - sub.y);\n"
+     "    }\n"
+     "    float3 acc = float3(0.0f);\n"
+     "    float wSum = 0.0f;\n"
+     "    float3 min36 = float3(1e9f), max36 = float3(-1e9f);\n"
+     "    float3 min4 = float3(1e9f), max4 = float3(-1e9f);\n"
+     "    float a11 = 1.0f, a21 = 1.0f, a12 = 1.0f, a22 = 1.0f;\n"
+     "    for (int r = 0; r < 6; r++) {\n"
+     "        for (int k = 0; k < 6; k++) {\n"
+     "            float4 c = fsr_load(src, base + int2(k - 2, r - 2), p.inSize, p.flipY, p.srcIsSRGB);\n"
+     "            float w = wx[k] * wy[r];\n"
+     "            acc += c.rgb * w;\n"
+     "            wSum += w;\n"
+     "            min36 = min(min36, c.rgb);\n"
+     "            max36 = max(max36, c.rgb);\n"
+     "            if (r >= 2 && r <= 3 && k >= 2 && k <= 3) {\n"
+     "                min4 = min(min4, c.rgb);\n"
+     "                max4 = max(max4, c.rgb);\n"
+     "                if (r == 2 && k == 2) a11 = c.a;\n"
+     "                if (r == 2 && k == 3) a21 = c.a;\n"
+     "                if (r == 3 && k == 2) a12 = c.a;\n"
+     "                if (r == 3 && k == 3) a22 = c.a;\n"
+     "            }\n"
+     "        }\n"
+     "    }\n"
+     "    float3 baseCol = clamp(acc / max(wSum, 1e-6f), min36, max36);\n"
+     "    float3 rgb = mix(baseCol, clamp(baseCol, min4, max4), 0.35f);\n"
+     "    float alpha = clamp(mix(mix(a11, a21, sub.x), mix(a12, a22, sub.x), sub.y), 0.0f, 1.0f);\n"
+     "    dst.write(float4(rgb, alpha), gid);\n"
+     "}\n"
+     "\n"
+     "kernel void scale_nis(texture2d<float, access::read> src [[texture(0)]],\n"
+     "                      texture2d<float, access::write> dst [[texture(1)]],\n"
+     "                      constant MadeiraScaleParams &p [[buffer(0)]],\n"
+     "                      uint2 gid [[thread_position_in_grid]]) {\n"
+     "    if (gid.x >= p.outSize.x || gid.y >= p.outSize.y) return;\n"
+     "    float2 pp = (float2(gid) + 0.5f) * p.scale - 0.5f;\n"
+     "    float2 fp = floor(pp);\n"
+     "    float2 sub = pp - fp;\n"
+     "    int2 base = int2(fp);\n"
+     "\n"
+     "    float3 c[4][4];\n"
+     "    float L[4][4];\n"
+     "    float a11 = 1.0f, a21 = 1.0f, a12 = 1.0f, a22 = 1.0f;\n"
+     "    for (int r = 0; r < 4; r++) {\n"
+     "        for (int k = 0; k < 4; k++) {\n"
+     "            float4 px = fsr_load(src, base + int2(k - 1, r - 1), p.inSize, p.flipY, p.srcIsSRGB);\n"
+     "            c[r][k] = px.rgb;\n"
+     "            L[r][k] = fsr_luma(px.rgb);\n"
+     "            if (r == 1 && k == 1) a11 = px.a;\n"
+     "            if (r == 1 && k == 2) a21 = px.a;\n"
+     "            if (r == 2 && k == 1) a12 = px.a;\n"
+     "            if (r == 2 && k == 2) a22 = px.a;\n"
+     "        }\n"
+     "    }\n"
+     "\n"
+     "    float g0 = abs(L[1][2] - L[1][1]) + abs(L[2][2] - L[2][1]);\n"
+     "    float g90 = abs(L[2][1] - L[1][1]) + abs(L[2][2] - L[1][2]);\n"
+     "    float g45 = (abs(L[2][2] - L[1][1]) + 0.5f * (abs(L[1][2] - L[0][1]) + abs(L[2][1] - L[1][0]))) * 0.70710678f;\n"
+     "    float g135 = (abs(L[2][1] - L[1][2]) + 0.5f * (abs(L[1][1] - L[0][2]) + abs(L[2][2] - L[1][3]))) * 0.70710678f;\n"
+     "    float minG = min(min(g0, g90), min(g45, g135));\n"
+     "    float maxG = max(max(g0, g90), max(g45, g135));\n"
+     "    float2 dir = float2(1.0f, 0.0f);\n"
+     "    if (g90 <= minG) dir = float2(0.0f, 1.0f);\n"
+     "    else if (g45 <= minG) dir = float2(0.70710678f, 0.70710678f);\n"
+     "    else if (g135 <= minG) dir = float2(-0.70710678f, 0.70710678f);\n"
+     "    float2 perpDir = float2(-dir.y, dir.x);\n"
+     "    float edgeWeight = clamp((maxG - minG) / max(maxG + 0.02f, 1e-5f), 0.0f, 1.0f);\n"
+     "\n"
+     "    float4 wx4 = cubic_weights(sub.x);\n"
+     "    float4 wy4 = cubic_weights(sub.y);\n"
+     "    float wx[4] = { wx4.x, wx4.y, wx4.z, wx4.w };\n"
+     "    float wy[4] = { wy4.x, wy4.y, wy4.z, wy4.w };\n"
+     "\n"
+     "    float3 isoAcc = float3(0.0f);\n"
+     "    float3 dirAcc = float3(0.0f);\n"
+     "    float dirW = 0.0f;\n"
+     "    for (int r = 0; r < 4; r++) {\n"
+     "        for (int k = 0; k < 4; k++) {\n"
+     "            isoAcc += c[r][k] * (wx[k] * wy[r]);\n"
+     "            float2 off = float2(float(k - 1), float(r - 1)) - sub;\n"
+     "            float pAlong = dot(off, dir);\n"
+     "            float pPerp = dot(off, perpDir);\n"
+     "            float wAlong = (fabs(pAlong) < 2.0f) ? exp2(-(pAlong * pAlong) * 0.65f) : 0.0f;\n"
+     "            float wPerp = catmull_rom_1d(fabs(pPerp) * 1.08f);\n"
+     "            float dw = wAlong * wPerp;\n"
+     "            dirAcc += c[r][k] * dw;\n"
+     "            dirW += dw;\n"
+     "        }\n"
+     "    }\n"
+     "\n"
+     "    float3 min4 = min(min(c[1][1], c[1][2]), min(c[2][1], c[2][2]));\n"
+     "    float3 max4 = max(max(c[1][1], c[1][2]), max(c[2][1], c[2][2]));\n"
+     "    float3 scaled = clamp(mix(isoAcc, dirAcc / max(dirW, 1e-6f), edgeWeight), min4, max4);\n"
+     "\n"
+     "    int cy = (sub.y >= 0.5f) ? 2 : 1;\n"
+     "    int cx = (sub.x >= 0.5f) ? 2 : 1;\n"
+     "    float lC = L[cy][cx];\n"
+     "    float lcMax = max(max(lC, L[cy - 1][cx]), max(L[cy + 1][cx], max(L[cy][cx - 1], L[cy][cx + 1])));\n"
+     "    float lcMin = min(min(lC, L[cy - 1][cx]), min(L[cy + 1][cx], min(L[cy][cx - 1], L[cy][cx + 1])));\n"
+     "    float localContrast = lcMax - lcMin;\n"
+     "    float2 p4 = float2(1.0f) + sub;\n"
+     "    float3 nL = sample_4x4_bilinear(c, p4 - float2(p.scale.x, 0.0f));\n"
+     "    float3 nR = sample_4x4_bilinear(c, p4 + float2(p.scale.x, 0.0f));\n"
+     "    float3 nU = sample_4x4_bilinear(c, p4 - float2(0.0f, p.scale.y));\n"
+     "    float3 nD = sample_4x4_bilinear(c, p4 + float2(0.0f, p.scale.y));\n"
+     "    float3 localMean = 0.25f * (nL + nR + nU + nD);\n"
+     "    float deltaL = fsr_luma(scaled - localMean);\n"
+     "    float limit = min(0.18f, localContrast * 0.5f);\n"
+     "    float sharpDelta = clamp(deltaL * (p.sharpness * 1.25f), -limit, limit);\n"
+     "    scaled = max(scaled + float3(sharpDelta), float3(0.0f));\n"
+     "\n"
+     "    float alpha = clamp(mix(mix(a11, a21, sub.x), mix(a12, a22, sub.x), sub.y), 0.0f, 1.0f);\n"
+     "    dst.write(float4(scaled, alpha), gid);\n"
+     "}\n"
 // === MADEIRA_FSR1_MSL_END ===
 ;
 
@@ -360,6 +669,16 @@ typedef struct {
     float sharpness;
     uint32_t pad;
 } FSR1RCASParamsHost;
+
+typedef struct {
+    uint32_t inSize[2];
+    uint32_t outSize[2];
+    float scale[2];
+    uint32_t flipY;
+    uint32_t srcIsSRGB;
+    float sharpness;
+    uint32_t pad;
+} MadeiraScaleParamsHost;
 
 // ---- Texture format helpers ------------------------------------------------
 
@@ -402,12 +721,35 @@ static id<MTLTexture> make_private_tex(id<MTLDevice> device,
 @property (nonatomic, strong) id<MTLLibrary> library;
 @property (nonatomic, strong) id<MTLComputePipelineState> easuPSO;
 @property (nonatomic, strong) id<MTLComputePipelineState> rcasPSO;
+@property (nonatomic, strong) id<MTLComputePipelineState> nearestPSO;
+@property (nonatomic, strong) id<MTLComputePipelineState> bilinearPSO;
+@property (nonatomic, strong) id<MTLComputePipelineState> areaPSO;
+@property (nonatomic, strong) id<MTLComputePipelineState> bicubicPSO;
+@property (nonatomic, strong) id<MTLComputePipelineState> lanczosPSO;
+@property (nonatomic, strong) id<MTLComputePipelineState> nisPSO;
 @property (nonatomic, strong) id<MTLComputePipelineState> flipYPSO;
 @property (nonatomic, strong) id<MTLFunction> blitCopyVS;
 @property (nonatomic, strong) id<MTLFunction> blitCopyFS;
 @property (nonatomic, strong) id<MTLSamplerState> pointSampler;
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *blitCopyPSOs;
 @end
+
+static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
+                                                       id<MTLLibrary> lib,
+                                                       NSString *name,
+                                                       NSError **outErr) {
+    id<MTLFunction> fn = [lib newFunctionWithName:name];
+    if (!fn) {
+        FSR_LOG("Missing Metal entry point %s", name.UTF8String);
+        return nil;
+    }
+    id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:fn error:outErr];
+    if (!pso) {
+        FSR_LOG("Compute pipeline %s failed: %s", name.UTF8String,
+                (outErr && *outErr) ? (*outErr).localizedDescription.UTF8String : "?");
+    }
+    return pso;
+}
 
 @implementation MadeiraFSR1Pipelines
 
@@ -438,21 +780,19 @@ static id<MTLTexture> make_private_tex(id<MTLDevice> device,
         return nil;
     }
 
-    id<MTLFunction> fEasu = [lib newFunctionWithName:@"fsr1_easu"];
-    id<MTLFunction> fRcas = [lib newFunctionWithName:@"fsr1_rcas"];
-    id<MTLFunction> fFlip = [lib newFunctionWithName:@"fsr1_flip_y"];
+    id<MTLComputePipelineState> pEasu = compile_compute_pso(device, lib, @"fsr1_easu", &err);
+    id<MTLComputePipelineState> pRcas = pEasu ? compile_compute_pso(device, lib, @"fsr1_rcas", &err) : nil;
+    id<MTLComputePipelineState> pNearest = pRcas ? compile_compute_pso(device, lib, @"scale_nearest", &err) : nil;
+    id<MTLComputePipelineState> pBilinear = pNearest ? compile_compute_pso(device, lib, @"scale_bilinear", &err) : nil;
+    id<MTLComputePipelineState> pArea = pBilinear ? compile_compute_pso(device, lib, @"scale_area", &err) : nil;
+    id<MTLComputePipelineState> pBicubic = pArea ? compile_compute_pso(device, lib, @"scale_bicubic", &err) : nil;
+    id<MTLComputePipelineState> pLanczos = pBicubic ? compile_compute_pso(device, lib, @"scale_lanczos", &err) : nil;
+    id<MTLComputePipelineState> pNis = pLanczos ? compile_compute_pso(device, lib, @"scale_nis", &err) : nil;
+    id<MTLComputePipelineState> pFlip = pNis ? compile_compute_pso(device, lib, @"fsr1_flip_y", &err) : nil;
     id<MTLFunction> fCopyVS = [lib newFunctionWithName:@"fsr1_copy_vs"];
     id<MTLFunction> fCopyFS = [lib newFunctionWithName:@"fsr1_copy_fs"];
-    if (!fEasu || !fRcas || !fFlip || !fCopyVS || !fCopyFS) {
-        FSR_LOG("Missing FSR1 Metal entry point");
-        return nil;
-    }
-
-    id<MTLComputePipelineState> pEasu = [device newComputePipelineStateWithFunction:fEasu error:&err];
-    id<MTLComputePipelineState> pRcas = pEasu ? [device newComputePipelineStateWithFunction:fRcas error:&err] : nil;
-    id<MTLComputePipelineState> pFlip = pRcas ? [device newComputePipelineStateWithFunction:fFlip error:&err] : nil;
-    if (!pEasu || !pRcas || !pFlip) {
-        FSR_LOG("Compute pipeline creation failed: %s", err ? err.localizedDescription.UTF8String : "?");
+    if (!pEasu || !pRcas || !pNearest || !pBilinear || !pArea || !pBicubic || !pLanczos || !pNis || !pFlip ||
+        !fCopyVS || !fCopyFS) {
         return nil;
     }
 
@@ -466,12 +806,30 @@ static id<MTLTexture> make_private_tex(id<MTLDevice> device,
     _library = lib;
     _easuPSO = pEasu;
     _rcasPSO = pRcas;
+    _nearestPSO = pNearest;
+    _bilinearPSO = pBilinear;
+    _areaPSO = pArea;
+    _bicubicPSO = pBicubic;
+    _lanczosPSO = pLanczos;
+    _nisPSO = pNis;
     _flipYPSO = pFlip;
     _blitCopyVS = fCopyVS;
     _blitCopyFS = fCopyFS;
     _pointSampler = [device newSamplerStateWithDescriptor:sd];
     _blitCopyPSOs = [NSMutableDictionary dictionary];
     return self;
+}
+
+- (id<MTLComputePipelineState>)singlePassPSOForBackend:(MadeiraUpscaleBackend)backend {
+    switch (backend) {
+    case MadeiraUpscaleBackendNearest: return self.nearestPSO;
+    case MadeiraUpscaleBackendBilinear: return self.bilinearPSO;
+    case MadeiraUpscaleBackendArea: return self.areaPSO;
+    case MadeiraUpscaleBackendBicubic: return self.bicubicPSO;
+    case MadeiraUpscaleBackendLanczos: return self.lanczosPSO;
+    case MadeiraUpscaleBackendNIS: return self.nisPSO;
+    default: return nil;
+    }
 }
 
 - (id<MTLRenderPipelineState>)blitPipelineForFormat:(MTLPixelFormat)fmt {
@@ -724,6 +1082,62 @@ static id<MTLTexture> make_private_tex(id<MTLDevice> device,
     }
 }
 
+- (id<MTLTexture>)prepareReadSource:(id<MTLTexture>)color outIsSRGB:(uint32_t *)outIsSRGB {
+    id<MTLTexture> readSrc = color;
+    uint32_t srcIsSRGB = 0;
+    if (is_srgb_format(color.pixelFormat)) {
+        if (color.usage & MTLTextureUsagePixelFormatView) {
+            id<MTLTexture> view = [color newTextureViewWithPixelFormat:non_srgb_format(color.pixelFormat)];
+            if (view) readSrc = view;
+            else srcIsSRGB = 1;
+        } else {
+            srcIsSRGB = 1;
+        }
+    }
+    if (outIsSRGB) *outIsSRGB = srcIsSRGB;
+    return readSrc;
+}
+
+- (void)encodeSinglePassPSO:(id<MTLComputePipelineState>)pso
+                       from:(id<MTLTexture>)color
+                         to:(id<MTLTexture>)output
+              commandBuffer:(id<MTLCommandBuffer>)cb
+                      fence:(id<MTLFence>)fence
+                      flipY:(BOOL)flipY
+                  sharpness:(float)sharpness {
+    uint32_t srcIsSRGB = 0;
+    id<MTLTexture> readSrc = [self prepareReadSource:color outIsSRGB:&srcIsSRGB];
+    BOOL direct = ((output.usage & MTLTextureUsageShaderWrite) != 0) && !is_srgb_format(output.pixelFormat);
+    id<MTLTexture> target = direct ? output : [self ensureOutTexForOutputFormat:output.pixelFormat extraUsage:0];
+
+    MadeiraScaleParamsHost sp = {
+        .inSize = { (uint32_t)self.inW, (uint32_t)self.inH },
+        .outSize = { (uint32_t)self.outW, (uint32_t)self.outH },
+        .scale = { (float)self.inW / (float)self.outW, (float)self.inH / (float)self.outH },
+        .flipY = flipY ? 1u : 0u,
+        .srcIsSRGB = srcIsSRGB,
+        .sharpness = sharpness,
+        .pad = 0,
+    };
+
+    MTLSize tg = MTLSizeMake(16, 16, 1);
+    MTLSize gridOut = MTLSizeMake((self.outW + 15) / 16, (self.outH + 15) / 16, 1);
+
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    if (fence) [enc waitForFence:fence];
+    [enc setComputePipelineState:pso];
+    [enc setTexture:readSrc atIndex:0];
+    [enc setTexture:target atIndex:1];
+    [enc setBytes:&sp length:sizeof(sp) atIndex:0];
+    [enc dispatchThreadgroups:gridOut threadsPerThreadgroup:tg];
+    if (direct && fence) [enc updateFence:fence];
+    [enc endEncoding];
+
+    if (!direct) {
+        [self encodeCopyFrom:target to:output commandBuffer:cb waitFence:nil updateFence:fence];
+    }
+}
+
 - (void)encodeToCommandBuffer:(id<MTLCommandBuffer>)cb
                  colorTexture:(id<MTLTexture>)color
                 outputTexture:(id<MTLTexture>)output
@@ -734,18 +1148,22 @@ static id<MTLTexture> make_private_tex(id<MTLDevice> device,
     MTLSize tg = MTLSizeMake(16, 16, 1);
     MTLSize gridOut = MTLSizeMake((self.outW + 15) / 16, (self.outH + 15) / 16, 1);
 
+    id<MTLComputePipelineState> singlePass = [self.pipelines singlePassPSOForBackend:self.backend];
+    if (singlePass) {
+        float sharp = (self.backend == MadeiraUpscaleBackendNIS) ? current_nis_sharpness() : 0.0f;
+        [self encodeSinglePassPSO:singlePass
+                             from:color
+                               to:output
+                    commandBuffer:cb
+                            fence:fence
+                            flipY:flipY
+                        sharpness:sharp];
+        return;
+    }
+
     if (self.backend == MadeiraUpscaleBackendFSR1) {
-        id<MTLTexture> readSrc = color;
         uint32_t srcIsSRGB = 0;
-        if (is_srgb_format(color.pixelFormat)) {
-            if (color.usage & MTLTextureUsagePixelFormatView) {
-                id<MTLTexture> view = [color newTextureViewWithPixelFormat:non_srgb_format(color.pixelFormat)];
-                if (view) readSrc = view;
-                else srcIsSRGB = 1;
-            } else {
-                srcIsSRGB = 1;
-            }
-        }
+        id<MTLTexture> readSrc = [self prepareReadSource:color outIsSRGB:&srcIsSRGB];
         id<MTLTexture> mid = [self ensureMidTexForFormat:MTLPixelFormatRGBA16Float usage:0];
 
         FSR1EASUParamsHost ep = {
@@ -1085,7 +1503,7 @@ void madeira_fsr_reset_session(void) {
 int madeira_fsr_supports_spatial_scaler(id<MTLDevice> device) {
     if (!device) return 0;
     MadeiraUpscaleBackend b = current_backend_for_device(device);
-    if (b == MadeiraUpscaleBackendFSR1) return 1;
+    if (is_compute_only_backend(b)) return 1;
     return [MTLFXSpatialScalerDescriptor supportsDevice:device] ? 1 : 0;
 }
 

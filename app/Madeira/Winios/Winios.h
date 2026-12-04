@@ -57,6 +57,9 @@ void winios_cancel_text(void);
  * dispatch inside. */
 void winios_set_compositor_frame(double x, double y, double w, double h);
 void winios_set_desktop_rect(double x, double y, double w, double h, int set);
+/* Scaling filter override for compositor GDI and Metal layers:
+ * -1 = default (linear Metal, nearest GDI), 0 = linear, 1 = nearest. */
+void winios_set_layer_filter(int mode);
 
 /* S2 trackpad pointer. (x, y) are ABSOLUTE wine-desktop pixels (the
  * Swift trackpad engine owns the cursor position); flags are raw

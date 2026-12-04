@@ -235,8 +235,10 @@ final class MetalBackedView: UIView {
     /// mapping uses the same rect, so letterboxing, cropping and stretching
     /// never skew input.
     private func gameRect() -> CGRect {
+        let scale = window?.screen.scale ?? UIScreen.main.scale
         let r = GameSurfaceLayout.rect(guest: guestSize(), aspect: drawableAspect(),
-                                       bounds: bounds, mode: effectiveDisplayMode())
+                                       bounds: bounds, mode: effectiveDisplayMode(),
+                                       screenScale: scale)
         return CGRect(x: r.minX, y: r.minY, width: max(r.width, 1), height: max(r.height, 1))
     }
 
@@ -244,18 +246,33 @@ final class MetalBackedView: UIView {
     private static var pendingSettle: DispatchWorkItem?
     private static var lastApplied = ""
 
-    /// Sizes the presented layer's host view to gameRect(). `[display] apply`
-    /// is logged when the result changes.
+    /// Sizes the presented layer's host view to gameRect() and updates layer
+    /// magnification/minification filtering. `[display] apply` is logged when changed.
     private func applyDisplayMode(reason: String) {
         guard let w = window else { return }
         let r = gameRect()
         MetalHostView.shared.frame = convert(r, to: w)
         // The desktop compositor lays the guest display out in the same rect,
-        // so Aspect / Fill / Stretch / Fit apply to desktop sessions as well.
+        // so Aspect / Fill / Stretch / Fit / Integer apply to desktop sessions as well.
         winios_set_desktop_rect(r.minX - bounds.minX, r.minY - bounds.minY, r.width, r.height, 1)
         let guest = guestSize(), mode = effectiveDisplayMode()
-        let line = String(format: "mode=%@ guest=%.0fx%.0f bounds=%.0fx%.0f -> rect=(%.0f,%.0f %.0fx%.0f)",
-                          mode.rawValue, guest.width, guest.height, bounds.width, bounds.height,
+        // Display scaling / upscaling backend (metalfx, fsr1, metalfx+rcas, bilinear, nearest, area, bicubic, lanczos, nis).
+        let backend = LibraryModel.shared.activeEntry?.upscaleBackend
+            ?? getenv("MADEIRA_UPSCALE_BACKEND").map { String(cString: $0) }
+        let filterMode: Int32
+        if backend == "nearest" || (mode == .integer && (backend == nil || backend == "nearest")) {
+            filterMode = 1
+        } else if backend == "bilinear" {
+            filterMode = 0
+        } else {
+            filterMode = -1
+        }
+        let layerFilter: CALayerContentsFilter = (filterMode == 1) ? .nearest : .linear
+        MetalHostView.shared.metalLayer.magnificationFilter = layerFilter
+        MetalHostView.shared.metalLayer.minificationFilter = layerFilter
+        winios_set_layer_filter(filterMode)
+        let line = String(format: "mode=%@ filter=%d guest=%.0fx%.0f bounds=%.0fx%.0f -> rect=(%.0f,%.0f %.0fx%.0f)",
+                          mode.rawValue, filterMode, guest.width, guest.height, bounds.width, bounds.height,
                           r.minX, r.minY, r.width, r.height)
         if line != Self.lastApplied {
             Self.lastApplied = line
@@ -3118,6 +3135,12 @@ struct ContentView: View {
             } else {
                 unsetenv("DXMT_METALFX_SPATIAL_SWAPCHAIN")
                 unsetenv("MADEIRA_UPSCALE_FACTOR")
+                if let envBackend = getenv("MADEIRA_UPSCALE_BACKEND") {
+                    let backend = String(cString: envBackend)
+                    if !backend.isEmpty {
+                        logStore.log("Display scaling filter: \(backend) (1x filter-only)")
+                    }
+                }
             }
             // A library entry's "Report an NVIDIA GPU" (LibraryEntry.applyEnvironment):
             // DXGI's device id is the GeForce RTX 3060 win32u registers as the

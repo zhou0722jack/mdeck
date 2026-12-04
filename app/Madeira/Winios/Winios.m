@@ -1363,6 +1363,45 @@ static CGPoint g_desk_origin;            /* desktop (0,0) in view pt (letterbox 
  * whole frame, so the display-mode setting applies to desktop sessions too. */
 static CGRect g_desk_rect;
 static BOOL g_desk_rect_set;
+static int g_layer_filter_mode = -1;   /* -1=default, 0=linear, 1=nearest (main thread only) */
+
+static void winios_apply_filter_to_metal_layer(CAMetalLayer *ml) {
+    if (!ml) return;
+    CALayerContentsFilter f = (g_layer_filter_mode == 1) ? kCAFilterNearest : kCAFilterLinear;
+    ml.magnificationFilter = f;
+    ml.minificationFilter = f;
+}
+
+static void winios_apply_filter_to_gdi_layer(CALayer *l) {
+    if (!l) return;
+    if (g_layer_filter_mode == 0) {
+        l.magnificationFilter = kCAFilterLinear;
+        l.minificationFilter = kCAFilterLinear;
+    } else if (g_layer_filter_mode == 1) {
+        l.magnificationFilter = kCAFilterNearest;
+        l.minificationFilter = kCAFilterNearest;
+    } else {
+        l.magnificationFilter = kCAFilterNearest;
+        l.minificationFilter = kCAFilterLinear;
+    }
+}
+
+void winios_set_layer_filter(int mode) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (mode < -1 || mode > 1) return;
+        if (g_layer_filter_mode == mode) return;
+        g_layer_filter_mode = mode;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        for (NSNumber *key in g_metal_layers) {
+            winios_apply_filter_to_metal_layer(g_metal_layers[key]);
+        }
+        for (NSNumber *key in g_layers) {
+            winios_apply_filter_to_gdi_layer(g_layers[key]);
+        }
+        [CATransaction commit];
+    });
+}
 #define WINIOS_PX_TO_PT_Y (g_px_to_pt_y > 0 ? g_px_to_pt_y : g_px_to_pt)
 static CGRect g_comp_frame;              /* presentation area (window coords), from Swift */
 static BOOL g_comp_frame_set;
@@ -1616,6 +1655,7 @@ void winios_session_reset(void) {
     atomic_store(&g_close_desktop, 0);
     winios_swapchain_hwnds_reset();   /* [swap-win]: HWND values of the last session mean nothing now */
     dispatch_async(dispatch_get_main_queue(), ^{
+        g_layer_filter_mode = -1;
         g_desktop_ready_frame = NO;
         g_game_input_key = nil;
         [g_game_metal removeAllObjects];
@@ -1739,7 +1779,7 @@ static CALayer *winios_layer_for(HWND hwnd, bool create) {
     if (!l && create) {
         l = [CALayer layer];
         l.anchorPoint = CGPointMake(0, 0);
-        l.magnificationFilter = kCAFilterNearest;
+        winios_apply_filter_to_gdi_layer(l);
         l.opaque = YES;
         /* A surface or swapchain can arrive before the window's position.
          * Stay hidden until Wine delivers the frame and visibility. */
@@ -2140,6 +2180,7 @@ CAMetalLayer *winios_metal_layer_for_hwnd(void *hwnd) {
             ml.device = MTLCreateSystemDefaultDevice();
             ml.pixelFormat = MTLPixelFormatBGRA8Unorm;
             ml.opaque = YES;
+            winios_apply_filter_to_metal_layer(ml);
             g_metal_layers[key] = ml;
             [win addSublayer:ml];
             winios_place_metal_layer(key);

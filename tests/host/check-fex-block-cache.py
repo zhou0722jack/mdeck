@@ -8,7 +8,7 @@ Verifies:
    - ASLR-normalized guest byte hashing (Rel32 / Rel64 invariant, SMC change detected)
    - ValidateAndPackBlock bounds & relocation safety (rejects NamedThunkMove, OOB, etc.)
    - ModuleCacheStore load, lookup, staging, milestone flush, and two-process merge union
-2. FEX patch stack 0001..0015 + helper headers apply cleanly onto FEX HEAD in an isolated sandbox.
+2. FEX patch stack 0001..0017 + helper headers apply cleanly onto FEX HEAD in an isolated sandbox.
 3. Shipped xtajit64.dll and xtajit.dll are valid ARM64/ARM64EC PE32+ DLLs with no kernel32.dll import.
 4. App wiring: WineProcessBridge.m (env reset, cache dir creation, 512 MiB LRU prune),
    MadeiraConfig.swift (FEXBlockCacheSettings + FEXBlockCacheStorage compiled & exercised),
@@ -189,6 +189,31 @@ void PosixUnlock(uintptr_t Token) {
 int main(int argc, char** argv) {
   assert(argc == 2);
   gTestDir = argv[1];
+  static_assert(kFormatVersion == 3);
+
+  // Rebind the exact Build 98 TSD instruction, preserving both registers.
+  for (uint32_t Registers : {0x108u, 0x14Au}) {
+    uint32_t Insn = 0xf9449c00u | Registers;
+    auto* Bytes = reinterpret_cast<uint8_t*>(&Insn);
+    assert(PatchArm64LdrUImm64Offset(Bytes, 4, 0, 0x930));
+    assert(Insn == (0xf9449800u | Registers));
+    if (Registers == 0x108u) assert(Insn == 0xf9449908u);
+    for (uint32_t Bad : {0u, 1u, 0x931u, 0x8000u, 0xffffffffu}) {
+      assert(!PatchArm64LdrUImm64Offset(Bytes, 4, 0, Bad));
+      assert(Insn == (0xf9449800u | Registers));
+    }
+    assert(PatchArm64LdrUImm64Offset(Bytes, 4, 0, 0x7ff8));
+    assert(!PatchArm64LdrUImm64Offset(nullptr, 4, 0, 0x930));
+    for (uint32_t Off : {1u, 4u, 0xfffffffcu}) {
+      assert(!PatchArm64LdrUImm64Offset(Bytes, 4, Off, 0x930));
+    }
+    assert(!PatchArm64LdrUImm64Offset(Bytes, 3, 0, 0x930));
+  }
+  for (uint32_t Insn : {0xd503201fu, 0xf9000108u, 0xb9449d08u, 0xf8400108u}) {
+    const uint32_t Before = Insn;
+    assert(!PatchArm64LdrUImm64Offset(reinterpret_cast<uint8_t*>(&Insn), 4, 0, 0x930));
+    assert(Insn == Before);
+  }
 
   // 1. ASLR normalization hash test (Rel32 + Rel64)
   std::vector<std::pair<uint32_t, uint32_t>> Relocs {{0x104, 0}, {0x110, 1}};
@@ -250,6 +275,39 @@ int main(int argc, char** argv) {
                               HashA, 128, 64, 0, Code, Eps, Pages, Rels, Sb1));
   assert((Sb1.Header.BlockFlags & kBlockFlagMonoHacks) != 0);
 
+  // Both process-specific relocations survive serialization, with canonical metadata.
+  for (uint8_t RawType : {uint8_t(4), uint8_t(5)}) {
+    const uint32_t Width = RawType == 4 ? 4u : 16u;
+    const auto Kind = RawType == 4 ? CompactRelocType::IosTebTsdLdrImm : CompactRelocType::GuestBaseMove;
+    std::vector<RawRelocationInput> DynamicRels {{128u - Width, RawType, 17, 0xdeadbeef}};
+    StagedBlock Dynamic;
+    assert(ValidateAndPackBlock(BaseA + 0x1000, BaseA + 0x1000, 24, BaseA, BaseA + 0x10000, false,
+                               HashA, 128, 64, 0, Code, Eps, Pages, DynamicRels, Dynamic));
+    std::vector<StagedBlock> DynamicBatch {Dynamic};
+    ByteVector Encoded;
+    assert(SerializeModuleFile(123, 456, nullptr, nullptr, DynamicBatch, Encoded));
+    LoadedModuleFile Decoded;
+    assert(ParseModuleFile(std::move(Encoded), 123, 456, Decoded));
+    const auto View = Decoded.ViewAt(Decoded.Blocks[0]);
+    assert(View.Relocations.size() == 1);
+    assert(View.Relocations[0].Type == static_cast<uint8_t>(Kind));
+    assert(View.Relocations[0].RegIdx == 0 && View.Relocations[0].TargetRVA == 0);
+    auto R = View.Relocations[0];
+    for (uint32_t Off : {129u - Width, 132u - Width, 0xfffffffcu}) {
+      R.Offset = Off;
+      assert(!ValidateParsedBlockBounds(View.Header, View.EntryPoints, std::span(&R, 1)));
+      DynamicRels[0].Offset = Off;
+      assert(!ValidateAndPackBlock(BaseA + 0x1000, BaseA + 0x1000, 24, BaseA, BaseA + 0x10000, false,
+                                  HashA, 128, 64, 0, Code, Eps, Pages, DynamicRels, Dynamic));
+    }
+    R = View.Relocations[0];
+    R.RegIdx = 1;
+    assert(!ValidateParsedBlockBounds(View.Header, View.EntryPoints, std::span(&R, 1)));
+    R.RegIdx = 0;
+    R.TargetRVA = 1;
+    assert(!ValidateParsedBlockBounds(View.Header, View.EntryPoints, std::span(&R, 1)));
+  }
+
   // Reject RELOC_NAMED_THUNK_MOVE (1)
   auto BadRels = Rels;
   BadRels.push_back({112, 1, 2, 0});
@@ -297,12 +355,21 @@ int main(int argc, char** argv) {
   Fp.HostType = 3;
   Fp.MaxInstPerBlock = 500;
   const uint64_t CfgHash = ComputeConfigHash(Fp);
+  auto ScaleFp = Fp;
+  ScaleFp.TSCScale = 1;
+  const auto Scale1Hash = ComputeConfigHash(ScaleFp);
+  ScaleFp.TSCScale = 2;
+  assert(Scale1Hash != CfgHash && ComputeConfigHash(ScaleFp) != Scale1Hash && ComputeConfigHash(ScaleFp) != CfgHash);
   assert(CfgHash == ComputeConfigHash(*StackFpA));
   const uint64_t FileId = 0xCAFEBABE12345678ULL;
 
   std::vector<StagedBlock> Batch = {Sb1, Sb2};
   std::vector<uint8_t> Serialized;
   assert(SerializeModuleFile(FileId, CfgHash, nullptr, nullptr, Batch, Serialized));
+  auto Version2 = Serialized;
+  reinterpret_cast<FileHeader*>(Version2.data())->Version = 2;
+  LoadedModuleFile OldVersion;
+  assert(!ParseModuleFile(std::move(Version2), FileId, CfgHash, OldVersion));
 
   LoadedModuleFile Parsed;
   assert(ParseModuleFile(std::vector<uint8_t>(Serialized), FileId, CfgHash, Parsed));
@@ -804,7 +871,7 @@ def run_patch_stack_check() -> None:
           "flush reserves final size and builds its index without reparsing or rehashing output")
     check("ReadHeader" in hdr_text and "TryLockFile" in hdr_text and "RestoreStages" in hdr_text,
           "flush reuses unchanged snapshots, locks writer transactions and retains failed writes")
-    check("std::has_unique_object_representations_v<ConfigFingerprint>" in hdr_text and "uint32_t Reserved = 0;" in hdr_text,
+    check("std::has_unique_object_representations_v<ConfigFingerprint>" in hdr_text and "uint32_t TSCScale = 0;" in hdr_text,
           "ConfigFingerprint has explicit 64-byte layout with zero padding bytes")
     fex_dirty = subprocess.check_output(["git", "-C", str(root / "FEX"), "status", "--porcelain"], text=True).strip()
     check(fex_dirty == "", "FEX submodule working tree is clean")
@@ -844,6 +911,19 @@ def run_patch_stack_check() -> None:
                   (src / "FEXCore/include/FEXCore/Core/CodeCache.h").read_text(),
                   "ExecutableFileInfo stores compact relocations with FEX allocator")
             core_text = (base / "Core.cpp").read_text()
+            check("Fp.TSCScale = static_cast<uint32_t>(Config.TSCScale);" in core_text and
+                  "IosSubfloorWindowForCode(GuestRIP, &Low, &Sz, &Real)" in core_text and
+                  "!IosSubfloorBlock" in core_text,
+                  "exact TSC scale hashed and runtime subfloor blocks excluded")
+            jit_text = (base / "JIT/JIT.cpp").read_text()
+            check("PatchArm64LdrUImm64Offset" in jit_text and
+                  "CompactRelocType::GuestBaseMove" in jit_text and
+                  "EmitIosTebTsdLoad(TmpReg.X(), TmpReg.X())" in emitter and
+                  "EmitIosTebTsdLoad(TMP2, TMP2)" in (base / "JIT/MiscOps.cpp").read_text(),
+                  "both TSD emit sites and guest-base relocation wired to persistent cache")
+            branch_text = (base / "JIT/BranchOps.cpp").read_text()
+            check("BlockUncacheable = true;" in branch_text.split("DEF_OP(ThreadRemoveCodeEntry) {", 1)[1].split("DEF_OP(", 1)[0],
+                  "ThreadRemoveCodeEntry rejects persistent caching")
             check("KnownSection ? *KnownSection" in (base / "Frontend.cpp").read_text() and
                   "BlockCacheEligible && CacheConfigHash ? &CacheSection : nullptr" in core_text,
                   "decoder reuses both successful and missing section lookups from CompileCode")

@@ -61,7 +61,7 @@ inline std::shared_ptr<T> MakeShared(Args&&... args) {
 }
 
 inline constexpr uint32_t kFormatMagic = 0x4342464Du; // 'MFBC' little-endian
-inline constexpr uint32_t kFormatVersion = 2;
+inline constexpr uint32_t kFormatVersion = 3;
 inline constexpr uint32_t kMaxGuestSpan = 65536;
 inline constexpr uint32_t kMaxCodeSize = 256u * 1024u;
 inline constexpr uint32_t kMaxEntryPoints = 4096;
@@ -93,7 +93,24 @@ enum class CompactRelocType : uint8_t {
   NamedSymbolLiteral = 0, // 8-byte literal via GetNamedSymbolLiteral(Symbol)
   GuestRIPLiteral = 1,    // 8-byte literal: FileStartVA + TargetRVA
   GuestRIPMove = 2,       // 4-instruction LoadConstant(DOPAD): FileStartVA + TargetRVA
+  IosTebTsdLdrImm = 3,    // 64-bit unsigned-offset LDR: current process TEB TSD slot
+  GuestBaseMove = 4,      // 4-instruction LoadConstant(DOPAD): current GuestBase
 };
+
+inline bool PatchArm64LdrUImm64Offset(uint8_t* Code, uint32_t CodeSize, uint32_t Offset, uint32_t NewByteOffset) {
+  if (!Code || (Offset & 3u) != 0 || uint64_t(Offset) + 4u > CodeSize ||
+      NewByteOffset == 0 || (NewByteOffset & 7u) != 0 || (NewByteOffset >> 3) > 0xFFFu) {
+    return false;
+  }
+  uint32_t Insn;
+  std::memcpy(&Insn, Code + Offset, sizeof(Insn));
+  if ((Insn & 0xFFC00000u) != 0xF9400000u) {
+    return false;
+  }
+  Insn = (Insn & ~0x003FFC00u) | ((NewByteOffset >> 3) << 10);
+  std::memcpy(Code + Offset, &Insn, sizeof(Insn));
+  return true;
+}
 
 struct CompactReloc {
   uint32_t Offset;
@@ -156,7 +173,7 @@ struct ConfigFingerprint {
   uint32_t Flags = 0;
   uint64_t HostFeatureBits = 0;
   uint8_t GitHash[20] = {};
-  uint32_t Reserved = 0;
+  uint32_t TSCScale = 0;
 };
 static_assert(sizeof(ConfigFingerprint) == 64);
 static_assert(std::has_unique_object_representations_v<ConfigFingerprint>);
@@ -603,17 +620,24 @@ inline bool ValidateAndPackBlock(uint64_t GuestEntryVA,
     //   1 = RELOC_NAMED_THUNK_MOVE (reject)
     //   2 = RELOC_GUEST_RIP_LITERAL
     //   3 = RELOC_GUEST_RIP_MOVE
+    //   4 = RELOC_IOS_TEB_TSD_LDR
+    //   5 = RELOC_GUEST_BASE_MOVE
     if (R.RawType == 0) {
-      if ((R.Offset & 3u) != 0 || R.Offset + 8u > CodeSize) return false;
+      if ((R.Offset & 3u) != 0 || uint64_t(R.Offset) + 8u > CodeSize) return false;
       Cr.Type = static_cast<uint8_t>(CompactRelocType::NamedSymbolLiteral);
     } else if (R.RawType == 2) {
-      if ((R.Offset & 3u) != 0 || R.Offset + 8u > CodeSize || R.GuestRIPOrRVA >= ModuleSize) return false;
+      if ((R.Offset & 3u) != 0 || uint64_t(R.Offset) + 8u > CodeSize || R.GuestRIPOrRVA >= ModuleSize) return false;
       Cr.Type = static_cast<uint8_t>(CompactRelocType::GuestRIPLiteral);
       Cr.TargetRVA = R.GuestRIPOrRVA;
     } else if (R.RawType == 3) {
-      if ((R.Offset & 3u) != 0 || R.Offset + 16u > CodeSize || R.GuestRIPOrRVA >= ModuleSize) return false;
+      if ((R.Offset & 3u) != 0 || uint64_t(R.Offset) + 16u > CodeSize || R.GuestRIPOrRVA >= ModuleSize) return false;
       Cr.Type = static_cast<uint8_t>(CompactRelocType::GuestRIPMove);
       Cr.TargetRVA = R.GuestRIPOrRVA;
+    } else if (R.RawType == 4 || R.RawType == 5) {
+      const uint32_t Width = R.RawType == 4 ? 4u : 16u;
+      if ((R.Offset & 3u) != 0 || uint64_t(R.Offset) + Width > CodeSize) return false;
+      Cr.Type = static_cast<uint8_t>(R.RawType == 4 ? CompactRelocType::IosTebTsdLdrImm : CompactRelocType::GuestBaseMove);
+      Cr.RegIdx = 0;
     } else {
       return false;
     }
@@ -671,9 +695,13 @@ inline bool ValidateParsedBlockBounds(const BlockRecordHeader& H,
     }
     if (R.Type == static_cast<uint8_t>(CompactRelocType::NamedSymbolLiteral) ||
         R.Type == static_cast<uint8_t>(CompactRelocType::GuestRIPLiteral)) {
-      if (R.Offset + 8u > H.CodeSize) return false;
+      if (uint64_t(R.Offset) + 8u > H.CodeSize) return false;
     } else if (R.Type == static_cast<uint8_t>(CompactRelocType::GuestRIPMove)) {
-      if (R.Offset + 16u > H.CodeSize) return false;
+      if (uint64_t(R.Offset) + 16u > H.CodeSize) return false;
+    } else if (R.Type == static_cast<uint8_t>(CompactRelocType::IosTebTsdLdrImm) ||
+               R.Type == static_cast<uint8_t>(CompactRelocType::GuestBaseMove)) {
+      const uint32_t Width = R.Type == static_cast<uint8_t>(CompactRelocType::IosTebTsdLdrImm) ? 4u : 16u;
+      if (R.RegIdx != 0 || R.TargetRVA != 0 || uint64_t(R.Offset) + Width > H.CodeSize) return false;
     } else {
       return false;
     }

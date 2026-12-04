@@ -80,10 +80,25 @@ def main() -> int:
     dxmt_archive = ROOT / "app/Madeira/libdxmt_combined.a"
 
     fsr_m = fsr_m_path.read_text()
+    winios_m_path = ROOT / "app/Madeira/Winios/Winios.m"
+    winios_h_path = ROOT / "app/Madeira/Winios/Winios.h"
     msl = extract_msl(fsr_m)
+    expected_kernels = (
+        "fsr1_easu",
+        "fsr1_rcas",
+        "fsr1_flip_y",
+        "fsr1_copy_vs",
+        "fsr1_copy_fs",
+        "scale_nearest",
+        "scale_bilinear",
+        "scale_area",
+        "scale_bicubic",
+        "scale_lanczos",
+        "scale_nis",
+    )
     check(
-        all(fn in msl for fn in ("fsr1_easu", "fsr1_rcas", "fsr1_flip_y", "fsr1_copy_vs", "fsr1_copy_fs")),
-        "embedded MSL source defines EASU, RCAS, flipY, and copy shaders",
+        all(fn in msl for fn in expected_kernels),
+        f"embedded MSL source defines all {len(expected_kernels)} kernels (FSR1 + Nearest/Bilinear/Area/Bicubic/Lanczos/NIS + flipY/copy)",
     )
 
     with tempfile.TemporaryDirectory() as td:
@@ -102,7 +117,7 @@ def main() -> int:
         )
         check(
             r_metal.returncode == 0,
-            f"iOS Metal compiler compiles FSR 1.0 kernels cleanly (stderr={r_metal.stderr.strip()})",
+            f"iOS Metal compiler compiles all scaling kernels cleanly (stderr={r_metal.stderr.strip()})",
         )
 
         sdk = subprocess.check_output(
@@ -143,12 +158,102 @@ def main() -> int:
             f"iOS clang compiles WiniosGL.m cleanly (stderr={r_gl.stderr.strip()})",
         )
 
-        # Functional test of pure-C sizing helper compiled directly from MadeiraFSR1.m on host.
+        r_winios = subprocess.run(
+            [
+                "xcrun", "-sdk", "iphoneos", "clang",
+                "-arch", "arm64", "-isysroot", sdk, "-miphoneos-version-min=18.0",
+                "-fobjc-arc", "-Wall", "-Wextra",
+                "-I", str(ROOT / "app/Madeira"),
+                "-I", str(ROOT / "app/Madeira/Winios"),
+                "-c", str(winios_m_path), "-o", str(td_p / "Winios.o"),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        check(
+            r_winios.returncode == 0,
+            f"iOS clang compiles Winios.m cleanly (stderr={r_winios.stderr.strip()})",
+        )
+
+        # Functional test of C helpers + real Metal GPU compute execution across all 7 compute backends.
         harness = td_p / "size_test.m"
         harness.write_text(
             '#import "MadeiraFSR1.h"\n'
+            "#import <Metal/Metal.h>\n"
             "#include <assert.h>\n"
+            "#include <stdint.h>\n"
+            "#include <stdio.h>\n"
             "#include <stdlib.h>\n"
+            "\n"
+            "@interface MadeiraFSR1Scaler : NSObject\n"
+            "@property (nonatomic, readonly) NSInteger backend;\n"
+            "- (void)encodeToCommandBuffer:(id<MTLCommandBuffer>)cb\n"
+            "                 colorTexture:(id<MTLTexture>)color\n"
+            "                outputTexture:(id<MTLTexture>)output\n"
+            "                        fence:(id<MTLFence>)fence\n"
+            "                        flipY:(BOOL)flipY;\n"
+            "@end\n"
+            "\n"
+            "static void upload_4x4(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLTexture> dst, const uint8_t px[4][4]) {\n"
+            "    uint8_t raw[4 * 4 * 4];\n"
+            "    for (int y = 0; y < 4; y++) {\n"
+            "        for (int x = 0; x < 4; x++) {\n"
+            "            int idx = (y * 4 + x) * 4;\n"
+            "            uint8_t v = px[y][x];\n"
+            "            raw[idx + 0] = v; raw[idx + 1] = v; raw[idx + 2] = v; raw[idx + 3] = 255;\n"
+            "        }\n"
+            "    }\n"
+            "    id<MTLBuffer> buf = [dev newBufferWithBytes:raw length:sizeof(raw) options:MTLResourceStorageModeShared];\n"
+            "    id<MTLCommandBuffer> cb = [q commandBuffer];\n"
+            "    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];\n"
+            "    [blit copyFromBuffer:buf sourceOffset:0 sourceBytesPerRow:16 sourceBytesPerImage:64\n"
+            "              sourceSize:MTLSizeMake(4, 4, 1) toTexture:dst destinationSlice:0 destinationLevel:0\n"
+            "       destinationOrigin:MTLOriginMake(0, 0, 0)];\n"
+            "    [blit endEncoding];\n"
+            "    [cb commit];\n"
+            "    [cb waitUntilCompleted];\n"
+            "}\n"
+            "\n"
+            "static void run_scale_case(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *backend,\n"
+            "                           const uint8_t inPx[4][4], NSUInteger outW, NSUInteger outH, BOOL flipY,\n"
+            "                           uint8_t *outBytes) {\n"
+            "    setenv(\"MADEIRA_UPSCALE_BACKEND\", backend, 1);\n"
+            "    setenv(\"MADEIRA_FSR_SHARPNESS\", \"0.80\", 1);\n"
+            "    assert(madeira_fsr_supports_spatial_scaler(dev) == 1);\n"
+            "    void *rawScaler = madeira_fsr_new_spatial_scaler(dev, MTLPixelFormatBGRA8Unorm, MTLPixelFormatBGRA8Unorm,\n"
+            "                                                     4, 4, outW, outH);\n"
+            "    assert(rawScaler != NULL);\n"
+            "    MadeiraFSR1Scaler *scaler = CFBridgingRelease(rawScaler);\n"
+            "\n"
+            "    MTLTextureDescriptor *sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm\n"
+            "                                                                                  width:4 height:4 mipmapped:NO];\n"
+            "    sd.storageMode = MTLStorageModePrivate;\n"
+            "    sd.usage = MTLTextureUsageShaderRead;\n"
+            "    id<MTLTexture> src = [dev newTextureWithDescriptor:sd];\n"
+            "    upload_4x4(dev, q, src, inPx);\n"
+            "\n"
+            "    MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm\n"
+            "                                                                                  width:outW height:outH mipmapped:NO];\n"
+            "    dd.storageMode = MTLStorageModePrivate;\n"
+            "    dd.usage = MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;\n"
+            "    id<MTLTexture> dst = [dev newTextureWithDescriptor:dd];\n"
+            "\n"
+            "    NSUInteger rowBytes = outW * 4;\n"
+            "    id<MTLBuffer> readBuf = [dev newBufferWithLength:rowBytes * outH options:MTLResourceStorageModeShared];\n"
+            "    id<MTLCommandBuffer> cb = [q commandBuffer];\n"
+            "    [scaler encodeToCommandBuffer:cb colorTexture:src outputTexture:dst fence:nil flipY:flipY];\n"
+            "    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];\n"
+            "    [blit copyFromTexture:dst sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)\n"
+            "               sourceSize:MTLSizeMake(outW, outH, 1) toBuffer:readBuf destinationOffset:0\n"
+            "      destinationBytesPerRow:rowBytes destinationBytesPerImage:rowBytes * outH];\n"
+            "    [blit endEncoding];\n"
+            "    [cb commit];\n"
+            "    [cb waitUntilCompleted];\n"
+            "    assert(cb.status == MTLCommandBufferStatusCompleted);\n"
+            "    memcpy(outBytes, readBuf.contents, rowBytes * outH);\n"
+            "}\n"
+            "\n"
             "int main(void) {\n"
             '    setenv("MADEIRA_UPSCALE_FACTOR", "1.5", 1);\n'
             "    int ow = 0, oh = 0;\n"
@@ -164,6 +269,65 @@ def main() -> int:
             '    unsetenv("MADEIRA_UPSCALE_FACTOR");\n'
             "    assert(madeira_fsr_compute_output_size(1280, 720, &ow, &oh) == 0);\n"
             "    assert(ow == 1280 && oh == 720);\n"
+            "\n"
+            '    unsetenv("MADEIRA_UPSCALE_BACKEND");\n'
+            "    assert(madeira_fsr_prefers_nearest_filter() == 0);\n"
+            "    assert(madeira_fsr_explicit_filter_mode() == -1);\n"
+            '    setenv("MADEIRA_UPSCALE_BACKEND", "bilinear", 1);\n'
+            "    assert(madeira_fsr_prefers_nearest_filter() == 0);\n"
+            "    assert(madeira_fsr_explicit_filter_mode() == 0);\n"
+            '    setenv("MADEIRA_UPSCALE_BACKEND", "nearest", 1);\n'
+            "    assert(madeira_fsr_prefers_nearest_filter() == 1);\n"
+            "    assert(madeira_fsr_explicit_filter_mode() == 1);\n"
+            "\n"
+            "    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();\n"
+            "    assert(dev != nil);\n"
+            "    id<MTLCommandQueue> q = [dev newCommandQueue];\n"
+            "    const uint8_t stepCol0[4][4] = {\n"
+            "        {255, 0, 0, 0}, {255, 0, 0, 0}, {255, 0, 0, 0}, {255, 0, 0, 0}\n"
+            "    };\n"
+            "    const uint8_t stepVert[4][4] = {\n"
+            "        {255, 255, 255, 255}, {255, 255, 255, 255}, {0, 0, 0, 0}, {0, 0, 0, 0}\n"
+            "    };\n"
+            "    uint8_t out6[6 * 6 * 4];\n"
+            "    uint8_t out8[8 * 8 * 4];\n"
+            "\n"
+            "    /* Nearest 1.5x (4->6): pure crisp {0, 255}, col 0 white, cols 1..5 black */\n"
+            '    run_scale_case(dev, q, "nearest", stepCol0, 6, 6, NO, out6);\n'
+            "    for (int x = 0; x < 6; x++) {\n"
+            "        uint8_t v = out6[x * 4];\n"
+            "        assert(v == (x == 0 ? 255 : 0));\n"
+            "    }\n"
+            "\n"
+            "    /* Area 1.5x (4->6): col 0=255, col 1 covers 50% col0 + 50% col1 -> 127..128, cols 2..5=0 */\n"
+            '    run_scale_case(dev, q, "area", stepCol0, 6, 6, NO, out6);\n'
+            "    assert(out6[0 * 4] == 255);\n"
+            "    assert(out6[1 * 4] >= 126 && out6[1 * 4] <= 129);\n"
+            "    assert(out6[2 * 4] == 0 && out6[5 * 4] == 0);\n"
+            "\n"
+            "    /* Area 2.0x (4->8): exact pixel box coverage -> [255, 255, 0, 0, ...] */\n"
+            '    run_scale_case(dev, q, "area", stepCol0, 8, 8, NO, out8);\n'
+            "    assert(out8[0 * 4] == 255 && out8[1 * 4] == 255 && out8[2 * 4] == 0 && out8[7 * 4] == 0);\n"
+            "\n"
+            "    /* Bilinear 2.0x (4->8): smooth step [255, ~191, ~64, 0, ...] */\n"
+            '    run_scale_case(dev, q, "bilinear", stepCol0, 8, 8, NO, out8);\n'
+            "    int bilinJump = (int)out8[1 * 4] - (int)out8[2 * 4];\n"
+            "    assert(out8[0 * 4] == 255 && out8[1 * 4] > out8[2 * 4] && out8[2 * 4] > 0 && out8[3 * 4] == 0);\n"
+            "\n"
+            "    /* Bicubic, Lanczos, NIS, FSR1 (2.0x): valid alpha=255 and sharper step jump than bilinear */\n"
+            '    const char *sharpBackends[] = { "bicubic", "lanczos", "nis", "fsr1" };\n'
+            "    for (int i = 0; i < 4; i++) {\n"
+            "        run_scale_case(dev, q, sharpBackends[i], stepCol0, 8, 8, NO, out8);\n"
+            "        int jump = (int)out8[1 * 4] - (int)out8[2 * 4];\n"
+            "        assert(out8[0 * 4] == 255 && out8[3 * 4] == 0 && out8[1 * 4 + 3] == 255);\n"
+            "        assert(jump > bilinJump);\n"
+            "    }\n"
+            "\n"
+            "    /* flipY:YES vertically mirrors bottom-up GL input across single-pass and FSR1 paths */\n"
+            '    run_scale_case(dev, q, "area", stepVert, 8, 8, YES, out8);\n'
+            "    assert(out8[0] == 0 && out8[(7 * 8) * 4] == 255);\n"
+            '    run_scale_case(dev, q, "nis", stepVert, 8, 8, YES, out8);\n'
+            "    assert(out8[0] == 0 && out8[(7 * 8) * 4] == 255);\n"
             "    return 0;\n"
             "}\n"
         )
@@ -182,7 +346,10 @@ def main() -> int:
         )
         if r_host.returncode == 0:
             r_run = subprocess.run([str(td_p / "size_test")], capture_output=True, text=True)
-            check(r_run.returncode == 0, "madeira_fsr_compute_output_size runtime checks pass (1.5x, 2.0x, cap 4096, min 320x200)")
+            check(
+                r_run.returncode == 0,
+                f"Metal GPU compute & sizing checks pass across all 7 compute backends + flipY (stderr={r_run.stderr.strip()})",
+            )
         else:
             check(False, f"host size_test compile failed: {r_host.stderr.strip()}")
 
@@ -226,9 +393,18 @@ def main() -> int:
     )
 
     gl_m = gl_m_path.read_text()
+    winios_m = winios_m_path.read_text()
+    winios_h = winios_h_path.read_text()
     check(
-        'madeira_fsr_compute_output_size' in gl_m and 'madeira_fsr_encode_gl' in gl_m,
-        "WiniosGL.m invokes MadeiraFSR1 on OpenGL / Zink presents",
+        'madeira_fsr_compute_output_size' in gl_m
+        and 'madeira_fsr_encode_gl' in gl_m
+        and 'madeira_fsr_prefers_nearest_filter' in gl_m,
+        "WiniosGL.m invokes MadeiraFSR1 and nearest sampler filter on OpenGL / Zink presents",
+    )
+    check(
+        'void winios_set_layer_filter(int mode);' in winios_h
+        and 'void winios_set_layer_filter(int mode)' in winios_m,
+        "Winios exposes and implements winios_set_layer_filter",
     )
 
     lib_swift = lib_swift_path.read_text()
@@ -240,12 +416,16 @@ def main() -> int:
         and 'Picker("Upscaling method"' in lib_swift
         and 'Picker("Upscaling factor"' in lib_swift
         and 'LabeledContent("FSR sharpness")' in lib_swift
+        and 'LabeledContent("NIS sharpness")' in lib_swift
+        and 'Text("1× (Filter only)")' in lib_swift
+        and all(t in lib_swift for t in ('"Bilinear"', '"Nearest"', '"Area"', '"Bicubic"', '"Lanczos"', '"NVIDIA NIS"'))
         and 'MADEIRA_UPSCALE_FACTOR' in content_swift
+        and 'winios_set_layer_filter' in content_swift
         and 'madeira_fsr_reset_session();' in bridge_m
         and 'MADEIRA_UPSCALE_BACKEND' in bridge_m
         and 'MADEIRA_FSR_SHARPNESS' in bridge_m
         and 'MADEIRA_UPSCALE_FACTOR' in bridge_m,
-        "Swift UI, ContentView env export, and WineProcessBridge cleanup are wired",
+        "Swift UI, layer filter wiring, ContentView env export, and WineProcessBridge cleanup are wired",
     )
 
     xc = json.loads(xcstrings_path.read_text())
@@ -253,11 +433,20 @@ def main() -> int:
     for key in (
         "Upscaling method",
         "Upscaling factor",
+        "Integer",
+        "Bilinear",
+        "Nearest",
+        "Area",
+        "Bicubic",
+        "Lanczos",
+        "NVIDIA NIS",
+        "1× (Filter only)",
         "MetalFX",
         "AMD FSR 1.0",
         "MetalFX + FSR Sharp",
         "FSR sharpness",
-        "Renders at the resolution above and upscales it with MetalFX or AMD FSR 1.0 (Direct3D 9, 11, 12 and OpenGL).",
+        "NIS sharpness",
+        "Renders at the resolution above and scales or upscales it across Direct3D 9, 11, 12 and OpenGL (1× applies Bilinear or Nearest filter directly).",
     ):
         entry = xc["strings"].get(key, {})
         locs = set(entry.get("localizations", {}).keys())

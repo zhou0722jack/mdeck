@@ -1,7 +1,8 @@
 /* GPL-3.0-or-later WITH the Madeira Converter Exception, version 1. */
-// MadeiraFSR1.h — Unified spatial upscaler (MetalFX / AMD FSR 1.0 EASU+RCAS /
-// MetalFX + FSR 1.0 RCAS) shared across Direct3D 12, Direct3D 11, Direct3D 10,
-// Direct3D 9 (32/64-bit), and OpenGL (EAGL/Zink/wined3d).
+// MadeiraFSR1.h — Unified spatial upscaler & scaling filters (MetalFX, AMD FSR 1.0,
+// MetalFX + FSR 1.0 RCAS, Bilinear, Nearest, Area, Bicubic, Lanczos, NVIDIA NIS)
+// shared across Direct3D 12, Direct3D 11, Direct3D 10, Direct3D 9 (32/64-bit),
+// and OpenGL (EAGL/Zink/wined3d).
 
 #ifndef MADEIRA_FSR1_H
 #define MADEIRA_FSR1_H
@@ -24,6 +25,14 @@ void madeira_fsr_reset_session(void);
 /// Outputs even dimensions capped at 4096 and returns 1 when upscaling is
 /// active, or 0 (writing unchanged in_w/in_h) when upscaling is off.
 int madeira_fsr_compute_output_size(int in_w, int in_h, int *out_w, int *out_h);
+
+/// Returns 1 when `MADEIRA_UPSCALE_BACKEND` explicitly requests nearest-neighbor
+/// filtering, else 0.
+int madeira_fsr_prefers_nearest_filter(void);
+
+/// Returns explicit hardware layer filter override from `MADEIRA_UPSCALE_BACKEND`:
+/// `1` = nearest, `0` = linear, `-1` = default/other.
+int madeira_fsr_explicit_filter_mode(void);
 
 #ifdef __OBJC__
 

@@ -33,6 +33,53 @@ index 4356b40..ef027db 100644
  
    struct CompileCodeResult {
      CPU::CPUBackend::CompiledCode CompiledCode;
+diff --git a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+index 0cf5d2c..0edf3a1 100644
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+@@ -885,7 +885,7 @@ void Arm64Emitter::FillStaticRegs(FillStaticRegOptions Options) {
+   // iOS clobbers x18 — read TEB from TPIDRRO_EL0+TSD slot 275 instead.
+   mrs(TmpReg.X(), ARMEmitter::SystemRegister::TPIDRRO_EL0);
+   and_(ARMEmitter::Size::i64Bit, TmpReg.X(), TmpReg.X(), ~7ULL);
+-  ldr(TmpReg.X(), TmpReg.X(), IosTebTsdOffset);
++  EmitIosTebTsdLoad(TmpReg.X(), TmpReg.X());
+   ldr(TmpReg.X(), TmpReg.X(), TEB_CPU_AREA_OFFSET);
+ #else
+   ldr(TmpReg.X(), ARMEmitter::Reg::r18, TEB_CPU_AREA_OFFSET);
+diff --git a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
+index 44e3979..c10a0c8 100644
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
+@@ -195,6 +195,7 @@ constexpr ARMEmitter::PRegister PRED_TMP_32B = ARMEmitter::PReg::p7;
+ class Arm64Emitter : public ARMEmitter::Emitter {
+ public:
+   Arm64Emitter(FEXCore::Context::ContextImpl* ctx, void* EmissionPtr = nullptr, size_t size = 0);
++  virtual ~Arm64Emitter() = default;
+ 
+   enum class PadType {
+     // Explicitly does not need padding, even if code-caching is enabled.
+@@ -207,6 +208,12 @@ public:
+   void LoadConstant(ARMEmitter::Size s, ARMEmitter::Register Reg, uint64_t Constant, PadType Pad = PadType::NOPAD, int MaxBytes = 0);
+ 
+ protected:
++#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
++  virtual void EmitIosTebTsdLoad(ARMEmitter::XRegister Dst, ARMEmitter::XRegister Base) {
++    ldr(Dst, Base, IosTebTsdOffset);
++  }
++#endif
++
+   FEXCore::Context::ContextImpl* EmitterCTX;
+ 
+   // Host address of guest address 0, or 0 for the usual identity mapping. Mirrors
+@@ -216,7 +223,7 @@ protected:
+   uint64_t GuestBase {};
+ 
+   // Emits the load of REG_GUEST_BASE. No-op unless a guest window is configured.
+-  void LoadGuestBaseReg();
++  virtual void LoadGuestBaseReg();
+ #else
+   static constexpr uint64_t GuestBase = 0;
+ #endif
 diff --git a/FEXCore/Source/Interface/Core/CPUBackend.h b/FEXCore/Source/Interface/Core/CPUBackend.h
 index 5d7a7df..6ee4c82 100644
 --- a/FEXCore/Source/Interface/Core/CPUBackend.h
@@ -89,7 +136,7 @@ index 5d7a7df..6ee4c82 100644
      virtual fextl::vector<FEXCore::CPU::Relocation> TakeRelocations(uint64_t GuestBaseAddress) = 0;
  
 diff --git a/FEXCore/Source/Interface/Core/CodeCache.cpp b/FEXCore/Source/Interface/Core/CodeCache.cpp
-index 9dfee42..71eeb09 100644
+index 9dfee42..dc492d1 100644
 --- a/FEXCore/Source/Interface/Core/CodeCache.cpp
 +++ b/FEXCore/Source/Interface/Core/CodeCache.cpp
 @@ -477,7 +477,7 @@ void CodeCache::Validate(const ExecutableFileSectionInfo& Section, fextl::set<ui
@@ -101,8 +148,20 @@ index 9dfee42..71eeb09 100644
                ValidationCTX->GenerateIR(ValidationThread.get(), tail->RIP, false, FEXCore::Config::Get_MAXINST());
              fextl::stringstream ss;
              FEXCore::IR::Dump(&ss, &*IRView);
+@@ -547,6 +547,11 @@ bool CodeCache::ApplyCodeRelocations(uint64_t GuestEntry, std::span<std::byte> C
+       break;
+     }
+ 
++    case FEXCore::CPU::RelocationTypes::RELOC_IOS_TEB_TSD_LDR:
++    case FEXCore::CPU::RelocationTypes::RELOC_GUEST_BASE_MOVE:
++      // These process-specific relocations are supported by the persistent
++      // block cache only. Safely decline the offline cache entry.
++      return false;
+     default: ERROR_AND_DIE_FMT("Unknown relocation type {}", ToUnderlying(Reloc.Header.Type));
+     }
+   }
 diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
-index 1fda79c..98beb63 100644
+index 1fda79c..161e593 100644
 --- a/FEXCore/Source/Interface/Core/Core.cpp
 +++ b/FEXCore/Source/Interface/Core/Core.cpp
 @@ -48,7 +48,10 @@ $end_info$
@@ -116,7 +175,7 @@ index 1fda79c..98beb63 100644
  #include <FEXCore/Utils/Threads.h>
  #include <FEXCore/Utils/Profiler.h>
  #include <FEXCore/Utils/SHMStats.h>
-@@ -124,6 +127,7 @@ static volatile uint64_t g_madeira_thr_last_rip[4] = {0,0,0,0};
+@@ -124,12 +127,14 @@ static volatile uint64_t g_madeira_thr_last_rip[4] = {0,0,0,0};
  /* iOS-Madeira 2026-05-18 low-noise CompileBlock instrumentation counters. */
  static volatile uint64_t g_cb_total = 0;
  static volatile uint64_t g_cb_real_compiles = 0;
@@ -124,7 +183,14 @@ index 1fda79c..98beb63 100644
  
  #if defined(FEX_IOS_HOST) && defined(_WIN32)
  /* iOS-Madeira ml460 (#75): pool-tail sweeper, implemented by the ARM64EC
-@@ -880,7 +884,8 @@ extern "C" uint64_t FEX_MadeiraIRCapCurrentRIP();
+  * frontend (Module.cpp) which owns the thread registry. extern "C" so the
+  * cross-layer reference has no namespace in its linkage name. */
+ extern "C" void IosMaybeSweepCodeBuffers(FEXCore::Core::InternalThreadState* CallerThread);
++extern "C" int IosSubfloorWindowForCode(uint64_t Rip, uint64_t* Low, uint64_t* Size, uint64_t* Real);
+ #endif
+ 
+ namespace FEXCore::Context {
+@@ -880,7 +885,8 @@ extern "C" uint64_t FEX_MadeiraIRCapCurrentRIP();
  
  ContextImpl::GenerateIRResult
  ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, bool ExtendedDebugInfo, uint64_t MaxInst,
@@ -134,7 +200,7 @@ index 1fda79c..98beb63 100644
    FEXCORE_PROFILE_SCOPED("GenerateIR");
    if (Reason) Reason->IRStage(SR_IR_SETUP);
    FEX_MadeiraIRCapClear(); // ml623: never inherit a previous compile's mark
-@@ -920,6 +925,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+@@ -920,6 +926,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
    uint64_t TotalInstructionsLength {0};
  
    bool HasCustomIR {};
@@ -142,7 +208,7 @@ index 1fda79c..98beb63 100644
  
    if (HasCustomIRHandlers.load(std::memory_order_relaxed)) {
      std::shared_lock lk(CustomIRMutex);
-@@ -945,7 +951,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+@@ -945,7 +952,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
  
      /* perf-silenced */ // LogMan::Msg::IFmt("[iOS] GenerateIR: Calling DecodeInstructionsAtEntry...");
      if (Reason) Reason->IRStage(SR_IR_DECODE);
@@ -151,7 +217,7 @@ index 1fda79c..98beb63 100644
      if (Reason) Reason->IRStage(SR_IR_BUILD);
      /* perf-silenced */ // LogMan::Msg::IFmt("[iOS] GenerateIR: DecodeInstructionsAtEntry returned");
  
-@@ -963,7 +969,6 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+@@ -963,7 +970,6 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
      // MADEIRA: a page the frontend no longer write-protects (IsHotSMCCodePage) cannot report a code
      // change through a write fault, so every block of a multiblock touching one checks its code
      // before each instruction, as with SMCChecks=full.
@@ -159,7 +225,7 @@ index 1fda79c..98beb63 100644
      if (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_MTRACK && SyscallHandler) {
        for (auto CodePage : BlockInfo->CodePages) {
          if (SyscallHandler->IsHotSMCCodePage(CodePage)) {
-@@ -1256,9 +1261,101 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+@@ -1256,9 +1262,101 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
      .StartAddr = Thread->FrontendDecoder->DecodedMinAddress,
      .Length = Thread->FrontendDecoder->DecodedMaxAddress - Thread->FrontendDecoder->DecodedMinAddress,
      .NeedsAddGuestCodeRanges = !HasCustomIR,
@@ -204,7 +270,7 @@ index 1fda79c..98beb63 100644
 +#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
 +  Flags |= (FEXCore::CPU::IosEcReturnWithRet != 0 ? 1u : 0u) << 13;
 +#endif
-+  Flags |= (Config.TSCScale != 0 ? 1u : 0u) << 14;
++  Fp.TSCScale = static_cast<uint32_t>(Config.TSCScale);
 +#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
 +  Flags |= (FEXCore::CPU::IosCallRetStackElided != 0 ? 1u : 0u) << 15;
 +  Flags |= (FEXCore::Core::IosGuestBranchTraceEnabled != 0 ? 1u : 0u) << 16;
@@ -261,7 +327,7 @@ index 1fda79c..98beb63 100644
  ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst) {
    MDECK_STEAM_SCOPE(SF_COMPILE);
    // [iOS-Madeira] verbose CompileCode logs suppressed — flooding log faster than splash
-@@ -1274,10 +1371,127 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
+@@ -1274,10 +1372,132 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
      }
    }
  
@@ -276,9 +342,14 @@ index 1fda79c..98beb63 100644
 +    IsCustomIR = CustomIRHandlers.contains(GuestRIP);
 +  }
 +  const bool MonoBlocked = AreMonoHacksActive() && MonoBackpatcherBlock.load(std::memory_order_relaxed) == GuestRIP;
++  bool IosSubfloorBlock = false;
++#if defined(FEX_IOS_HOST) && defined(_WIN32)
++  uint64_t Low {}, Sz {}, Real {};
++  IosSubfloorBlock = IosSubfloorWindowForCode(GuestRIP, &Low, &Sz, &Real) && Sz && Sz < (1ull << 40);
++#endif
 +  const bool BlockCacheEligible =
 +    FEXCore::PersistentBlockCache::Enabled() && !CodeCache.IsGeneratingCache && MaxInst == 0 && !TFSet && !IosUnpublished &&
-+    !IsCustomIR && !MonoBlocked && Config.SMCChecks() != FEXCore::Config::CONFIG_SMC_FULL &&
++    !IsCustomIR && !MonoBlocked && !IosSubfloorBlock && Config.SMCChecks() != FEXCore::Config::CONFIG_SMC_FULL &&
 +    !Config.GDBSymbols() && !Config.BlockJITNaming() && !Config.LibraryJITNaming() &&
 +    FEX_MadeiraIRCapTarget == 0 && SyscallHandler != nullptr;
 +
@@ -391,7 +462,7 @@ index 1fda79c..98beb63 100644
    Reason.Stage(SR_OTHER);
    if (!IRView) {
      // OpDispatcher IR already released in this case.
-@@ -1311,11 +1525,16 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
+@@ -1311,11 +1531,16 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
    auto DebugData = fextl::make_unique<FEXCore::Core::DebugData>();
  
    // If the trap flag is set we generate single instruction blocks that each check to generate a single step exception.
@@ -410,7 +481,7 @@ index 1fda79c..98beb63 100644
    Reason.Stage(SR_OTHER);
    if (Reason.Active()) {
      Reason.Output(MDECK_REASON_OUTPUT(CompiledCode));
-@@ -1324,6 +1543,41 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
+@@ -1324,6 +1549,41 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
          CompiledCode.BlockBegin && ReasonEntry != CompiledCode.EntryPoints.end() && ReasonEntry->second ? SR_GENERATED : SR_FAILED);
    }
  
@@ -452,7 +523,7 @@ index 1fda79c..98beb63 100644
    /* ml623: the final arm of the capture -- the host bytes actually emitted for the
     * target instruction, bounded to [its HostEntryOffset, the next one). This is the
     * arm that separates "the emitter dropped it" from "SMC/cache/alias lifetime rewrote
-@@ -2033,12 +2287,15 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+@@ -2033,12 +2293,15 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
         * pointer), the emitted probe reads the iOS-emulated zero page and
         * silently misses every time — no crash, pure 60us tax per lookup. */
        auto* T = Frame ? Frame->Thread : nullptr;
@@ -472,7 +543,7 @@ index 1fda79c..98beb63 100644
                          g_cb_hot_rip, g_cb_hot_rip_count,
                          Frame ? Frame->State.L1Pointer : 0,
                          Frame ? Frame->State.L1Mask : 0,
-@@ -2264,9 +2521,6 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+@@ -2264,9 +2527,6 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
    (void)FromDispatcher;
  #endif
  
@@ -482,7 +553,7 @@ index 1fda79c..98beb63 100644
    // Accumulate a JIT count now, as even if another thread raced us, it should count as a compile.
    FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedJITCount, 1);
  
-@@ -2283,6 +2537,12 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+@@ -2283,6 +2543,12 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
      FEXCore::Utils::WritePriorityMutex::IosAdjustUnpublishedCompileDepth(-1);
    }
  #endif
@@ -495,7 +566,7 @@ index 1fda79c..98beb63 100644
    auto CodePtr = CompiledCode.EntryPoints[GuestRIP];
    /* iOS-Madeira diag (Thumper desktop ILL 2026-07-06): three crashes branched
     * to BlockTail+0x18 instead of a code entry — the published entry itself
-@@ -2366,11 +2626,17 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+@@ -2366,11 +2632,17 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
    if (NeedsAddGuestCodeRanges) {
      // Track in the guest to host map all entrypoints for all pages the compiled block touches, if any page didn't previously
      // contain code, inform the frontend so it can setup SMC detection.
@@ -518,7 +589,7 @@ index 1fda79c..98beb63 100644
          SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
        }
      }
-@@ -2407,6 +2673,24 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+@@ -2407,6 +2679,24 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
    }
  #endif
  
@@ -684,10 +755,38 @@ index a8daa5f..8b50152 100644
    // ModRM rm decoding
    using DecodeModRMPtr = void (FEXCore::Frontend::Decoder::*)(X86Tables::DecodedOperand* Operand, X86Tables::ModRMDecoded ModRM);
 diff --git a/FEXCore/Source/Interface/Core/JIT/Arm64Relocations.cpp b/FEXCore/Source/Interface/Core/JIT/Arm64Relocations.cpp
-index 50b8628..8389e4e 100644
+index 50b8628..294c7a3 100644
 --- a/FEXCore/Source/Interface/Core/JIT/Arm64Relocations.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/Arm64Relocations.cpp
-@@ -21,6 +21,7 @@ uint64_t GetNamedSymbolLiteral(FEXCore::Context::ContextImpl& CTX, FEXCore::CPU:
+@@ -11,6 +11,27 @@ $end_info$
+ #include <FEXCore/Core/Thunks.h>
+ 
+ namespace FEXCore::CPU {
++#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
++void Arm64JITCore::EmitIosTebTsdLoad(ARMEmitter::XRegister Dst, ARMEmitter::XRegister Base) {
++  Relocation R {};
++  R.Header = {.Offset = GetCursorOffset(), .Type = RelocationTypes::RELOC_IOS_TEB_TSD_LDR};
++  ldr(Dst, Base, IosTebTsdOffset);
++  Relocations.emplace_back(R);
++}
++#endif
++
++#ifdef FEX_GUEST_WINDOW
++void Arm64JITCore::LoadGuestBaseReg() {
++  if (!GuestBase) {
++    return;
++  }
++  Relocation R {};
++  R.Header = {.Offset = GetCursorOffset(), .Type = RelocationTypes::RELOC_GUEST_BASE_MOVE};
++  LoadConstant(ARMEmitter::Size::i64Bit, REG_GUEST_BASE.R(), GuestBase, Arm64Emitter::PadType::DOPAD);
++  Relocations.emplace_back(R);
++}
++#endif
++
+ uint64_t GetNamedSymbolLiteral(FEXCore::Context::ContextImpl& CTX, FEXCore::CPU::RelocNamedSymbolLiteral::NamedSymbol Op) {
+   switch (Op) {
+   case FEXCore::CPU::RelocNamedSymbolLiteral::NamedSymbol::SYMBOL_LITERAL_EXITFUNCTION_LINKER:
+@@ -21,6 +42,7 @@ uint64_t GetNamedSymbolLiteral(FEXCore::Context::ContextImpl& CTX, FEXCore::CPU:
  }
  
  void Arm64JITCore::InsertNamedThunkRelocation(ARMEmitter::Register Reg, const IR::SHA256Sum& Sum) {
@@ -695,7 +794,7 @@ index 50b8628..8389e4e 100644
    Relocation MoveABI {};
    MoveABI.NamedThunkMove.Header = {.Offset = GetCursorOffset(), .Type = FEXCore::CPU::RelocationTypes::RELOC_NAMED_THUNK_MOVE};
    MoveABI.NamedThunkMove.Symbol = Sum;
-@@ -98,7 +99,8 @@ void Arm64JITCore::InsertGuestRIPMove(ARMEmitter::Register Reg, uint64_t Constan
+@@ -98,7 +120,8 @@ void Arm64JITCore::InsertGuestRIPMove(ARMEmitter::Register Reg, uint64_t Constan
    // TODO: Force 6-byte `MaxSize`, with sign extension to 64-bit. Current code not smart enough to handle negatives.
    // 48-bit sign extension works because x86-64 guests only receive 47-bit VA space, with 48-bit being reserved for kernel.
    // Additional quirk, "canonical" 48-bit pointers on x86-64, sign extend the 48-bit as well (Which is why kernel pointers are negative).
@@ -706,7 +805,7 @@ index 50b8628..8389e4e 100644
  }
  
 diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
-index c14c876..f3d8d90 100644
+index c14c876..79dbdbd 100644
 --- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
 @@ -9,6 +9,8 @@ $end_info$
@@ -734,7 +833,16 @@ index c14c876..f3d8d90 100644
    auto Op = IROp->C<IR::IROp_ValidateCode>();
    auto OldCode = Op->CodeOriginal.data();
    // Guest window: this reads guest code bytes to compare against the recorded originals, so it is
-@@ -638,7 +640,11 @@ DEF_OP(ThreadRemoveCodeEntry) {
+@@ -629,6 +631,8 @@ DEF_OP(ValidateCode) {
+ }
+ 
+ DEF_OP(ThreadRemoveCodeEntry) {
++  // Entry is a process-specific pointer with no persistent relocation.
++  BlockUncacheable = true;
+   PushDynamicRegs(TMP4);
+   SpillStaticRegs(TMP4);
+ 
+@@ -638,7 +642,11 @@ DEF_OP(ThreadRemoveCodeEntry) {
    mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r0, STATE.R());
  
    // TODO: Relocations don't seem to be wired up to this...?
@@ -748,7 +856,7 @@ index c14c876..f3d8d90 100644
    ldr(ARMEmitter::XReg::x2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.ThreadRemoveCodeEntryFromJIT));
    if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
 diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
-index 762faa2..46e575a 100644
+index 762faa2..0ab9881 100644
 --- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 @@ -51,6 +51,7 @@ inline void IOSFlushOneInstr(void* RWAddr, void* RXAddr) {
@@ -777,7 +885,7 @@ index 762faa2..46e575a 100644
  
    // Fairly excessive buffer range to make sure we don't overflow
    // One page baseline, plus SSANodeMultipler bytes, plus another page for guard page.
-@@ -1278,6 +1281,116 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+@@ -1278,6 +1281,124 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
      SetCursorOffset(PrevCur);
    }
  
@@ -823,6 +931,14 @@ index 762faa2..46e575a 100644
 +          .RawType = static_cast<uint8_t>(R.Header.Type),
 +          .RegOrSymbol = static_cast<uint8_t>(R.GuestRIP.RegisterIndex),
 +          .GuestRIPOrRVA = R.GuestRIP.GuestRIP,
++        });
++      } else if (R.Header.Type == FEXCore::CPU::RelocationTypes::RELOC_IOS_TEB_TSD_LDR ||
++                 R.Header.Type == FEXCore::CPU::RelocationTypes::RELOC_GUEST_BASE_MOVE) {
++        CacheCapture->Relocations.push_back({
++          .Offset = RelOff,
++          .RawType = static_cast<uint8_t>(R.Header.Type),
++          .RegOrSymbol = 0,
++          .GuestRIPOrRVA = 0,
 +        });
 +      } else {
 +        RelocsOk = false;
@@ -894,7 +1010,7 @@ index 762faa2..46e575a 100644
    // Migrate the compile output from temporary storage to the actual CodeBuffer.
    // This can block progress in other compiling threads, so the duration of the lock should be as small as possible.
    {
-@@ -1334,7 +1447,7 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+@@ -1334,7 +1455,7 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
          if (!Acquired) {
            LogMan::Msg::EFmt("[fexlock] UNPUB-COMPILE bail: S unavailable (possible cycle via our held locks) rev=ml455");
            IosCountUnpubBailOrTerminate();
@@ -903,7 +1019,7 @@ index 762faa2..46e575a 100644
          }
          CodeBufferLock = std::unique_lock {CodeBuffers.CodeBufferWriteMutex, std::adopt_lock};
        } else {
-@@ -1353,6 +1466,9 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+@@ -1353,6 +1474,9 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
  
      // Query size of generated code
      const auto TempSize = GetCursorOffset();
@@ -913,7 +1029,7 @@ index 762faa2..46e575a 100644
      size_t* OutputOffset = &CodeBuffers.LatestOffset;
  
      // Bring CodeBuffer up to date
-@@ -1372,7 +1488,7 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+@@ -1372,7 +1496,7 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
            if (IosStampTeb && !IosNestedS) {
              *reinterpret_cast<uint64_t*>(IosStampTeb + 0x16e8) = 0;
            }
@@ -922,7 +1038,7 @@ index 762faa2..46e575a 100644
          }
        } else
  #endif
-@@ -1418,7 +1534,7 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+@@ -1418,7 +1542,7 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
            if (IosStampTeb && !IosNestedS) {
              *reinterpret_cast<uint64_t*>(IosStampTeb + 0x16e8) = 0;
            }
@@ -931,7 +1047,7 @@ index 762faa2..46e575a 100644
          }
  #endif
  #if defined(FEX_IOS_HOST) && defined(_WIN32)
-@@ -1428,7 +1544,7 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+@@ -1428,7 +1552,7 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
            if (IosStampTeb && !IosNestedS) {
              *reinterpret_cast<uint64_t*>(IosStampTeb + 0x16e8) = 0;
            }
@@ -940,7 +1056,7 @@ index 762faa2..46e575a 100644
          }
  
          // Only the ordinary emission writer may allocate or publish a second RX
-@@ -1449,7 +1565,7 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+@@ -1449,7 +1573,7 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
            if (MDeckSegments::Enabled() &&
                !MDeckSegments::Fits(CurrentCodeBuffer->UsableSize(), GetCursorOffset(), TempSize)) {
              if (IosStampTeb && !IosNestedS) *reinterpret_cast<uint64_t*>(IosStampTeb + 0x16e8) = 0;
@@ -949,7 +1065,7 @@ index 762faa2..46e575a 100644
            }
  #endif
          }
-@@ -1462,6 +1578,10 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+@@ -1462,6 +1586,10 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
  #endif
      }
  
@@ -960,7 +1076,7 @@ index 762faa2..46e575a 100644
      // Adjust host addresses
      const auto Delta = GetCursorAddress<uint8_t*>() - CodeData.BlockBegin;
      CodeData.BlockBegin += Delta;
-@@ -1514,67 +1634,99 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+@@ -1514,67 +1642,125 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
      }
  #endif
    }
@@ -1068,6 +1184,32 @@ index 762faa2..46e575a 100644
 +        TempAllocator.DelayedDisownBuffer();
 +        return {};
 +      }
++    } else if (R.Type == static_cast<uint8_t>(CompactRelocType::IosTebTsdLdrImm)) {
++#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
++      if (!PatchArm64LdrUImm64Offset(TempCodeBuffer, Block.Header.CodeSize, R.Offset, IosTebTsdOffset)) {
++        TempAllocator.DelayedDisownBuffer();
++        return {};
++      }
++#else
++      TempAllocator.DelayedDisownBuffer();
++      return {};
++#endif
++    } else if (R.Type == static_cast<uint8_t>(CompactRelocType::GuestBaseMove)) {
++#ifdef FEX_GUEST_WINDOW
++      if (!GuestBase || uint64_t(R.Offset) + 16u > Block.Header.CodeSize) {
++        TempAllocator.DelayedDisownBuffer();
++        return {};
++      }
++      SetCursorOffset(R.Offset);
++      LoadConstant(ARMEmitter::Size::i64Bit, REG_GUEST_BASE.R(), GuestBase, Arm64Emitter::PadType::DOPAD);
++      if (GetCursorOffset() != R.Offset + 16u) {
++        TempAllocator.DelayedDisownBuffer();
++        return {};
++      }
++#else
++      TempAllocator.DelayedDisownBuffer();
++      return {};
++#endif
 +    } else {
 +      TempAllocator.DelayedDisownBuffer();
 +      return {};
@@ -1110,7 +1252,7 @@ index 762faa2..46e575a 100644
  
  void Arm64JITCore::ResetStack() {
 diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
-index c52a1fc..4fe1f93 100644
+index c52a1fc..ab5614e 100644
 --- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
 +++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
 @@ -52,7 +52,14 @@ public:
@@ -1129,7 +1271,21 @@ index c52a1fc..4fe1f93 100644
  
    void ClearCache(FEXCore::CompileReason::Capture* Reason = nullptr) override;
  
-@@ -673,6 +680,12 @@ private:
+@@ -61,6 +68,13 @@ public:
+   }
+ 
+ private:
++#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
++  void EmitIosTebTsdLoad(ARMEmitter::XRegister Dst, ARMEmitter::XRegister Base) override;
++#endif
++#ifdef FEX_GUEST_WINDOW
++  void LoadGuestBaseReg() override;
++#endif
++
+   const bool HostSupportsSVE128 {};
+   const bool HostSupportsSVE256 {};
+   const bool HostSupportsAVX256 {};
+@@ -673,6 +687,12 @@ private:
    /**  @} */
  
    uint32_t SpillSlots {};
@@ -1143,7 +1299,7 @@ index c52a1fc..4fe1f93 100644
  
    using ScalarFMAOpCaller =
 diff --git a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
-index 14e004f..645e423 100644
+index 14e004f..d2a9dc7 100644
 --- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
 @@ -216,6 +216,7 @@ DEF_OP(Print) {
@@ -1154,6 +1310,32 @@ index 14e004f..645e423 100644
    auto Op = IROp->C<IR::IROp_PrintMsg>();
  
    PushDynamicRegs(TMP1);
+@@ -346,7 +347,7 @@ DEF_OP(MonoBackpatcherWrite) {
+   // iOS x18 quirk: TEB read via TPIDRRO_EL0+TSD slot 275.
+   mrs(TMP2, ARMEmitter::SystemRegister::TPIDRRO_EL0);
+   and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, ~7ULL);
+-  ldr(TMP2, TMP2, IosTebTsdOffset);
++  EmitIosTebTsdLoad(TMP2, TMP2);
+   ldr(TMP2, TMP2, TEB_CPU_AREA_OFFSET);
+ #else
+   ldr(TMP2, ARMEmitter::XReg::x18, TEB_CPU_AREA_OFFSET);
+diff --git a/FEXCore/Source/Interface/Core/JIT/Relocations.h b/FEXCore/Source/Interface/Core/JIT/Relocations.h
+index 9faa8a7..a8f5e6b 100644
+--- a/FEXCore/Source/Interface/Core/JIT/Relocations.h
++++ b/FEXCore/Source/Interface/Core/JIT/Relocations.h
+@@ -25,6 +25,12 @@ enum class RelocationTypes : uint32_t {
+   // 4 instruction constant generation
+   // Aligned to struct RelocGuestRIP
+   RELOC_GUEST_RIP_MOVE,
++
++  // Process-specific iOS TEB TSD slot in a 64-bit unsigned-offset LDR.
++  RELOC_IOS_TEB_TSD_LDR = 4,
++
++  // Fixed four-instruction load into REG_GUEST_BASE.
++  RELOC_GUEST_BASE_MOVE = 5,
+ };
+ 
+ struct FEX_PACKED RelocationHeader final {
 diff --git a/FEXCore/include/FEXCore/Core/CodeCache.h b/FEXCore/include/FEXCore/Core/CodeCache.h
 index bd99d4b..41da834 100644
 --- a/FEXCore/include/FEXCore/Core/CodeCache.h

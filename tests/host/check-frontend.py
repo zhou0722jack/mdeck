@@ -299,7 +299,10 @@ game.config = nil; game.applyEnvironment()
 expect(MadeiraConfig.game == nil, "a game without its own config clears the previous one")
 game.metalFXUpscale = 1.5; game.config = "metalfx-upscale = 2"; game.applyEnvironment()
 expect(MadeiraConfig.game == "metalfx-upscale = 1.5\nmetalfx-upscale = 2", "MetalFX upscaling comes first, so the game's own line wins")
-game.metalFXUpscale = nil; game.config = nil
+game.metalFXUpscale = 1.0; game.upscaleBackend = "nearest"; game.config = nil; game.applyEnvironment()
+expect(MadeiraConfig.game == nil && env("MADEIRA_UPSCALE_BACKEND") == "nearest",
+       "1x filter-only scaling exports MADEIRA_UPSCALE_BACKEND without emitting metalfx-upscale")
+game.metalFXUpscale = nil; game.upscaleBackend = nil; game.config = nil
 // FPS limit: 30 needs DXMT's 30 FPS cap; without it a saved 30 runs as 60.
 game.fpsMode = 3; game.applyEnvironment()
 expect(vsync == 3, "30 FPS applied when DXMT has the cap")
@@ -469,7 +472,20 @@ let phone = GuestDisplay.defaultMode(forLandscapeView: CGSize(width: 844, height
 let tablet = GuestDisplay.defaultMode(forLandscapeView: CGSize(width: 1024, height: 768))
 expect(phone.w == 1280 && phone.h == 720, "phone default mode is 1280x720")
 expect(tablet.w == 1152 && tablet.h == 864, "4:3 default mode is 1152x864 (cheapest 4:3 of at least 0.9 MP)")
-expect(DisplayMode.allCases.map { $0.label } == ["Fit", "Fill", "Stretch", "Aspect"], "the four Aspect & scaling choices")
+expect(DisplayMode.allCases.map { $0.label } == ["Fit", "Fill", "Stretch", "Aspect", "Integer"], "the five Aspect & scaling choices")
+
+// Integer scaling: exact 3x on 2360x1640 (@2x -> 1180x820 pt) for 640x480 -> 960x720 pt centred;
+// falls back to Fit when guest exceeds physical screen.
+let ipadBounds = CGRect(x: 0, y: 0, width: 1180, height: 820)
+let intRect = GameSurfaceLayout.rect(guest: CGSize(width: 640, height: 480), bounds: ipadBounds, mode: .integer, screenScale: 2)
+expect(near(intRect.minX, 110) && near(intRect.minY, 50) && near(intRect.width, 960) && near(intRect.height, 720),
+       "Integer scaling uses exact 3x grid (960x720 pt centered at 110,50)")
+let intCentre = GameSurfaceLayout.map(point: CGPoint(x: 590, y: 410), guest: CGSize(width: 640, height: 480), bounds: ipadBounds, mode: .integer, screenScale: 2)
+expect(near(intCentre.x, 320) && near(intCentre.y, 240), "Integer center maps cleanly to 320x240")
+let bigGuest = CGSize(width: 3840, height: 2160)
+expect(GameSurfaceLayout.rect(guest: bigGuest, bounds: ipadBounds, mode: .integer, screenScale: 2)
+       == GameSurfaceLayout.rect(guest: bigGuest, bounds: ipadBounds, mode: .fit),
+       "Integer scaling falls back to Fit when guest exceeds physical screen")
 
 // ml1172: Resolution choices from the device's screen (points: shape; pixels: native).
 typealias RC = ResolutionChoices
