@@ -2001,12 +2001,23 @@ uint64_t madeira_shown_frame_count(void) {
 #define MADEIRA_FRAME_RING 2048
 static struct { _Atomic(uintptr_t) key; _Atomic unsigned long long ns; } g_frame_ring[MADEIRA_FRAME_RING];
 static _Atomic unsigned long long g_frame_claim, g_frame_head;
+extern void madeira_proc_qos_note_present(uint32_t width, uint32_t height) __attribute__((weak));
 void madeira_frame_mark(const void *layer) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("MADEIRA_FRAME_TIMES"); on = !(e && e[0] == '0'); }   /* 0: no frame-time marks; the overlay's graph and 1% cells stay empty */
-    if (!on || !layer) return;
+    if (!layer) return;
     id l = (__bridge id)layer;
     if ([l isKindOfClass:[MadeiraWindowMetalLayer class]] && [(MadeiraWindowMetalLayer *)l madeiraWindowHidden]) return;
+    if (madeira_proc_qos_note_present) {
+        uint32_t w = 0, h = 0;
+        if ([l isKindOfClass:[CAMetalLayer class]]) {
+            CGSize ds = ((CAMetalLayer *)l).drawableSize;
+            w = ds.width > 0 ? (uint32_t)ds.width : 0;
+            h = ds.height > 0 ? (uint32_t)ds.height : 0;
+        }
+        madeira_proc_qos_note_present(w, h);
+    }
+    if (!on) return;
     unsigned long long i = atomic_fetch_add_explicit(&g_frame_claim, 1, memory_order_relaxed);
     unsigned slot = (unsigned)(i % MADEIRA_FRAME_RING);
     atomic_store_explicit(&g_frame_ring[slot].key, (uintptr_t)layer, memory_order_relaxed);

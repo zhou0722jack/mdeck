@@ -1,6 +1,10 @@
 // One GPU pipeline shared by all presentation APIs. No CPU waits on GPU work.
 #import "MadeiraFrameGen.h"
 #import <MetalFX/MetalFX.h>
+#include <TargetConditionals.h>
+#if TARGET_OS_IOS
+#import <UIKit/UIKit.h>
+#endif
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -114,7 +118,7 @@ typedef struct { float sceneCut, mad, changedFrac, pad; } FGSceneStats;
     NSUInteger width, height;
     MTLPixelFormat format;
     int index, havePrev, resetHud, depthReady;
-    double lastInput, ema, lastReal, lastActive;
+    double lastInput, ema, lastReal, lastActive, lastExtraWait, lastGen;
     unsigned long long frames, generated, fast, slow, cap, nodraw;
 }
 @end
@@ -124,6 +128,7 @@ typedef struct { float sceneCut, mad, changedFrac, pad; } FGSceneStats;
 static pthread_mutex_t g_fg_mu = PTHREAD_MUTEX_INITIALIZER;
 static MadeiraFGState *g_fg;
 static NSHashTable<CAMetalLayer *> *g_layers;
+static double g_last_present_time;
 static _Atomic int g_live = -1, g_panel = 60, g_pending_reset_history;
 static _Atomic unsigned g_epoch;
 static _Atomic unsigned long long g_fg_scene_cuts;
@@ -147,25 +152,58 @@ int madeira_fg_is_supported(void) {
 void madeira_fg_set_panel_hz(int hz) {
     atomic_store(&g_panel, hz >= 30 && hz <= 240 ? hz : 60);
 }
-void madeira_fg_reset_session(void) {
+void madeira_fg_release_memory(void) {
+    MadeiraFGState *old = nil;
     pthread_mutex_lock(&g_fg_mu);
+    old = g_fg;
+    g_fg = nil;
+    atomic_fetch_add(&g_epoch, 1);
+    atomic_store(&g_pending_reset_history, 0);
+    pthread_mutex_unlock(&g_fg_mu);
+    if (old)
+        fprintf(stderr, "[framegen] released GPU textures (memory pressure / idle)\n");
+}
+static void ensureMemoryWarningObserver(void) {
+#if TARGET_OS_IOS
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        [[NSNotificationCenter defaultCenter]
+            addObserverForName:UIApplicationDidReceiveMemoryWarningNotification
+                        object:nil
+                         queue:nil
+                    usingBlock:^(__unused NSNotification *note) {
+            madeira_fg_release_memory();
+        }];
+    });
+#endif
+}
+void madeira_fg_reset_session(void) {
+    MadeiraFGState *old = nil;
+    pthread_mutex_lock(&g_fg_mu);
+    old = g_fg;
     g_fg = nil;
     g_layers = nil;
+    g_last_present_time = 0;
     atomic_fetch_add(&g_epoch, 1);
     atomic_store(&g_pending_reset_history, 0);
     atomic_store(&g_fg_scene_cuts, 0);
     atomic_store(&g_live, -1);
     pthread_mutex_unlock(&g_fg_mu);
+    (void)old;
 }
 void madeira_fg_set_live_enabled(int enabled) {
     atomic_store(&g_live, enabled < 0 ? -1 : !!enabled);
+    MadeiraFGState *old = nil;
     pthread_mutex_lock(&g_fg_mu);
     // Submitted command buffers retain their textures until their GPU work ends.
+    old = g_fg;
     g_fg = nil;
     atomic_fetch_add(&g_epoch, 1);
     atomic_store(&g_pending_reset_history, 0);
     NSArray<CAMetalLayer *> *layers = g_layers.allObjects;
     pthread_mutex_unlock(&g_fg_mu);
+    if (old && !madeira_fg_hook_enabled())
+        fprintf(stderr, "[framegen] released GPU textures (memory pressure / idle)\n");
     if (madeira_fg_hook_enabled()) dispatch_async(dispatch_get_main_queue(), ^{
         for (CAMetalLayer *layer in layers) layer.framebufferOnly = NO;
     });
@@ -195,6 +233,7 @@ static MadeiraFGState *setup(id<MTLCommandBuffer> cb, CAMetalLayer *layer, id<MT
         s->device = cb.device; s->queue = cb.commandQueue; s->layer = layer;
         s->width = src.width; s->height = src.height; s->format = src.pixelFormat;
         s->resetHud = 1;
+        s->lastActive = s->lastGen = CACurrentMediaTime();
         if (![MTLFXFrameInterpolatorDescriptor supportsDevice:s->device]) return nil;
         MTLFXFrameInterpolatorDescriptor *d = [MTLFXFrameInterpolatorDescriptor new];
         d.inputWidth = d.outputWidth = s->width;
@@ -279,6 +318,17 @@ static int presentLocked(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable, 
         BOOL oneLayer = envf("MADEIRA_FRAMEGEN_ONE_LAYER", 1) != 0;
         if (g_fg && g_fg->layer != layer && oneLayer && now-g_fg->lastActive < 2 &&
             src.width*src.height <= g_fg->width*g_fg->height) return 0;
+        double prevPresent = g_last_present_time;
+        g_last_present_time = now;
+        if (!g_fg) {
+            double cap = mode == 3 ? 1.0 / 30 : mode == 4 ? 1.0 / 40 : mode == 1 ? 1.0 / 60 : 0;
+            if (cap > 0 && cap * 0.5 < 1.0 / (panel * 1.08)) return 0;
+            if (prevPresent > 0) {
+                double dt = now - prevPresent;
+                if (dt > 1.0 / 15.0) return 0;
+                if (cap == 0 && dt < 1.0 / (panel * 0.78)) return 0;
+            }
+        }
         if (!g_fg || g_fg->layer != layer || g_fg->queue != cb.commandQueue ||
             g_fg->width != src.width || g_fg->height != src.height || g_fg->format != src.pixelFormat) {
             atomic_fetch_add(&g_epoch, 1);
@@ -288,10 +338,12 @@ static int presentLocked(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable, 
         if (!s) return 0;
         s->lastActive = now; s->frames++;
         BOOL reset = atomic_exchange(&g_pending_reset_history, 0) != 0;
-        if (reset) { s->havePrev = 0; s->resetHud = 1; s->lastReal = 0; }
+        if (reset) { s->havePrev = 0; s->resetHud = 1; s->lastReal = 0; s->lastExtraWait = 0; }
         double gap = s->lastInput > 0 ? now-s->lastInput : 0;
         s->lastInput = now;
-        MadeiraFGPacing pacing = madeira_fg_pacing(gap, s->ema, now, s->lastReal, mode, panel);
+        double prevExtraWait = s->lastExtraWait;
+        s->lastExtraWait = 0;
+        MadeiraFGPacing pacing = madeira_fg_pacing_v2(gap, prevExtraWait, s->ema, now, s->lastReal, mode, panel);
         s->ema = pacing.ema_dt;
         if (pacing.bypass == 2) {
             s->slow++; s->havePrev = 0; s->resetHud = 1; s->ema = 0; s->lastReal = 0; return 0;
@@ -384,7 +436,10 @@ static int presentLocked(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable, 
         fi.jitterOffsetX = fi.jitterOffsetY = 0; fi.shouldResetHistory = s->resetHud;
         [fi encodeToCommandBuffer:cb];
         s->resetHud = 0;
+        double tWait0 = CACurrentMediaTime();
         id<CAMetalDrawable> extra = [layer nextDrawable];
+        double extraWait = CACurrentMediaTime() - tWait0;
+        s->lastExtraWait = extraWait;
         if (!extra || extra.texture.width != s->width || extra.texture.height != s->height) {
             s->nodraw++; s->lastReal = 0; return 0;
         }
@@ -400,27 +455,50 @@ static int presentLocked(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable, 
         [render setFragmentBuffer:stats offset:0 atIndex:0];
         [render drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [render endEncoding];
         now = CACurrentMediaTime();
-        pacing = madeira_fg_pacing(0, s->ema, now, s->lastReal, mode, panel);
+        pacing = madeira_fg_pacing_v2(0, extraWait, s->ema, now, s->lastReal, mode, panel);
         if (pacing.t_gen <= now+0.001) [cb presentDrawable:extra];
         else [cb presentDrawable:extra atTime:pacing.t_gen];
         [cb presentDrawable:drawable atTime:pacing.t_real];
-        s->lastReal = pacing.t_real; s->generated++;
+        s->lastReal = pacing.t_real; s->lastGen = now; s->generated++;
         if (s->generated == 1 || s->frames % 600 == 0)
-            fprintf(stderr, "[framegen] %llu generated / %llu frames (bypass fast=%llu slow=%llu cap=%llu scenecut=%llu nodraw=%llu), dt=%.1f ms target=%.1f ms panel=%dHz mode=%d\n",
+            fprintf(stderr, "[framegen] %llu generated / %llu frames (bypass fast=%llu slow=%llu cap=%llu scenecut=%llu nodraw=%llu), dt=%.1f ms target=%.1f ms wait=%.1f ms panel=%dHz mode=%d\n",
                     s->generated, s->frames, s->fast, s->slow, s->cap, atomic_load(&g_fg_scene_cuts), s->nodraw,
-                    s->ema*1000, pacing.target_dt*1000, panel, mode);
+                    s->ema*1000, pacing.target_dt*1000, extraWait*1000, panel, mode);
         return 1;
     }
     return 0;
 }
 int madeira_fg_hook_present(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable, int mode, int panel) {
-    if (!cb || !drawable || mode == 2) return 0;
+    if (!cb || !drawable) return 0;
+    ensureMemoryWarningObserver();
     if (pthread_mutex_trylock(&g_fg_mu)) return 0;
     int result = 0;
-    if (!madeira_fg_hook_enabled()) g_fg = nil;
-    else @autoreleasepool {
+    MadeiraFGState *released = nil;
+    if (!madeira_fg_hook_enabled()) {
+        if (g_fg) {
+            released = g_fg;
+            g_fg = nil;
+            atomic_fetch_add(&g_epoch, 1);
+            atomic_store(&g_pending_reset_history, 0);
+        }
+    } else if (mode == 2) {
+        if (g_fg && CACurrentMediaTime() - g_fg->lastGen > 10.0) {
+            released = g_fg;
+            g_fg = nil;
+            atomic_fetch_add(&g_epoch, 1);
+            atomic_store(&g_pending_reset_history, 0);
+        }
+    } else @autoreleasepool {
         result = presentLocked(cb, drawable, mode, panel >= 30 && panel <= 240 ? panel : atomic_load(&g_panel));
+        if (!result && g_fg && CACurrentMediaTime() - g_fg->lastGen > 10.0) {
+            released = g_fg;
+            g_fg = nil;
+            atomic_fetch_add(&g_epoch, 1);
+            atomic_store(&g_pending_reset_history, 0);
+        }
     }
     pthread_mutex_unlock(&g_fg_mu);
+    if (released)
+        fprintf(stderr, "[framegen] released GPU textures (memory pressure / idle)\n");
     return result;
 }

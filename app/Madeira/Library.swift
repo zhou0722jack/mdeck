@@ -246,6 +246,7 @@ struct LibraryEntry: Codable, Identifiable {
         resolution = source.resolution; display = source.display; fpsMode = source.fpsMode
         metalFXUpscale = source.metalFXUpscale; upscaleBackend = source.upscaleBackend
         fsrSharpness = source.fsrSharpness; frameGeneration = source.frameGeneration
+        autoCompanionEco = source.autoCompanionEco; processQoSRules = source.processQoSRules
         reducedX87 = source.reducedX87; fullX87 = source.fullX87
         liveLogs = source.liveLogs; performance = source.performance; touchControls = source.touchControls
         controls = source.controls; controlLayout = source.controlLayout; zones = source.zones
@@ -369,6 +370,13 @@ struct LibraryEntry: Codable, Identifiable {
     /// Experimental MetalFX frame interpolation between the game's frames
     /// (DXMT's present path, MADEIRA_FRAMEGEN); nil = off.
     var frameGeneration: Bool?
+    /// Keep the active rendering game on performance (P) cores and move companion /
+    /// background Windows processes (Steam, CEF, services) to efficiency (E) cores
+    /// (MADEIRA_PROC_AUTO_ECO); nil = off.
+    var autoCompanionEco: Bool?
+    /// Optional per-process P/E-core QoS rules (MADEIRA_PROCESS_QOS), e.g.
+    /// "steamwebhelper.exe=background;steam.exe=utility"; nil = none.
+    var processQoSRules: String?
     /// Supported `MADEIRA_UPSCALE_BACKEND` identifiers.
     static let supportedUpscaleBackends: Set<String> = [
         "metalfx", "fsr1", "metalfx+rcas", "bilinear", "nearest", "area", "bicubic", "lanczos", "nis",
@@ -838,6 +846,12 @@ struct LibraryEntry: Codable, Identifiable {
         // Set or unset, so a previous session's choice never stays.
         if avx == true { setenv("MADEIRA_FEX_AVX", "1", 1) } else { unsetenv("MADEIRA_FEX_AVX") }
         if frameGeneration == true { setenv("MADEIRA_FRAMEGEN", "1", 1) } else { unsetenv("MADEIRA_FRAMEGEN") }
+        if autoCompanionEco == true { setenv("MADEIRA_PROC_AUTO_ECO", "1", 1) } else { unsetenv("MADEIRA_PROC_AUTO_ECO") }
+        if let rules = processQoSRules?.trimmingCharacters(in: .whitespacesAndNewlines), !rules.isEmpty {
+            setenv("MADEIRA_PROCESS_QOS", rules, 1)
+        } else {
+            unsetenv("MADEIRA_PROCESS_QOS")
+        }
         if metalFXUpscale != nil,
            let backend = upscaleBackend,
            Self.supportedUpscaleBackends.contains(backend) {
@@ -1048,12 +1062,20 @@ final class LibraryModel: ObservableObject {
     @Published var liveLogs = false
     @Published var fpsMode = 1
     @Published var frameGenerationLive = false
+    @Published var autoCompanionEcoLive = false
 
     func setFrameGeneration(_ on: Bool) {
         frameGenerationLive = on
         madeira_fg_set_live_enabled(on ? 1 : 0)
         activeEntry?.frameGeneration = on ? true : nil
         ProMotionIntent.apply(mode: ProMotionIntent.supportedMode(fpsMode))
+        saveCurrentProfile()
+    }
+
+    func setAutoCompanionEco(_ on: Bool) {
+        autoCompanionEcoLive = on
+        madeira_proc_qos_set_auto_companion(on ? 1 : 0)
+        activeEntry?.autoCompanionEco = on ? true : nil
         saveCurrentProfile()
     }
     /// The session's controller mode (LibraryEntry.controllerMode): "keys" or nil.
@@ -1788,6 +1810,8 @@ final class LibraryModel: ObservableObject {
         activeEntry = entry; current = entry.id; menu = false; performance = entry.performance; liveLogs = entry.liveLogs
         frameGenerationLive = entry.frameGeneration == true
         madeira_fg_set_live_enabled(frameGenerationLive ? 1 : 0)
+        autoCompanionEcoLive = entry.autoCompanionEco == true
+        madeira_proc_qos_set_auto_companion(autoCompanionEcoLive ? 1 : -1)
         LogStore.shared.setDisplayActive(entry.liveLogs)
         fpsMode = entry.fpsMode; sessionMessage = "Starting…"
         opacity = min(max(entry.controlOpacity ?? 0.7, 0.15), 1)
@@ -2015,6 +2039,7 @@ final class LibraryModel: ObservableObject {
         entry.touchControls = controls.visible
         entry.fpsMode = fpsMode; entry.performance = performance
         entry.frameGeneration = frameGenerationLive ? true : nil
+        entry.autoCompanionEco = autoCompanionEcoLive ? true : nil
         entry.overlayFields = overlayFields
         entry.controlOpacity = opacity; entry.controlSize = controls.sizeScale
         if GamepadInput.keyboardMouseAvailable { entry.controllerMode = controllerMode }
@@ -2068,6 +2093,8 @@ final class LibraryModel: ObservableObject {
         current = nil; activeEntry = nil; menu = false; sessionMessage = ""
         frameGenerationLive = false
         madeira_fg_reset_session()
+        autoCompanionEcoLive = false
+        madeira_proc_qos_reset_session()
         quitRequestedAt = nil; forceCloseOffered = false; dockGameEnded = false; dockGameEndedAt = nil
         displayMode = .fit
         LogStore.shared.setDisplayActive(true)
@@ -5984,6 +6011,10 @@ struct LibraryDetail: View {
                     Text("1.5×").tag(1.5)
                     Text("2×").tag(2.0)
                 }
+                if (entry.metalFXUpscale ?? 0) >= 1.1 {
+                    Text("Tip: 1.5× and 2× upscale above the selected resolution. Lower Resolution to save VRAM and boost FPS.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 if entry.upscaleBackend == "fsr1" || entry.upscaleBackend == "metalfx+rcas" || entry.upscaleBackend == "nis" {
                     let sharpnessBinding = Binding(
                         get: { entry.fsrSharpness ?? 0.8 },
@@ -6125,6 +6156,20 @@ struct LibraryDetail: View {
                 Text("Automatic").tag(0)
                 ForEach([1, 2, 4, 6], id: \.self) { Text("\($0)").tag($0) }
             }
+            Toggle(isOn: Binding(get: { entry.autoCompanionEco ?? false }, set: { entry.autoCompanionEco = $0 ? true : nil })) {
+                compatLabel(L("Background processes on efficiency cores"),
+                            L("Keeps the active game on performance cores and moves Steam, browser helpers and background services to efficiency cores."))
+            }
+            TextField(L("Process core rules (optional)"), text: Binding(
+                get: { entry.processQoSRules ?? "" },
+                set: {
+                    let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                    entry.processQoSRules = trimmed.isEmpty ? nil : trimmed
+                }), prompt: Text("steamwebhelper.exe=background;steam.exe=utility"))
+                .font(.caption.monospaced())
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+                .smartPunctuationOff()
             // Hidden: an old build's switch the D3D9 path no longer needs. A game that has a limit still exports it, and
             // keeps the picker so it can go back to Application default.
             if entry.anisotropyLimit != nil {
@@ -7671,6 +7716,7 @@ struct LibraryHUD: View {
     /// The Session menu's Controller binds page (keyboard-and-mouse mode).
     @State private var bindsPage = false
     @State private var assistPage = false
+    @State private var procQosPage = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
         GeometryReader { geo in
@@ -7701,7 +7747,7 @@ struct LibraryHUD: View {
                 if !model.startingScreen { LibraryFloatingItem(isMenu: true, viewport: geo.size, insets: geo.safeAreaInsets) }
                 if model.menu {
                     Color.black.opacity(SessionMenuBackground.blur ? 0.3 : 0.5).ignoresSafeArea().onTapGesture { model.menu = false }.transition(.opacity)
-                    (bindsPage ? AnyView(bindsMenu) : assistPage ? AnyView(assistMenu) : AnyView(menu))
+                    (bindsPage ? AnyView(bindsMenu) : assistPage ? AnyView(assistMenu) : procQosPage ? AnyView(procQosMenu) : AnyView(menu))
                         .frame(width: min(460, geo.size.width - 32), height: min(650, geo.size.height - geo.safeAreaInsets.top - geo.safeAreaInsets.bottom - 24))
                         .modifier(SessionMenuBackground())
                         .clipShape(RoundedRectangle(cornerRadius: 28))
@@ -7738,7 +7784,7 @@ struct LibraryHUD: View {
         .onAppear { model.saveCurrentProfile() }
         .onChange(of: model.menu) { _, open in
             LibraryController.shared.configure(enabled: model.enabled, ownsInput: open)
-            if !open { bindsPage = false; assistPage = false }
+            if !open { bindsPage = false; assistPage = false; procQosPage = false }
             if !open { model.saveCurrentProfile() }
             if open { eco = madeira_get_eco() != 0; fenceMode = FPSOverlayFenceMode.current }
         }
@@ -8012,6 +8058,26 @@ struct LibraryHUD: View {
         }
     }
 
+    /// Live per-process P-core / E-core scheduler, as a page of the Session menu.
+    private var procQosMenu: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Button("Session", systemImage: "chevron.left") { procQosPage = false }.buttonStyle(.borderless)
+                Spacer()
+                Text("Process core scheduler").font(.headline)
+                Spacer()
+                Button("Reset") {
+                    madeira_proc_qos_clear_overrides()
+                    NotificationCenter.default.post(name: ProcessCoreSchedulerPage.refreshNotification, object: nil)
+                }.buttonStyle(.borderless)
+                Button("Done") { model.menu = false }.buttonStyle(.bordered)
+            }.padding(.horizontal, 22).padding(.top, 22).padding(.bottom, 8)
+            Form {
+                ProcessCoreSchedulerPage(model: model, globalEco: eco)
+            }.scrollContentBackground(.hidden)
+        }
+    }
+
     private var menu: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
@@ -8071,6 +8137,12 @@ struct LibraryHUD: View {
                 Toggle("Eco mode", isOn: Binding(get: { eco }, set: { on in eco = on; madeira_set_eco(on ? 1 : 0) }))
                 Text("Runs the game's threads at a low priority, on the efficiency cores: cooler and slower. Use it while a game loads and turn it off to play.")
                     .font(.caption).foregroundStyle(.secondary)
+                Toggle("Background processes on efficiency cores", isOn: Binding(
+                    get: { model.autoCompanionEcoLive },
+                    set: { model.setAutoCompanionEco($0) }))
+                Text("Keeps the active game on performance cores and moves Steam, browser helpers and background services to efficiency cores.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button("Process core scheduler", systemImage: "cpu") { procQosPage = true }
                 Divider()
                 Text("Mouse & pointer").font(.headline)
                 LibraryPointerSettings()
@@ -9112,5 +9184,148 @@ private struct SmartPunctuationOff: UIViewRepresentable {
 extension View {
     func smartPunctuationOff() -> some View {
         background(SmartPunctuationOff().frame(width: 0, height: 0))
+    }
+}
+
+/// Live in-session Windows process P-core / E-core scheduler (proc_qos_ios.c).
+struct ProcessCoreSchedulerPage: View {
+    static let refreshNotification = Notification.Name("madeira.procQos.refresh")
+
+    struct ProcessRow: Identifiable, Equatable {
+        let pid: UInt32
+        let name: String
+        let threadCount: Int
+        let isActiveGame: Bool
+        let isCompanion: Bool
+        let effectiveMode: Int32
+        let overrideMode: Int32
+        let ruleMode: Int32
+        var id: UInt32 { pid }
+    }
+
+    @ObservedObject var model: LibraryModel
+    var globalEco: Bool
+    @State private var rows: [ProcessRow] = []
+    private let refreshTimer = Timer.publish(every: 1.0, on: .main, in: .common).autoconnect()
+
+    var body: some View {
+        if globalEco {
+            Section {
+                Label("Eco mode is on: all guest threads currently run on efficiency cores.", systemImage: "leaf.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+        }
+        Section {
+            Toggle("Background processes on efficiency cores", isOn: Binding(
+                get: { model.autoCompanionEcoLive },
+                set: {
+                    model.setAutoCompanionEco($0)
+                    reload()
+                }))
+            Text("Keeps the active game on performance cores and moves Steam, browser helpers and background services to efficiency cores.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        Section {
+            if rows.isEmpty {
+                Text("No Windows processes running yet.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(rows) { row in
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 6) {
+                            Text(row.name)
+                                .font(.subheadline.monospaced().weight(row.isActiveGame ? .semibold : .regular))
+                                .lineLimit(1)
+                            if row.isActiveGame {
+                                Text("Rendering")
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 6).padding(.vertical, 2)
+                                    .background(Color.green.opacity(0.22), in: Capsule())
+                                    .foregroundStyle(.green)
+                            }
+                            Spacer(minLength: 4)
+                            HStack(spacing: 4) {
+                                Circle()
+                                    .fill(clusterColor(row.effectiveMode))
+                                    .frame(width: 7, height: 7)
+                                Text(clusterLabel(row.effectiveMode))
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(clusterColor(row.effectiveMode))
+                            }
+                        }
+                        Text(String(format: "PID 0x%04X · %dT", row.pid, row.threadCount))
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                        Picker("Core cluster", selection: Binding(
+                            get: { Int(row.overrideMode) },
+                            set: { mode in
+                                _ = madeira_proc_qos_set_override(row.pid, Int32(mode))
+                                reload()
+                            })) {
+                                Text("Auto").tag(0)
+                                Text("P-core").tag(1)
+                                Text("E-core").tag(2)
+                                Text("BG").tag(3)
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
+        } header: {
+            Text("Running Windows processes")
+        } footer: {
+            Text("iOS schedules threads onto performance (P) or efficiency (E) core clusters via QoS rather than fixed core numbers. Changes apply live.")
+        }
+        .onAppear { reload() }
+        .onReceive(refreshTimer) { _ in reload() }
+        .onReceive(NotificationCenter.default.publisher(for: Self.refreshNotification)) { _ in reload() }
+    }
+
+    private func reload() {
+        var raw = Array(repeating: MadeiraProcQosInfo(), count: 64)
+        let count = Int(madeira_proc_qos_list(&raw, Int32(raw.count)))
+        let mapped: [ProcessRow] = (0..<max(0, count)).map { i in
+            let info = raw[i]
+            let procName: String = withUnsafePointer(to: info.name) {
+                $0.withMemoryRebound(to: CChar.self, capacity: MemoryLayout.size(ofValue: info.name)) {
+                    String(cString: $0)
+                }
+            }
+            return ProcessRow(
+                pid: info.pid,
+                name: procName.isEmpty ? "process" : procName,
+                threadCount: Int(info.thread_count),
+                isActiveGame: info.is_active_game != 0,
+                isCompanion: info.is_companion != 0,
+                effectiveMode: info.effective_mode,
+                overrideMode: info.override_mode,
+                ruleMode: info.rule_mode
+            )
+        }
+        rows = mapped.sorted { a, b in
+            if a.isActiveGame != b.isActiveGame { return a.isActiveGame }
+            if a.isCompanion != b.isCompanion { return !a.isCompanion }
+            return a.pid < b.pid
+        }
+    }
+
+    private func clusterLabel(_ mode: Int32) -> String {
+        switch mode {
+        case 2: return L("E-core")
+        case 3: return L("Background")
+        default: return L("P-core")
+        }
+    }
+
+    private func clusterColor(_ mode: Int32) -> Color {
+        switch mode {
+        case 2: return .teal
+        case 3: return .orange
+        default: return .blue
+        }
     }
 }

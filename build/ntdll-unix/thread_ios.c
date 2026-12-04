@@ -1246,7 +1246,9 @@ static DECLSPEC_NORETURN void pthread_exit_wrapper( int status )
         }
         {
             extern void ios_thread_qos_exit( unsigned tid );   /* MADEIRA_THREAD_QOS */
+            extern void madeira_proc_qos_thread_exit( void *peb );   /* MADEIRA_PROCESS_QOS */
             ios_thread_qos_exit( (unsigned)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread );
+            madeira_proc_qos_thread_exit( NtCurrentTeb()->Peb );
         }
     }
     pthread_exit( UIntToPtr(status) );
@@ -1498,40 +1500,89 @@ static int tq_store( unsigned tid, qos_class_t cls, const char *name )
     return changed;
 }
 
-/* sync.c's ios_eco_apply_self calls this in place of pthread_set_qos_class_self_np */
+/* sync.c's ios_eco_apply_self calls this in place of pthread_set_qos_class_self_np.
+ * Precedence: Global ECO > manual per-process override > MADEIRA_THREAD_QOS
+ *           > MADEIRA_PROCESS_QOS > auto companion E-core > USER_INTERACTIVE. */
+static __thread qos_class_t pq_self_applied;
 int madeira_guest_qos_self( qos_class_t cls, int rel )
 {
-    if (cls == QOS_CLASS_USER_INTERACTIVE && tq_self_tid && tq_enabled())
+    extern void *ios_jit_current_peb( void );
+    extern unsigned int madeira_proc_qos_resolve_for_peb( void *peb, uint64_t now_ns,
+                                                          int *out_mode, int *out_is_override );
+    if (cls == QOS_CLASS_USER_INTERACTIVE)
     {
-        char name[48];
-        qos_class_t want = tq_lookup( tq_self_tid, name );
+        if (!tq_self_tid)
+        {
+            TEB *teb = NtCurrentTeb();
+            if (teb) tq_self_tid = (unsigned)(ULONG_PTR)teb->ClientId.UniqueThread;
+        }
+        int proc_mode = 0, proc_override = 0;
+        qos_class_t proc_cls = (qos_class_t)madeira_proc_qos_resolve_for_peb(
+            ios_jit_current_peb(), clock_gettime_nsec_np( CLOCK_UPTIME_RAW ),
+            &proc_mode, &proc_override );
+        char name[48] = "";
+        qos_class_t thread_cls = (tq_self_tid && tq_enabled()) ? tq_lookup( tq_self_tid, name ) : QOS_CLASS_UNSPECIFIED;
+        qos_class_t want = QOS_CLASS_UNSPECIFIED;
+        int from_thread = 0;
+
+        if (proc_override && proc_cls) want = proc_cls;
+        else if (thread_cls) { want = thread_cls; from_thread = 1; }
+        else if (proc_cls) want = proc_cls;
+
         if (want)
         {
             int r = pthread_set_qos_class_self_np( want, 0 );
-            if (want != tq_self_applied)
+            if (from_thread)
             {
-                tq_self_applied = want;
-                dprintf( 2, "[thread-qos] %04x %s -> %s%s\n", tq_self_tid, name,
-                         tq_class_name( want ), r ? " REFUSED, stays user-interactive" : "" );
+                pq_self_applied = QOS_CLASS_UNSPECIFIED;
+                if (want != tq_self_applied)
+                {
+                    tq_self_applied = want;
+                    dprintf( 2, "[thread-qos] %04x %s -> %s%s\n", tq_self_tid, name,
+                             tq_class_name( want ), r ? " REFUSED, stays user-interactive" : "" );
+                }
+            }
+            else
+            {
+                tq_self_applied = QOS_CLASS_UNSPECIFIED;
+                if (want != pq_self_applied)
+                {
+                    pq_self_applied = want;
+                    dprintf( 2, "[proc-qos] tid=%04x -> %s%s\n", tq_self_tid,
+                             tq_class_name( want ), r ? " REFUSED, stays user-interactive" : "" );
+                }
             }
             if (!r) return 0;
         }
-        else if (tq_self_applied)
+        else if (tq_self_applied || pq_self_applied)
         {
+            if (tq_self_applied)
+                dprintf( 2, "[thread-qos] %04x (no rule now) -> user-interactive\n", tq_self_tid );
             tq_self_applied = QOS_CLASS_UNSPECIFIED;
-            dprintf( 2, "[thread-qos] %04x (no rule now) -> user-interactive\n", tq_self_tid );
+            pq_self_applied = QOS_CLASS_UNSPECIFIED;
         }
     }
-    else if (cls != QOS_CLASS_USER_INTERACTIVE) tq_self_applied = QOS_CLASS_UNSPECIFIED;   /* ECO class */
+    else
+    {
+        tq_self_applied = QOS_CLASS_UNSPECIFIED;   /* ECO class */
+        pq_self_applied = QOS_CLASS_UNSPECIFIED;
+    }
     return pthread_set_qos_class_self_np( cls, rel );
 }
 
-/* start_thread, once the TEB is published: a thread named before it ran */
-static void ios_thread_qos_start( unsigned tid )
+/* start_thread, once the TEB is published: apply thread-level and process-level QoS. */
+static void ios_thread_qos_start( TEB *teb )
 {
     extern void ios_eco_apply_self(void);
+    extern void madeira_proc_qos_thread_enter( void *peb, uint32_t pid, const uint16_t *wstr, size_t wchars );
+    unsigned tid = (unsigned)(ULONG_PTR)teb->ClientId.UniqueThread;
+    unsigned pid = (unsigned)(ULONG_PTR)teb->ClientId.UniqueProcess;
+    RTL_USER_PROCESS_PARAMETERS *pp = teb->Peb ? teb->Peb->ProcessParameters : NULL;
     tq_self_tid = tid;
-    if (tq_enabled() && tq_lookup( tid, NULL )) ios_eco_apply_self();
+    madeira_proc_qos_thread_enter( teb->Peb, pid,
+                                   pp ? pp->ImagePathName.Buffer : NULL,
+                                   pp ? pp->ImagePathName.Length / sizeof(WCHAR) : 0 );
+    ios_eco_apply_self();
 }
 
 /* thread exit: a reused tid must not inherit the class */
@@ -1626,7 +1677,7 @@ static void start_thread( TEB *teb )
                 (unsigned int)(ULONG_PTR)teb->ClientId.UniqueThread, raw, (void *)teb,
                 raw == teb ? "MATCH" : "MISMATCH");
     }
-    ios_thread_qos_start( (unsigned)(ULONG_PTR)teb->ClientId.UniqueThread );   /* MADEIRA_THREAD_QOS */
+    ios_thread_qos_start( teb );   /* MADEIRA_THREAD_QOS + MADEIRA_PROCESS_QOS */
     server_init_thread( thread_data->start, &suspend );
     signal_start_thread( thread_data->start, thread_data->param, suspend, teb );
 }

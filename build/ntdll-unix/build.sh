@@ -78,6 +78,18 @@ compile_one "$BUILD_DIR/steam_cef_guard.c" "steam_cef_guard"
 compile_one "$BUILD_DIR/steam_cef_pools.c" "steam_cef_pools"
 compile_one "$BUILD_DIR/steam_hotspot.c" "steam_hotspot"
 compile_one "$BUILD_DIR/steam_compile_log.c" "steam_compile_log"
+echo -n "  proc_qos_ios... "
+if xcrun -sdk iphoneos clang \
+    -arch arm64 -isysroot "$SDK" -miphoneos-version-min=17.0 \
+    -O2 -fPIC -fvisibility=hidden -fno-stack-protector -fno-strict-aliasing -Wall -Wextra -Werror \
+    -c "$BUILD_DIR/proc_qos_ios.c" -o "$OBJ_DIR/proc_qos_ios.o" 2>"$OBJ_DIR/proc_qos_ios.err"; then
+    echo "OK"
+    SUCCEEDED=$((SUCCEEDED + 1))
+else
+    echo "FAILED"
+    FAILED=$((FAILED + 1))
+    FAILED_FILES="$FAILED_FILES proc_qos_ios"
+fi
 GNUTLS_PREFIX="$REPO_ROOT/toolchains/gnutls-ios"
 compile_unixlib() {
     local src=$1 name=$2 prefix=$3
@@ -301,6 +313,7 @@ echo ""
 echo "=== Building libntdll_unix.a ==="
 ar rcs "$OBJ_DIR/libntdll_unix.a" \
     "$OBJ_DIR/steam_cef_guard.o" "$OBJ_DIR/steam_cef_pools.o" "$OBJ_DIR/steam_hotspot.o" "$OBJ_DIR/steam_compile_log.o" \
+    "$OBJ_DIR/proc_qos_ios.o" \
     "$OBJ_DIR/audio_null_ios.o" "$OBJ_DIR/madsync.o" "$OBJ_DIR/nsi_unixlib_ios.o" \
     "$OBJ_DIR/nsi_network_ios.o" "$OBJ_DIR/nsi_ndis.o" "$OBJ_DIR/nsi_ip.o" \
     "$OBJ_DIR/gnutls_symtab_ios.o" "$OBJ_DIR/ws2_32_unixlib.o" \
@@ -323,7 +336,16 @@ for symbol in ios_steam_cef_allocation_result ios_steam_cef_process_exit ios_ste
               ios_steam_cef_grants_mark_dead ios_steam_cef_reap_dead ios_steam_cef_reap_dead_wait \
               madeira_steam_cef_prepare_pools madeira_steam_cef_prepare_pools_logged madeira_steam_cef_prepared_pool_count \
               ios_steam_hotspot_set_main ios_steam_hotspot_set_active ios_steam_hotspot_configure \
-              ios_steam_compile_log_configure ios_steam_compile_log_set_active; do
+              ios_steam_compile_log_configure ios_steam_compile_log_set_active \
+              madeira_proc_qos_register madeira_proc_qos_register_utf16 madeira_proc_qos_unregister \
+              madeira_proc_qos_thread_enter madeira_proc_qos_thread_exit \
+              madeira_proc_qos_note_present madeira_proc_qos_resolve_for_peb \
+              madeira_proc_qos_list madeira_proc_qos_set_override madeira_proc_qos_clear_overrides \
+              madeira_proc_qos_set_auto_companion madeira_proc_qos_get_auto_companion \
+              madeira_proc_qos_reload_rules madeira_proc_qos_reset_session \
+              madeira_proc_qos_has_active_game madeira_proc_qos_cef_note_alloc_fail \
+              madeira_proc_qos_cef_note_exit madeira_proc_qos_cef_spawn_blocked \
+              ios_dead_reclaim_register_peb; do
     if ! grep -Eq "[[:space:]]_${symbol}$" <<<"$cef_symbols"; then
         echo "ERROR: libntdll_unix.a is missing $symbol" >&2
         exit 1

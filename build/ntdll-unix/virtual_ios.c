@@ -47,6 +47,7 @@
 #include <sys/mman.h>
 #include <limits.h>
 #include <pthread.h>
+#include <sched.h>
 #include <sys/ioctl.h>
 #ifdef WINE_IOS
 /* Minimal Mach API decls to avoid <mach/mach.h>'s host_page_size symbol
@@ -7956,9 +7957,14 @@ struct file_view
     size_t        size;          /* size in bytes */
     unsigned int  protect;       /* protection for all pages at allocation time and SEC_* flags */
     unsigned int  ios_flags;     /* IOS_VIEW_* */
+    void         *owner_peb;     /* owning pseudo-process PEB at create_view time */
+    uint32_t      owner_gen;     /* generation of owner_peb (ABA guard for PEB VA reuse) */
 };
-#define IOS_VIEW_QUARANTINED 0x4   /* a dead thread's stack held by the stack quarantine */
-#define IOS_VIEW_WOW_CPU     0x8   /* [wow-cpu-pool]: the WoW64 CPU module (xtajit.dll) */
+#define IOS_VIEW_QUARANTINED  0x4   /* a dead thread's stack held by the stack quarantine */
+#define IOS_VIEW_WOW_CPU      0x8   /* [wow-cpu-pool]: the WoW64 CPU module (xtajit.dll) */
+#define IOS_VIEW_DEAD_ADVISED 0x10  /* [dead-reclaim]: MADV_FREE applied after owner process exited */
+#define IOS_VIEW_JIT_ALIASED  0x20  /* [dead-reclaim]: view had anon-RWX vm_remap onto JIT pool (never MADV_FREE) */
+#define IOS_VIEW_THREAD_STACK 0x40  /* [dead-reclaim]: thread stack view (may host shared futex_entry nodes) */
 
 /* per-page protection flags */
 #define VPROT_READ       0x01
@@ -13592,6 +13598,609 @@ int ios_jit_mark_ec_range( const void *addr, size_t size )
  * would make arm64x_check_call BL into x86-64 bytes as if ARM64). */
 static void clear_arm64ec_range( const void *addr, size_t size );
 
+/* ---- Dead child private-view reclamation (MADV_FREE, non-JIT/non-exec) ----
+ * When a 64-bit child pseudo-process (e.g. steamwebhelper.exe) exits,
+ * ios_jit_reclaim_process() reclaims its JIT-pool slots and CEF big grants,
+ * but its private anonymous NtAllocateVirtualMemory heap views stay resident/
+ * compressed in iOS RAM (~200-350 MB per dead child).
+ *
+ * After IOS_POOL_REUSE_GRACE_SEC (3 s), advise ONLY strictly private, non-exec,
+ * non-JIT committed runs inside >= 256 KB valloc views belonging to the exact
+ * (owner_peb, owner_gen) with MADV_FREE. Virtual mappings and views_tree stay
+ * intact; physical pages become reclaimable by iOS under memory pressure.
+ *
+ * Lock order (strictly leaf):
+ *   ios_dead_reclaim_lock is NEVER acquired while holding ios_pool_lock, and
+ *   NEVER acquires virtual_mutex, ios_pool_lock, or any other lock while held.
+ *   Callers holding virtual_mutex (create_view, ios_dead_reclaim_sweep_locked)
+ *   may take ios_dead_reclaim_lock transiently and release it before walking
+ *   views_tree or calling madvise/dprintf.
+ *
+ * ml87 invariant: NEVER call MADV_FREE on JIT-pool RX/RW alias pages, region C,
+ * or any view that ever received an anon-RWX vm_remap onto the JIT pool. */
+/* BEGIN_IOS_DEAD_RECLAIM_CORE */
+#define IOS_DEAD_PEB_MAP_MAX   64
+#define IOS_DEAD_PENDING_MAX   32
+#define IOS_DEAD_VIEW_MIN_SIZE (256u * 1024u)
+
+struct ios_dead_peb_slot
+{
+    void    *peb;
+    uint32_t gen;
+    int      alive;
+};
+
+struct ios_dead_pending_entry
+{
+    void    *peb;
+    uint32_t gen;
+    time_t   died_at;
+};
+
+static pthread_mutex_t ios_dead_reclaim_lock = PTHREAD_MUTEX_INITIALIZER;
+static void *ios_initial_session_peb;
+static uint32_t ios_dead_next_gen = 1;
+static struct ios_dead_peb_slot ios_dead_peb_map[IOS_DEAD_PEB_MAP_MAX];
+static struct ios_dead_pending_entry ios_dead_pending[IOS_DEAD_PENDING_MAX];
+static int ios_dead_pending_count;
+static time_t ios_dead_last_sweep;
+
+static int ios_dead_reclaim_enabled( void )
+{
+    static int cached = -1;
+    int val = __atomic_load_n( &cached, __ATOMIC_ACQUIRE );
+    if (val < 0)
+    {
+        const char *e = getenv( "MADEIRA_DEAD_CHILD_RECLAIM" );   /* 0: keep exited child processes' private anonymous heap pages resident (default 1: MADV_FREE non-exec committed views after 3 s grace) */
+        val = !(e && e[0] == '0' && !e[1]);
+        __atomic_store_n( &cached, val, __ATOMIC_RELEASE );
+    }
+    return val;
+}
+
+static uint32_t ios_dead_alloc_gen_locked( void )
+{
+    uint32_t gen = ios_dead_next_gen++;
+    if (!gen) gen = ios_dead_next_gen++;
+    return gen;
+}
+
+void ios_dead_reclaim_register_peb( void *peb, int is_initial )
+{
+    int i, slot = -1, empty = -1, dead_slot = -1, oldest = -1;
+    uint32_t new_gen;
+
+    if (!peb) return;
+    pthread_mutex_lock( &ios_dead_reclaim_lock );
+    if (is_initial) __atomic_store_n( &ios_initial_session_peb, peb, __ATOMIC_RELEASE );
+
+    /* Cancel any stale pending dead entry for this PEB (safe PEB VA reuse / ABA). */
+    {
+        int n = ios_dead_pending_count;
+        for (i = 0; i < n; )
+        {
+            if (ios_dead_pending[i].peb == peb)
+            {
+                ios_dead_pending[i] = ios_dead_pending[--n];
+                continue;
+            }
+            i++;
+        }
+        __atomic_store_n( &ios_dead_pending_count, n, __ATOMIC_RELEASE );
+    }
+
+    {
+        void *init_peb = __atomic_load_n( &ios_initial_session_peb, __ATOMIC_RELAXED );
+        for (i = 0; i < IOS_DEAD_PEB_MAP_MAX; i++)
+        {
+            if (ios_dead_peb_map[i].peb == peb) { slot = i; break; }
+            if (!ios_dead_peb_map[i].peb && empty < 0) empty = i;
+            if (ios_dead_peb_map[i].peb && ios_dead_peb_map[i].peb != init_peb)
+            {
+                if (!ios_dead_peb_map[i].alive &&
+                    (dead_slot < 0 || ios_dead_peb_map[i].gen < ios_dead_peb_map[dead_slot].gen))
+                    dead_slot = i;
+                if (oldest < 0 || ios_dead_peb_map[i].gen < ios_dead_peb_map[oldest].gen)
+                    oldest = i;
+            }
+        }
+    }
+    if (slot < 0) slot = (empty >= 0) ? empty : (dead_slot >= 0 ? dead_slot : oldest);
+    if (slot >= 0)
+    {
+        new_gen = ios_dead_alloc_gen_locked();
+        ios_dead_peb_map[slot].peb   = peb;
+        ios_dead_peb_map[slot].gen   = new_gen;
+        ios_dead_peb_map[slot].alive = 1;
+    }
+    pthread_mutex_unlock( &ios_dead_reclaim_lock );
+}
+
+static void ios_dead_reclaim_lookup_peb( void *peb, uint32_t *out_gen )
+{
+    uint32_t gen = 0;
+    int i;
+
+    if (peb)
+    {
+        pthread_mutex_lock( &ios_dead_reclaim_lock );
+        for (i = 0; i < IOS_DEAD_PEB_MAP_MAX; i++)
+        {
+            if (ios_dead_peb_map[i].peb == peb)
+            {
+                if (ios_dead_peb_map[i].alive)
+                    gen = ios_dead_peb_map[i].gen;
+                break;
+            }
+        }
+        pthread_mutex_unlock( &ios_dead_reclaim_lock );
+    }
+    *out_gen = gen;
+}
+
+static void ios_dead_reclaim_enqueue_at( void *peb, time_t now )
+{
+    uint32_t gen = 0;
+    int i, found_alive = 0, n;
+
+    if (!peb) return;
+    pthread_mutex_lock( &ios_dead_reclaim_lock );
+    if (peb == __atomic_load_n( &ios_initial_session_peb, __ATOMIC_RELAXED ))
+    {
+        pthread_mutex_unlock( &ios_dead_reclaim_lock );
+        return;
+    }
+    for (i = 0; i < IOS_DEAD_PEB_MAP_MAX; i++)
+    {
+        if (ios_dead_peb_map[i].peb == peb)
+        {
+            if (ios_dead_peb_map[i].alive && ios_dead_peb_map[i].gen)
+            {
+                gen = ios_dead_peb_map[i].gen;
+                ios_dead_peb_map[i].alive = 0;
+                found_alive = 1;
+            }
+            break;
+        }
+    }
+    if (found_alive)
+    {
+        n = ios_dead_pending_count;
+        for (i = 0; i < n; i++)
+        {
+            if (ios_dead_pending[i].peb == peb && ios_dead_pending[i].gen == gen)
+            {
+                found_alive = 0;
+                break;
+            }
+        }
+        if (found_alive && n < IOS_DEAD_PENDING_MAX)
+        {
+            ios_dead_pending[n].peb     = peb;
+            ios_dead_pending[n].gen     = gen;
+            ios_dead_pending[n].died_at = now;
+            __atomic_store_n( &ios_dead_pending_count, n + 1, __ATOMIC_RELEASE );
+        }
+    }
+    pthread_mutex_unlock( &ios_dead_reclaim_lock );
+}
+
+static int ios_dead_reclaim_pop_matured( time_t now, struct ios_dead_pending_entry *out, int cap )
+{
+    int i, n, popped = 0;
+
+    pthread_mutex_lock( &ios_dead_reclaim_lock );
+    n = ios_dead_pending_count;
+    for (i = 0; i < n; )
+    {
+        if (now >= ios_dead_pending[i].died_at &&
+            now - ios_dead_pending[i].died_at >= IOS_POOL_REUSE_GRACE_SEC)
+        {
+            if (popped < cap) out[popped++] = ios_dead_pending[i];
+            ios_dead_pending[i] = ios_dead_pending[--n];
+            continue;
+        }
+        i++;
+    }
+    __atomic_store_n( &ios_dead_pending_count, n, __ATOMIC_RELEASE );
+    pthread_mutex_unlock( &ios_dead_reclaim_lock );
+    return popped;
+}
+
+static int ios_dead_reclaim_overlaps_jit_pool( uintptr_t base, size_t size,
+                                               uintptr_t rx, uintptr_t rw, size_t pool_size,
+                                               uintptr_t low_rx, uintptr_t low_rw, size_t low_size )
+{
+    uintptr_t end;
+
+    if (!size) return 0;
+    end = (size > ~(uintptr_t)0 - base) ? ~(uintptr_t)0 : base + size;
+    if (pool_size)
+    {
+        uintptr_t rx_end = (pool_size > ~(uintptr_t)0 - rx) ? ~(uintptr_t)0 : rx + pool_size;
+        uintptr_t rw_end = (pool_size > ~(uintptr_t)0 - rw) ? ~(uintptr_t)0 : rw + pool_size;
+        if (rx && base < rx_end && end > rx) return 1;
+        if (rw && base < rw_end && end > rw) return 1;
+    }
+    if (low_size)
+    {
+        uintptr_t lrx_end = (low_size > ~(uintptr_t)0 - low_rx) ? ~(uintptr_t)0 : low_rx + low_size;
+        uintptr_t lrw_end = (low_size > ~(uintptr_t)0 - low_rw) ? ~(uintptr_t)0 : low_rw + low_size;
+        if (low_rx && base < lrx_end && end > low_rx) return 1;
+        if (low_rw && base < lrw_end && end > low_rw) return 1;
+        if (pool_size && rw && low_rw && rw > low_rw && base < rw && end > low_rw) return 1;
+    }
+    return 0;
+}
+
+static int ios_dead_reclaim_view_eligible( const struct file_view *view, void *dead_peb, uint32_t dead_gen,
+                                           const struct file_view *ec_view,
+                                           uintptr_t rx, uintptr_t rw, size_t pool_size,
+                                           uintptr_t low_rx, uintptr_t low_rw, size_t low_size )
+{
+    if (!view || !dead_peb || !dead_gen) return 0;
+    if (view == ec_view) return 0;
+    if (view->owner_peb != dead_peb || view->owner_gen != dead_gen) return 0;
+    if (!is_view_valloc( view )) return 0;
+    if (view->protect & (SEC_IMAGE | VPROT_SYSTEM | VPROT_PLACEHOLDER |
+                         VPROT_FREE_PLACEHOLDER | VPROT_EXEC | VPROT_ARM64EC))
+        return 0;
+    if (view->ios_flags & (IOS_VIEW_QUARANTINED | IOS_VIEW_WOW_CPU |
+                           IOS_VIEW_DEAD_ADVISED | IOS_VIEW_JIT_ALIASED |
+                           IOS_VIEW_THREAD_STACK))
+        return 0;
+    if (view->size < IOS_DEAD_VIEW_MIN_SIZE) return 0;
+    if (ios_dead_reclaim_overlaps_jit_pool( (uintptr_t)view->base, view->size,
+                                            rx, rw, pool_size, low_rx, low_rw, low_size ))
+        return 0;
+    return 1;
+}
+
+static size_t ios_dead_reclaim_advise_runs( char *base, size_t size, size_t step, size_t host_step,
+                                            BYTE (*page_vprot_fn)( const void * ),
+                                            BYTE (*host_vprot_fn)( const void * ),
+                                            int (*advise_fn)( void *, size_t, int ) )
+{
+    char *p, *end, *run_start = NULL;
+    size_t advised = 0;
+
+    if (!base || !size || !step) return 0;
+    if (size > ~(uintptr_t)0 - (uintptr_t)base) return 0;
+    end = base + size;
+
+    for (p = base; p < end; )
+    {
+        size_t chunk = (size_t)(end - p) < step ? (size_t)(end - p) : step;
+        BYTE vp = page_vprot_fn( p );
+        int ok = (vp & VPROT_COMMITTED) && !(vp & VPROT_EXEC);
+
+        if (ok && host_step > step && host_vprot_fn && (host_vprot_fn( p ) & VPROT_EXEC))
+            ok = 0;
+
+        if (ok)
+        {
+            if (!run_start) run_start = p;
+        }
+        else if (run_start)
+        {
+            size_t run_len = (size_t)(p - run_start);
+            if (advise_fn( run_start, run_len, MADV_FREE ) == 0)
+                advised += run_len;
+            run_start = NULL;
+        }
+        p += chunk;
+    }
+    if (run_start)
+    {
+        size_t run_len = (size_t)(end - run_start);
+        if (advise_fn( run_start, run_len, MADV_FREE ) == 0)
+            advised += run_len;
+    }
+    return advised;
+}
+
+/* Shared futex queue layout exported by sync.o (ios_get_shared_futex_queues),
+ * matching build/ntdll-unix/patches/0002-futex-queue-cachelines.patch. */
+#define IOS_DEAD_FUTEX_BUCKETS    256
+#define IOS_DEAD_FUTEX_STRIDE     128
+#define IOS_DEAD_FUTEX_MAX_STEPS  4096
+#define IOS_DEAD_FUTEX_LOCK_TRIES 256
+#define IOS_DEAD_BATCH_MAX        256
+
+struct ios_dead_range
+{
+    uintptr_t base;
+    uintptr_t end;
+};
+
+struct ios_dead_list_link
+{
+    void *next;
+    void *prev;
+};
+
+struct ios_dead_futex_queue
+{
+    struct ios_dead_list_link list; /* offset 0: next, offset 8: prev */
+    int32_t          lock;          /* offset 16: 0 = unlocked, -1 = locked */
+    volatile int32_t waiters;       /* offset 20 */
+    uint8_t          pad[IOS_DEAD_FUTEX_STRIDE - 24];
+};
+_Static_assert( offsetof(struct ios_dead_futex_queue, list.next) == 0, "dead-reclaim futex next offset" );
+_Static_assert( offsetof(struct ios_dead_futex_queue, list.prev) == 8, "dead-reclaim futex prev offset" );
+_Static_assert( offsetof(struct ios_dead_futex_queue, lock) == 16, "dead-reclaim futex lock offset" );
+_Static_assert( offsetof(struct ios_dead_futex_queue, waiters) == 20, "dead-reclaim futex waiters offset" );
+_Static_assert( sizeof(struct ios_dead_futex_queue) == IOS_DEAD_FUTEX_STRIDE, "dead-reclaim futex stride" );
+
+struct ios_dead_futex_entry
+{
+    struct ios_dead_list_link list; /* offset 0: next, offset 8: prev */
+    const void      *addr;          /* offset 16 */
+    uint32_t         tid;           /* offset 24 */
+};
+_Static_assert( offsetof(struct ios_dead_futex_entry, list.next) == 0, "dead-reclaim futex entry next offset" );
+_Static_assert( offsetof(struct ios_dead_futex_entry, list.prev) == 8, "dead-reclaim futex entry prev offset" );
+_Static_assert( offsetof(struct ios_dead_futex_entry, addr) == 16, "dead-reclaim futex entry addr offset" );
+_Static_assert( offsetof(struct ios_dead_futex_entry, tid) == 24, "dead-reclaim futex entry tid offset" );
+
+static int ios_dead_range_overlaps_entry( uintptr_t addr, const struct ios_dead_range *ranges, size_t nranges )
+{
+    uintptr_t entry_end = (sizeof(struct ios_dead_futex_entry) > ~(uintptr_t)0 - addr)
+                          ? ~(uintptr_t)0
+                          : addr + sizeof(struct ios_dead_futex_entry);
+    size_t i;
+
+    for (i = 0; i < nranges; i++)
+        if (addr < ranges[i].end && entry_end > ranges[i].base)
+            return 1;
+    return 0;
+}
+
+static int ios_dead_futex_trylock( int32_t *lock )
+{
+    int tries;
+
+    for (tries = 0; tries < IOS_DEAD_FUTEX_LOCK_TRIES; tries++)
+    {
+        int32_t expected = 0;
+        if (__atomic_compare_exchange_n( lock, &expected, -1, 0,
+                                         __ATOMIC_ACQUIRE, __ATOMIC_RELAXED ))
+            return 1;
+        if ((tries & 15) == 15) sched_yield();
+        else
+        {
+#if defined(__aarch64__)
+            __asm__ __volatile__( "yield" ::: "memory" );
+#elif defined(__x86_64__) || defined(__i386__)
+            __asm__ __volatile__( "pause" ::: "memory" );
+#endif
+        }
+    }
+    return 0;
+}
+
+/* Unlink any stale stack-allocated futex_entry nodes living inside candidate
+ * dead views from ios_shared_futex_queues[256] BEFORE calling MADV_FREE.
+ * Uses a bounded trylock on each bucket (NEVER spins indefinitely while
+ * virtual_mutex is held, avoiding lock-order inversion with PE RtlWaitOnAddress
+ * compare_addr page faults). Returns 0 on full pass, -1 if any bucket was busy
+ * or exceeded IOS_DEAD_FUTEX_MAX_STEPS (caller MUST fail closed and skip MADV_FREE). */
+static int ios_dead_reclaim_unlink_futex_ranges( void *queues_base,
+                                                 const struct ios_dead_range *ranges,
+                                                 size_t nranges,
+                                                 unsigned int *out_unlinked )
+{
+    char *base = (char *)queues_base;
+    unsigned int unlinked = 0;
+    int b;
+
+    if (out_unlinked) *out_unlinked = 0;
+    if (!base || !ranges || !nranges) return 0;
+
+    for (b = 0; b < IOS_DEAD_FUTEX_BUCKETS; b++)
+    {
+        struct ios_dead_futex_queue *q = (struct ios_dead_futex_queue *)(base + (size_t)b * IOS_DEAD_FUTEX_STRIDE);
+        void *head = (void *)&q->list;
+        void *cur;
+        unsigned int steps = 0;
+        int overflow = 0;
+
+        if (!ios_dead_futex_trylock( &q->lock ))
+        {
+            if (out_unlinked) *out_unlinked = unlinked;
+            return -1;
+        }
+
+        cur = q->list.next;
+        if (cur && cur != head)
+        {
+            while (cur != head && steps < IOS_DEAD_FUTEX_MAX_STEPS)
+            {
+                struct ios_dead_futex_entry *e;
+                void *next, *prev;
+
+                if (!cur || ((uintptr_t)cur & 7u) != 0) break;
+                e = (struct ios_dead_futex_entry *)cur;
+                next = e->list.next;
+                prev = e->list.prev;
+                steps++;
+
+                if (ios_dead_range_overlaps_entry( (uintptr_t)cur, ranges, nranges ))
+                {
+                    struct ios_dead_list_link *prev_link, *next_link;
+                    int32_t w;
+
+                    if (!prev || !next || ((uintptr_t)prev & 7u) != 0 || ((uintptr_t)next & 7u) != 0)
+                        break;
+                    prev_link = (struct ios_dead_list_link *)prev;
+                    next_link = (struct ios_dead_list_link *)next;
+                    if (prev_link->next != cur || next_link->prev != cur)
+                        break;
+
+                    prev_link->next = next;
+                    next_link->prev = prev;
+                    e->list.next = NULL;
+                    e->list.prev = NULL;
+                    e->addr = NULL;
+
+                    w = __atomic_load_n( &q->waiters, __ATOMIC_RELAXED );
+                    while (w > 0 && !__atomic_compare_exchange_n( &q->waiters, &w, w - 1, 0,
+                                                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED ))
+                        ;
+                    unlinked++;
+                }
+                cur = next;
+            }
+            if (cur != head && steps >= IOS_DEAD_FUTEX_MAX_STEPS)
+                overflow = 1;
+        }
+
+        __atomic_store_n( &q->lock, 0, __ATOMIC_RELEASE );
+        if (overflow)
+        {
+            if (out_unlinked) *out_unlinked = unlinked;
+            return -1;
+        }
+    }
+
+    if (out_unlinked) *out_unlinked = unlinked;
+    return 0;
+}
+/* END_IOS_DEAD_RECLAIM_CORE */
+
+static void ios_dead_reclaim_current_owner( void **out_peb, uint32_t *out_gen )
+{
+    void *peb = ios_jit_current_peb();
+    uint32_t gen = 0;
+
+    ios_dead_reclaim_lookup_peb( peb, &gen );
+    *out_peb = peb;
+    *out_gen = gen;
+}
+
+static void ios_dead_reclaim_enqueue( void *peb )
+{
+    if (!ios_dead_reclaim_enabled()) return;
+    ios_dead_reclaim_enqueue_at( peb, time( NULL ) );
+}
+
+static void ios_dead_reclaim_flush_batch( void *futex_queues,
+                                          struct file_view **batch_views,
+                                          const struct ios_dead_range *batch_ranges,
+                                          size_t nbatch,
+                                          unsigned int *advised_views,
+                                          uint64_t *advised_bytes,
+                                          unsigned int *total_unlinked )
+{
+    unsigned int batch_unlinked = 0;
+    size_t i;
+
+    if (!nbatch) return;
+    if (ios_dead_reclaim_unlink_futex_ranges( futex_queues, batch_ranges, nbatch, &batch_unlinked ) < 0)
+        return; /* busy futex bucket: fail closed, skip advising & keep IOS_VIEW_DEAD_ADVISED unset */
+
+    *total_unlinked += batch_unlinked;
+    for (i = 0; i < nbatch; i++)
+    {
+        struct file_view *view = batch_views[i];
+        size_t got = ios_dead_reclaim_advise_runs( (char *)view->base, view->size, page_size,
+                                                   host_page_size, get_page_vprot, get_host_page_vprot,
+                                                   madvise );
+        view->ios_flags |= IOS_VIEW_DEAD_ADVISED;
+        if (got)
+        {
+            (*advised_views)++;
+            *advised_bytes += got;
+        }
+    }
+}
+
+static void ios_dead_reclaim_sweep_locked( void )
+{
+    extern void *ios_get_shared_futex_queues( void );
+    struct ios_dead_pending_entry matured[IOS_DEAD_PENDING_MAX];
+    int m, count;
+    uintptr_t rx, rw, low_rx, low_rw;
+    size_t pool_size, low_size;
+    void *init_peb, *futex_queues;
+
+    if (!ios_dead_reclaim_enabled()) return;
+    if (__atomic_load_n( &ios_dead_pending_count, __ATOMIC_ACQUIRE ) <= 0) return;
+
+    count = ios_dead_reclaim_pop_matured( time( NULL ), matured, IOS_DEAD_PENDING_MAX );
+    if (!count) return;
+
+    rx           = (uintptr_t)ios_jit_rx_base_global;
+    rw           = (uintptr_t)ios_jit_rw_base_global;
+    pool_size    = ios_jit_pool_size_global;
+    low_rx       = ios_jit_low_rx_global;
+    low_rw       = ios_jit_low_rw_global;
+    low_size     = ios_jit_low_size_global;
+    init_peb     = __atomic_load_n( &ios_initial_session_peb, __ATOMIC_ACQUIRE );
+    futex_queues = ios_get_shared_futex_queues();
+
+    for (m = 0; m < count; m++)
+    {
+        void *dead_peb = matured[m].peb;
+        uint32_t dead_gen = matured[m].gen;
+        struct file_view *view;
+        struct file_view *batch_views[IOS_DEAD_BATCH_MAX];
+        struct ios_dead_range batch_ranges[IOS_DEAD_BATCH_MAX];
+        size_t nbatch = 0;
+        unsigned int advised_views = 0, total_unlinked = 0;
+        uint64_t advised_bytes = 0;
+
+        if (!dead_peb || !dead_gen || dead_peb == init_peb) continue;
+
+        WINE_RB_FOR_EACH_ENTRY( view, &views_tree, struct file_view, entry )
+        {
+            uintptr_t vb, ve;
+            if (!ios_dead_reclaim_view_eligible( view, dead_peb, dead_gen, arm64ec_view,
+                                                 rx, rw, pool_size, low_rx, low_rw, low_size ))
+                continue;
+
+            vb = (uintptr_t)view->base;
+            ve = (view->size > ~(uintptr_t)0 - vb) ? ~(uintptr_t)0 : vb + view->size;
+            batch_views[nbatch]       = view;
+            batch_ranges[nbatch].base = vb;
+            batch_ranges[nbatch].end  = ve;
+            nbatch++;
+            if (nbatch == IOS_DEAD_BATCH_MAX)
+            {
+                ios_dead_reclaim_flush_batch( futex_queues, batch_views, batch_ranges, nbatch,
+                                              &advised_views, &advised_bytes, &total_unlinked );
+                nbatch = 0;
+            }
+        }
+        if (nbatch)
+            ios_dead_reclaim_flush_batch( futex_queues, batch_views, batch_ranges, nbatch,
+                                          &advised_views, &advised_bytes, &total_unlinked );
+
+        if (advised_views || total_unlinked)
+        {
+            if (total_unlinked)
+                dprintf( 2, "[dead-reclaim] peb=%p: advised %u views (%llu KB committed non-exec) MADV_FREE (unlinked=%u)\n",
+                         dead_peb, advised_views, (unsigned long long)(advised_bytes >> 10), total_unlinked );
+            else
+                dprintf( 2, "[dead-reclaim] peb=%p: advised %u views (%llu KB committed non-exec) MADV_FREE\n",
+                         dead_peb, advised_views, (unsigned long long)(advised_bytes >> 10) );
+        }
+    }
+}
+
+static void ios_dead_reclaim_on_process_exit( void *peb )
+{
+    ios_dead_reclaim_enqueue( peb );
+    if (ios_dead_reclaim_enabled() &&
+        __atomic_load_n( &ios_dead_pending_count, __ATOMIC_ACQUIRE ) > 0)
+    {
+        sigset_t sigset;
+        server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+        ios_dead_reclaim_sweep_locked();
+        server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+    }
+}
+
 /* Task #25: release everything a dead pseudo-process allocated from the
  * pool head. Called from process_exit_wrapper on the dying process's own
  * thread — its ranges become reusable after IOS_POOL_REUSE_GRACE_SEC (see
@@ -13611,7 +14220,8 @@ void ios_jit_reclaim_process( void *peb )
 
     /* madeira-bcd: its Social Club reservations go when the next helper asks */
     ios_sc_grants_owner_died( peb );
-    if (!peb || !rx_base) return;
+    if (!peb) return;
+    if (!rx_base) { ios_dead_reclaim_on_process_exit( peb ); return; }
 
     /* The alias-push callback lives in the emulator of the LAST process that
      * registered one (ios_jit_alias_pushback_peb). If that process is the one
@@ -13819,6 +14429,10 @@ void ios_jit_reclaim_process( void *peb )
      * view could go while FEX-translated code referring to it is still entrant.
      * Server EOF alone would not carry that guarantee; completing this walk does. */
     ios_exe_win_note_dead_peb( peb );
+
+    /* Enqueue dead PEB for post-grace MADV_FREE on private non-exec valloc views
+     * (strictly after ios_pool_lock is unlocked) and sweep any older matured entries. */
+    ios_dead_reclaim_on_process_exit( peb );
 }
 
 
@@ -15372,6 +15986,7 @@ static NTSTATUS create_view( struct file_view **view_ret, void *base, size_t siz
     view->size    = size;
     view->protect = vprot;
     view->ios_flags = 0;
+    ios_dead_reclaim_current_owner( &view->owner_peb, &view->owner_gen );
     if (use_kernel_writewatch) vprot &= ~VPROT_WRITEWATCH;
     set_page_vprot( base, size, vprot );
 
@@ -19706,6 +20321,11 @@ static inline int mprotect_exec( void *base, size_t size, int unix_prot )
                         kr, base, (unsigned long)alloc_size);
                     mprotect( base, size, PROT_READ );
                     return 0;
+                }
+                {
+                    /* ml87 guard: this view now shares backing with the JIT pool; never MADV_FREE it. */
+                    struct file_view *av = find_view( base, 0 );
+                    if (av) av->ios_flags |= IOS_VIEW_JIT_ALIASED;
                 }
 
                 /* iOS needs an explicit vm_protect to activate EXEC on the
@@ -25156,10 +25776,12 @@ static NTSTATUS remove_pages_from_view( struct file_view *view, char *base, size
             ERR( "out of memory for %p-%p\n", base, base + size );
             return STATUS_NO_MEMORY;
         }
-        new_view->base    = base + size;
-        new_view->size    = (char *)view->base + view->size - (char *)new_view->base;
-        new_view->protect = view->protect;
+        new_view->base      = base + size;
+        new_view->size      = (char *)view->base + view->size - (char *)new_view->base;
+        new_view->protect   = view->protect;
         new_view->ios_flags = view->ios_flags;
+        new_view->owner_peb = view->owner_peb;
+        new_view->owner_gen = view->owner_gen;
 
         unregister_view( view );
         view->size = base - (char *)view->base;
@@ -29507,6 +30129,9 @@ NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, UL
     status = map_view( &view, NULL, size, 0, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED,
                        limit_low, limit_high, 0 );
     if (status != STATUS_SUCCESS) goto done;
+#ifdef WINE_IOS
+    view->ios_flags |= IOS_VIEW_THREAD_STACK;
+#endif
 
 #ifdef VALGRIND_STACK_REGISTER
     VALGRIND_STACK_REGISTER( view->base, (char *)view->base + view->size );
@@ -31498,6 +32123,20 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
     /* Reserve the memory */
 
     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+#ifdef WINE_IOS
+    if (__atomic_load_n( &ios_dead_pending_count, __ATOMIC_ACQUIRE ) > 0 &&
+        ios_dead_reclaim_enabled())
+    {
+        time_t now = time( NULL );
+        time_t prev = __atomic_load_n( &ios_dead_last_sweep, __ATOMIC_RELAXED );
+        if (now < prev || now - prev >= 2)
+        {
+            if (__atomic_compare_exchange_n( &ios_dead_last_sweep, &prev, now, 0,
+                                             __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ))
+                ios_dead_reclaim_sweep_locked();
+        }
+    }
+#endif
     ios_alloc_ec_code = (attributes & MEM_EXTENDED_PARAMETER_EC_CODE) != 0;   /* see ios_guest_anon_rwx_is_host_data */
 
     if ((type & MEM_RESERVE) || !base)
@@ -34333,9 +34972,13 @@ steam_cef_allocated:
             TEB *teb = NtCurrentTeb();
             RTL_USER_PROCESS_PARAMETERS *pp = teb && teb->Peb ? teb->Peb->ProcessParameters : NULL;
             extern const SECTION_IMAGE_INFORMATION *ios_cur_image_info(void);
+            extern void madeira_proc_qos_cef_note_alloc_fail(void *peb, const uint16_t *wstr, size_t wchars,
+                                                             uint64_t size, unsigned int type, unsigned int status);
             if (pp) ios_steam_cef_allocation_result(getenv("MADEIRA_STEAM_RUN_ID"), (uintptr_t)teb->Peb,
                 pp->ImagePathName.Buffer, pp->ImagePathName.Length / sizeof(WCHAR), ios_cur_image_info()->Machine,
                 jumbo_size, type, (unsigned int)st);
+            if (pp) madeira_proc_qos_cef_note_alloc_fail(teb->Peb, pp->ImagePathName.Buffer,
+                pp->ImagePathName.Length / sizeof(WCHAR), jumbo_size, type, (unsigned int)st);
         }
         if (is_jumbo) ios_jumbo_census( jumbo_hint, jumbo_size, st ? NULL : *ret, (unsigned)st );
         /* madeira-bcd: remember a helper's large reservation for ios_sc_reap_dead */
@@ -35918,9 +36561,13 @@ retry_code_carve_reuse:
             TEB *teb = NtCurrentTeb();
             RTL_USER_PROCESS_PARAMETERS *pp = teb && teb->Peb ? teb->Peb->ProcessParameters : NULL;
             extern const SECTION_IMAGE_INFORMATION *ios_cur_image_info(void);
+            extern void madeira_proc_qos_cef_note_alloc_fail(void *peb, const uint16_t *wstr, size_t wchars,
+                                                             uint64_t size, unsigned int type, unsigned int status);
             if (pp) ios_steam_cef_allocation_result(getenv("MADEIRA_STEAM_RUN_ID"), (uintptr_t)teb->Peb,
                 pp->ImagePathName.Buffer, pp->ImagePathName.Length / sizeof(WCHAR), ios_cur_image_info()->Machine,
                 jumbo_size, type, (unsigned int)st);
+            if (pp) madeira_proc_qos_cef_note_alloc_fail(teb->Peb, pp->ImagePathName.Buffer,
+                pp->ImagePathName.Length / sizeof(WCHAR), jumbo_size, type, (unsigned int)st);
         }
         if (is_jumbo) ios_jumbo_census( jumbo_hint, jumbo_size, st ? NULL : *ret, (unsigned)st );
         if (!st && *size_ptr >= 0x10000000 && *size_ptr < 0x40000000 && (type & MEM_RESERVE))

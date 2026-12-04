@@ -173,18 +173,87 @@ static void motion(float dx,float dy, BOOL hudTest, BOOL cut) {
     fflush(stdout);
 }
 static void pacing(void) {
+    // Steady-state 30->60, 40->80, 60->120: exact half = cap / 2 with zero drift.
     for(int mode=1;mode<=4;mode++) if(mode!=2) {
         double dt=mode==1?1./60:mode==3?1./30:1./40;
         MadeiraFGPacing p=madeira_fg_pacing(dt,dt,10,10-dt/2,mode,120);
         assert(p.bypass==0 && fabs(p.t_real-p.t_gen-dt/2)<1e-9);
         assert(p.t_gen>=10 && p.t_real>p.t_gen);
+        double ema=dt, now=100.0, last_real=now-dt/2;
+        for(int f=0;f<60;f++) {
+            MadeiraFGPacing s=madeira_fg_pacing_v2(dt,0.0,ema,now,last_real,mode,120);
+            assert(s.bypass==0);
+            assert(fabs(s.ema_dt-dt)<1e-9);
+            assert(fabs((s.t_real-s.t_gen)-dt*0.5)<1e-9);
+            assert(s.t_gen>=now-1e-12 && s.t_gen<=now+dt*0.5+1e-9);
+            ema=s.ema_dt; last_real=s.t_real; now+=dt;
+        }
     }
     assert(madeira_fg_pacing(1./60,1./60,10,9,1,60).bypass==3);
     assert(madeira_fg_pacing(1./110,1./110,10,9,0,120).bypass==1);
     assert(madeira_fg_pacing(.2,1./30,10,9,3,120).bypass==2);
     assert(madeira_fg_pacing(1./30,1./30,10,100,3,120).t_gen<10.04);
     assert(madeira_fg_pacing(1./30,1./30,10,9,3,0).bypass==0);
-    printf("adaptive pacer: 30/40/60 caps, panel limit, fast, stall, drift, invalid panel PASS\n");
+
+    // Anti-spiral negative-feedback pacing under 45 ms spike + 20 ms extra_wait (mode=1, 120 Hz).
+    const double cap60=1.0/60.0;
+    double now=200.0;
+    MadeiraFGPacing spike=madeira_fg_pacing_v2(0.045,0.0,cap60,now,now-cap60*0.5,1,120);
+    assert(spike.bypass==0);
+    assert(fabs(spike.ema_dt-(cap60*0.88+0.045*0.12))<1e-9);
+    assert((spike.t_real-spike.t_gen)<=cap60*0.52+1e-9);
+    assert((spike.t_real-now)<=cap60*1.04+1e-9);
+
+    // Worst-case latched 45 ms EMA followed by 5 frames of 20 ms backpressure.
+    double ema=0.045, last_real=now+0.020;
+    for(int f=0;f<5;f++) {
+        MadeiraFGPacing p=madeira_fg_pacing_v2(0.044,0.020,ema,now,last_real,1,120);
+        double half=p.t_real-p.t_gen;
+        assert(p.bypass==0);
+        assert(p.t_gen==now);
+        assert(half>0 && half<=cap60*0.52+1e-9);
+        assert(half<cap60*0.5);
+        assert((p.t_real-now)<=cap60*0.52+1e-9);
+        assert(p.ema_dt<ema);
+        // Post-nextDrawable call with gap=0 and extra_wait=20 ms also drains immediately.
+        MadeiraFGPacing post=madeira_fg_pacing_v2(0.0,0.020,p.ema_dt,now+0.002,last_real,1,120);
+        assert(post.t_gen==now+0.002);
+        assert((post.t_real-post.t_gen)<=cap60*0.52+1e-9);
+        assert((post.t_real-(now+0.002))<=cap60*0.52+1e-9);
+        ema=p.ema_dt; last_real=p.t_real; now+=0.044;
+    }
+    assert(ema<0.022);
+
+    // Fast downward recovery (alpha=0.30) when work_gap < ema.
+    MadeiraFGPacing rec=madeira_fg_pacing_v2(cap60,0.0,0.030,300.0,299.99,1,120);
+    assert(fabs(rec.ema_dt-(0.030*0.70+cap60*0.30))<1e-9);
+
+    // Bounded half clamp across all modes (60, 40, 30, uncapped) even at ema=60 ms.
+    assert((madeira_fg_pacing_v2(0.060,0.0,0.060,400.0,399.99,1,120).t_real -
+            madeira_fg_pacing_v2(0.060,0.0,0.060,400.0,399.99,1,120).t_gen) <= (1.0/60.0)*0.52+1e-9);
+    assert((madeira_fg_pacing_v2(0.060,0.0,0.060,400.0,399.99,4,120).t_real -
+            madeira_fg_pacing_v2(0.060,0.0,0.060,400.0,399.99,4,120).t_gen) <= (1.0/40.0)*0.52+1e-9);
+    assert((madeira_fg_pacing_v2(0.060,0.0,0.060,400.0,399.99,3,120).t_real -
+            madeira_fg_pacing_v2(0.060,0.0,0.060,400.0,399.99,3,120).t_gen) <= (1.0/30.0)*0.52+1e-9);
+    MadeiraFGPacing uncap=madeira_fg_pacing_v2(0.060,0.0,0.060,400.0,399.99,0,120);
+    assert((uncap.t_real-uncap.t_gen)<=0.018+1e-9);
+
+    // Stall boundaries: extra_wait stripped from work_gap, but raw gap > 0.12 still stalls.
+    assert(madeira_fg_pacing_v2(0.08,0.02,cap60,500.0,499.99,1,120).bypass==0);
+    assert(madeira_fg_pacing_v2(0.13,0.08,cap60,500.0,499.99,1,120).bypass==2);
+    assert(madeira_fg_pacing_v2(0.07,0.00,cap60,500.0,499.99,1,120).bypass==2);
+
+    // Memory release safety: callable anytime regardless of session/live state.
+    madeira_fg_release_memory();
+    madeira_fg_reset_session();
+    madeira_fg_release_memory();
+    madeira_fg_set_live_enabled(1);
+    madeira_fg_release_memory();
+    madeira_fg_set_live_enabled(0);
+    madeira_fg_release_memory();
+    madeira_fg_reset_session();
+
+    printf("adaptive pacer: 30/40/60 steady-state, anti-spiral backpressure (ema=%.2f ms), half clamps, stalls, memory release PASS\n", ema*1000.0);
 }
 int main(void) { @autoreleasepool {
     setbuf(stdout,NULL);

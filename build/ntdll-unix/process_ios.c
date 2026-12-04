@@ -79,6 +79,7 @@
 #ifdef WINE_IOS
 #include "steam_cef_guard.h"
 #include "steam_cef_pools.h"
+#include "proc_qos_ios.h"
 #endif
 #include "wine/condrv.h"
 #include "wine/server.h"
@@ -2714,12 +2715,17 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
             machine = ios_cur_image_info()->Machine;
     }
 #ifdef WINE_IOS
+    int qos_cef_blocked = -1;
     if (machine == IMAGE_FILE_MACHINE_AMD64 &&
         ios_image_name_is(params->ImagePathName.Buffer, params->ImagePathName.Length / sizeof(WCHAR),
                           "steamwebhelper.exe"))
     {
         ios_steam_cef_reap_dead();
-        ios_steam_cef_reap_dead_wait(2050ULL);
+        qos_cef_blocked = madeira_proc_qos_cef_spawn_blocked(
+            params->ImagePathName.Buffer, params->ImagePathName.Length / sizeof(WCHAR),
+            ios_webhelper_crashpad_allowed(params->CommandLine.Buffer, params->CommandLine.Length / sizeof(WCHAR)));
+        if (!qos_cef_blocked)
+            ios_steam_cef_reap_dead_wait(2050ULL);
     }
 #endif
 #ifdef WINE_IOS
@@ -2769,6 +2775,15 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
             ios_webhelper_crashpad_allowed(params->CommandLine.Buffer, params->CommandLine.Length / sizeof(WCHAR))))
     {
         dprintf(2, "[steam-cef] refused repeated Win64 browser startup after its address-space initialization failed\n");
+        status = STATUS_NO_MEMORY;
+        goto done;
+    }
+    if (qos_cef_blocked < 0)
+        qos_cef_blocked = madeira_proc_qos_cef_spawn_blocked(
+            params->ImagePathName.Buffer, params->ImagePathName.Length / sizeof(WCHAR),
+            ios_webhelper_crashpad_allowed(params->CommandLine.Buffer, params->CommandLine.Length / sizeof(WCHAR)));
+    if (qos_cef_blocked)
+    {
         status = STATUS_NO_MEMORY;
         goto done;
     }
@@ -3978,6 +3993,11 @@ NTSTATUS WINAPI NtTerminateProcess( HANDLE handle, LONG exit_code )
         {
             ios_steam_cef_pool_forget(getenv("MADEIRA_STEAM_RUN_ID"),(uintptr_t)teb->Peb);
             ios_steam_cef_grants_mark_dead(teb->Peb);
+            madeira_proc_qos_cef_note_exit(teb->Peb,
+                pp ? pp->ImagePathName.Buffer : NULL,
+                pp ? pp->ImagePathName.Length / sizeof(WCHAR) : 0,
+                (unsigned int)exit_code);
+            madeira_proc_qos_unregister( teb->Peb );
         }
     }
     if ((unsigned int)exit_code == 0xE0000008u && handle == NtCurrentProcess())

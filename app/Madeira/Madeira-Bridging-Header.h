@@ -66,6 +66,27 @@ void madeira_capture_request(int frames);
 // low QoS class (efficiency cores, lower clocks) to save the SoC burst budget.
 void madeira_set_eco(int on);
 int madeira_get_eco(void);
+// Per-process P-core / E-core QoS scheduling (build/ntdll-unix/proc_qos_ios.c).
+// Modes: 0 = automatic, 1 = P-core (interactive), 2 = E-core (utility),
+//        3 = background (strict E-core lock), 4 = P-core (user-initiated).
+typedef struct MadeiraProcQosInfo {
+    uint32_t pid;
+    char name[64];
+    int32_t thread_count;
+    int32_t is_active_game;
+    int32_t is_companion;
+    int32_t effective_mode;
+    int32_t override_mode;
+    int32_t rule_mode;
+    uint32_t recent_presents;
+} MadeiraProcQosInfo;
+int madeira_proc_qos_list(MadeiraProcQosInfo *out, int max_count);
+int madeira_proc_qos_set_override(uint32_t pid, int mode);
+void madeira_proc_qos_clear_overrides(void);
+void madeira_proc_qos_set_auto_companion(int enabled);
+int madeira_proc_qos_get_auto_companion(void);
+void madeira_proc_qos_reload_rules(void);
+void madeira_proc_qos_reset_session(void);
 // ml1136: live GPU encoder-sync mode (winemetal_unix.c): 1, 5, 6; 7 = mode 0 (no fences).
 // The D3D12 runtime applies it at the next Present, for lists that start after that.
 void madeira_set_fence_mode(int mode);

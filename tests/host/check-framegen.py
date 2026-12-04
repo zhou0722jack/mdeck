@@ -10,6 +10,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 ENV = dict(os.environ, DEVELOPER_DIR="/Applications/Xcode-beta.app/Contents/Developer")
 SOURCE = ROOT / "app/Madeira/Winios/MadeiraFrameGen.m"
+HEADER = ROOT / "app/Madeira/Winios/MadeiraFrameGen.h"
 
 
 def run(*args, **kwargs):
@@ -18,7 +19,21 @@ def run(*args, **kwargs):
 
 
 def main():
+    header = HEADER.read_text()
     source = SOURCE.read_text()
+    for token in ("madeira_fg_pacing_v2(", "madeira_fg_pacing(", "void madeira_fg_release_memory(void);"):
+        assert token in header, f"missing {token} in MadeiraFrameGen.h"
+    for token in (
+        "#if TARGET_OS_IOS",
+        "#import <UIKit/UIKit.h>",
+        "UIApplicationDidReceiveMemoryWarningNotification",
+        "void madeira_fg_release_memory(void)",
+        "[framegen] released GPU textures (memory pressure / idle)",
+        "lastExtraWait",
+        "madeira_fg_pacing_v2(",
+        "wait=%.1f ms",
+    ):
+        assert token in source, f"missing {token} in MadeiraFrameGen.m"
     block = source.split("// === MADEIRA_FRAMEGEN_MSL_BEGIN ===")[1].split("// === MADEIRA_FRAMEGEN_MSL_END ===")[0]
     msl = "".join(ast.literal_eval(line.strip().removesuffix(";"))
                   for line in block.splitlines() if line.lstrip().startswith('"'))
