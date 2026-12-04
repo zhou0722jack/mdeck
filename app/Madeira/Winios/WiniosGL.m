@@ -39,6 +39,7 @@
 
 #include "../IOSDisplayShim.h"
 #import "MadeiraFSR1.h"
+#include "MadeiraFrameGen.h"
 
 #define GL_RING 3
 
@@ -340,6 +341,11 @@ static BOOL present_slot(MadeiraGLPresenter *p, GLSlot *s, void *hwnd) {
     int out_w = p->width, out_h = p->height;
     BOOL upscaling = madeira_fsr_compute_output_size(p->width, p->height, &out_w, &out_h) != 0;
     CGSize want = CGSizeMake(out_w, out_h);
+    if (madeira_fg_hook_enabled()) {
+        BOOL fb_only = layer.framebufferOnly;
+        madeira_fg_hook_layer_props(layer, &fb_only);
+        layer.framebufferOnly = fb_only;
+    }
     if (upscaling && layer.framebufferOnly) layer.framebufferOnly = NO;
     if (!CGSizeEqualToSize(layer.drawableSize, want)) layer.drawableSize = want;
     if (!upscaling && !pipeline_ensure(p, layer.pixelFormat)) return NO;
@@ -370,8 +376,13 @@ static BOOL present_slot(MadeiraGLPresenter *p, GLSlot *s, void *hwnd) {
     // the way DXMT applies it: the drawable is held for the frame time, and the
     // layer's drawable pool then holds the game to the cap.
     double minimum = gl_cap_frame_time();
-    if (minimum > 0) [cb presentDrawable:drawable afterMinimumDuration:minimum];
-    else [cb presentDrawable:drawable];
+    int mode = madeira_get_vsync_locked();
+    BOOL generated = mode != 2 && madeira_fg_hook_enabled() &&
+        madeira_fg_hook_present(cb, drawable, mode, 0);
+    if (!generated) {
+        if (minimum > 0) [cb presentDrawable:drawable afterMinimumDuration:minimum];
+        else [cb presentDrawable:drawable];
+    }
     [cb commit];
     s->last = cb;
     atomic_fetch_add_explicit(&gl_present_count, 1, memory_order_relaxed);

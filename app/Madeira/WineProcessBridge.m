@@ -44,6 +44,7 @@ extern void winios_surface_stats_configure(int enabled);
 extern void winios_allocation_stats_configure(int enabled);
 extern void ios_steam_hotspot_configure(int enabled);
 extern void madeira_fsr_reset_session(void);
+extern void madeira_fg_reset_session(void);
 extern void ios_steam_compile_log_configure(int enabled);
 
 /* Write end of the pipe on fd 0, or -1 when stdin was left alone. The app's
@@ -2952,6 +2953,7 @@ static void *wine_process_thread(void *arg) {
         unsetenv("MADEIRA_UPSCALE_BACKEND"); unsetenv("MADEIRA_FSR_SHARPNESS");
         unsetenv("MADEIRA_UPSCALE_FACTOR");
         madeira_fsr_reset_session();
+        madeira_fg_reset_session();
         unsetenv("DXMT_ENABLE_NVEXT"); unsetenv("DXMT_WSI_MONITOR_IDENTITY"); unsetenv("DXMT_WSI_MODE_TABLE");
         unsetenv("MADEIRA_GPU_VENDOR"); unsetenv("MADEIRA_GPU_DEVICE"); unsetenv("MADEIRA_GPU_NAME");
         /* madeira-bcd: the server's per-launch switches end with the session */

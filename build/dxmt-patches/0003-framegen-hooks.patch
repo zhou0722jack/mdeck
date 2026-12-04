@@ -1,0 +1,50 @@
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -114,6 +114,12 @@
+                                          id<CAMetalDrawable> realDrawable) __attribute__((weak));
+ extern id<CAMetalDrawable> madeira_fsr_unwrap_and_encode(id<MTLCommandBuffer> cb,
+                                                          id drawable) __attribute__((weak));
++extern int madeira_fg_hook_enabled(void) __attribute__((weak));
++extern void madeira_fg_hook_layer_props(CAMetalLayer *layer,
++                                        BOOL *io_framebuffer_only) __attribute__((weak));
++extern int madeira_fg_hook_present(id<MTLCommandBuffer> cb,
++                                   id<CAMetalDrawable> drawable,
++                                   int vsync_mode, int panel_hz) __attribute__((weak));
+ #endif
+ 
+ /* Command buffers committed minus command buffers retired: the honest GPU
+@@ -4049,6 +4055,15 @@
+ #endif
+   madeira_frame_mark_drawable((id)drawable);
+   /* Frame generation presents both frames itself (madeira_fg_present). */
++#if TARGET_OS_IOS
++  if (madeira_fg_hook_present && madeira_fg_hook_enabled) {
++    if (mode != 2 && madeira_fg_hook_enabled() &&
++        madeira_fg_hook_present((id<MTLCommandBuffer>)params->handle, drawable, mode, g_madeira_panel_hz)) {
++      madeira_log_present_cadence("presentFramegen", 0.0);
++      return STATUS_SUCCESS;
++    }
++  } else
++#endif
+   if (mode != 2 && madeira_fg_enabled() &&
+       madeira_fg_present((id<MTLCommandBuffer>)params->handle, drawable)) {
+     madeira_log_present_cadence("presentFramegen", 0.0);
+@@ -4528,10 +4543,17 @@
+   const struct WMTLayerProps *props = params->arg.ptr;
+   execute_on_main(^{
+     CGFloat dw = props->drawable_width, dh = props->drawable_height;
+-    BOOL fb_only = madeira_fg_enabled() ? NO : props->framebuffer_only;   /* frame generation / upscaler reads the drawable */
++    BOOL fb_only = props->framebuffer_only;
+ #if TARGET_OS_IOS
++    if (madeira_fg_hook_layer_props) {
++      madeira_fg_hook_layer_props(layer, &fb_only);
++    } else if (madeira_fg_enabled()) {
++      fb_only = NO;
++    }
+     if (madeira_fsr_layer_set_props)
+       madeira_fsr_layer_set_props(layer, (id<MTLDevice>)props->device, &dw, &dh, &fb_only);
++#else
++    if (madeira_fg_enabled()) fb_only = NO;
+ #endif
+     layer.device = (id<MTLDevice>)props->device;
+     layer.opaque = props->opaque;

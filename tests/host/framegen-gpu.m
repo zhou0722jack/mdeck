@@ -1,0 +1,198 @@
+// Real Metal regression harness. Shader source comes from the production .m.
+#import "../../app/Madeira/Winios/MadeiraFrameGen.h"
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+typedef struct { int radius; float coarseScale, mvScale, hudStrength, sceneMad, sceneFrac; unsigned resetHud; } Params;
+typedef struct { float sceneCut, mad, changedFrac, pad; } Stats;
+static id<MTLDevice> dev;
+static id<MTLCommandQueue> queue;
+static id<MTLLibrary> lib;
+static NSMutableDictionary *pipelines;
+enum { W = 512, H = 320 };
+static id<MTLTexture> tex(MTLPixelFormat fmt, int w, int h) {
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:w height:h mipmapped:NO];
+    d.storageMode = MTLStorageModeShared;
+    d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
+    id<MTLTexture> t = [dev newTextureWithDescriptor:d]; assert(t); return t;
+}
+static void execute(id<MTLComputeCommandEncoder> e, NSString *name, NSArray *textures, Params *p, id<MTLBuffer> stats) {
+    id<MTLComputePipelineState> pipeline = pipelines[name];
+    if (!pipeline) {
+        NSError *err = nil;
+        pipeline = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:name] error:&err];
+        if (!pipeline) { NSLog(@"%@", err); abort(); }
+        pipelines[name] = pipeline;
+    }
+    [e setComputePipelineState:pipeline];
+    for (NSUInteger i=0;i<textures.count;i++) [e setTexture:textures[i] atIndex:i];
+    BOOL scene = [name isEqual:@"fg_scene_reduce"];
+    BOOL up = [name isEqual:@"fg_motion_upsample"];
+    if (scene || up) { [e setBuffer:stats offset:0 atIndex:0]; [e setBytes:p length:sizeof(*p) atIndex:1]; }
+    else [e setBytes:p length:sizeof(*p) atIndex:0];
+    id<MTLTexture> out = textures.lastObject;
+    if (scene) [e dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(16,16,1)];
+    else {
+        if ([name isEqual:@"fg_hud_and_filter"]) out = textures[6];
+        [e dispatchThreads:MTLSizeMake(out.width,out.height,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+    }
+}
+static float pattern(float x, float y) {
+    // Deterministic textured field with features spanning all three pyramid levels.
+    // Unlike a repeating checkerboard, it has a unique correspondence per patch.
+    float v=0;
+    for(int octave=0;octave<4;octave++) {
+        float scale=8*(1<<octave), gx=x/scale, gy=y/scale;
+        int ix=(int)floorf(gx), iy=(int)floorf(gy);
+        float fx=gx-ix, fy=gy-iy; fx=fx*fx*(3-2*fx); fy=fy*fy*(3-2*fy);
+        float a[4];
+        for(int j=0;j<2;j++) for(int i=0;i<2;i++) {
+            uint32_t h=(uint32_t)(ix+i)*374761393u+(uint32_t)(iy+j)*668265263u+octave*982451653u;
+            h=(h^(h>>13))*1274126177u; h^=h>>16;
+            a[j*2+i]=(h&65535)/65535.f;
+        }
+        float n=(a[0]*(1-fx)+a[1]*fx)*(1-fy)+(a[2]*(1-fx)+a[3]*fx)*fy;
+        v+=n*.22;
+    }
+    return .06+v;
+}
+static BOOL isHud(int x,int y) {
+    return (x>=220 && x<292 && y>=152 && y<160) ||
+           (x>=252 && x<260 && y>=124 && y<196);
+}
+static id<MTLTexture> image(float dx, float dy, BOOL hud, BOOL cut) {
+    id<MTLTexture> t = tex(MTLPixelFormatRGBA32Float,W,H);
+    float *pixels = calloc(W*H*4,sizeof(float));
+    for(int y=0;y<H;y++) for(int x=0;x<W;x++) {
+        float v = cut ? .95 : pattern(x+dx,y+dy);
+        if (hud && isHud(x,y)) v=.99;
+        int i=(y*W+x)*4; pixels[i]=pixels[i+1]=pixels[i+2]=v; pixels[i+3]=1;
+    }
+    [t replaceRegion:MTLRegionMake2D(0,0,W,H) mipmapLevel:0 withBytes:pixels bytesPerRow:W*16];
+    free(pixels); return t;
+}
+static void finishGPU(id<MTLCommandBuffer> cb) {
+    [cb commit]; [cb waitUntilCompleted];
+    if(cb.status!=MTLCommandBufferStatusCompleted) { NSLog(@"GPU failed: %@",cb.error); abort(); }
+}
+static void fallback(Stats stats) {
+    assert(stats.sceneCut==1);
+    for (NSNumber *format in @[@(MTLPixelFormatBGRA8Unorm),@(MTLPixelFormatBGRA8Unorm_sRGB)]) {
+        id<MTLTexture> real=tex(format.unsignedIntegerValue,16,16);
+        id<MTLTexture> fake=tex(format.unsignedIntegerValue,16,16);
+        id<MTLTexture> out=tex(format.unsignedIntegerValue,16,16);
+        uint8_t expected[16*16*4], wrong[16*16*4], result[16*16*4];
+        for(int i=0;i<16*16*4;i++) { expected[i]=(i%4==3)?255:(32+(i%3)*64); wrong[i]=(i%4==3)?255:0; }
+        [real replaceRegion:MTLRegionMake2D(0,0,16,16) mipmapLevel:0 withBytes:expected bytesPerRow:64];
+        [fake replaceRegion:MTLRegionMake2D(0,0,16,16) mipmapLevel:0 withBytes:wrong bytesPerRow:64];
+        id<MTLBuffer> buffer=[dev newBufferWithBytes:&stats length:sizeof(stats) options:MTLResourceStorageModeShared];
+        MTLRenderPipelineDescriptor *pd=[MTLRenderPipelineDescriptor new];
+        pd.vertexFunction=[lib newFunctionWithName:@"fg_present_vert"];
+        pd.fragmentFunction=[lib newFunctionWithName:@"fg_present_frag"];
+        pd.colorAttachments[0].pixelFormat=format.unsignedIntegerValue;
+        NSError *err=nil;
+        id<MTLRenderPipelineState> ps=[dev newRenderPipelineStateWithDescriptor:pd error:&err];
+        assert(ps);
+        MTLRenderPassDescriptor *rp=[MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture=out;
+        rp.colorAttachments[0].loadAction=MTLLoadActionDontCare;
+        rp.colorAttachments[0].storeAction=MTLStoreActionStore;
+        id<MTLCommandBuffer> cb=[queue commandBuffer];
+        id<MTLRenderCommandEncoder> re=[cb renderCommandEncoderWithDescriptor:rp];
+        [re setRenderPipelineState:ps]; [re setFragmentTexture:fake atIndex:0]; [re setFragmentTexture:real atIndex:1];
+        [re setFragmentBuffer:buffer offset:0 atIndex:0]; [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [re endEncoding];
+        finishGPU(cb);
+        [out getBytes:result bytesPerRow:64 fromRegion:MTLRegionMake2D(0,0,16,16) mipmapLevel:0];
+        assert(memcmp(result,expected,sizeof(result))==0);
+        printf("scene fallback format=%lu exact-byte-match=YES\n",(unsigned long)format.unsignedIntegerValue);
+    }
+}
+static void motion(float dx,float dy, BOOL hudTest, BOOL cut) {
+    id<MTLTexture> levels[2][3], history[2], masks[2];
+    for(int i=0;i<2;i++) {
+        for(int l=0;l<3;l++) levels[i][l]=tex(MTLPixelFormatR16Float,W/(4<<l),H/(4<<l));
+        masks[i]=tex(MTLPixelFormatR8Unorm,W/4,H/4);
+    }
+    id<MTLTexture> coarse=tex(MTLPixelFormatRG16Float,W/16,H/16);
+    id<MTLTexture> fwd=tex(MTLPixelFormatRG16Float,W/8,H/8), bwd=tex(MTLPixelFormatRG16Float,W/8,H/8);
+    id<MTLTexture> raw=tex(MTLPixelFormatRG16Float,W/4,H/4), clean=tex(MTLPixelFormatRG16Float,W/4,H/4);
+    id<MTLTexture> full=tex(MTLPixelFormatRG16Float,W,H);
+    id<MTLBuffer> buffer=[dev newBufferWithLength:sizeof(Stats) options:MTLResourceStorageModeShared];
+    Params cfg={5,2,4,1,.14,.60,1};
+    int count=hudTest?7:2;
+    for(int frame=0;frame<count;frame++) {
+        int ni=frame%2, pi=1-ni;
+        history[ni]=image(dx*frame,dy*frame,hudTest,cut&&frame==1);
+        id<MTLCommandBuffer> cb=[queue commandBuffer];
+        id<MTLComputeCommandEncoder> e=[cb computeCommandEncoder];
+        execute(e,@"fg_luma_4x",@[history[ni],levels[ni][0]],&cfg,buffer);
+        for(int l=1;l<3;l++) execute(e,@"fg_downsample_2x",@[levels[ni][l-1],levels[ni][l]],&cfg,buffer);
+        if(frame>0) {
+            execute(e,@"fg_scene_reduce",@[levels[ni][2],levels[pi][2]],&cfg,buffer);
+            execute(e,@"fg_flow_coarse",@[levels[ni][2],levels[pi][2],coarse],&cfg,buffer);
+            cfg.coarseScale=2; execute(e,@"fg_flow_refine_8",@[levels[ni][1],levels[pi][1],coarse,fwd],&cfg,buffer);
+            cfg.coarseScale=-2; execute(e,@"fg_flow_refine_8",@[levels[pi][1],levels[ni][1],coarse,bwd],&cfg,buffer);
+            execute(e,@"fg_flow_refine_4_subpx",@[levels[ni][0],levels[pi][0],fwd,raw],&cfg,buffer);
+            cfg.resetHud=frame==1;
+            execute(e,@"fg_hud_and_filter",@[raw,bwd,levels[ni][0],levels[pi][0],masks[pi],masks[ni],clean],&cfg,buffer);
+            execute(e,@"fg_motion_upsample",@[clean,masks[ni],history[ni],history[pi],full],&cfg,buffer);
+        }
+        [e endEncoding]; finishGPU(cb);
+    }
+    _Float16 *values=calloc(W*H*2,sizeof(_Float16));
+    [full getBytes:values bytesPerRow:W*4 fromRegion:MTLRegionMake2D(0,0,W,H) mipmapLevel:0];
+    Stats stats=*(Stats *)buffer.contents;
+    if (cut) for (int i=0;i<W*H*2;i++) assert(values[i]==0);
+    _Float16 debugRaw[W/4*H/4*2];
+    [raw getBytes:debugRaw bytesPerRow:W fromRegion:MTLRegionMake2D(0,0,W/4,H/4) mipmapLevel:0];
+    double rawError=0; int rn=0;
+    for(int y=20;y<H/4-20;y++) for(int x=24;x<W/4-24;x++) {
+        rawError+=hypot((float)debugRaw[(y*(W/4)+x)*2]*4-dx,(float)debugRaw[(y*(W/4)+x)*2+1]*4-dy);rn++;
+    }
+    printf("raw interior error=%.6f\n",rawError/rn);
+    double error=0,hudMag=0,bgMag=0,sx=0,sy=0; int n=0,nh=0,nb=0, bad=0;
+    for(int y=80;y<H-80;y++) for(int x=96;x<W-96;x++) {
+        float vx=values[(y*W+x)*2], vy=values[(y*W+x)*2+1];
+        if(cut) { assert(vx==0 && vy==0); continue; }
+        if(hudTest && isHud(x,y)) { hudMag+=hypot(vx,vy); nh++; }
+        else if(!hudTest || abs(x-256)>60 || abs(y-156)>60) {
+            error+=hypot(vx-dx,vy-dy); bgMag+=hypot(vx,vy); n++; nb++;
+            sx+=vx;sy+=vy;bad+=hypot(vx-dx,vy-dy)>4;
+        }
+    }
+    free(values);
+    if(cut) { printf("scene cut=%.0f mad=%.6f frac=%.6f full-motion=zero\n",stats.sceneCut,stats.mad,stats.changedFrac); fallback(stats); }
+    else if(hudTest) {
+        printf("HUD mean=%.6f px background=%.6f fraction=%.6f scene=%.0f\n",hudMag/nh,bgMag/nb,(bgMag/nb)/hypot(dx,dy),stats.sceneCut);
+        assert(hudMag/nh<.75); assert(bgMag/nb>hypot(dx,dy)*.60);
+    } else {
+        printf("translation=(%.2f,%.2f) mean-error=%.6f px scene=%.0f mean=(%.3f,%.3f) bad=%d/%d\n",dx,dy,error/n,stats.sceneCut,sx/n,sy/n,bad,n);
+        assert(stats.sceneCut==0); assert(error/n<(dx>50?2.5:1.5));
+    }
+    fflush(stdout);
+}
+static void pacing(void) {
+    for(int mode=1;mode<=4;mode++) if(mode!=2) {
+        double dt=mode==1?1./60:mode==3?1./30:1./40;
+        MadeiraFGPacing p=madeira_fg_pacing(dt,dt,10,10-dt/2,mode,120);
+        assert(p.bypass==0 && fabs(p.t_real-p.t_gen-dt/2)<1e-9);
+        assert(p.t_gen>=10 && p.t_real>p.t_gen);
+    }
+    assert(madeira_fg_pacing(1./60,1./60,10,9,1,60).bypass==3);
+    assert(madeira_fg_pacing(1./110,1./110,10,9,0,120).bypass==1);
+    assert(madeira_fg_pacing(.2,1./30,10,9,3,120).bypass==2);
+    assert(madeira_fg_pacing(1./30,1./30,10,100,3,120).t_gen<10.04);
+    assert(madeira_fg_pacing(1./30,1./30,10,9,3,0).bypass==0);
+    printf("adaptive pacer: 30/40/60 caps, panel limit, fast, stall, drift, invalid panel PASS\n");
+}
+int main(void) { @autoreleasepool {
+    setbuf(stdout,NULL);
+    dev=MTLCreateSystemDefaultDevice(); assert(dev); queue=[dev newCommandQueue];
+    MTLCompileOptions *opts=[MTLCompileOptions new]; opts.languageVersion=MTLLanguageVersion3_0;
+    NSError *err=nil; lib=[dev newLibraryWithSource:@(madeira_fg_msl_source()) options:opts error:&err];
+    if(!lib) { NSLog(@"%@",err); return 1; } pipelines=[NSMutableDictionary dictionary];
+    printf("GPU: %s\n",dev.name.UTF8String);
+    pacing(); motion(14.5,-9.25,NO,NO); motion(56,0,NO,NO); motion(14.5,-9.25,YES,NO); motion(0,0,NO,YES);
+    return 0;
+} }

@@ -1,6 +1,88 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "Adds a frame between real ones. Use a 30, 40 or 60 FPS limit for 60, 80 or 120 FPS output. Adds latency; bypasses when the display cannot double the rate.": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fügt zwischen echten Bildern ein Bild ein. Ein Limit von 30, 40 oder 60 FPS ergibt 60, 80 oder 120 FPS. Erhöht die Latenz; wird umgangen, wenn das Display die Bildrate nicht verdoppeln kann."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Añade un fotograma entre los reales. Usa un límite de 30, 40 o 60 FPS para obtener 60, 80 o 120 FPS. Añade latencia; se omite si la pantalla no puede duplicar la tasa."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "실제 프레임 사이에 프레임을 추가합니다. 30, 40, 60 FPS 제한으로 60, 80, 120 FPS를 출력합니다. 지연이 늘어나며 화면이 두 배 속도를 지원하지 않으면 건너뜁니다."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Adiciona um quadro entre os reais. Use um limite de 30, 40 ou 60 FPS para obter 60, 80 ou 120 FPS. Aumenta a latência; é ignorado se a tela não puder dobrar a taxa."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Добавляет кадр между настоящими. Лимит 30, 40 или 60 FPS даёт 60, 80 или 120 FPS. Увеличивает задержку; пропускается, если экран не поддерживает удвоенную частоту."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在真实帧之间插入生成帧。限制为 30、40 或 60 FPS 时，输出为 60、80 或 120 FPS。会增加延迟；屏幕无法支持双倍帧率时自动跳过。"
+          }
+        }
+      }
+    },
+    "Frame generation": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bildgenerierung"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Generación de fotogramas"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "프레임 생성"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Geração de quadros"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Генерация кадров"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "帧生成"
+          }
+        }
+      }
+    },
     "Contiguous address space": {
       "extractionState": "manual",
       "localizations": {

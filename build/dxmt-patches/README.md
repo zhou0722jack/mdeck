@@ -13,6 +13,7 @@ patch that is already applied, and `apply.sh --revert` takes them out. The
 |---|---|
 | `0001-d3d9-index-range-per-draw.patch` | A 32-bit Direct3D 9 indexed draw copies only the index bytes it reads, instead of the whole index buffer before every draw after a lock (Call of Duty: Black Ops drew at 2 to 20 FPS). `env.MADEIRA_D3D9_INDEX_RANGE = 0` goes back to the whole copy. Checked by `tests/host/check-d3d9-index-range.py` |
 | `0002-fsr1-upscaler-hooks.patch` | Weak-symbol iOS hooks in `winemetal_unix.c` routing D3D12/D3D11/D3D10 spatial scaler calls and D3D9 32/64-bit `CAMetalLayer` presents to `MadeiraFSR1.m` (supporting MetalFX, AMD FSR 1.0 EASU+RCAS, and MetalFX + RCAS). Checked by `tests/host/check-fsr1.py` |
+| `0003-framegen-hooks.patch` | Weak iOS hooks route all DXMT presents and layer properties to the shared `MadeiraFrameGen.m` pipeline. The legacy implementation remains the fallback for clients without the hooks. Checked by `tests/host/check-framegen.py`. |
 
 A patch must apply on the current `dxmt` pin. When the pin moves, rebase the
 patches onto it (or drop a patch the new pin already covers).

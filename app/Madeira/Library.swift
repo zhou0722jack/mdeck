@@ -1047,6 +1047,15 @@ final class LibraryModel: ObservableObject {
     @Published var performance = false
     @Published var liveLogs = false
     @Published var fpsMode = 1
+    @Published var frameGenerationLive = false
+
+    func setFrameGeneration(_ on: Bool) {
+        frameGenerationLive = on
+        madeira_fg_set_live_enabled(on ? 1 : 0)
+        activeEntry?.frameGeneration = on ? true : nil
+        ProMotionIntent.apply(mode: ProMotionIntent.supportedMode(fpsMode))
+        saveCurrentProfile()
+    }
     /// The session's controller mode (LibraryEntry.controllerMode): "keys" or nil.
     @Published var controllerMode: String? {
         didSet { if oldValue != controllerMode { applyControllerMode() } }
@@ -1777,6 +1786,8 @@ final class LibraryModel: ObservableObject {
         MainActor.assumeIsolated { InteractionFrameRate.shared.end() }   // a game owns the panel's rate (ProMotionIntent)
         if LibraryGridArm.enabled { NotificationCenter.default.post(name: LibraryGridArm.releaseMemory, object: nil) }
         activeEntry = entry; current = entry.id; menu = false; performance = entry.performance; liveLogs = entry.liveLogs
+        frameGenerationLive = entry.frameGeneration == true
+        madeira_fg_set_live_enabled(frameGenerationLive ? 1 : 0)
         LogStore.shared.setDisplayActive(entry.liveLogs)
         fpsMode = entry.fpsMode; sessionMessage = "Starting…"
         opacity = min(max(entry.controlOpacity ?? 0.7, 0.15), 1)
@@ -2003,6 +2014,7 @@ final class LibraryModel: ObservableObject {
         if ControlPresetsModel.enabled { entry.controlLayout = controls.layoutID }
         entry.touchControls = controls.visible
         entry.fpsMode = fpsMode; entry.performance = performance
+        entry.frameGeneration = frameGenerationLive ? true : nil
         entry.overlayFields = overlayFields
         entry.controlOpacity = opacity; entry.controlSize = controls.sizeScale
         if GamepadInput.keyboardMouseAvailable { entry.controllerMode = controllerMode }
@@ -2054,6 +2066,8 @@ final class LibraryModel: ObservableObject {
         GestureZonesModel.shared.selected = nil; GestureZonesModel.shared.zones = savedZones
         if ControlPresetsModel.enabled { controls.layoutID = savedLayout }
         current = nil; activeEntry = nil; menu = false; sessionMessage = ""
+        frameGenerationLive = false
+        madeira_fg_reset_session()
         quitRequestedAt = nil; forceCloseOffered = false; dockGameEnded = false; dockGameEndedAt = nil
         displayMode = .fit
         LogStore.shared.setDisplayActive(true)
@@ -5988,7 +6002,7 @@ struct LibraryDetail: View {
             }
             Toggle("Frame generation (experimental)", isOn: Binding(get: { entry.frameGeneration ?? false }, set: { entry.frameGeneration = $0 ? true : nil }))
             if entry.frameGeneration == true {
-                Text("Adds a generated frame between real ones. More latency; the FPS limit is ignored.")
+                Text("Adds a frame between real ones. Use a 30, 40 or 60 FPS limit for 60, 80 or 120 FPS output. Adds latency; bypasses when the display cannot double the rate.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         } header: { Text("Display") } footer: {
@@ -8040,6 +8054,11 @@ struct LibraryHUD: View {
                 // Saved to the game with the rest of the session's profile.
                 // MADEIRA_SESSION_TOOLS=0 hides it.
                 if sessionTools {
+                    if madeira_fg_is_supported() != 0 {
+                        Toggle("Frame generation", isOn: Binding(
+                            get: { model.frameGenerationLive },
+                            set: { model.setFrameGeneration($0) }))
+                    }
                     LabeledContent("Aspect & scaling") {
                         Picker("Aspect & scaling", selection: $model.displayMode) {
                             ForEach(DisplayMode.allCases, id: \.self) { mode in Label(mode.label, systemImage: mode.symbol).tag(mode) }

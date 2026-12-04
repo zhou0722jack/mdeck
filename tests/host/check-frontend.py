@@ -123,6 +123,8 @@ var published: (Int32, Int32) = (0, 0)
 func winios_display_mode_changed(_ w: Int32, _ h: Int32) { published = (w, h) }
 var vsync: Int32 = -1
 func madeira_set_vsync_locked(_ mode: Int32) { vsync = mode }
+var framegenEnabled: Int32 = 0
+func madeira_fg_hook_enabled() -> Int32 { framegenEnabled }
 enum ProMotionIntent {
     static var has30Cap = true
     static var has40Cap = true
@@ -185,6 +187,10 @@ expect(ProMotionIntent.maxHz(for: 1) == 60 && ProMotionIntent.maxHz(for: 3) == 6
        "display intent stays within a 60 Hz panel's maximum")
 ProMotionIntent.panelMaxFPS = 120
 MadeiraConfig.flags = [:]
+framegenEnabled = 1
+expect(ProMotionIntent.maxHz(for: 1) == 120 && ProMotionIntent.maxHz(for: 3) == 120,
+       "live frame generation holds maximum panel refresh for doubled output")
+framegenEnabled = 0
 
 // Desktop entry: services in a virtual desktop of the chosen size.
 var desk = LibraryEntry.desktopEntry

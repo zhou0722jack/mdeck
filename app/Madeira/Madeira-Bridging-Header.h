@@ -85,6 +85,11 @@ int madeira_get_vsync_locked(void);
 // Defined by DXMT from willfaust/dxmt#1 on; IOSDisplayShim.m carries a weak
 // no-op fallback, so the app links and runs against main's DXMT too.
 void madeira_set_display_max_fps(int panel_hz, int intent_hz);
+int madeira_fg_is_supported(void);
+void madeira_fg_set_live_enabled(int enabled);
+int madeira_fg_hook_enabled(void);
+void madeira_fg_reset_session(void);
+void madeira_fg_set_panel_hz(int panel_hz);
 // 1 when DXMT's own madeira_set_display_max_fps (and with it the 30 FPS cap,
 // vsync mode 3) is linked; valid after the first madeira_set_display_max_fps call.
 int madeira_dxmt_has_display_pacing(void);
