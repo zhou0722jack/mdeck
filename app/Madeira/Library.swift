@@ -3602,6 +3602,7 @@ struct LibraryView: View {
         jit.connectionProblem.flatMap { model.error == $0.message ? $0 : nil }
     }
     @State private var browser = false
+    @State private var zipImporter = false
     @State private var selected: LibraryEntry?
     @State private var steamClientPresented = false
     @State private var pendingSteamClientLaunch: LibraryEntry?
@@ -3678,6 +3679,18 @@ struct LibraryView: View {
             .onChange(of: jit.showSetup) { _, show in if show { deckSettingsPage = nil; settingsSheet = nil } }
             .sheet(isPresented: $deckWorkshop) { SteamWorkshopHub() }
             .sheet(isPresented: $deckSteamAccount) { SteamAccountSettingsView() }
+            .sheet(isPresented: $zipImporter) {
+                DesktopZipImporterSheet(
+                    onAddToLibrary: { exeURL in
+                        if let entry = try? LibraryModel.inspect(exeURL) {
+                            model.save(entry)
+                        }
+                    },
+                    onOpenDesktop: {
+                        play(model.entries.first { $0.desktop == true } ?? .desktopEntry)
+                    }
+                )
+            }
             .sheet(item: $settingsSheet, onDismiss: { settingsRefresh += 1 }) { sheet in
                 switch sheet {
                 case .allSettings: AllSettingsView()
@@ -3736,7 +3749,7 @@ struct LibraryView: View {
         }
         .onReceive(controller.commands) { command in
             guard !DeckSteamLaunchPreparation.shared.presented else { return }
-            guard selected == nil, !browser, !deckComponentSetup, deckSettingsPage == nil,
+            guard selected == nil, !browser, !zipImporter, !deckComponentSetup, deckSettingsPage == nil,
                   !deckWorkshop, !deckSteamAccount, !steamClientPresented, settingsSheet == nil else { return }
             if command == "tab" {
                 let routes = DeckDestination.dockCases
@@ -4042,6 +4055,12 @@ struct LibraryView: View {
             .buttonStyle(.plain)
             .disabled(model.current != nil || model.launching)
             .accessibilityHint("Install or start the Windows Steam client")
+            Button { zipImporter = true } label: {
+                Label("Import ZIP", systemImage: "doc.zipper")
+                    .font(.subheadline.weight(.medium)).padding(.horizontal, 14).frame(minHeight: 44)
+                    .background(DeckAppearance.shared.palette().surface, in: Capsule())
+            }
+            .buttonStyle(.plain)
             // ml2021: Valve's client in Big Picture, beside the Desktop, once Steam is installed in the prefix;
             // only in builds with MADEIRA_BIG_PICTURE_UI (LibraryEntry.bigPictureShown).
 #if MADEIRA_BIG_PICTURE_UI
@@ -4564,6 +4583,7 @@ private extension LibraryView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text(L("Desktop tools")).font(.caption.weight(.semibold)).foregroundStyle(palette.muted).textCase(.uppercase)
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 14)], spacing: 14) {
+                        deckToolTile(title: L("Import ZIP"), desc: L("Unpack ZIP & pin to Desktop"), symbol: "doc.zipper") { zipImporter = true }
                         deckToolTile(title: L("Add executable"), desc: L("Manage local Windows executables"), symbol: "plus.app") { browser = true }
                         deckToolTile(title: L("Apps"), desc: L("Browse and configure files"), symbol: "square.grid.2x2") { navigateDeck(to: .apps) }
                         deckToolTile(title: L("External drives"), desc: L("Configure external drives"), symbol: "externaldrive") { deckSettingsPage = DeckSettingsRoute(page: .drives) }

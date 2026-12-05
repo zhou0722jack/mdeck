@@ -19,6 +19,7 @@
 		A1000650 /* DockStartScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000650 /* DockStartScreen.swift */; };
 		A1000978 /* LogSummary.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000978 /* LogSummary.swift */; };
 		A1106A010000000000000101 /* LogAnalyzer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1106A010000000000000201 /* LogAnalyzer.swift */; };
+		A1106A020000000000000101 /* DesktopZipImporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1106A020000000000000201 /* DesktopZipImporter.swift */; };
 		A1000530 /* Onboarding.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000530 /* Onboarding.swift */; };
 		A1000540 /* ConfigCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000540 /* ConfigCatalog.swift */; };
 		A1000541 /* ConfigCatalog.generated.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000541 /* ConfigCatalog.generated.swift */; };
@@ -321,6 +322,7 @@
 		A2000650 /* DockStartScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DockStartScreen.swift"; sourceTree = "<group>"; };
 		A2000978 /* LogSummary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "LogSummary.swift"; sourceTree = "<group>"; };
 		A1106A010000000000000201 /* LogAnalyzer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LogAnalyzer.swift; sourceTree = "<group>"; };
+		A1106A020000000000000201 /* DesktopZipImporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopZipImporter.swift; sourceTree = "<group>"; };
 		A2000530 /* Onboarding.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Onboarding.swift"; sourceTree = "<group>"; };
 		A2000540 /* ConfigCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ConfigCatalog.swift"; sourceTree = "<group>"; };
 		A2000541 /* ConfigCatalog.generated.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ConfigCatalog.generated.swift"; sourceTree = "<group>"; };
@@ -667,6 +669,7 @@
 				A2000650 /* DockStartScreen.swift */,
 				A2000978 /* LogSummary.swift */,
 				A1106A010000000000000201 /* LogAnalyzer.swift */,
+				A1106A020000000000000201 /* DesktopZipImporter.swift */,
 				A2000530 /* Onboarding.swift */,
 				A2000540 /* ConfigCatalog.swift */,
 				AD8600020000000000000001 /* AddressSpaceScan.swift */,
@@ -1168,6 +1171,7 @@
 				A1000650 /* DockStartScreen.swift in Sources */,
 				A1000978 /* LogSummary.swift in Sources */,
 				A1106A010000000000000101 /* LogAnalyzer.swift in Sources */,
+				A1106A020000000000000101 /* DesktopZipImporter.swift in Sources */,
 				A1000530 /* Onboarding.swift in Sources */,
 				A1000540 /* ConfigCatalog.swift in Sources */,
 				AD8600010000000000000001 /* AddressSpaceScan.swift in Sources */,
