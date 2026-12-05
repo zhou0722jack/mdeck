@@ -1941,10 +1941,13 @@ uint64_t madeira_shown_frame_count(void) {
     return r > l ? r : l;
 }
 
+extern id<CAMetalDrawable> madeira_fg_acquire_offscreen_drawable(CAMetalLayer *layer) __attribute__((weak));
+
 @interface MadeiraWindowMetalLayer : CAMetalLayer
 @property (nonatomic) uintptr_t madeiraHwnd;
 - (void)madeiraSetWindowHidden:(BOOL)hidden;
 - (BOOL)madeiraWindowHidden;
+- (nullable id<CAMetalDrawable>)madeiraRealNextDrawable;
 @end
 
 @implementation MadeiraWindowMetalLayer {
@@ -1958,7 +1961,7 @@ uint64_t madeira_shown_frame_count(void) {
 - (BOOL)madeiraWindowHidden {
     return __atomic_load_n(&_windowHidden, __ATOMIC_RELAXED) != 0;
 }
-- (nullable id<CAMetalDrawable>)nextDrawable {
+- (nullable id<CAMetalDrawable>)madeiraRealNextDrawable {
     if (!__atomic_exchange_n(&_firstDrawableSaid, 1, __ATOMIC_RELAXED)) {
         @autoreleasepool {   /* once per layer: what Apple's Metal HUD is drawn into (MADEIRA_METAL_HUD_MAIN, below) */
             CGSize d = self.drawableSize, b = self.bounds.size;
@@ -1969,8 +1972,12 @@ uint64_t madeira_shown_frame_count(void) {
                     (double)self.contentsScale, hud ? hud.UTF8String : "default");
         }
     }
+    return [super nextDrawable];
+}
+- (nullable id<CAMetalDrawable>)nextDrawable {
     unsigned long long interval = winios_hidden_present_interval_ns();
-    if (interval && __atomic_load_n(&_windowHidden, __ATOMIC_RELAXED)) {
+    int hidden = __atomic_load_n(&_windowHidden, __ATOMIC_RELAXED);
+    if (interval && hidden) {
         unsigned long long now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         unsigned long long last = __atomic_load_n(&_lastDrawableNs, __ATOMIC_RELAXED);
         if (last && now - last < interval) {
@@ -1984,7 +1991,11 @@ uint64_t madeira_shown_frame_count(void) {
         }
         __atomic_store_n(&_lastDrawableNs, now, __ATOMIC_RELAXED);
     }
-    id<CAMetalDrawable> drawable = [super nextDrawable];
+    if (!hidden && madeira_fg_acquire_offscreen_drawable) {
+        id<CAMetalDrawable> offscreen = madeira_fg_acquire_offscreen_drawable(self);
+        if (offscreen) return offscreen;
+    }
+    id<CAMetalDrawable> drawable = [self madeiraRealNextDrawable];
     if (drawable && __atomic_load_n(&_windowHidden, __ATOMIC_RELAXED))
         atomic_fetch_add_explicit(&g_hidden_layer_frames, 1, memory_order_relaxed);   /* madeira_shown_frame_count */
     return drawable;

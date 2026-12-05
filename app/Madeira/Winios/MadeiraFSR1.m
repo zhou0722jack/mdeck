@@ -1658,9 +1658,19 @@ id madeira_fsr_wrap_next_drawable(CAMetalLayer *layer, id<CAMetalDrawable> realD
     return proxy;
 }
 
+extern id<CAMetalDrawable> madeira_fg_unwrap_offscreen_if_needed(id<MTLCommandBuffer> cb,
+                                                                 id<CAMetalDrawable> drawable) __attribute__((weak));
+
+static inline id<CAMetalDrawable> finish_unwrap_drawable(id<MTLCommandBuffer> cb, id<CAMetalDrawable> d) {
+    if (madeira_fg_unwrap_offscreen_if_needed && d) {
+        return madeira_fg_unwrap_offscreen_if_needed(cb, d);
+    }
+    return d;
+}
+
 id<CAMetalDrawable> madeira_fsr_unwrap_and_encode(id<MTLCommandBuffer> cb, id drawable) {
     if (![drawable isKindOfClass:[MadeiraFSRDrawable class]]) {
-        return drawable;
+        return finish_unwrap_drawable(cb, drawable);
     }
     MadeiraFSRDrawable *proxy = (MadeiraFSRDrawable *)drawable;
     id<CAMetalDrawable> realDrawable = proxy.realDrawable;
@@ -1669,7 +1679,7 @@ id<CAMetalDrawable> madeira_fsr_unwrap_and_encode(id<MTLCommandBuffer> cb, id dr
     MadeiraFSRLayerState *st = proxy.layerState;
 
     if (!cb || !realDrawable || !realTex || !srcTex || !st) {
-        return realDrawable;
+        return finish_unwrap_drawable(cb, realDrawable);
     }
 
     if (take_cb_scaled(cb) || st.nativeScaled) {
@@ -1696,13 +1706,13 @@ id<CAMetalDrawable> madeira_fsr_unwrap_and_encode(id<MTLCommandBuffer> cb, id dr
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             [enc endEncoding];
         }
-        return realDrawable;
+        return finish_unwrap_drawable(cb, realDrawable);
     }
 
     MadeiraFSR1Scaler *scaler = [st scalerForOutputWidth:realTex.width
                                                   height:realTex.height
                                                   format:realTex.pixelFormat];
-    if (!scaler) return realDrawable;
+    if (!scaler) return finish_unwrap_drawable(cb, realDrawable);
 
     if (!st.loggedActive) {
         st.loggedActive = YES;
@@ -1712,7 +1722,7 @@ id<CAMetalDrawable> madeira_fsr_unwrap_and_encode(id<MTLCommandBuffer> cb, id dr
                 backend_name(scaler.backend));
     }
     [scaler encodeToCommandBuffer:cb colorTexture:srcTex outputTexture:realTex fence:nil flipY:NO];
-    return realDrawable;
+    return finish_unwrap_drawable(cb, realDrawable);
 }
 
 int madeira_fsr_encode_gl(id<MTLDevice> device,

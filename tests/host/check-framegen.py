@@ -21,7 +21,7 @@ def run(*args, **kwargs):
 def main():
     header = HEADER.read_text()
     source = SOURCE.read_text()
-    for token in ("madeira_fg_pacing_v2(", "madeira_fg_pacing(", "void madeira_fg_release_memory(void);"):
+    for token in ("madeira_fg_pacing_v2(", "madeira_fg_pacing(", "madeira_fg_decoupled_times(", "madeira_fg_adaptive_sample(", "void madeira_fg_release_memory(void);"):
         assert token in header, f"missing {token} in MadeiraFrameGen.h"
     for token in (
         "#if TARGET_OS_IOS",
@@ -34,6 +34,11 @@ def main():
         "lumaStep",
         "hudDilated",
         "madeira_fg_pacing_v2(",
+        "madeira_fg_decoupled_times(",
+        "madeira_fg_adaptive_sample(",
+        "presentQueue",
+        "decoupled=1",
+        "adaptive=1",
         "wait=%.1f ms",
     ):
         assert token in source, f"missing {token} in MadeiraFrameGen.m"
@@ -41,8 +46,8 @@ def main():
     msl = "".join(ast.literal_eval(line.strip().removesuffix(";"))
                   for line in block.splitlines() if line.lstrip().startswith('"'))
     names = re.findall(r"(?:kernel|vertex|fragment)\s+\w+\s+(fg_\w+)\(", msl)
-    assert len(names) == 11, names
-    for expected in ("fg_luma_down", "fg_hud_dilate", "fg_motion_upsample"):
+    assert len(names) == 12, names
+    for expected in ("fg_luma_down", "fg_hud_dilate", "fg_motion_upsample", "fg_adaptive_synth"):
         assert expected in names, names
     with tempfile.TemporaryDirectory(prefix="madeira-framegen-") as tmp:
         tmp = Path(tmp)

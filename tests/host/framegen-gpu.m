@@ -317,7 +317,218 @@ static void pacing(void) {
     madeira_fg_release_memory();
     madeira_fg_reset_session();
 
-    printf("adaptive pacer: 30/40/60 steady-state, anti-spiral backpressure (ema=%.2f ms), half clamps, stalls, memory release PASS\n", ema*1000.0);
+    // Decoupled 1-drawable-per-CB monotonic 120 Hz timing (breaks 3-drawable 80 Hz cap).
+    double dNow = 600.0, dLastReal = 0.0, dEstEnd = 0.0, dActEnd = 0.0;
+    const double vsync120 = 1.0 / 120.0;
+    for (int f = 0; f < 60; f++) {
+        MadeiraFGPacing base = madeira_fg_pacing_v2(1.0 / 60.0, 0.0, 1.0 / 60.0, dNow, dLastReal, 0, 120);
+        MadeiraFGDecoupledTimes dt = madeira_fg_decoupled_times(
+            dNow, base.target_dt, base.t_gen, base.t_real,
+            0.011, dActEnd, dEstEnd, dLastReal, 0, 120);
+        assert(dt.t_gen >= dNow);
+        if (dLastReal > 0.0) assert(dt.t_gen >= dLastReal + vsync120 * 0.88 - 1e-9);
+        assert(dt.t_real >= dt.t_gen + vsync120 * 0.88 - 1e-9);
+        assert(dt.t_real - dt.t_gen <= 0.018 + 1e-9);
+        assert(dt.t_gen <= dNow + 0.036 + 1e-9);
+        dActEnd = dNow + 0.011;
+        dEstEnd = dt.est_gpu_end;
+        dLastReal = dt.t_real;
+        dNow += 1.0 / 60.0;
+    }
+    // Drift bound: even with stale far-future prev_real_sched, t_gen stays bounded.
+    MadeiraFGDecoupledTimes clamped = madeira_fg_decoupled_times(
+        700.0, 1.0 / 60.0, 700.0, 700.0 + vsync120,
+        0.010, 700.0, 705.0, 705.0, 0, 120);
+    assert(clamped.t_gen <= 700.0 + 0.036 + 1e-9);
+    assert(clamped.t_real > clamped.t_gen);
+
+    // Adaptive 120 Hz sampling math: 90 FPS -> 80 FPS smooth transition, strictly monotonic disp_time, no extrapolation.
+    {
+        double ts[8] = {0}, lag = 0.0, disp = 0.0;
+        int prev[8] = {-1,-1,-1,-1,-1,-1,-1,-1}, ready[8] = {0};
+        double gameT = 100.0;
+        int lastSlot = -1, fracCount = 0, clampCount = 0;
+        // Feed 15 frames at 90 FPS then 15 frames at 80 FPS while sampling at 120 Hz
+        int produced = 0;
+        double emaDt = 1.0 / 90.0;
+        for (int tick = 0; tick < 45; tick++) {
+            double vNow = 100.0 + tick * (1.0 / 120.0);
+            while (gameT <= vNow && produced < 35) {
+                double stepDt = (produced < 15) ? (1.0 / 90.0) : (1.0 / 80.0);
+                int slot = produced % 8;
+                for (int j = 0; j < 8; j++) if (prev[j] == slot) prev[j] = -1;
+                ts[slot] = gameT;
+                prev[slot] = lastSlot;
+                ready[slot] = 1;
+                lastSlot = slot;
+                emaDt = emaDt * 0.85 + stepDt * 0.15;
+                gameT += stepDt;
+                produced++;
+            }
+            MadeiraFGAdaptiveSample sm = madeira_fg_adaptive_sample(ts, prev, ready, 8, vNow, emaDt, lag, disp);
+            if (tick >= 4) {
+                assert(sm.cur_slot >= 0 && sm.prev_slot >= 0);
+                assert(sm.t >= 0.0 && sm.t <= 1.0);
+                if (disp > 0.0) assert(sm.disp_time >= disp - 1e-9);
+                if (sm.t > 0.05 && sm.t < 0.95) fracCount++;
+                if (sm.clamped) clampCount++;
+            }
+            lag = sm.lag;
+            disp = sm.disp_time;
+        }
+        assert(fracCount >= 25); // Must genuinely interpolate fractional t across 90->80 FPS
+        assert(clampCount == 0); // link.timestamp anchor + 1.25x lag -> zero hitch clamping
+        // Gap / missing intermediate slot must NEVER jump backwards in disp_time
+        double gapTs[8] = {200.000, 200.011, 200.022, 200.180, 200.192, 0, 0, 0};
+        int gapPrev[8] = {-1, 0, 1, -1, 3, -1, -1, -1};
+        int gapReady[8] = {1, 1, 1, 1, 1, 0, 0, 0};
+        MadeiraFGAdaptiveSample g0 = madeira_fg_adaptive_sample(gapTs, gapPrev, gapReady, 8, 200.045, 0.012, 0.015, 200.022);
+        assert(g0.disp_time >= 200.022 - 1e-9);
+        assert(g0.cur_slot == 3 && g0.t == 1.0); // Advances cleanly to post-gap frame, never jumps back to slot 0
+        // Stall / hitch clamp: sample_now far ahead of latest must clamp cleanly to t=1.0
+        MadeiraFGAdaptiveSample stalled = madeira_fg_adaptive_sample(ts, prev, ready, 8, gameT + 0.5, emaDt, lag, disp);
+        assert(stalled.t == 1.0 && stalled.clamped == 1 && stalled.disp_time >= disp - 1e-9);
+    }
+
+    printf("adaptive pacer: 30/40/60 steady-state, anti-spiral backpressure (ema=%.2f ms), decoupled 120Hz monotonic, adaptive 90->80->120Hz sampler, half clamps, stalls, memory release PASS\n", ema*1000.0);
+}
+static void halfResMotionCheck(int w, int h, float dx, float dy) {
+    int lumaStep = (w > 1440 || h > 1440) ? 8 : 4;
+    int mw = (w + 1) / 2, mh = (h + 1) / 2;
+    id<MTLTexture> levels[2][3], history[2], masks[2];
+    for (int i = 0; i < 2; i++) {
+        for (int l = 0; l < 3; l++) {
+            int s = lumaStep << l;
+            levels[i][l] = tex(MTLPixelFormatR16Float, (w + s - 1) / s, (h + s - 1) / s);
+        }
+        masks[i] = tex(MTLPixelFormatR8Unorm, (w + lumaStep - 1) / lumaStep, (h + lumaStep - 1) / lumaStep);
+    }
+    id<MTLTexture> hudDilated = tex(MTLPixelFormatR8Unorm, (int)masks[0].width, (int)masks[0].height);
+    id<MTLTexture> coarse = tex(MTLPixelFormatRG16Float, (int)levels[0][2].width, (int)levels[0][2].height);
+    id<MTLTexture> fwd = tex(MTLPixelFormatRG16Float, (int)levels[0][1].width, (int)levels[0][1].height);
+    id<MTLTexture> bwd = tex(MTLPixelFormatRG16Float, (int)levels[0][1].width, (int)levels[0][1].height);
+    id<MTLTexture> raw = tex(MTLPixelFormatRG16Float, (int)levels[0][0].width, (int)levels[0][0].height);
+    id<MTLTexture> clean = tex(MTLPixelFormatRG16Float, (int)levels[0][0].width, (int)levels[0][0].height);
+    id<MTLTexture> halfMotion = tex(MTLPixelFormatRG16Float, mw, mh);
+    id<MTLBuffer> buffer = [dev newBufferWithLength:sizeof(Stats) options:MTLResourceStorageModeShared];
+    Params cfg = {5, 2, (float)lumaStep, 1, .14f, .60f, 1, lumaStep};
+    double lastGpuMs = 0;
+    for (int frame = 0; frame < 2; frame++) {
+        int ni = frame % 2, pi = 1 - ni;
+        history[ni] = imageSize(w, h, dx * frame, dy * frame, NO, NO, YES);
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+        execute(e, @"fg_luma_down", @[history[ni], levels[ni][0]], &cfg, buffer);
+        for (int l = 1; l < 3; l++) execute(e, @"fg_downsample_2x", @[levels[ni][l-1], levels[ni][l]], &cfg, buffer);
+        if (frame > 0) {
+            execute(e, @"fg_scene_reduce", @[levels[ni][2], levels[pi][2]], &cfg, buffer);
+            execute(e, @"fg_flow_coarse", @[levels[ni][2], levels[pi][2], coarse], &cfg, buffer);
+            cfg.coarseScale = 2; execute(e, @"fg_flow_refine_8", @[levels[ni][1], levels[pi][1], coarse, fwd], &cfg, buffer);
+            cfg.coarseScale = -2; execute(e, @"fg_flow_refine_8", @[levels[pi][1], levels[ni][1], coarse, bwd], &cfg, buffer);
+            execute(e, @"fg_flow_refine_4_subpx", @[levels[ni][0], levels[pi][0], fwd, raw], &cfg, buffer);
+            cfg.resetHud = 1;
+            execute(e, @"fg_hud_and_filter", @[raw, bwd, levels[ni][0], levels[pi][0], masks[pi], masks[ni], clean], &cfg, buffer);
+            execute(e, @"fg_hud_dilate", @[masks[ni], hudDilated], &cfg, buffer);
+            execute(e, @"fg_motion_upsample", @[clean, hudDilated, history[ni], history[pi], halfMotion], &cfg, buffer);
+        }
+        [e endEncoding]; finishGPU(cb);
+        if (cb.GPUEndTime > cb.GPUStartTime) lastGpuMs = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+    }
+    _Float16 *values = calloc((size_t)mw * mh * 2, sizeof(_Float16));
+    [halfMotion getBytes:values bytesPerRow:(NSUInteger)mw * 4 fromRegion:MTLRegionMake2D(0, 0, mw, mh) mipmapLevel:0];
+    double error = 0; int n = 0;
+    for (int y = 40; y < mh - 40; y++) for (int x = 48; x < mw - 48; x++) {
+        float vx = values[((size_t)y * mw + x) * 2], vy = values[((size_t)y * mw + x) * 2 + 1];
+        error += hypot(vx - dx, vy - dy); n++;
+    }
+    free(values);
+    printf("[%dx%d -> half-motion %dx%d step=%d gpu=%.3fms] mean-error=%.6f px\n", w, h, mw, mh, lumaStep, lastGpuMs, error / n);
+    assert(error / n < 2.5);
+}
+typedef struct { float t, mvScale, bwdScale, hudStrength; int lumaStep, pad0, pad1, pad2; } AdaptiveUniforms;
+static void adaptiveSynthCheck(int w, int h, float dx, float dy) {
+    int lumaStep = (w > 1440 || h > 1440) ? 8 : 4;
+    id<MTLTexture> levels[2][3], history[2], masks[2];
+    for (int i = 0; i < 2; i++) {
+        for (int l = 0; l < 3; l++) {
+            int s = lumaStep << l;
+            levels[i][l] = tex(MTLPixelFormatR16Float, (w + s - 1) / s, (h + s - 1) / s);
+        }
+        masks[i] = tex(MTLPixelFormatR8Unorm, (w + lumaStep - 1) / lumaStep, (h + lumaStep - 1) / lumaStep);
+    }
+    id<MTLTexture> hudDilated = tex(MTLPixelFormatR8Unorm, (int)masks[0].width, (int)masks[0].height);
+    id<MTLTexture> coarse = tex(MTLPixelFormatRG16Float, (int)levels[0][2].width, (int)levels[0][2].height);
+    id<MTLTexture> fwd = tex(MTLPixelFormatRG16Float, (int)levels[0][1].width, (int)levels[0][1].height);
+    id<MTLTexture> bwd = tex(MTLPixelFormatRG16Float, (int)levels[0][1].width, (int)levels[0][1].height);
+    id<MTLTexture> raw = tex(MTLPixelFormatRG16Float, (int)levels[0][0].width, (int)levels[0][0].height);
+    id<MTLTexture> clean = tex(MTLPixelFormatRG16Float, (int)levels[0][0].width, (int)levels[0][0].height);
+    id<MTLTexture> outTex = tex(MTLPixelFormatBGRA8Unorm, w, h);
+    id<MTLBuffer> buffer = [dev newBufferWithLength:sizeof(Stats) options:MTLResourceStorageModeShared];
+    Params cfg = {5, 2, (float)lumaStep, 1, .14f, .60f, 1, lumaStep};
+    for (int frame = 0; frame < 2; frame++) {
+        int ni = frame % 2, pi = 1 - ni;
+        history[ni] = imageSize(w, h, dx * frame, dy * frame, NO, NO, YES);
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+        execute(e, @"fg_luma_down", @[history[ni], levels[ni][0]], &cfg, buffer);
+        for (int l = 1; l < 3; l++) execute(e, @"fg_downsample_2x", @[levels[ni][l-1], levels[ni][l]], &cfg, buffer);
+        if (frame > 0) {
+            execute(e, @"fg_scene_reduce", @[levels[ni][2], levels[pi][2]], &cfg, buffer);
+            execute(e, @"fg_flow_coarse", @[levels[ni][2], levels[pi][2], coarse], &cfg, buffer);
+            cfg.coarseScale = 2; execute(e, @"fg_flow_refine_8", @[levels[ni][1], levels[pi][1], coarse, fwd], &cfg, buffer);
+            cfg.coarseScale = -2; execute(e, @"fg_flow_refine_8", @[levels[pi][1], levels[ni][1], coarse, bwd], &cfg, buffer);
+            execute(e, @"fg_flow_refine_4_subpx", @[levels[ni][0], levels[pi][0], fwd, raw], &cfg, buffer);
+            cfg.resetHud = 1;
+            execute(e, @"fg_hud_and_filter", @[raw, bwd, levels[ni][0], levels[pi][0], masks[pi], masks[ni], clean], &cfg, buffer);
+            execute(e, @"fg_hud_dilate", @[masks[ni], hudDilated], &cfg, buffer);
+        }
+        [e endEncoding]; finishGPU(cb);
+    }
+    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+    pd.vertexFunction = [lib newFunctionWithName:@"fg_present_vert"];
+    pd.fragmentFunction = [lib newFunctionWithName:@"fg_adaptive_synth"];
+    pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    NSError *err = nil;
+    id<MTLRenderPipelineState> ps = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+    assert(ps);
+
+    const float ts[] = {0.25f, 0.33f, 0.50f, 0.67f, 0.75f};
+    uint8_t *got = calloc((size_t)w * h * 4, 1);
+    for (int ti = 0; ti < 5; ti++) {
+        float tv = ts[ti];
+        AdaptiveUniforms u = {tv, (float)lumaStep, (float)(lumaStep * 2), 1.0f, lumaStep, 0, 0, 0};
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = outTex;
+        rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+        [re setRenderPipelineState:ps];
+        [re setFragmentTexture:history[0] atIndex:0];
+        [re setFragmentTexture:history[1] atIndex:1];
+        [re setFragmentTexture:clean atIndex:2];
+        [re setFragmentTexture:bwd atIndex:3];
+        [re setFragmentTexture:hudDilated atIndex:4];
+        [re setFragmentBuffer:buffer offset:0 atIndex:0];
+        [re setFragmentBytes:&u length:sizeof(u) atIndex:1];
+        [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [re endEncoding];
+        finishGPU(cb);
+        double synthMs = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+        [outTex getBytes:got bytesPerRow:(NSUInteger)w * 4 fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+        double errMid = 0, errPrev = 0, errCur = 0; int n = 0;
+        for (int y = 60; y < h - 60; y++) for (int x = 60; x < w - 60; x++) {
+            float gv = got[((size_t)y * w + x) * 4] / 255.0f;
+            errMid  += fabs(gv - pattern(x + dx * tv, y + dy * tv));
+            errPrev += fabs(gv - pattern(x, y));
+            errCur  += fabs(gv - pattern(x + dx, y + dy));
+            n++;
+        }
+        errMid /= n; errPrev /= n; errCur /= n;
+        printf("[adaptive %dx%d t=%.2f synth=%.3fms] mae(t)=%.4f vs prev=%.4f cur=%.4f\n", w, h, tv, synthMs, errMid, errPrev, errCur);
+        assert(errMid < 0.035 && errMid < errPrev * 0.5 && errMid < errCur * 0.5);
+    }
+    free(got);
 }
 int main(void) { @autoreleasepool {
     setbuf(stdout,NULL);
@@ -330,5 +541,9 @@ int main(void) { @autoreleasepool {
     motionRes(2420,1668,28.5,-17.25,NO,NO,YES);
     motionRes(2420,1668,28.5,-17.25,YES,NO,YES);
     motionRes(2420,1668,0,0,NO,YES,YES);
+    halfResMotionCheck(1428,984,22.0,-14.0);
+    halfResMotionCheck(1160,800,18.0,-10.0);
+    adaptiveSynthCheck(1160,800,16.0f,-10.0f);
+    adaptiveSynthCheck(1428,984,22.0f,-14.0f);
     return 0;
 } }

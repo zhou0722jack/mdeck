@@ -124,6 +124,7 @@ typedef struct {
 
 static _Atomic int pq_cef_game_gate_cached = -1;
 static _Atomic int pq_cef_crash_breaker_cached = -1;
+static _Atomic int pq_cef_headless_cached = -1;
 static _Atomic int pq_cef_oom_breaker_tripped = 0;      /* permanent for session (4-32 GiB reserve fail + fatal exit) */
 static _Atomic uint64_t pq_cef_cooldown_until_ns = 0;   /* non-OOM crash-loop cooldown expiry (0 = inactive) */
 static PQCefFailedPeb pq_cef_failed_pebs[PQ_CEF_MAX_FAILED_PEBS];
@@ -342,6 +343,16 @@ static int pq_auto_companion_enabled(void)
     const char *e = getenv("MADEIRA_PROC_AUTO_ECO"); /* 1: keep active rendering game on P-cores and move companion/background Windows processes to E-cores */
     int val = (e && *e && strcmp(e, "0") != 0) ? 1 : 0;
     atomic_store_explicit(&pq_auto_env_cached, val, memory_order_release);
+    return val;
+}
+
+static int pq_cef_headless_enabled(void)
+{
+    int cached = atomic_load_explicit(&pq_cef_headless_cached, memory_order_acquire);
+    if (cached >= 0) return cached;
+    const char *e = getenv("MADEIRA_CEF_HEADLESS"); /* 1: block steamwebhelper.exe from t=0 on silent Win64 Steam -applaunch runs so 64-bit games keep ~37 GB of VA space (0 disables) */
+    int val = (e && *e && strcmp(e, "0") != 0) ? 1 : 0;
+    atomic_store_explicit(&pq_cef_headless_cached, val, memory_order_release);
     return val;
 }
 
@@ -747,13 +758,14 @@ PQ_EXPORT int madeira_proc_qos_cef_spawn_blocked(const uint16_t *wstr, size_t wc
     if (is_crashpad) return 0;
     if (!pq_is_steamwebhelper_utf16(wstr, wchars)) return 0;
 
+    int reason_headless = pq_cef_headless_enabled();
     int breaker_on = pq_cef_crash_breaker_enabled();
-    int reason_oom = breaker_on &&
+    int reason_oom = !reason_headless && breaker_on &&
                      atomic_load_explicit(&pq_cef_oom_breaker_tripped, memory_order_acquire);
     int reason_cooldown = 0;
     uint64_t now_ns = 0;
 
-    if (!reason_oom && breaker_on) {
+    if (!reason_headless && !reason_oom && breaker_on) {
         uint64_t cooldown_until = atomic_load_explicit(&pq_cef_cooldown_until_ns, memory_order_acquire);
         if (cooldown_until) {
             now_ns = pq_now_ns();
@@ -778,14 +790,15 @@ PQ_EXPORT int madeira_proc_qos_cef_spawn_blocked(const uint16_t *wstr, size_t wc
         }
     }
 
-    int reason_game = !reason_oom && !reason_cooldown && pq_cef_game_gate_enabled() &&
+    int reason_game = !reason_headless && !reason_oom && !reason_cooldown && pq_cef_game_gate_enabled() &&
                       madeira_proc_qos_has_active_game();
-    if (!reason_oom && !reason_cooldown && !reason_game) return 0;
+    if (!reason_headless && !reason_oom && !reason_cooldown && !reason_game) return 0;
 
-    int cur_reason = reason_oom ? 1 : (reason_cooldown ? 2 : 3);
-    const char *reason_str = reason_oom ? "crash-loop breaker active"
+    int cur_reason = reason_headless ? 4 : (reason_oom ? 1 : (reason_cooldown ? 2 : 3));
+    const char *reason_str = reason_headless ? "headless Steam -applaunch"
+                             : (reason_oom ? "crash-loop breaker active"
                              : (reason_cooldown ? "crash-loop cooldown active"
-                                                : "active game rendering");
+                                                : "active game rendering"));
     int should_log = 0;
     uint64_t count = 0;
     if (!now_ns) now_ns = pq_now_ns();
@@ -909,6 +922,7 @@ PQ_EXPORT void madeira_proc_qos_reload_rules(void)
     atomic_store_explicit(&pq_auto_env_cached, -1, memory_order_release);
     atomic_store_explicit(&pq_cef_game_gate_cached, -1, memory_order_release);
     atomic_store_explicit(&pq_cef_crash_breaker_cached, -1, memory_order_release);
+    atomic_store_explicit(&pq_cef_headless_cached, -1, memory_order_release);
     for (int i = 0; i < PQ_MAX_PROCS; i++) {
         if (pq_slots[i].peb && pq_slots[i].name[0])
             pq_slots[i].rule_mode = pq_match_rules_locked(pq_slots[i].name);
@@ -930,6 +944,7 @@ PQ_EXPORT void madeira_proc_qos_reset_session(void)
     atomic_store_explicit(&pq_active_recent, 0, memory_order_release);
     atomic_store_explicit(&pq_cef_game_gate_cached, -1, memory_order_release);
     atomic_store_explicit(&pq_cef_crash_breaker_cached, -1, memory_order_release);
+    atomic_store_explicit(&pq_cef_headless_cached, -1, memory_order_release);
     atomic_store_explicit(&pq_cef_oom_breaker_tripped, 0, memory_order_release);
     atomic_store_explicit(&pq_cef_cooldown_until_ns, 0, memory_order_release);
     memset(pq_cef_failed_pebs, 0, sizeof(pq_cef_failed_pebs));

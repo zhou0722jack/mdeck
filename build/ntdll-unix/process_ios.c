@@ -2724,8 +2724,12 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
         qos_cef_blocked = madeira_proc_qos_cef_spawn_blocked(
             params->ImagePathName.Buffer, params->ImagePathName.Length / sizeof(WCHAR),
             ios_webhelper_crashpad_allowed(params->CommandLine.Buffer, params->CommandLine.Length / sizeof(WCHAR)));
-        if (!qos_cef_blocked)
-            ios_steam_cef_reap_dead_wait(2050ULL);
+        if (qos_cef_blocked)
+        {
+            status = STATUS_NO_MEMORY;
+            goto done;
+        }
+        ios_steam_cef_reap_dead_wait(2050ULL);
     }
 #endif
 #ifdef WINE_IOS

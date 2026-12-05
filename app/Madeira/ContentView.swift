@@ -31,7 +31,7 @@ final class MetalHostView: UIView {
     // one layer, forever; only its FRAME is re-parented/resized.
     static let shared = MetalHostView(frame: CGRect(x: 0, y: 0, width: 800, height: 600))
 
-    override class var layerClass: AnyClass { return CAMetalLayer.self }
+    override class var layerClass: AnyClass { return NSClassFromString("MadeiraWindowMetalLayer") ?? CAMetalLayer.self }
     var metalLayer: CAMetalLayer { return layer as! CAMetalLayer }
     override init(frame: CGRect) {
         super.init(frame: frame)

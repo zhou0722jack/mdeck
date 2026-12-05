@@ -60737,6 +60737,129 @@
           }
         }
       }
+    },
+    "MetalFX 2×": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MetalFX 2×"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MetalFX 2×"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MetalFX 2×"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MetalFX 2×"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MetalFX 2×"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MetalFX 2×"
+          }
+        }
+      }
+    },
+    "Adaptive 120Hz": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Adaptiv 120 Hz"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Adaptativo 120 Hz"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "가변 120Hz"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Adaptativo 120 Hz"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Адаптивные 120 Гц"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自适应 120Hz"
+          }
+        }
+      }
+    },
+    "Uncapped raw FPS with a dedicated 120 Hz optical-flow presenter. Keeps high native FPS (e.g. 70–95 FPS) and fills smoothly up to 120 Hz.": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unbegrenzte native FPS mit eigenem 120-Hz-Optical-Flow-Presenter. Hält hohe native FPS (z. B. 70–95 FPS) und füllt flüssig bis 120 Hz auf."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "FPS nativos sin límite con un presentador de flujo óptico dedicado a 120 Hz. Mantiene FPS nativos altos (p. ej. 70–95 FPS) y rellena con fluidez hasta 120 Hz."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "원본 프레임 제한 없이 전용 120Hz 옵티컬 플로우 프레젠터를 사용합니다. 높은 네이티브 FPS(예: 70–95 FPS)를 유지하면서 120Hz까지 부드럽게 보간합니다."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "FPS nativos sem limite com um apresentador dedicado de fluxo óptico a 120 Hz. Mantém FPS nativos altos (ex.: 70–95 FPS) e preenche suavemente até 120 Hz."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Неограниченный исходный FPS с отдельным 120 Гц презентером на базе оптического потока. Сохраняет высокий нативный FPS (напр. 70–95) и плавно дополняет до 120 Гц."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不限制原始帧率，由独立 120 Hz 光流合成器自适应插帧。保留高原生帧率（如 70–95 FPS）并平滑补满至 120 Hz。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

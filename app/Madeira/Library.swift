@@ -246,6 +246,7 @@ struct LibraryEntry: Codable, Identifiable {
         resolution = source.resolution; display = source.display; fpsMode = source.fpsMode
         metalFXUpscale = source.metalFXUpscale; upscaleBackend = source.upscaleBackend
         fsrSharpness = source.fsrSharpness; frameGeneration = source.frameGeneration
+        frameGenerationMode = source.frameGenerationMode
         autoCompanionEco = source.autoCompanionEco; processQoSRules = source.processQoSRules
         reducedX87 = source.reducedX87; fullX87 = source.fullX87
         liveLogs = source.liveLogs; performance = source.performance; touchControls = source.touchControls
@@ -367,9 +368,18 @@ struct LibraryEntry: Codable, Identifiable {
     /// AVX and AVX2 for this game (FEX's 128-bit AVX emulation, MADEIRA_FEX_AVX);
     /// nil = off, FEX's iOS default.
     var avx: Bool?
-    /// Experimental MetalFX frame interpolation between the game's frames
+    /// Experimental frame generation between the game's frames
     /// (DXMT's present path, MADEIRA_FRAMEGEN); nil = off.
     var frameGeneration: Bool?
+    /// Frame generation mode when `frameGeneration == true`:
+    /// nil / "metalfx" = MetalFX 2x (MADEIRA_FRAMEGEN=1),
+    /// "adaptive" = Adaptive 120Hz optical-flow presenter (MADEIRA_FRAMEGEN=2).
+    var frameGenerationMode: String?
+    /// 0 = off, 1 = MetalFX 2x, 2 = Adaptive 120Hz.
+    var effectiveFrameGenerationMode: Int {
+        guard frameGeneration == true else { return 0 }
+        return frameGenerationMode == "adaptive" ? 2 : 1
+    }
     /// Keep the active rendering game on performance (P) cores and move companion /
     /// background Windows processes (Steam, CEF, services) to efficiency (E) cores
     /// (MADEIRA_PROC_AUTO_ECO); nil = off.
@@ -845,7 +855,11 @@ struct LibraryEntry: Codable, Identifiable {
         else { unsetenv("DXMT_D9_ANISO_LIMIT") }
         // Set or unset, so a previous session's choice never stays.
         if avx == true { setenv("MADEIRA_FEX_AVX", "1", 1) } else { unsetenv("MADEIRA_FEX_AVX") }
-        if frameGeneration == true { setenv("MADEIRA_FRAMEGEN", "1", 1) } else { unsetenv("MADEIRA_FRAMEGEN") }
+        switch effectiveFrameGenerationMode {
+        case 2: setenv("MADEIRA_FRAMEGEN", "2", 1)
+        case 1: setenv("MADEIRA_FRAMEGEN", "1", 1)
+        default: unsetenv("MADEIRA_FRAMEGEN")
+        }
         if autoCompanionEco == true { setenv("MADEIRA_PROC_AUTO_ECO", "1", 1) } else { unsetenv("MADEIRA_PROC_AUTO_ECO") }
         if let rules = processQoSRules?.trimmingCharacters(in: .whitespacesAndNewlines), !rules.isEmpty {
             setenv("MADEIRA_PROCESS_QOS", rules, 1)
@@ -1062,12 +1076,20 @@ final class LibraryModel: ObservableObject {
     @Published var liveLogs = false
     @Published var fpsMode = 1
     @Published var frameGenerationLive = false
+    @Published var frameGenerationModeLive = 0
     @Published var autoCompanionEcoLive = false
 
     func setFrameGeneration(_ on: Bool) {
-        frameGenerationLive = on
-        madeira_fg_set_live_enabled(on ? 1 : 0)
-        activeEntry?.frameGeneration = on ? true : nil
+        setFrameGenerationMode(on ? 1 : 0)
+    }
+
+    func setFrameGenerationMode(_ mode: Int) {
+        let clamped = mode >= 2 ? 2 : (mode == 1 ? 1 : 0)
+        frameGenerationModeLive = clamped
+        frameGenerationLive = clamped != 0
+        madeira_fg_set_live_enabled(Int32(clamped))
+        activeEntry?.frameGeneration = clamped != 0 ? true : nil
+        activeEntry?.frameGenerationMode = clamped == 2 ? "adaptive" : nil
         ProMotionIntent.apply(mode: ProMotionIntent.supportedMode(fpsMode))
         saveCurrentProfile()
     }
@@ -1808,8 +1830,9 @@ final class LibraryModel: ObservableObject {
         MainActor.assumeIsolated { InteractionFrameRate.shared.end() }   // a game owns the panel's rate (ProMotionIntent)
         if LibraryGridArm.enabled { NotificationCenter.default.post(name: LibraryGridArm.releaseMemory, object: nil) }
         activeEntry = entry; current = entry.id; menu = false; performance = entry.performance; liveLogs = entry.liveLogs
-        frameGenerationLive = entry.frameGeneration == true
-        madeira_fg_set_live_enabled(frameGenerationLive ? 1 : 0)
+        frameGenerationModeLive = entry.effectiveFrameGenerationMode
+        frameGenerationLive = frameGenerationModeLive != 0
+        madeira_fg_set_live_enabled(Int32(frameGenerationModeLive))
         autoCompanionEcoLive = entry.autoCompanionEco == true
         madeira_proc_qos_set_auto_companion(autoCompanionEcoLive ? 1 : -1)
         LogStore.shared.setDisplayActive(entry.liveLogs)
@@ -2038,7 +2061,8 @@ final class LibraryModel: ObservableObject {
         if ControlPresetsModel.enabled { entry.controlLayout = controls.layoutID }
         entry.touchControls = controls.visible
         entry.fpsMode = fpsMode; entry.performance = performance
-        entry.frameGeneration = frameGenerationLive ? true : nil
+        entry.frameGeneration = frameGenerationModeLive != 0 ? true : nil
+        entry.frameGenerationMode = frameGenerationModeLive == 2 ? "adaptive" : nil
         entry.autoCompanionEco = autoCompanionEcoLive ? true : nil
         entry.overlayFields = overlayFields
         entry.controlOpacity = opacity; entry.controlSize = controls.sizeScale
@@ -2092,6 +2116,7 @@ final class LibraryModel: ObservableObject {
         if ControlPresetsModel.enabled { controls.layoutID = savedLayout }
         current = nil; activeEntry = nil; menu = false; sessionMessage = ""
         frameGenerationLive = false
+        frameGenerationModeLive = 0
         madeira_fg_reset_session()
         autoCompanionEcoLive = false
         madeira_proc_qos_reset_session()
@@ -6280,9 +6305,22 @@ struct LibraryDetail: View {
                     }
                 }
             }
-            Toggle("Frame generation (experimental)", isOn: Binding(get: { entry.frameGeneration ?? false }, set: { entry.frameGeneration = $0 ? true : nil }))
-            if entry.frameGeneration == true {
+            Picker("Frame generation", selection: Binding(
+                get: { entry.effectiveFrameGenerationMode },
+                set: { mode in
+                    entry.frameGeneration = mode != 0 ? true : nil
+                    entry.frameGenerationMode = mode == 2 ? "adaptive" : nil
+                }
+            )) {
+                Text("Off").tag(0)
+                Text("MetalFX 2×").tag(1)
+                Text("Adaptive 120Hz").tag(2)
+            }
+            if entry.effectiveFrameGenerationMode == 1 {
                 Text("Adds a frame between real ones. Use a 30, 40 or 60 FPS limit for 60, 80 or 120 FPS output. Adds latency; bypasses when the display cannot double the rate.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if entry.effectiveFrameGenerationMode == 2 {
+                Text("Uncapped raw FPS with a dedicated 120 Hz optical-flow presenter. Keeps high native FPS (e.g. 70–95 FPS) and fills smoothly up to 120 Hz.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         } header: { Text("Display") } footer: {
@@ -8341,9 +8379,16 @@ struct LibraryHUD: View {
                 // MADEIRA_SESSION_TOOLS=0 hides it.
                 if sessionTools {
                     if madeira_fg_is_supported() != 0 {
-                        Toggle("Frame generation", isOn: Binding(
-                            get: { model.frameGenerationLive },
-                            set: { model.setFrameGeneration($0) }))
+                        LabeledContent("Frame generation") {
+                            Picker("Frame generation", selection: Binding(
+                                get: { model.frameGenerationModeLive },
+                                set: { model.setFrameGenerationMode($0) }
+                            )) {
+                                Text("Off").tag(0)
+                                Text("MetalFX 2×").tag(1)
+                                Text("Adaptive 120Hz").tag(2)
+                            }.pickerStyle(.menu).labelsHidden()
+                        }
                     }
                     LabeledContent("Aspect & scaling") {
                         Picker("Aspect & scaling", selection: $model.displayMode) {

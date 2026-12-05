@@ -380,8 +380,11 @@ static BOOL present_slot(MadeiraGLPresenter *p, GLSlot *s, void *hwnd) {
     BOOL generated = mode != 2 && madeira_fg_hook_enabled() &&
         madeira_fg_hook_present(cb, drawable, mode, 0);
     if (!generated) {
-        if (minimum > 0) [cb presentDrawable:drawable afterMinimumDuration:minimum];
-        else [cb presentDrawable:drawable];
+        drawable = madeira_fg_unwrap_offscreen_if_needed(cb, drawable);
+        if (drawable) {
+            if (minimum > 0) [cb presentDrawable:drawable afterMinimumDuration:minimum];
+            else [cb presentDrawable:drawable];
+        }
     }
     [cb commit];
     s->last = cb;
