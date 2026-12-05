@@ -359,11 +359,14 @@ if [ -f "$COMBINED" ]; then
     xcrun -sdk iphoneos ranlib "$COMBINED"
     echo "Refreshed: $COMBINED ($(wc -c < "$COMBINED" | tr -d ' ') bytes)"
     APP_COPY="$REPO_ROOT/app/Madeira/libdxmt_combined.a"
-    if [ -f "$APP_COPY" ]; then cp "$COMBINED" "$APP_COPY"; echo "Staged: $APP_COPY"; fi
+    if [ -f "$APP_COPY" ] && [ ! "$COMBINED" -ef "$APP_COPY" ]; then
+        cp "$COMBINED" "$APP_COPY"; echo "Staged: $APP_COPY"
+    fi
 else
     echo "=== Creating libdxmt_combined.a ==="
     LLVM_ARCHIVES=("$LLVM_BUILD"/lib/libLLVM*.a)
     [ -f "${LLVM_ARCHIVES[0]}" ] || { echo "ERROR: build the iOS LLVM libraries first"; exit 1; }
     xcrun -sdk iphoneos libtool -static -o "$COMBINED" "$OUT_LIB" "${LLVM_ARCHIVES[@]}"
-    cp "$COMBINED" "$REPO_ROOT/app/Madeira/libdxmt_combined.a"
+    APP_COPY="$REPO_ROOT/app/Madeira/libdxmt_combined.a"
+    if [ ! "$COMBINED" -ef "$APP_COPY" ]; then cp "$COMBINED" "$APP_COPY"; fi
 fi

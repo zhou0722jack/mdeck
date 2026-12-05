@@ -7,6 +7,96 @@ typedef struct {
     int bypass; // 0 generate, 1 near panel rate, 2 stall, 3 cap exceeds panel
 } MadeiraFGPacing;
 
+enum {
+    MADEIRA_FG_PACE_OFF = 0,
+    MADEIRA_FG_PACE_ON = 1,
+    MADEIRA_FG_PACE_THERMAL = 2, // default: off in nominal/fair, on in serious/critical
+};
+
+// Parse MADEIRA_FRAMEGEN_ADAPTIVE_PACE:
+//   unset / "" / "auto" / "thermal" -> MADEIRA_FG_PACE_THERMAL (default)
+//   "0" / "off" / "false"           -> MADEIRA_FG_PACE_OFF
+//   "1" / "on" / "true" / non-zero  -> MADEIRA_FG_PACE_ON
+static inline int madeira_fg_adaptive_pace_mode(const char *env) {
+    if (!env || !*env) return MADEIRA_FG_PACE_THERMAL;
+    if ((env[0] == '0' && env[1] == '\0') ||
+        ((env[0] == 'o' || env[0] == 'O') && (env[1] == 'f' || env[1] == 'F') &&
+         (env[2] == 'f' || env[2] == 'F') && env[3] == '\0') ||
+        ((env[0] == 'f' || env[0] == 'F') && (env[1] == 'a' || env[1] == 'A') &&
+         (env[2] == 'l' || env[2] == 'L') && (env[3] == 's' || env[3] == 'S') &&
+         (env[4] == 'e' || env[4] == 'E') && env[5] == '\0')) {
+        return MADEIRA_FG_PACE_OFF;
+    }
+    if (((env[0] == 'a' || env[0] == 'A') && (env[1] == 'u' || env[1] == 'U') &&
+         (env[2] == 't' || env[2] == 'T') && (env[3] == 'o' || env[3] == 'O') &&
+         env[4] == '\0') ||
+        ((env[0] == 't' || env[0] == 'T') && (env[1] == 'h' || env[1] == 'H') &&
+         (env[2] == 'e' || env[2] == 'E') && (env[3] == 'r' || env[3] == 'R') &&
+         (env[4] == 'm' || env[4] == 'M') && (env[5] == 'a' || env[5] == 'A') &&
+         (env[6] == 'l' || env[6] == 'L') && env[7] == '\0')) {
+        return MADEIRA_FG_PACE_THERMAL;
+    }
+    return MADEIRA_FG_PACE_ON;
+}
+
+// NSProcessInfoThermalState values: 0=nominal, 1=fair, 2=serious, 3=critical.
+static inline int madeira_fg_adaptive_pace_active(int mode, int thermal_state) {
+    if (mode == MADEIRA_FG_PACE_OFF) return 0;
+    if (mode == MADEIRA_FG_PACE_ON) return 1;
+    return thermal_state >= 2;
+}
+
+// At sub-58 FPS omit only a second, late interpolation of the same real pair.
+// High display GPU cost also suppresses a redundant second interpolation.
+static inline int madeira_fg_adaptive_skip_synth(
+    int enabled, double ema_dt, double display_gpu_ms, unsigned synth_count, double t) {
+    return enabled && synth_count >= 1 && ema_dt > 1.0 / 58.0 &&
+        t > 0.06 && t < 0.94 && (t > 0.72 || display_gpu_ms > 0.5);
+}
+
+// Called on the display thread. A continuous 1.5-second streak is required
+// in each direction; deadband or a bad sample cancels the pending change.
+static inline int madeira_fg_adaptive_refresh(
+    int enabled, int panel, int current, double ema_dt, double now, double *since) {
+    if (!enabled || panel != 120) { *since = 0; return panel; }
+    if (current != 80) current = 120;
+    double fps = ema_dt > 0 ? 1.0 / ema_dt : 0;
+    int change = fps > 0 && ((current == 120 && fps < 46) || (current == 80 && fps >= 54));
+    if (!change) { *since = 0; return current; }
+    if (*since <= 0 || now < *since) *since = now;
+    if (now - *since < 1.5) return current;
+    *since = 0;
+    return current == 120 ? 80 : 120;
+}
+
+// Enter fps: 90% of panel, capped at 100 fps. Exit fps: 80% of panel, capped at
+// 94 fps. Above about 100 real FPS optical flow adds little smoothness but takes
+// GPU time from the game, so a 120 Hz panel stops it at 100 fps instead of 108.
+static inline double madeira_fg_adaptive_bypass_enter_fps(int panel) {
+    double p = (double)((panel >= 30 && panel <= 240) ? panel : 60);
+    return p * 0.90 < 100.0 ? p * 0.90 : 100.0;
+}
+static inline double madeira_fg_adaptive_bypass_exit_fps(int panel) {
+    double p = (double)((panel >= 30 && panel <= 240) ? panel : 60);
+    return p * 0.80 < 94.0 ? p * 0.80 : 94.0;
+}
+
+// Thirty fast input frames enter bypass; a slower input immediately restores
+// optical flow. Between the two thresholds the current state holds.
+static inline int madeira_fg_adaptive_high_fps_bypass(
+    double ema_dt, int panel, int was_bypass, int *streak) {
+    if (ema_dt <= 0.0 || ema_dt > 1.0 / madeira_fg_adaptive_bypass_exit_fps(panel)) {
+        *streak = 0;
+        return 0;
+    }
+    if (ema_dt < 1.0 / madeira_fg_adaptive_bypass_enter_fps(panel)) {
+        if (*streak < 30) ++*streak;
+        return was_bypass || *streak >= 30;
+    }
+    if (!was_bypass) *streak = 0;
+    return was_bypass;
+}
+
 static inline MadeiraFGPacing madeira_fg_pacing_v2(double gap, double extra_wait, double ema,
                                                    double now, double last_real, int mode, int panel) {
     MadeiraFGPacing p = {0};
@@ -208,6 +298,7 @@ id<CAMetalDrawable> madeira_fg_unwrap_offscreen_if_needed(id<MTLCommandBuffer> c
                                                           id<CAMetalDrawable> drawable);
 int madeira_fg_hook_present(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable,
                             int vsync_mode, int panel_hz);
+int madeira_fg_should_skip_deferred_present_pass(id<MTLCommandBuffer> cb, id<MTLTexture> color0Tex);
 #endif
 #ifdef __cplusplus
 }

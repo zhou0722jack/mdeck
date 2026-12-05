@@ -1,0 +1,80 @@
+diff --git a/dlls/ntdll/unix/system.c b/dlls/ntdll/unix/system.c
+index 282ef396..f8dedce3 100644
+--- a/dlls/ntdll/unix/system.c
++++ b/dlls/ntdll/unix/system.c
+@@ -4744,11 +4744,75 @@ NTSTATUS WINAPI NtDisplayString( UNICODE_STRING *string )
+ /******************************************************************************
+  *              NtRaiseHardError  (NTDLL.@)
+  */
++/* madeira: Wine has no UI for a hard error, so a program's fatal message box
++ * (MessageBox with MB_SERVICE_NOTIFICATION reaches here as
++ * STATUS_SERVICE_NOTIFICATION) used to vanish without its text. Log every
++ * UNICODE_STRING parameter (params_mask bit set) as UTF-8 under
++ * [hard-error]; for STATUS_SERVICE_NOTIFICATION parameter 0 is the text,
++ * 1 the caption, 2 the MB_* type. Pointers come from the caller, so each is
++ * checked before it is read. */
++static void madeira_hard_error_string( const void *param, char *out, size_t outlen )
++{
++    const UNICODE_STRING *us = param;
++    size_t pos = 0;
++    unsigned int i, chars;
++
++    out[0] = 0;
++    if (!us || !virtual_check_buffer_for_read( us, sizeof(*us) )) { snprintf( out, outlen, "<unreadable>" ); return; }
++    chars = us->Length / sizeof(WCHAR);
++    if (chars > 4096) chars = 4096;
++    if (!chars) return;
++    if (!us->Buffer || !virtual_check_buffer_for_read( us->Buffer, chars * sizeof(WCHAR) ))
++    {
++        snprintf( out, outlen, "<unreadable>" );
++        return;
++    }
++    for (i = 0; i < chars && pos + 5 < outlen; i++)
++    {
++        unsigned int c = us->Buffer[i];
++        if (c >= 0xd800 && c < 0xdc00 && i + 1 < chars &&
++            us->Buffer[i + 1] >= 0xdc00 && us->Buffer[i + 1] < 0xe000)
++            c = 0x10000 + ((c - 0xd800) << 10) + (us->Buffer[++i] - 0xdc00);
++        if (c == '\r') continue;
++        if (c == '\n') c = '|';   /* keep one log line per message */
++        if (c < 0x80) out[pos++] = c;
++        else if (c < 0x800) { out[pos++] = 0xc0 | (c >> 6); out[pos++] = 0x80 | (c & 0x3f); }
++        else if (c < 0x10000)
++        {
++            out[pos++] = 0xe0 | (c >> 12); out[pos++] = 0x80 | ((c >> 6) & 0x3f);
++            out[pos++] = 0x80 | (c & 0x3f);
++        }
++        else
++        {
++            out[pos++] = 0xf0 | (c >> 18); out[pos++] = 0x80 | ((c >> 12) & 0x3f);
++            out[pos++] = 0x80 | ((c >> 6) & 0x3f); out[pos++] = 0x80 | (c & 0x3f);
++        }
++    }
++    out[pos] = 0;
++}
++
+ NTSTATUS WINAPI NtRaiseHardError( NTSTATUS status, ULONG count,
+                                   ULONG params_mask, void **params,
+                                   HARDERROR_RESPONSE_OPTION option, HARDERROR_RESPONSE *response )
+ {
++    ULONG i;
++
+     FIXME( "%#08x %u %#x %p %u %p: stub\n", status, count, params_mask, params, option, response );
++    if (params && count && count <= 32 && virtual_check_buffer_for_read( params, count * sizeof(*params) ))
++    {
++        for (i = 0; i < count; i++)
++        {
++            if (params_mask & (1u << i))
++            {
++                char text[3072];
++                madeira_hard_error_string( params[i], text, sizeof(text) );
++                fprintf( stderr, "[hard-error] status=%#08x param%u=\"%s\"\n", (unsigned int)status, (unsigned int)i, text );
++            }
++            else
++                fprintf( stderr, "[hard-error] status=%#08x param%u=%#llx\n", (unsigned int)status, (unsigned int)i,
++                         (unsigned long long)(ULONG_PTR)params[i] );
++        }
++    }
+     return STATUS_NOT_IMPLEMENTED;
+ }
+ 

@@ -20,3 +20,21 @@ patch that is already applied, and `apply.sh --revert` takes them out. The
 
 A patch must apply on the current `dxmt` pin. When the pin moves, rebase the
 patches onto it (or drop a patch the new pin already covers).
+
+`0007-deferred-present-pass.patch` skips only a single-color, non-MSAA,
+non-layered local iOS pass when the weak FrameGen hook identifies an active
+offscreen pool texture and a non-consumed deferred upscale on that same CB.
+The normal NSObject +0 encoder ownership matches `WMT::Reference` retention.
+Render streams (including fence operations) are dropped before decoding;
+`endEncoding`, `setLabel`, generic retain/release/description and the separate
+late store-action call are safe. The 32-bit descriptor wrapper routes through
+the same guard, and its command wrapper through the same stream handler.
+`Presenter::encodeCommands` receives an empty fence from `dxmt_context.cpp`;
+the producer fence is consumed by the real deferred ingest blit. Real
+drawables, game targets and Adaptive color slots never match the pool check.
+Tests: `tests/host/check-framegen.py` and `framegen-handoff-gpu.m`.
+
+`0008-metal-public-atomic.patch` uses Metal's public `atomic_fetch_add_explicit`
+in the tessellation allocator. Xcode 27's private intrinsic gained a fifth
+argument; the public API preserves the same threadgroup relaxed atomic add
+and permits a clean full rebuild with the installed toolchain.

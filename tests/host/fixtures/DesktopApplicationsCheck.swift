@@ -163,5 +163,132 @@ import Foundation
         precondition(DesktopApplications.resolve("D:\\outside.exe", drive: drive) == nil)
         precondition(DesktopApplications.resolve("c:\\program files\\steam client\\steam.EXE", drive: drive) != nil)
         print("PASS: malformed shortcuts, traversal and non-C-drive targets are rejected; case-insensitive files resolve")
+
+        // Duplicate steam.exe suppression when canonical Steam Client is launchable.
+        func makePrefix(_ folder: String) -> (prefix: URL, drive: URL, desktop: URL, programs: URL) {
+            let p = root.appendingPathComponent(folder)
+            let d = p.appendingPathComponent("drive_c")
+            return (p, d, d.appendingPathComponent("users/Public/Desktop"),
+                    d.appendingPathComponent("ProgramData/Microsoft/Windows/Start Menu/Programs"))
+        }
+        func linksIn(_ folder: URL) throws -> [DesktopApplications.App] {
+            try fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).filter { $0.pathExtension == "lnk" }.compactMap {
+                DesktopApplications.readLink(try Data(contentsOf: $0), name: $0.deletingPathExtension().lastPathComponent)
+            }.sorted { $0.name < $1.name }
+        }
+        let clientSteam = "C:\\Program Files\\Steam Client\\Steam.exe"
+        let x86Steam = "C:\\Program Files (x86)\\Steam\\steam.exe"
+
+        // 1. Both steam.exe present + Start Menu, App Paths & Uninstall entries for x86 steam.exe:
+        //    only the canonical plain Steam launcher is published; steam.exe with args and -applaunch games remain.
+        let both = makePrefix("steam-both")
+        try write(Data([0x4d, 0x5a]), both.drive.appendingPathComponent("Program Files/Steam Client/Steam.exe"))
+        try write(Data([0x4d, 0x5a]), both.drive.appendingPathComponent("Program Files (x86)/Steam/steam.exe"))
+        try write(Data([0x4d, 0x5a]), both.drive.appendingPathComponent("Games/Other/STEAM.EXE"))
+        try write(link("Steam", x86Steam), both.programs.appendingPathComponent("Steam/Steam.lnk"))
+        try write(link("Steam Big Picture", x86Steam, arguments: "-bigpicture"),
+                  both.programs.appendingPathComponent("Steam/Steam Big Picture.lnk"))
+        try write(link("Whitespace Steam", "C:\\Games\\Other\\STEAM.EXE", arguments: "   \t "),
+                  both.programs.appendingPathComponent("Steam/Whitespace Steam.lnk"))
+        let x86Registry = #"""
+        WINE REGISTRY Version 2
+        [Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\steam.exe]
+        @="C:\\Program Files (x86)\\Steam\\steam.exe"
+        [Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Steam]
+        "DisplayName"="Steam"
+        "DisplayIcon"="C:\\Program Files (x86)\\Steam\\steam.exe,0"
+        """#
+        try write(Data(x86Registry.utf8), both.prefix.appendingPathComponent("system.reg"))
+        try manifest(570, "Dota 2", 4, both.drive.appendingPathComponent("Program Files (x86)/Steam/steamapps"))
+        let bothFirst = try DesktopApplications.refresh(prefix: both.prefix)
+        let bothLinks = try linksIn(both.desktop)
+        let plainSteam = bothLinks.filter {
+            ($0.target.replacingOccurrences(of: "\\", with: "/") as NSString).lastPathComponent.lowercased() == "steam.exe"
+                && $0.arguments.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        precondition(bothFirst.added == 3 && bothFirst.removed == 0, "\(bothFirst) \(bothLinks.map { $0.name + ":" + $0.target })")
+        precondition(plainSteam.count == 1 && plainSteam[0].name == "Steam" && plainSteam[0].target == clientSteam,
+                     "expected single canonical plain Steam, got \(plainSteam)")
+        precondition(bothLinks.contains { $0.name == "Steam Big Picture" && $0.target == x86Steam && $0.arguments == "-bigpicture" },
+                     "steam.exe entry with arguments must remain published")
+        precondition(bothLinks.contains { $0.name == "Dota 2" && $0.target == clientSteam && $0.arguments == "-applaunch 570" },
+                     "-applaunch game shortcut must remain published")
+        precondition(!bothLinks.contains { $0.name.hasPrefix("Steam (") || $0.name == "Whitespace Steam" })
+        let bothSecond = try DesktopApplications.refresh(prefix: both.prefix)
+        precondition(bothSecond.added == 0 && bothSecond.removed == 0)
+
+        // 2a. Upgrade with existing receipt where x86 was "Steam.lnk" and canonical was "Steam (2).lnk":
+        //     canonical moves into "Steam.lnk" and receipt cleanup removes "Steam (2).lnk".
+        let upgradeSwapped = makePrefix("steam-upgrade-swapped")
+        try write(Data([0x4d, 0x5a]), upgradeSwapped.drive.appendingPathComponent("Program Files/Steam Client/Steam.exe"))
+        try write(Data([0x4d, 0x5a]), upgradeSwapped.drive.appendingPathComponent("Program Files (x86)/Steam/steam.exe"))
+        let x86Shortcut = link("Steam", x86Steam)
+        let clientShortcut = link("Steam", clientSteam)
+        try write(x86Shortcut, upgradeSwapped.programs.appendingPathComponent("Steam/Steam.lnk"))
+        try write(x86Shortcut, upgradeSwapped.desktop.appendingPathComponent("Steam.lnk"))
+        try write(clientShortcut, upgradeSwapped.desktop.appendingPathComponent("Steam (2).lnk"))
+        let swappedReceipt = DesktopApplications.Receipt(files: [
+            "Steam.lnk": DesktopApplications.digest(x86Shortcut),
+            "Steam (2).lnk": DesktopApplications.digest(clientShortcut),
+        ])
+        try write(try JSONEncoder().encode(swappedReceipt), upgradeSwapped.desktop.appendingPathComponent(".mdeck-applications.json"))
+        let swappedResult = try DesktopApplications.refresh(prefix: upgradeSwapped.prefix)
+        let swappedLinks = try linksIn(upgradeSwapped.desktop)
+        precondition(swappedResult.added == 1 && swappedResult.removed == 1, "\(swappedResult)")
+        precondition(swappedLinks.count == 1 && swappedLinks[0].name == "Steam" && swappedLinks[0].target == clientSteam,
+                     "expected canonical Steam.lnk only, got \(swappedLinks)")
+        precondition(!fm.fileExists(atPath: upgradeSwapped.desktop.appendingPathComponent("Steam (2).lnk").path))
+        let swappedRepeat = try DesktopApplications.refresh(prefix: upgradeSwapped.prefix)
+        precondition(swappedRepeat.added == 0 && swappedRepeat.removed == 0)
+
+        // 2b. Upgrade with existing receipt where canonical was "Steam.lnk" and x86 was "Steam (2).lnk":
+        //     "Steam.lnk" stays untouched and receipt cleanup removes "Steam (2).lnk".
+        let upgradeSecond = makePrefix("steam-upgrade-second")
+        try write(Data([0x4d, 0x5a]), upgradeSecond.drive.appendingPathComponent("Program Files/Steam Client/Steam.exe"))
+        try write(Data([0x4d, 0x5a]), upgradeSecond.drive.appendingPathComponent("Program Files (x86)/Steam/steam.exe"))
+        try write(x86Shortcut, upgradeSecond.programs.appendingPathComponent("Steam/Steam.lnk"))
+        try write(clientShortcut, upgradeSecond.desktop.appendingPathComponent("Steam.lnk"))
+        try write(x86Shortcut, upgradeSecond.desktop.appendingPathComponent("Steam (2).lnk"))
+        let secondReceipt = DesktopApplications.Receipt(files: [
+            "Steam.lnk": DesktopApplications.digest(clientShortcut),
+            "Steam (2).lnk": DesktopApplications.digest(x86Shortcut),
+        ])
+        try write(try JSONEncoder().encode(secondReceipt), upgradeSecond.desktop.appendingPathComponent(".mdeck-applications.json"))
+        let secondResult = try DesktopApplications.refresh(prefix: upgradeSecond.prefix)
+        let secondLinks = try linksIn(upgradeSecond.desktop)
+        precondition(secondResult.added == 0 && secondResult.removed == 1, "\(secondResult)")
+        precondition(secondLinks.count == 1 && secondLinks[0].name == "Steam" && secondLinks[0].target == clientSteam)
+
+        // 2c. Original non-receipt desktop Steam.lnk is never modified or deleted; canonical uses "Steam (2).lnk".
+        let originalPreserved = makePrefix("steam-original-preserved")
+        try write(Data([0x4d, 0x5a]), originalPreserved.drive.appendingPathComponent("Program Files/Steam Client/Steam.exe"))
+        try write(Data([0x4d, 0x5a]), originalPreserved.drive.appendingPathComponent("Program Files (x86)/Steam/steam.exe"))
+        try write(x86Shortcut, originalPreserved.desktop.appendingPathComponent("Steam.lnk"))
+        try write(clientShortcut, originalPreserved.desktop.appendingPathComponent("Steam (2).lnk"))
+        let extraOther = link("Steam", "C:\\Games\\Other\\steam.exe")
+        try write(extraOther, originalPreserved.desktop.appendingPathComponent("Steam (3).lnk"))
+        let preservedReceipt = DesktopApplications.Receipt(files: [
+            "Steam (2).lnk": DesktopApplications.digest(clientShortcut),
+            "Steam (3).lnk": DesktopApplications.digest(extraOther),
+        ])
+        try write(try JSONEncoder().encode(preservedReceipt), originalPreserved.desktop.appendingPathComponent(".mdeck-applications.json"))
+        let preservedResult = try DesktopApplications.refresh(prefix: originalPreserved.prefix)
+        precondition(preservedResult.added == 0 && preservedResult.removed == 1, "\(preservedResult)")
+        try check(Data(contentsOf: originalPreserved.desktop.appendingPathComponent("Steam.lnk")) == x86Shortcut)
+        precondition(!fm.fileExists(atPath: originalPreserved.desktop.appendingPathComponent("Steam (3).lnk").path))
+        let preservedLinks = try linksIn(originalPreserved.desktop)
+        precondition(preservedLinks.map { $0.name + ":" + $0.target } == ["Steam:" + x86Steam, "Steam (2):" + clientSteam],
+                     "\(preservedLinks.map { $0.name + ":" + $0.target })")
+
+        // 3. Canonical steamPath absent: other steam.exe entries keep current behavior.
+        let noCanonical = makePrefix("steam-no-canonical")
+        try write(Data([0x4d, 0x5a]), noCanonical.drive.appendingPathComponent("Program Files (x86)/Steam/steam.exe"))
+        try write(x86Shortcut, noCanonical.programs.appendingPathComponent("Steam/Steam.lnk"))
+        try write(Data(x86Registry.utf8), noCanonical.prefix.appendingPathComponent("system.reg"))
+        let noCanonicalResult = try DesktopApplications.refresh(prefix: noCanonical.prefix)
+        let noCanonicalLinks = try linksIn(noCanonical.desktop)
+        precondition(noCanonicalResult.added == 1 && noCanonicalResult.removed == 0, "\(noCanonicalResult)")
+        precondition(noCanonicalLinks.count == 1 && noCanonicalLinks[0].name == "Steam" && noCanonicalLinks[0].target == x86Steam)
+        print("PASS: duplicate plain steam.exe suppressed when canonical Steam Client exists; receipt cleanup, original links, args, -applaunch and absent-canonical fallback verified")
     }
 }

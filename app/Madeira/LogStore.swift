@@ -18,6 +18,7 @@ final class LogStore: ObservableObject {
     private var tail: LogTail?
     // madeira-bcd: thermal transitions, logged whether or not the HUD is shown
     private var thermalObserver: NSObjectProtocol?
+    private var lastThermalState: ProcessInfo.ThermalState = ProcessInfo.processInfo.thermalState
     // Signature → index into `entries` so we can update in O(1)
     private var sigToIndex: [String: Int] = [:]
     // Lock for sigToIndex + pending mutations
@@ -148,13 +149,13 @@ final class LogStore: ObservableObject {
         // madeira-bcd: the HUD logged thermal transitions only while it was on
         // screen, so build 442's GTA V gameplay at ~34 fps with the P cores at
         // 1.5-1.7 GHz ([xp] GHz P=, 3.8-4.1 at the start) could not say whether
-        // the phone was throttling. Log every transition, with the time.
+        // the phone was throttling. Log every transition, with the time, via
+        // both notification and the periodic main-thread flush check.
+        lastThermalState = ProcessInfo.processInfo.thermalState
         thermalObserver = NotificationCenter.default.addObserver(
             forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main
-        ) { _ in
-            let process = ProcessInfo.processInfo
-            LogStore.shared.log("[thermal] now \(DeviceLoadDiagnostics.thermalName(process.thermalState)) "
-                                + "(low-power=\(process.isLowPowerModeEnabled ? 1 : 0))")
+        ) { [weak self] _ in
+            self?.recordThermalStateIfChanged(source: "notify")
         }
     }
 
@@ -186,6 +187,9 @@ final class LogStore: ObservableObject {
         } catch {
             log("Session log: could not link logs/\(url.lastPathComponent) (\(error.localizedDescription))", level: .error)
         }
+        let process = ProcessInfo.processInfo
+        log("[thermal] session start: \(DeviceLoadDiagnostics.thermalName(process.thermalState)) "
+            + "(low-power=\(process.isLowPowerModeEnabled ? 1 : 0))")
         let runs = ((try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [])
             .filter { $0.pathExtension == "txt" }
             .sorted {
@@ -281,9 +285,21 @@ final class LogStore: ObservableObject {
         }
     }
 
+    /// Main-thread thermal transition check, shared by notification and timer.
+    private func recordThermalStateIfChanged(source: String) {
+        let process = ProcessInfo.processInfo
+        let current = process.thermalState
+        guard current != lastThermalState else { return }
+        let previous = lastThermalState
+        lastThermalState = current
+        log("[thermal] \(DeviceLoadDiagnostics.thermalName(previous)) -> \(DeviceLoadDiagnostics.thermalName(current)) "
+            + "(low-power=\(process.isLowPowerModeEnabled ? 1 : 0), via=\(source))")
+    }
+
     /// Apply pending changes to @Published entries (main thread).
     /// Runs on main thread, interval determined by uiPaused.
     private func flushPending() {
+        recordThermalStateIfChanged(source: "poll")
 
         stateLock.lock()
         let newBatch = pendingNew

@@ -72,9 +72,9 @@ static void gl_gate_init(void) {
     dispatch_once(&once, ^{
         NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
         [nc addObserverForName:@"UIApplicationWillResignActiveNotification" object:nil queue:nil
-                    usingBlock:^(NSNotification *n) { gl_gate_set(YES); }];
+                    usingBlock:^(__unused NSNotification *n) { gl_gate_set(YES); }];
         [nc addObserverForName:@"UIApplicationDidBecomeActiveNotification" object:nil queue:nil
-                    usingBlock:^(NSNotification *n) { gl_gate_set(NO); }];
+                    usingBlock:^(__unused NSNotification *n) { gl_gate_set(NO); }];
     });
 }
 
@@ -353,10 +353,16 @@ static BOOL present_slot(MadeiraGLPresenter *p, GLSlot *s, void *hwnd) {
     if (!drawable) return NO;
 
     id<MTLCommandBuffer> cb = [p->queue commandBuffer];
-    BOOL encoded_upscale = upscaling &&
+    int mode = madeira_get_vsync_locked();
+    BOOL deferred = upscaling && mode != 2 && madeira_fg_hook_enabled() > 0 &&
+        madeira_fsr_deferred_upscale_enabled();
+    if (deferred)
+        madeira_fsr_defer_for_cb(cb, s->mtl_tex, nil, (NSUInteger)p->width, (NSUInteger)p->height,
+                                (NSUInteger)out_w, (NSUInteger)out_h, 1);
+    BOOL encoded_upscale = !deferred && upscaling &&
         madeira_fsr_encode_gl(p->device, cb, s->mtl_tex, drawable.texture,
                               p->width, p->height, out_w, out_h, &p->fsr_scaler) != 0;
-    if (!encoded_upscale) {
+    if (!deferred && !encoded_upscale) {
         if (!pipeline_ensure(p, layer.pixelFormat)) return NO;
         MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
         rp.colorAttachments[0].texture = drawable.texture;
@@ -376,8 +382,10 @@ static BOOL present_slot(MadeiraGLPresenter *p, GLSlot *s, void *hwnd) {
     // the way DXMT applies it: the drawable is held for the frame time, and the
     // layer's drawable pool then holds the game to the cap.
     double minimum = gl_cap_frame_time();
-    int mode = madeira_get_vsync_locked();
-    BOOL generated = mode != 2 && madeira_fg_hook_enabled() &&
+    // Always consume a registered handoff, including a live toggle between
+    // registration and this call. On return 0 FrameGen has filled the real
+    // drawable via its fallback scaler; do not encode that upscale twice.
+    BOOL generated = (deferred || (mode != 2 && madeira_fg_hook_enabled())) &&
         madeira_fg_hook_present(cb, drawable, mode, 0);
     if (!generated) {
         drawable = madeira_fg_unwrap_offscreen_if_needed(cb, drawable);
@@ -394,7 +402,7 @@ static BOOL present_slot(MadeiraGLPresenter *p, GLSlot *s, void *hwnd) {
     if (++p->frames == 1 || p->frames % 600 == 0)
         GLLOG("hwnd %p: %lu frames presented (%dx%d -> %dx%d%s)",
               hwnd, p->frames, p->width, p->height, out_w, out_h,
-              encoded_upscale ? ", upscaled" : "");
+              deferred ? ", deferred-upscale" : (encoded_upscale ? ", upscaled" : ""));
     return YES;
 }
 

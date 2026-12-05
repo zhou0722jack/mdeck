@@ -34,7 +34,37 @@ int madeira_fsr_prefers_nearest_filter(void);
 /// `1` = nearest, `0` = linear, `-1` = default/other.
 int madeira_fsr_explicit_filter_mode(void);
 
+int madeira_fsr_is_upscaling_active(void);
+int madeira_fsr_deferred_upscale_enabled(void);
+int madeira_fsr_is_pixel_art_backend(void);
+
 #ifdef __OBJC__
+
+/// A single-consumer handoff. Strong fields keep guest textures/fences alive
+/// until FrameGen consumes the entry (or the bounded ring evicts it).
+typedef struct {
+    id<MTLTexture> __strong srcTex;
+    id<MTLFence> __strong waitFence;
+    NSUInteger inW, inH, outW, outH;
+    int flipY;
+} MadeiraFSRDeferredUpscale;
+
+void madeira_fsr_defer_for_cb(id<MTLCommandBuffer> cb, id<MTLTexture> srcTex,
+                             id<MTLFence> waitFence, NSUInteger inW, NSUInteger inH,
+                             NSUInteger outW, NSUInteger outH, int flipY);
+int madeira_fsr_take_deferred(id<MTLCommandBuffer> cb, MadeiraFSRDeferredUpscale *out);
+/// Non-consuming peek used before DXMT encodes its discarded present pass.
+int madeira_fsr_has_deferred(id<MTLCommandBuffer> cb);
+
+/// The caller owns the cache and must confine it to one encoding thread.
+int madeira_fsr_encode_to_output(id<MTLDevice> device, id<MTLCommandBuffer> cb,
+                                 id<MTLTexture> srcTex, id<MTLTexture> dstTex,
+                                 NSUInteger inW, NSUInteger inH,
+                                 NSUInteger outW, NSUInteger outH, int flipY,
+                                 id<MTLFence> fence, id __strong *io_scaler_cache);
+int madeira_fsr_copy_flip_y(id<MTLDevice> device, id<MTLCommandBuffer> cb,
+                            id<MTLTexture> srcTex, id<MTLTexture> dstTex,
+                            id<MTLFence> fence);
 
 /// Drop-in hook for `_MTLDevice_supportsFXSpatialScaler`. Returns 1 when either
 /// native MetalFX is supported or FSR 1.0 shader compute is active.

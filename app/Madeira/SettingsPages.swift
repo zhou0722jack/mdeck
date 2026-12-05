@@ -188,6 +188,7 @@ struct SettingsPageView: View {
         case .appearance: appearance
         case .advanced:
             Section {
+                LogAnalyzerLink()
                 AddressSpaceScanLink()
                 // ClaudeHelp.swift: the fixes guide, logs and madeira.cfg to a chat.
                 ClaudeHelpButton(entry: nil)

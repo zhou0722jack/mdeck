@@ -127,7 +127,7 @@ static void fallback(Stats stats) {
     }
 }
 static void motionRes(int w, int h, float dx, float dy, BOOL hudTest, BOOL cut, BOOL bgra8) {
-    int lumaStep = (w > 1440 || h > 1440) ? 8 : 4;
+    int lumaStep = (w > 1200 || h > 1200) ? 8 : 4;
     id<MTLTexture> levels[2][3], history[2], masks[2];
     for(int i=0;i<2;i++) {
         for(int l=0;l<3;l++) {
@@ -199,11 +199,47 @@ static void motionRes(int w, int h, float dx, float dy, BOOL hudTest, BOOL cut, 
         assert(stats.sceneCut==0); assert(error/n<((lumaStep>=8||dx>50)?2.5:1.5));
     }
     fflush(stdout);
+    assert(lastGpuMs > 0 && lastGpuMs < 1000);
 }
 static void motion(float dx,float dy, BOOL hudTest, BOOL cut) {
     motionRes(W,H,dx,dy,hudTest,cut,NO);
 }
 static void pacing(void) {
+    // 60 Hz keeps 54/48 fps; 120 Hz and above enter at 100 and exit below 94.
+    assert(madeira_fg_adaptive_bypass_enter_fps(60) == 54.0 && madeira_fg_adaptive_bypass_exit_fps(60) == 48.0);
+    assert(madeira_fg_adaptive_bypass_enter_fps(120) == 100.0 && madeira_fg_adaptive_bypass_exit_fps(120) == 94.0);
+    assert(madeira_fg_adaptive_bypass_enter_fps(240) == 100.0 && madeira_fg_adaptive_bypass_exit_fps(240) == 94.0);
+    for (int panel = 60; panel <= 240; panel += 60) {
+        double enter = madeira_fg_adaptive_bypass_enter_fps(panel);
+        double leave = madeira_fg_adaptive_bypass_exit_fps(panel);
+        double fast = enter * 1.05, dead = (enter + leave) / 2, slow = leave * 0.98;
+        int bypass = 0, streak = 0;
+        for (int frame = 1; frame <= 30; frame++) {
+            bypass = madeira_fg_adaptive_high_fps_bypass(1.0 / fast, panel, bypass, &streak);
+            assert(bypass == (frame == 30));
+        }
+        for (int frame = 0; frame < 60; frame++)
+            assert(madeira_fg_adaptive_high_fps_bypass(1.0 / dead, panel, bypass, &streak) == 1);
+        assert(madeira_fg_adaptive_high_fps_bypass(1.0 / slow, panel, bypass, &streak) == 0);
+        assert(streak == 0);
+        for (int frame = 0; frame < 29; frame++)
+            assert(madeira_fg_adaptive_high_fps_bypass(1.0 / fast, panel, 0, &streak) == 0);
+        assert(madeira_fg_adaptive_high_fps_bypass(1.0 / dead, panel, 0, &streak) == 0 && streak == 0);
+        assert(madeira_fg_adaptive_high_fps_bypass(0, panel, 1, &streak) == 0 && streak == 0);
+    }
+    {   // 120 Hz: 104 fps now bypasses (it did not with the old 108 fps entry); 95 keeps flow.
+        int bypass = 0, streak = 0;
+        for (int frame = 0; frame < 30; frame++)
+            bypass = madeira_fg_adaptive_high_fps_bypass(1.0 / 104.0, 120, bypass, &streak);
+        assert(bypass == 1);
+        assert(madeira_fg_adaptive_high_fps_bypass(1.0 / 92.0, 120, bypass, &streak) == 0);
+        streak = 0;
+        for (int frame = 0; frame < 60; frame++)
+            assert(madeira_fg_adaptive_high_fps_bypass(1.0 / 95.0, 120, 0, &streak) == 0);
+    }
+    int streak = 29;
+    assert(madeira_fg_adaptive_high_fps_bypass(1.0 / 58.0, 0, 0, &streak) == 1);
+    printf("high-FPS bypass: 100/94 fps cap, 30-frame entry, deadband hold/reset, immediate exit, invalid-panel fallback PASS\n");
     // Steady-state 30->60, 40->80, 60->120: exact half = cap / 2 with zero drift.
     for(int mode=1;mode<=4;mode++) if(mode!=2) {
         double dt=mode==1?1./60:mode==3?1./30:1./40;
@@ -393,7 +429,7 @@ static void pacing(void) {
     printf("adaptive pacer: 30/40/60 steady-state, anti-spiral backpressure (ema=%.2f ms), decoupled 120Hz monotonic, adaptive 90->80->120Hz sampler, half clamps, stalls, memory release PASS\n", ema*1000.0);
 }
 static void halfResMotionCheck(int w, int h, float dx, float dy) {
-    int lumaStep = (w > 1440 || h > 1440) ? 8 : 4;
+    int lumaStep = (w > 1200 || h > 1200) ? 8 : 4;
     int mw = (w + 1) / 2, mh = (h + 1) / 2;
     id<MTLTexture> levels[2][3], history[2], masks[2];
     for (int i = 0; i < 2; i++) {
@@ -445,9 +481,10 @@ static void halfResMotionCheck(int w, int h, float dx, float dy) {
     printf("[%dx%d -> half-motion %dx%d step=%d gpu=%.3fms] mean-error=%.6f px\n", w, h, mw, mh, lumaStep, lastGpuMs, error / n);
     assert(error / n < 2.5);
 }
-typedef struct { float t, mvScale, bwdScale, hudStrength; int lumaStep, pad0, pad1, pad2; } AdaptiveUniforms;
+typedef struct { float t, mvScale, bwdScale, hudStrength; int lumaStep, disableSharpen, pad1, pad2; } AdaptiveUniforms;
+_Static_assert(sizeof(AdaptiveUniforms) == 32, "Metal uniform layout");
 static void adaptiveSynthCheck(int w, int h, float dx, float dy) {
-    int lumaStep = (w > 1440 || h > 1440) ? 8 : 4;
+    int lumaStep = (w > 1200 || h > 1200) ? 8 : 4;
     id<MTLTexture> levels[2][3], history[2], masks[2];
     for (int i = 0; i < 2; i++) {
         for (int l = 0; l < 3; l++) {
@@ -494,9 +531,10 @@ static void adaptiveSynthCheck(int w, int h, float dx, float dy) {
 
     const float ts[] = {0.25f, 0.33f, 0.50f, 0.67f, 0.75f};
     uint8_t *got = calloc((size_t)w * h * 4, 1);
+    for (int disableSharpen = 0; disableSharpen <= 1; disableSharpen++)
     for (int ti = 0; ti < 5; ti++) {
         float tv = ts[ti];
-        AdaptiveUniforms u = {tv, (float)lumaStep, (float)(lumaStep * 2), 1.0f, lumaStep, 0, 0, 0};
+        AdaptiveUniforms u = {tv, (float)lumaStep, (float)(lumaStep * 2), 1.0f, lumaStep, disableSharpen, 0, 0};
         MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
         rp.colorAttachments[0].texture = outTex;
         rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
@@ -525,7 +563,8 @@ static void adaptiveSynthCheck(int w, int h, float dx, float dy) {
             n++;
         }
         errMid /= n; errPrev /= n; errCur /= n;
-        printf("[adaptive %dx%d t=%.2f synth=%.3fms] mae(t)=%.4f vs prev=%.4f cur=%.4f\n", w, h, tv, synthMs, errMid, errPrev, errCur);
+        printf("[adaptive %dx%d t=%.2f disableSharpen=%d synth=%.3fms] mae(t)=%.4f vs prev=%.4f cur=%.4f\n", w, h, tv, disableSharpen, synthMs, errMid, errPrev, errCur);
+        assert(synthMs > 0 && synthMs < 1000);
         assert(errMid < 0.035 && errMid < errPrev * 0.5 && errMid < errCur * 0.5);
     }
     free(got);
@@ -538,6 +577,9 @@ int main(void) { @autoreleasepool {
     if(!lib) { NSLog(@"%@",err); return 1; } pipelines=[NSMutableDictionary dictionary];
     printf("GPU: %s\n",dev.name.UTF8String);
     pacing(); motion(14.5,-9.25,NO,NO); motion(56,0,NO,NO); motion(14.5,-9.25,YES,NO); motion(0,0,NO,YES);
+    motionRes(1920,1080,28.5,-17.25,NO,NO,YES);
+    motionRes(1920,1080,28.5,-17.25,YES,NO,YES);
+    motionRes(1920,1080,0,0,NO,YES,YES);
     motionRes(2420,1668,28.5,-17.25,NO,NO,YES);
     motionRes(2420,1668,28.5,-17.25,YES,NO,YES);
     motionRes(2420,1668,0,0,NO,YES,YES);

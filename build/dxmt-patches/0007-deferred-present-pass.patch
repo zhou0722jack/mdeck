@@ -1,0 +1,74 @@
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -115,6 +115,8 @@
+ extern id<CAMetalDrawable> madeira_fsr_unwrap_and_encode(id<MTLCommandBuffer> cb,
+                                                          id drawable) __attribute__((weak));
+ extern int madeira_fg_hook_enabled(void) __attribute__((weak));
++extern int madeira_fg_should_skip_deferred_present_pass(id<MTLCommandBuffer> cb,
++                                                        id<MTLTexture> color0Tex) __attribute__((weak));
+ extern void madeira_fg_hook_layer_props(CAMetalLayer *layer,
+                                         BOOL *io_framebuffer_only) __attribute__((weak));
+ extern int madeira_fg_hook_present(id<MTLCommandBuffer> cb,
+@@ -1906,6 +1908,20 @@
+   return on;
+ }
+ 
++/* The ordinary encoder handle is +0; WMT::Reference retains it. Match that
++ * convention with an autoreleased NSObject, so normal retain/release and
++ * description work without tagged pointers or special ownership rules.
++ * All render command streams (including fence/debug commands) are discarded
++ * before dispatch. The only out-of-stream encoder messages are listed here. */
++@interface MadeiraDeferredPresentEncoder : NSObject
++- (void)endEncoding;
++- (void)setLabel:(NSString *)label;
++@end
++@implementation MadeiraDeferredPresentEncoder
++- (void)endEncoding {}
++- (void)setLabel:(NSString *)label { (void)label; }
++@end
++
+ static NTSTATUS
+ _MTLCommandBuffer_renderCommandEncoder(void *obj) {
+   struct unixcall_generic_obj_uint64_obj_ret *params = obj;
+@@ -1926,6 +1942,21 @@
+     if (!params->ret) fprintf(stderr, "[wmt-remote] host refused a render encoder\n");
+     return STATUS_SUCCESS;
+   }
++#if TARGET_OS_IOS
++  if (madeira_fg_should_skip_deferred_present_pass && info->colors[0].texture &&
++      !info->colors[0].resolve_texture && !info->depth.texture && !info->stencil.texture &&
++      !info->visibility_buffer && info->default_raster_sample_count <= 1 &&
++      info->render_target_array_length <= 1) {
++    BOOL color0Only = YES;
++    for (unsigned i = 1; i < 8; i++)
++      if (info->colors[i].texture || info->colors[i].resolve_texture) color0Only = NO;
++    if (color0Only && madeira_fg_should_skip_deferred_present_pass(
++          (id<MTLCommandBuffer>)params->handle, (id<MTLTexture>)info->colors[0].texture)) {
++      params->ret = (obj_handle_t)[[[MadeiraDeferredPresentEncoder alloc] init] autorelease];
++      return STATUS_SUCCESS;
++    }
++  }
++#endif
+   MTLRenderPassDescriptor *descriptor = [[MTLRenderPassDescriptor alloc] init];
+   const int madeira_lean = madeira_rp_lean_on();   /* madeira-bcd: rp-lean */
+   for (unsigned i = 0; i < 8; i++) {
+@@ -2938,6 +2969,11 @@
+ static NTSTATUS
+ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
+   struct unixcall_generic_obj_cmd_noret *params = obj;
++  /* Covers every render opcode, including wait/updateFence, resource binding,
++   * debug groups and draw calls. Presenter passes an empty fence; the real
++   * producer fence is still honored by Madeira's deferred ingest blit. */
++  if (!wmtr_enabled() && [(id)params->encoder isKindOfClass:[MadeiraDeferredPresentEncoder class]])
++    return STATUS_SUCCESS;
+   const struct wmtcmd_base *next = params->cmd_head.ptr;
+   if (wmtr_enabled()) {
+     /* Pack with the SAME packer the wire tests exercise: a second walker here
+@@ -7442,6 +7478,7 @@
+   unsigned i;
+   if (!r->enc) return 1;
+   enc = (id<MTLRenderCommandEncoder>)(uintptr_t)r->enc;
++  if ([(id)enc isKindOfClass:[MadeiraDeferredPresentEncoder class]]) return 1;
+   for (i = 0; i < 8; i++)
+     if (r->color[i] != 0xff) [enc setColorStoreAction:(MTLStoreAction)r->color[i] atIndex:i];
+   if (r->depth != 0xff) [enc setDepthStoreAction:(MTLStoreAction)r->depth];

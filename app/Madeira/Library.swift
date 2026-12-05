@@ -3836,8 +3836,9 @@ struct LibraryView: View {
                 JITSettingsSection()
             }
             if SigningRefresh.enabled, settingsShow("signing", "expires", "refresh", "Apple", "sign-in", "7 days") { SigningSettingsSection() }
-            if settingsShow("diagnostics", "extended logging", "logging", "log", "help", "Claude") {
+            if settingsShow("diagnostics", "extended logging", "logging", "log", "analyze", "checkup", "health", "help", "Claude") {
                 Section {
+                    LogAnalyzerLink()
                     AddressSpaceScanLink()
                     // ClaudeHelp.swift: the fixes guide, logs and madeira.cfg to a chat.
                     ClaudeHelpButton(entry: nil)
@@ -4909,6 +4910,7 @@ private extension LibraryView {
             Group {
                 Section { LibraryStatus() }
                 Section("Diagnostics") {
+                    LogAnalyzerLink()
                     AddressSpaceScanLink()
                     ShareLink(item: LogStore.shared.logURL) { Label("Share log", systemImage: "square.and.arrow.up") }
                         .foregroundStyle(palette.text)

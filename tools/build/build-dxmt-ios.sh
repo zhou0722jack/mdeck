@@ -23,4 +23,7 @@ llvm_libs=("$ROOT"/toolchains/llvm-ios-build/lib/*.a)
 (( ${#llvm_libs[@]} > 0 )) || { echo "ERROR: LLVM iOS static libraries are missing" >&2; exit 1; }
 
 xcrun -sdk iphoneos libtool -static -o "$BUILD/libdxmt_combined.a" "${objs[@]}" "${llvm_libs[@]}"
-cp "$BUILD/libdxmt_combined.a" "$OUT"
+# Developer checkouts may point the app input directly at the build archive.
+if [[ ! "$BUILD/libdxmt_combined.a" -ef "$OUT" ]]; then
+  cp "$BUILD/libdxmt_combined.a" "$OUT"
+fi

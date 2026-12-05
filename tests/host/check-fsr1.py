@@ -68,6 +68,10 @@ def extract_msl(source: str) -> str:
 
 def main() -> int:
     env = find_dev_env()
+    # Optional app hooks are genuinely absent in the standalone scaler harness.
+    # Darwin needs an explicit allow-list for these weak, NULL-checked imports.
+    weak_hooks = [f"-Wl,-U,_{name}" for name in
+                  ("madeira_fg_hook_enabled", "madeira_fg_unwrap_offscreen_if_needed", "madeira_get_vsync_locked")]
     fsr_m_path = ROOT / "app/Madeira/Winios/MadeiraFSR1.m"
     fsr_h_path = ROOT / "app/Madeira/Winios/MadeiraFSR1.h"
     gl_m_path = ROOT / "app/Madeira/Winios/WiniosGL.m"
@@ -146,7 +150,7 @@ def main() -> int:
             [
                 "xcrun", "-sdk", "iphoneos", "clang",
                 "-arch", "arm64", "-isysroot", sdk, "-miphoneos-version-min=18.0",
-                "-fobjc-arc", "-Wall", "-Wextra",
+                "-fobjc-arc", "-Wall", "-Wextra", "-Werror",
                 "-c", str(gl_m_path), "-o", str(td_p / "WiniosGL.o"),
             ],
             env=env,
@@ -162,7 +166,7 @@ def main() -> int:
             [
                 "xcrun", "-sdk", "iphoneos", "clang",
                 "-arch", "arm64", "-isysroot", sdk, "-miphoneos-version-min=18.0",
-                "-fobjc-arc", "-Wall", "-Wextra",
+                "-fobjc-arc", "-Wall", "-Wextra", "-Werror",
                 "-I", str(ROOT / "app/Madeira"),
                 "-I", str(ROOT / "app/Madeira/Winios"),
                 "-c", str(winios_m_path), "-o", str(td_p / "Winios.o"),
@@ -175,6 +179,20 @@ def main() -> int:
             r_winios.returncode == 0,
             f"iOS clang compiles Winios.m cleanly (stderr={r_winios.stderr.strip()})",
         )
+        # Compile all app presenter objects and merge them without loading or
+        # rebuilding Wine/DXMT. A relocatable link catches duplicate symbols and
+        # nm checks that the shared optional hooks resolve to real definitions.
+        fg_path = ROOT / "app/Madeira/Winios/MadeiraFrameGen.m"
+        subprocess.run(["xcrun", "-sdk", "iphoneos", "clang", "-arch", "arm64",
+                        "-miphoneos-version-min=18.0", "-fobjc-arc", "-Wall", "-Wextra", "-Werror",
+                        "-c", str(fg_path), "-o", str(td_p / "MadeiraFrameGen.o")], env=env, check=True)
+        subprocess.run(["xcrun", "-sdk", "iphoneos", "ld", "-r", "-arch", "arm64",
+                        "-o", str(td_p / "presenters.o"),
+                        *[str(td_p / f"{name}.o") for name in ("MadeiraFSR1", "MadeiraFrameGen", "WiniosGL", "Winios")]],
+                       env=env, check=True, capture_output=True, text=True)
+        symbols = subprocess.check_output(["xcrun", "nm", "-u", str(td_p / "presenters.o")], env=env, text=True)
+        assert not re.search(r"_madeira_(?:fsr_|fg_)", symbols), symbols
+        check(True, "all four iPhoneOS arm64 presenter objects link with no unresolved FSR/FrameGen hooks")
 
         # Functional test of C helpers + real Metal GPU compute execution across all 7 compute backends.
         harness = td_p / "size_test.m"
@@ -334,10 +352,11 @@ def main() -> int:
         r_host = subprocess.run(
             [
                 "xcrun", "-sdk", "macosx", "clang",
-                "-fobjc-arc", "-I", str(fsr_h_path.parent),
+                "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-I", str(fsr_h_path.parent),
                 str(fsr_m_path), str(harness),
                 "-framework", "Foundation", "-framework", "Metal",
                 "-framework", "MetalFX", "-framework", "QuartzCore",
+                *weak_hooks,
                 "-o", str(td_p / "size_test"),
             ],
             env=env,
@@ -352,6 +371,12 @@ def main() -> int:
             )
         else:
             check(False, f"host size_test compile failed: {r_host.stderr.strip()}")
+        subprocess.run(["xcrun", "-sdk", "macosx", "clang", "-fobjc-arc", "-Wall", "-Wextra", "-Werror",
+                        str(fsr_m_path), str(ROOT / "tests/host/fsr1-deferred-gpu.m"),
+                        "-framework", "Foundation", "-framework", "Metal", "-framework", "MetalFX",
+                        "-framework", "QuartzCore", *weak_hooks, "-o", str(td_p / "deferred-gpu")], env=env, check=True)
+        subprocess.run([str(td_p / "deferred-gpu")], env=env, check=True)
+        check(True, "deferred handoff + shared display scaler + flipY exact GPU pixels across all 9 backends")
 
     r_patch = subprocess.run(
         ["git", "-C", str(ROOT / "dxmt"), "apply", "--check", str(patch_path)],

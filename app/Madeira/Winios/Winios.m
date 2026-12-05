@@ -1020,7 +1020,7 @@ void winios_pDestroyWindow(HWND hwnd) {
     winios_remove_layer(hwnd);
 }
 
-UINT winios_pShowWindow(HWND hwnd, INT cmd, RECT *rect, UINT swp) {
+UINT winios_pShowWindow(HWND hwnd, INT cmd, __unused RECT *rect, UINT swp) {
     /* ml528 (#86 VARIANCE): the sentinel for "we did not override the swp
      * flags" is ~0, NOT 0. This returned 0 — and 0 is a perfectly valid flag
      * word meaning "no flags at all", so win32u took it literally and threw
@@ -1087,8 +1087,10 @@ UINT winios_pShowWindow(HWND hwnd, INT cmd, RECT *rect, UINT swp) {
     return ~0u;
 }
 
-void winios_pWindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
-                              const struct window_rects *new_rects, struct window_surface *surface) {
+void winios_pWindowPosChanged(__unused HWND hwnd, __unused HWND insert_after,
+                              __unused HWND owner_hint, __unused UINT swp_flags,
+                              __unused const struct window_rects *new_rects,
+                              __unused struct window_surface *surface) {
     /* Real impl will resize the UIView/CAMetalLayer to match. No-op
      * for now — DXMT's swapchain owns its own dimensions explicitly. */
 }
@@ -1282,7 +1284,7 @@ static BOOL winios_drain_input(void) {
     return drained;
 }
 
-BOOL winios_pProcessEvents(DWORD mask) {
+BOOL winios_pProcessEvents(__unused DWORD mask) {
     uintptr_t size_hwnd = atomic_exchange(&g_size_game_hwnd, 0);
     if (size_hwnd) {
         int width, height;
@@ -1726,6 +1728,19 @@ void winios_hotspot_prepare(void) {
 void winios_hotspot_stop(void) { ios_steam_hotspot_configure(0); }
 void winios_compile_reason_stop(void) { ios_steam_compile_log_configure(0); }
 
+/* Main thread only. UIKit keeps the window list on each connected scene. */
+static UIWindow *winios_compositor_window(void) {
+    UIWindow *first = nil;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+            if (window.isKeyWindow) return window;
+            if (!first) first = window;
+        }
+    }
+    return first;
+}
+
 /* main thread only */
 static void winios_ensure_compositor(void) {
     BOOL desk = winios_desktop_session();
@@ -1739,11 +1754,7 @@ static void winios_ensure_compositor(void) {
      * Metal layer (2026-07-06 Thumper regression). */
     if (!desk && !winios_game_windows_enabled()) return;
     if (!desk) {
-        UIWindow *win = nil;
-        for (UIWindow *w in UIApplication.sharedApplication.windows) {
-            if (w.isKeyWindow) { win = w; break; }
-        }
-        if (!win) win = UIApplication.sharedApplication.windows.firstObject;
+        UIWindow *win = winios_compositor_window();
         if (!win) return;
         if (!g_layers) g_layers = [NSMutableDictionary new];
         if (!g_px_rects) g_px_rects = [NSMutableDictionary new];
@@ -1763,15 +1774,11 @@ static void winios_ensure_compositor(void) {
             game_mode_observer = [[NSNotificationCenter defaultCenter]
                 addObserverForName:MadeiraDisplayModeChangedNotification object:nil
                              queue:[NSOperationQueue mainQueue]
-                        usingBlock:^(NSNotification *note) { winios_layout_compositor(); }];
+                        usingBlock:^(__unused NSNotification *note) { winios_layout_compositor(); }];
         }
         return;
     }
-    UIWindow *win = nil;
-    for (UIWindow *w in UIApplication.sharedApplication.windows) {
-        if (w.isKeyWindow) { win = w; break; }
-    }
-    if (!win) win = UIApplication.sharedApplication.windows.firstObject;
+    UIWindow *win = winios_compositor_window();
     if (!win) return;
     g_layers = [NSMutableDictionary new];
     g_px_rects = [NSMutableDictionary new];
@@ -1800,7 +1807,7 @@ static void winios_ensure_compositor(void) {
         mode_observer = [[NSNotificationCenter defaultCenter]
             addObserverForName:MadeiraDisplayModeChangedNotification object:nil
                          queue:[NSOperationQueue mainQueue]
-                    usingBlock:^(NSNotification *note) { winios_layout_compositor(); }];
+                    usingBlock:^(__unused NSNotification *note) { winios_layout_compositor(); }];
     }
     /* Wedged-thread triage: sample every thread's stack every 20s from
      * an app-side timer — keeps firing even when all wine threads are
@@ -3014,7 +3021,7 @@ void winios_cursor_move(int x, int y) {
 /* Called from winios_drv_set_cursor (wine thread) with a straight-alpha
  * BGRA image + hotspot whenever the wine cursor changes (arrow → I-beam
  * → resize arrows → app cursors). Copy before returning. */
-void winios_cursor_set(unsigned int cur_id, int w, int h, int hot_x, int hot_y, const void *bgra) {
+void winios_cursor_set(__unused unsigned int cur_id, int w, int h, int hot_x, int hot_y, const void *bgra) {
     if (w <= 0 || h <= 0 || !bgra) return;
     struct winios_surface_ticket stats = winios_surface_stats_begin(NULL, (size_t)w * h * 4);
     NSData *data = [NSData dataWithBytes:bgra length:(size_t)w * h * 4];
@@ -3159,12 +3166,12 @@ void winios_pointer(int x, int y, unsigned int flags, unsigned int data) {
  * cursor (no cursor on iOS — these are no-ops)
  * ============================================================ */
 
-void winios_pSetCursor(HWND hwnd, HCURSOR cursor) {
+void winios_pSetCursor(__unused HWND hwnd, __unused HCURSOR cursor) {
     /* iOS has no mouse cursor. Games that hide/show the cursor for
      * mouselook etc. just get nothing — fine for touch-driven input. */
 }
 
-void winios_pDestroyCursorIcon(HCURSOR cursor) {
+void winios_pDestroyCursorIcon(__unused HCURSOR cursor) {
     /* nothing to release; we never allocated anything for the cursor */
 }
 

@@ -207,8 +207,18 @@ enum DesktopApplications {
         try fm.createDirectory(at: desktop, withIntermediateDirectories: true)
         let receiptURL = desktop.appendingPathComponent(receiptName)
         let previous = (try? JSONDecoder().decode(Receipt.self, from: Data(contentsOf: receiptURL))) ?? Receipt()
+        let steamPath = "C:\\Program Files\\Steam Client\\Steam.exe"
+        let hasCanonicalSteam = launchable(steamPath, drive: drive), canonicalSteam = steamPath.lowercased()
         var apps: [String: App] = [:], existing = Set<String>(), reliable = true
-        func put(_ app: App) { if apps[app.identity] == nil { apps[app.identity] = app } }
+        // When the canonical Steam Client is launchable, suppress other plain
+        // steam.exe launchers (e.g. the Madeira Dock runtime copy under x86).
+        func put(_ app: App) {
+            if hasCanonicalSteam, app.arguments.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let target = app.target.replacingOccurrences(of: "\\", with: "/").lowercased()
+                if (target as NSString).lastPathComponent == "steam.exe", app.target.lowercased() != canonicalSteam { return }
+            }
+            if apps[app.identity] == nil { apps[app.identity] = app }
+        }
         let users = ((try? fm.contentsOfDirectory(at: drive.appendingPathComponent("users"), includingPropertiesForKeys: nil)) ?? [])
             .filter { $0.lastPathComponent.lowercased() != "public" && $0.lastPathComponent.lowercased() != "default" }.sorted { $0.path < $1.path }
         let desktopRoots = [desktop] + users.map { $0.appendingPathComponent("Desktop") }
@@ -279,8 +289,7 @@ enum DesktopApplications {
         }
         // The native downloader writes standard manifests, not Start Menu
         // links. Publish installed games as Steam app-id launches, not guessed EXEs.
-        let steamPath = "C:\\Program Files\\Steam Client\\Steam.exe"
-        if launchable(steamPath, drive: drive) {
+        if hasCanonicalSteam {
             put(App(name: "Steam", target: steamPath))
             var steamApps = [drive.appendingPathComponent("Program Files/Steam Client/steamapps"), drive.appendingPathComponent("Program Files (x86)/Steam/steamapps")]
             for root in steamApps {

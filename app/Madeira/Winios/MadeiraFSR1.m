@@ -104,6 +104,29 @@ static double current_upscale_factor(void) {
     return v;
 }
 
+int madeira_fsr_is_upscaling_active(void) {
+    return current_upscale_factor() >= 1.1;
+}
+
+int madeira_fsr_deferred_upscale_enabled(void) {
+    const char *s = getenv("MADEIRA_FRAMEGEN_DEFERRED_UPSCALE"); // Default 1: upscale after low-resolution FrameGen; 0 restores upscale before FrameGen.
+    return !(s && s[0] == '0');
+}
+
+int madeira_fsr_is_pixel_art_backend(void) {
+    MadeiraUpscaleBackend b = parse_backend_env();
+    return (b == MadeiraUpscaleBackendNearest || b == MadeiraUpscaleBackendArea) ? 1 : 0;
+}
+
+extern int madeira_fg_hook_enabled(void) __attribute__((weak));
+extern int madeira_get_vsync_locked(void) __attribute__((weak));
+
+static BOOL should_defer_upscale(void) {
+    return madeira_fsr_deferred_upscale_enabled() &&
+           madeira_fg_hook_enabled && madeira_fg_hook_enabled() > 0 &&
+           (!madeira_get_vsync_locked || madeira_get_vsync_locked() != 2);
+}
+
 static float current_ui_sharpness(void) {
     const char *env = getenv("MADEIRA_FSR_SHARPNESS");
     double ui = 0.8;
@@ -904,8 +927,9 @@ static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
 
     if (backend == MadeiraUpscaleBackendMetalFX || backend == MadeiraUpscaleBackendMetalFXRCAS) {
         MTLFXSpatialScalerDescriptor *d = [MTLFXSpatialScalerDescriptor new];
-        MTLPixelFormat fxColor = (backend == MadeiraUpscaleBackendMetalFX) ? colorFmt : non_srgb_format(colorFmt);
-        MTLPixelFormat fxOut = (backend == MadeiraUpscaleBackendMetalFX) ? outputFmt : non_srgb_format(outputFmt);
+        BOOL srgbMismatch = (is_srgb_format(colorFmt) != is_srgb_format(outputFmt));
+        MTLPixelFormat fxColor = (backend == MadeiraUpscaleBackendMetalFX && !srgbMismatch) ? colorFmt : non_srgb_format(colorFmt);
+        MTLPixelFormat fxOut = (backend == MadeiraUpscaleBackendMetalFX && !srgbMismatch) ? outputFmt : non_srgb_format(outputFmt);
         if (is_hdr_format(colorFmt) || is_hdr_format(outputFmt)) {
             d.colorProcessingMode = MTLFXSpatialScalerColorProcessingModeHDR;
         } else {
@@ -987,6 +1011,32 @@ static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
         (src.usage & MTLTextureUsagePixelFormatView)) {
         id<MTLTexture> v = [src newTextureViewWithPixelFormat:dst.pixelFormat];
         if (v) blitSrc = v;
+    }
+
+    // Preserve raw sRGB-encoded bytes when copying *_sRGB -> non-sRGB (e.g. DX11
+    // sRGB backbuffer without PixelFormatView), stay legal when src lacks ShaderRead,
+    // and use hardware blit for same-size same-format copies (5-6x faster than fragment blit).
+    BOOL sameSize = (blitSrc.width == dst.width && blitSrc.height == dst.height);
+    BOOL rawBlitCompat = (non_srgb_format(blitSrc.pixelFormat) == non_srgb_format(dst.pixelFormat)) &&
+                         ((is_srgb_format(blitSrc.pixelFormat) && !is_srgb_format(dst.pixelFormat)) ||
+                          !(blitSrc.usage & MTLTextureUsageShaderRead) ||
+                          (sameSize && blitSrc.pixelFormat == dst.pixelFormat &&
+                           dst.usage != MTLTextureUsageRenderTarget));
+    if (rawBlitCompat) {
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        if (waitFence) [blit waitForFence:waitFence];
+        [blit copyFromTexture:blitSrc
+                  sourceSlice:0
+                  sourceLevel:0
+                 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:MTLSizeMake(MIN(blitSrc.width, dst.width), MIN(blitSrc.height, dst.height), 1)
+                    toTexture:dst
+             destinationSlice:0
+             destinationLevel:0
+            destinationOrigin:MTLOriginMake(0, 0, 0)];
+        if (updateFence) [blit updateFence:updateFence];
+        [blit endEncoding];
+        return;
     }
 
     BOOL dstRenderOnly = ((dst.usage & MTLTextureUsageRenderTarget) != 0) &&
@@ -1082,10 +1132,38 @@ static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
     }
 }
 
-- (id<MTLTexture>)prepareReadSource:(id<MTLTexture>)color outIsSRGB:(uint32_t *)outIsSRGB {
+- (id<MTLTexture>)prepareReadSource:(id<MTLTexture>)color
+                      commandBuffer:(id<MTLCommandBuffer>)cb
+                          waitFence:(id<MTLFence> *)ioFence
+                          outIsSRGB:(uint32_t *)outIsSRGB {
     id<MTLTexture> readSrc = color;
     uint32_t srcIsSRGB = 0;
-    if (is_srgb_format(color.pixelFormat)) {
+    if (!(color.usage & MTLTextureUsageShaderRead)) {
+        // DX11 swapchain backbuffers created without DXGI_USAGE_SHADER_INPUT only have
+        // RenderTarget usage. Raw blit into a ShaderRead non-sRGB staging texture keeps
+        // compute reads Metal-legal and preserves exact sRGB bytes for *_sRGB backbuffers.
+        MTLPixelFormat copyFmt = non_srgb_format(color.pixelFormat);
+        id<MTLTexture> copyIn = [self ensureInCopyTexForFormat:copyFmt
+                                                         usage:MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView];
+        if (copyIn && cb) {
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            if (ioFence && *ioFence) {
+                [blit waitForFence:*ioFence];
+                *ioFence = nil;
+            }
+            [blit copyFromTexture:color
+                      sourceSlice:0
+                      sourceLevel:0
+                     sourceOrigin:MTLOriginMake(0, 0, 0)
+                       sourceSize:MTLSizeMake(MIN(color.width, copyIn.width), MIN(color.height, copyIn.height), 1)
+                        toTexture:copyIn
+                 destinationSlice:0
+                 destinationLevel:0
+                destinationOrigin:MTLOriginMake(0, 0, 0)];
+            [blit endEncoding];
+            readSrc = copyIn;
+        }
+    } else if (is_srgb_format(color.pixelFormat)) {
         if (color.usage & MTLTextureUsagePixelFormatView) {
             id<MTLTexture> view = [color newTextureViewWithPixelFormat:non_srgb_format(color.pixelFormat)];
             if (view) readSrc = view;
@@ -1106,7 +1184,8 @@ static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
                       flipY:(BOOL)flipY
                   sharpness:(float)sharpness {
     uint32_t srcIsSRGB = 0;
-    id<MTLTexture> readSrc = [self prepareReadSource:color outIsSRGB:&srcIsSRGB];
+    id<MTLFence> waitFence = fence;
+    id<MTLTexture> readSrc = [self prepareReadSource:color commandBuffer:cb waitFence:&waitFence outIsSRGB:&srcIsSRGB];
     BOOL direct = ((output.usage & MTLTextureUsageShaderWrite) != 0) && !is_srgb_format(output.pixelFormat);
     id<MTLTexture> target = direct ? output : [self ensureOutTexForOutputFormat:output.pixelFormat extraUsage:0];
 
@@ -1124,7 +1203,7 @@ static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
     MTLSize gridOut = MTLSizeMake((self.outW + 15) / 16, (self.outH + 15) / 16, 1);
 
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-    if (fence) [enc waitForFence:fence];
+    if (waitFence) [enc waitForFence:waitFence];
     [enc setComputePipelineState:pso];
     [enc setTexture:readSrc atIndex:0];
     [enc setTexture:target atIndex:1];
@@ -1163,7 +1242,8 @@ static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
 
     if (self.backend == MadeiraUpscaleBackendFSR1) {
         uint32_t srcIsSRGB = 0;
-        id<MTLTexture> readSrc = [self prepareReadSource:color outIsSRGB:&srcIsSRGB];
+        id<MTLFence> waitFence = fence;
+        id<MTLTexture> readSrc = [self prepareReadSource:color commandBuffer:cb waitFence:&waitFence outIsSRGB:&srcIsSRGB];
         id<MTLTexture> mid = [self ensureMidTexForFormat:MTLPixelFormatRGBA16Float usage:0];
 
         FSR1EASUParamsHost ep = {
@@ -1175,7 +1255,7 @@ static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
         };
 
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        if (fence) [enc waitForFence:fence];
+        if (waitFence) [enc waitForFence:waitFence];
         [enc setComputePipelineState:self.pipelines.easuPSO];
         [enc setTexture:readSrc atIndex:0];
         [enc setTexture:mid atIndex:1];
@@ -1282,6 +1362,9 @@ static MadeiraFSRSizeEntry g_native_sizes[FSR_NATIVE_SIZE_SLOTS];
 static uint32_t g_native_size_cursor = 0;
 static uintptr_t g_scaled_cbs[FSR_SCALED_CB_SLOTS];
 static uint32_t g_scaled_cb_cursor = 0;
+static uintptr_t g_deferred_cbs[FSR_SCALED_CB_SLOTS];
+static MadeiraFSRDeferredUpscale g_deferred[FSR_SCALED_CB_SLOTS];
+static uint32_t g_deferred_cursor = 0;
 static NSMapTable<CAMetalLayer *, id> *g_layer_states = nil;
 
 @class MadeiraFSRLayerState;
@@ -1480,6 +1563,54 @@ static BOOL take_cb_scaled(id<MTLCommandBuffer> cb) {
     return hit;
 }
 
+void madeira_fsr_defer_for_cb(id<MTLCommandBuffer> cb, id<MTLTexture> srcTex,
+                             id<MTLFence> waitFence, NSUInteger inW, NSUInteger inH,
+                             NSUInteger outW, NSUInteger outH, int flipY) {
+    if (!cb || !srcTex) return;
+    uintptr_t key = (uintptr_t)(__bridge void *)cb;
+    os_unfair_lock_lock(&g_fsr_lock);
+    uint32_t slot = g_deferred_cursor++ % FSR_SCALED_CB_SLOTS;
+    for (uint32_t i = 0; i < FSR_SCALED_CB_SLOTS; i++) {
+        if (g_deferred_cbs[i] == key) { slot = i; break; }
+    }
+    // Assignment releases the evicted strong texture/fence; no CB is retained.
+    g_deferred[slot] = (MadeiraFSRDeferredUpscale){
+        .srcTex = srcTex, .waitFence = waitFence,
+        .inW = inW, .inH = inH, .outW = outW, .outH = outH, .flipY = flipY
+    };
+    g_deferred_cbs[slot] = key;
+    os_unfair_lock_unlock(&g_fsr_lock);
+}
+
+int madeira_fsr_has_deferred(id<MTLCommandBuffer> cb) {
+    if (!cb) return 0;
+    uintptr_t key = (uintptr_t)(__bridge void *)cb;
+    int found = 0;
+    os_unfair_lock_lock(&g_fsr_lock);
+    for (int i = 0; i < FSR_SCALED_CB_SLOTS; i++) {
+        if (g_deferred_cbs[i] == key) { found = 1; break; }
+    }
+    os_unfair_lock_unlock(&g_fsr_lock);
+    return found;
+}
+
+int madeira_fsr_take_deferred(id<MTLCommandBuffer> cb, MadeiraFSRDeferredUpscale *out) {
+    if (!cb || !out) return 0;
+    uintptr_t key = (uintptr_t)(__bridge void *)cb;
+    int found = 0;
+    os_unfair_lock_lock(&g_fsr_lock);
+    for (int i = 0; i < FSR_SCALED_CB_SLOTS; i++) {
+        if (g_deferred_cbs[i] != key) continue;
+        *out = g_deferred[i];
+        g_deferred[i] = (MadeiraFSRDeferredUpscale){0};
+        g_deferred_cbs[i] = 0;
+        found = 1;
+        break;
+    }
+    os_unfair_lock_unlock(&g_fsr_lock);
+    return found;
+}
+
 static BOOL layer_is_hidden(CAMetalLayer *layer) {
     SEL sel = NSSelectorFromString(@"madeiraWindowHidden");
     if ([layer respondsToSelector:sel]) {
@@ -1496,6 +1627,11 @@ void madeira_fsr_reset_session(void) {
     g_native_size_cursor = 0;
     memset(g_scaled_cbs, 0, sizeof(g_scaled_cbs));
     g_scaled_cb_cursor = 0;
+    for (int i = 0; i < FSR_SCALED_CB_SLOTS; i++) {
+        g_deferred_cbs[i] = 0;
+        g_deferred[i] = (MadeiraFSRDeferredUpscale){0};
+    }
+    g_deferred_cursor = 0;
     [g_layer_states removeAllObjects];
     os_unfair_lock_unlock(&g_fsr_lock);
 }
@@ -1548,12 +1684,27 @@ void *madeira_fsr_new_spatial_scaler(id<MTLDevice> device,
     return (void *)CFBridgingRetain(scaler);
 }
 
+static BOOL is_deferrable_sdr_format(MTLPixelFormat fmt) {
+    MTLPixelFormat base = non_srgb_format(fmt);
+    return base == MTLPixelFormatBGRA8Unorm || base == MTLPixelFormatRGBA8Unorm;
+}
+
 int madeira_fsr_encode_spatial_scale(id<MTLCommandBuffer> cb,
                                      id scaler,
                                      id<MTLTexture> color,
                                      id<MTLTexture> output,
                                      id<MTLFence> fence) {
     note_cb_scaled(cb);
+    // Defer single-sample SDR 8-bit backbuffers (including *_sRGB) so FrameGen runs at
+    // guest resolution. HDR/PQ/MSAA stay upfront so DXMT's present shader preserves tone mapping/resolve.
+    if (cb && color && output && should_defer_upscale() &&
+        color.sampleCount == 1 && is_deferrable_sdr_format(color.pixelFormat) &&
+        (output.width > color.width || output.height > color.height) &&
+        color.width >= 320 && color.height >= 200) {
+        madeira_fsr_defer_for_cb(cb, color, fence, color.width, color.height,
+                                output.width, output.height, 0);
+        return 1; // Includes native MTLFXSpatialScaler: skip its upfront encode.
+    }
     if (![scaler isKindOfClass:[MadeiraFSR1Scaler class]]) {
         return 0;
     }
@@ -1662,6 +1813,20 @@ extern id<CAMetalDrawable> madeira_fg_unwrap_offscreen_if_needed(id<MTLCommandBu
                                                                  id<CAMetalDrawable> drawable) __attribute__((weak));
 
 static inline id<CAMetalDrawable> finish_unwrap_drawable(id<MTLCommandBuffer> cb, id<CAMetalDrawable> d) {
+    // DXMT may skip hook_present after a live toggle or a switch to uncapped.
+    // Fill the output here before unwrapping/copying an offscreen drawable.
+    if (cb && d && (!madeira_fg_hook_enabled || madeira_fg_hook_enabled() <= 0 ||
+                    (madeira_get_vsync_locked && madeira_get_vsync_locked() == 2))) {
+        MadeiraFSRDeferredUpscale def = {0};
+        if (madeira_fsr_take_deferred(cb, &def)) {
+            id cache = nil;
+            id<MTLTexture> dstTex = d.texture;
+            NSUInteger dstW = dstTex ? dstTex.width : def.outW;
+            NSUInteger dstH = dstTex ? dstTex.height : def.outH;
+            madeira_fsr_encode_to_output(cb.device, cb, def.srcTex, dstTex,
+                def.inW, def.inH, dstW, dstH, def.flipY, def.waitFence, &cache);
+        }
+    }
     if (madeira_fg_unwrap_offscreen_if_needed && d) {
         return madeira_fg_unwrap_offscreen_if_needed(cb, d);
     }
@@ -1709,6 +1874,13 @@ id<CAMetalDrawable> madeira_fsr_unwrap_and_encode(id<MTLCommandBuffer> cb, id dr
         return finish_unwrap_drawable(cb, realDrawable);
     }
 
+    if (should_defer_upscale() &&
+        (realTex.width > srcTex.width || realTex.height > srcTex.height)) {
+        madeira_fsr_defer_for_cb(cb, srcTex, nil, st.guestW, st.guestH,
+                                realTex.width, realTex.height, 0);
+        return finish_unwrap_drawable(cb, realDrawable);
+    }
+
     MadeiraFSR1Scaler *scaler = [st scalerForOutputWidth:realTex.width
                                                   height:realTex.height
                                                   format:realTex.pixelFormat];
@@ -1725,16 +1897,12 @@ id<CAMetalDrawable> madeira_fsr_unwrap_and_encode(id<MTLCommandBuffer> cb, id dr
     return finish_unwrap_drawable(cb, realDrawable);
 }
 
-int madeira_fsr_encode_gl(id<MTLDevice> device,
-                          id<MTLCommandBuffer> cb,
-                          id<MTLTexture> srcTex,
-                          id<MTLTexture> dstTex,
-                          int in_w,
-                          int in_h,
-                          int out_w,
-                          int out_h,
-                          id __strong *io_scaler_cache) {
-    if (!device || !cb || !srcTex || !dstTex || in_w <= 0 || in_h <= 0 || out_w <= 0 || out_h <= 0) {
+int madeira_fsr_encode_to_output(id<MTLDevice> device, id<MTLCommandBuffer> cb,
+                                 id<MTLTexture> srcTex, id<MTLTexture> dstTex,
+                                 NSUInteger inW, NSUInteger inH,
+                                 NSUInteger outW, NSUInteger outH, int flipY,
+                                 id<MTLFence> fence, id __strong *io_scaler_cache) {
+    if (!device || !cb || !srcTex || !dstTex || !inW || !inH || !outW || !outH) {
         return 0;
     }
     MadeiraUpscaleBackend wantBackend = current_backend_for_device(device);
@@ -1742,22 +1910,54 @@ int madeira_fsr_encode_gl(id<MTLDevice> device,
                                     ? (MadeiraFSR1Scaler *)*io_scaler_cache
                                     : nil;
     if (!scaler ||
-        scaler.inW != (NSUInteger)in_w || scaler.inH != (NSUInteger)in_h ||
-        scaler.outW != (NSUInteger)out_w || scaler.outH != (NSUInteger)out_h ||
+        scaler.device != device || scaler.inW != inW || scaler.inH != inH ||
+        scaler.outW != outW || scaler.outH != outH ||
         scaler.colorFormat != srcTex.pixelFormat || scaler.outputFormat != dstTex.pixelFormat ||
         scaler.backend != wantBackend) {
         scaler = [[MadeiraFSR1Scaler alloc] initWithDevice:device
                                                    backend:wantBackend
                                                colorFormat:srcTex.pixelFormat
                                               outputFormat:dstTex.pixelFormat
-                                                       inW:(NSUInteger)in_w
-                                                       inH:(NSUInteger)in_h
-                                                      outW:(NSUInteger)out_w
-                                                      outH:(NSUInteger)out_h];
+                                                       inW:inW
+                                                       inH:inH
+                                                      outW:outW
+                                                      outH:outH];
         if (!scaler) return 0;
         if (io_scaler_cache) *io_scaler_cache = scaler;
     }
 
-    [scaler encodeToCommandBuffer:cb colorTexture:srcTex outputTexture:dstTex fence:nil flipY:YES];
+    [scaler encodeToCommandBuffer:cb colorTexture:srcTex outputTexture:dstTex fence:fence flipY:(flipY != 0)];
     return 1;
+}
+
+int madeira_fsr_copy_flip_y(id<MTLDevice> device, id<MTLCommandBuffer> cb,
+                            id<MTLTexture> srcTex, id<MTLTexture> dstTex, id<MTLFence> fence) {
+    if (!device || !cb || !srcTex || !dstTex ||
+        srcTex.width != dstTex.width || srcTex.height != dstTex.height) return 0;
+    MadeiraFSR1Pipelines *pipes = [MadeiraFSR1Pipelines forDevice:device];
+    if (!pipes.flipYPSO) return 0;
+    uint32_t sz[2] = {(uint32_t)srcTex.width, (uint32_t)srcTex.height};
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    if (!enc) return 0;
+    if (fence) [enc waitForFence:fence];
+    [enc setComputePipelineState:pipes.flipYPSO];
+    [enc setTexture:srcTex atIndex:0];
+    [enc setTexture:dstTex atIndex:1];
+    [enc setBytes:sz length:sizeof(sz) atIndex:0];
+    [enc dispatchThreads:MTLSizeMake(srcTex.width, srcTex.height, 1)
+        threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+    if (fence) [enc updateFence:fence];
+    [enc endEncoding];
+    return 1;
+}
+
+int madeira_fsr_encode_gl(id<MTLDevice> device, id<MTLCommandBuffer> cb,
+                          id<MTLTexture> srcTex, id<MTLTexture> dstTex,
+                          int in_w, int in_h, int out_w, int out_h,
+                          id __strong *io_scaler_cache) {
+    if (in_w <= 0 || in_h <= 0 || out_w <= 0 || out_h <= 0) return 0;
+    return madeira_fsr_encode_to_output(device, cb, srcTex, dstTex,
+                                        (NSUInteger)in_w, (NSUInteger)in_h,
+                                        (NSUInteger)out_w, (NSUInteger)out_h,
+                                        1, nil, io_scaler_cache);
 }

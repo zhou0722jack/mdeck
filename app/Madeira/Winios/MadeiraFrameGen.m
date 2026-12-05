@@ -1,5 +1,6 @@
 // One GPU pipeline shared by all presentation APIs. No CPU waits on GPU work.
 #import "MadeiraFrameGen.h"
+#import "MadeiraFSR1.h"
 #import <MetalFX/MetalFX.h>
 #include <TargetConditionals.h>
 #if TARGET_OS_IOS
@@ -11,6 +12,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
+
+// Both source files also link as standalone host executables.
+extern int madeira_fsr_take_deferred(id<MTLCommandBuffer>, MadeiraFSRDeferredUpscale *) __attribute__((weak));
+extern int madeira_fsr_has_deferred(id<MTLCommandBuffer>) __attribute__((weak));
+extern int madeira_fsr_is_upscaling_active(void) __attribute__((weak));
+extern int madeira_fsr_encode_to_output(id<MTLDevice>, id<MTLCommandBuffer>,
+    id<MTLTexture>, id<MTLTexture>, NSUInteger, NSUInteger, NSUInteger, NSUInteger,
+    int, id<MTLFence>, id __strong *) __attribute__((weak));
+extern int madeira_fsr_copy_flip_y(id<MTLDevice>, id<MTLCommandBuffer>,
+    id<MTLTexture>, id<MTLTexture>, id<MTLFence>) __attribute__((weak));
+extern int madeira_fsr_is_pixel_art_backend(void) __attribute__((weak));
 
 // The host regression compiles this exact string under Metal 3.0.
 // === MADEIRA_FRAMEGEN_MSL_BEGIN ===
@@ -45,7 +57,12 @@ static const char g_fg_msl[] =
 "kernel void fg_flow_coarse(texture2d<half,access::sample> cur [[texture(0)]], texture2d<half,access::sample> prev [[texture(1)]], texture2d<half,access::write> out [[texture(2)]], constant FGParams &cfg [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {\n"
 "  if(any(p>=uint2(out.get_width(),out.get_height()))) return;\n"
 "  float best=1e9; float2 mv=0; int r=clamp(cfg.radius,1,8);\n"
-"  for(int y=-r;y<=r;y++) for(int x=-r;x<=r;x++) { float2 v=float2(x,y); float e=sad(cur,prev,float2(p),v)+0.0015*float(abs(x)+abs(y)); if(e<best) { best=e; mv=v; } } out.write(half4(half2(mv),0,0),p);\n"
+"  int r2=(r/2)*2;\n"
+"  for(int y=-r2;y<=r2;y+=2) for(int x=-r2;x<=r2;x+=2) { float2 v=float2(x,y); float e=sad(cur,prev,float2(p),v)+0.0015*float(abs(x)+abs(y)); if(e<best) { best=e; mv=v; } }\n"
+"  // Check immediate 1-px neighbors of origin so odd small motion never loses to an aliased stride-2 match.\n"
+"  for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) { if(x==0 && y==0) continue; float2 v=float2(x,y); float e=sad(cur,prev,float2(p),v)+0.0015*float(abs(x)+abs(y)); if(e<best) { best=e; mv=v; } }\n"
+"  float2 base=mv;\n"
+"  for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) { if(x==0 && y==0) continue; float2 v=clamp(base+float2(x,y),float2(-r),float2(r)); float e=sad(cur,prev,float2(p),v)+0.0015*(abs(v.x)+abs(v.y)); if(e<best) { best=e; mv=v; } } out.write(half4(half2(mv),0,0),p);\n"
 "}\n"
 "kernel void fg_flow_refine_8(texture2d<half,access::sample> cur [[texture(0)]], texture2d<half,access::sample> prev [[texture(1)]], texture2d<half,access::sample> coarse [[texture(2)]], texture2d<half,access::write> out [[texture(3)]], constant FGParams &cfg [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {\n"
 "  if(any(p>=uint2(out.get_width(),out.get_height()))) return;\n"
@@ -53,7 +70,12 @@ static const char g_fg_msl[] =
 "  // Neighbor hypotheses rescue a locally ambiguous coarse patch before refinement.\n"
 "  float seedCost=sad(cur,prev,float2(p),base);\n"
 "  for(int sy=-1;sy<=1;sy++) for(int sx=-1;sx<=1;sx++) { float2 seed=round(float2(coarse.sample(linearPixel,floor((float2(p)+0.5)*0.5)+0.5+float2(sx,sy)).rg)*cfg.coarseScale); float cost=sad(cur,prev,float2(p),seed); if(cost<seedCost) { seedCost=cost; base=seed; } }\n"
-"  for(int y=-2;y<=2;y++) for(int x=-2;x<=2;x++) { float2 v=base+float2(x,y); float e=sad(cur,prev,float2(p),v); if(e<best) { best=e; mv=v; } } out.write(half4(half2(mv),0,0),p);\n"
+"  for(int y=-2;y<=2;y++) for(int x=-2;x<=2;x++) { float2 v=base+float2(x,y); float e=sad(cur,prev,float2(p),v)+0.0005*length(v); if(e<best) { best=e; mv=v; } }\n"
+"  // Only run origin 5x5 recovery when a distant coarse seed failed to find a clean match.\n"
+"  if(any(abs(base)>2.0) && best>0.025) {\n"
+"    for(int y=-2;y<=2;y++) for(int x=-2;x<=2;x++) { float2 v=float2(x,y); float e=sad(cur,prev,float2(p),v)+0.0005*length(v); if(e<best) { best=e; mv=v; } }\n"
+"  }\n"
+"  out.write(half4(half2(mv),0,0),p);\n"
 "}\n"
 "float parabola(float a,float b,float c) { float d=a-2*b+c; return d>1e-6 ? clamp(0.5*(a-c)/d,-0.5,0.5) : 0; }\n"
 "kernel void fg_flow_refine_4_subpx(texture2d<half,access::sample> cur [[texture(0)]], texture2d<half,access::sample> prev [[texture(1)]], texture2d<half,access::sample> flow8 [[texture(2)]], texture2d<half,access::write> out [[texture(3)]], uint2 p [[thread_position_in_grid]]) {\n"
@@ -61,16 +83,16 @@ static const char g_fg_msl[] =
 "  float2 base=round(float2(flow8.sample(linearPixel,(float2(p)+0.5)*0.5).rg)*2), mv=0; float best=sad(cur,prev,float2(p),mv); int2 b=int2(9);\n"
 "  float seedCost=sad(cur,prev,float2(p),base);\n"
 "  for(int sy=-1;sy<=1;sy++) for(int sx=-1;sx<=1;sx++) { float2 seed=round(float2(flow8.sample(linearPixel,floor((float2(p)+0.5)*0.5)+0.5+float2(sx,sy)).rg)*2); float cost=sad(cur,prev,float2(p),seed); if(cost<seedCost) { seedCost=cost; base=seed; } }\n"
-"  for(int y=-2;y<=2;y++) for(int x=-2;x<=2;x++) { float2 v=base+float2(x,y); float e=sad(cur,prev,float2(p),v); if(e<best) { best=e; mv=v; b=int2(x,y); } }\n"
-"  // Keep a second 5x5 refinement around the local flow median. Repeated or\n"
+"  for(int y=-2;y<=2;y++) for(int x=-2;x<=2;x++) { float2 v=base+float2(x,y); float e=sad(cur,prev,float2(p),v)+0.0005*length(v); if(e<best) { best=e; mv=v; b=int2(x,y); } }\n"
+"  // Keep a small 3x3 refinement around the local flow median. Repeated or\n"
 "  // low-contrast patches can prefer a distant seed even on a uniform pan.\n"
 "  half xs[9],ys[9]; uint k=0; for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) { half2 v=flow8.sample(linearPixel,(float2(p)+0.5)*0.5+float2(x,y)).rg*half(2); xs[k]=v.x; ys[k++]=v.y; }\n"
 "  for(uint pass=0;pass<9;pass++) for(uint j=pass%2;j+1<9;j+=2) { half a=xs[j],c=xs[j+1]; xs[j]=min(a,c); xs[j+1]=max(a,c); a=ys[j]; c=ys[j+1]; ys[j]=min(a,c); ys[j+1]=max(a,c); }\n"
 "  float2 robust=round(float2(xs[4],ys[4]));\n"
-"  if(any(robust!=base)) {\n"
-"    for(int y=-2;y<=2;y++) for(int x=-2;x<=2;x++) { float2 v=robust+float2(x,y); float e=sad(cur,prev,float2(p),v); if(e<best) { best=e; mv=v; b=int2(x,y); } }\n"
+"  if(any(robust!=base) && best>0.035) {\n"
+"    for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) { float2 v=robust+float2(x,y); float e=sad(cur,prev,float2(p),v)+0.0005*length(v); if(e<best) { best=e; mv=v; b=int2(x,y); } }\n"
 "  }\n"
-"  if(all(abs(b)<=int2(1))) { float2 q=float2(p); float sx=parabola(sad(cur,prev,q,mv-float2(1,0)),best,sad(cur,prev,q,mv+float2(1,0))); float sy=parabola(sad(cur,prev,q,mv-float2(0,1)),best,sad(cur,prev,q,mv+float2(0,1))); mv+=float2(sx,sy); } out.write(half4(half2(mv),0,0),p);\n"
+"  if(all(abs(b)<=int2(1))) { float2 q=float2(p); float center=sad(cur,prev,q,mv); float sx=parabola(sad(cur,prev,q,mv-float2(1,0)),center,sad(cur,prev,q,mv+float2(1,0))); float sy=parabola(sad(cur,prev,q,mv-float2(0,1)),center,sad(cur,prev,q,mv+float2(0,1))); mv+=float2(sx,sy); } out.write(half4(half2(mv),0,0),p);\n"
 "}\n"
 "kernel void fg_hud_and_filter(texture2d<half,access::sample> raw [[texture(0)]], texture2d<half,access::sample> back [[texture(1)]], texture2d<half,access::sample> cur [[texture(2)]], texture2d<half,access::sample> prev [[texture(3)]], texture2d<half,access::sample> oldHud [[texture(4)]], texture2d<half,access::write> hud [[texture(5)]], texture2d<half,access::write> out [[texture(6)]], constant FGParams &cfg [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {\n"
 "  if(any(p>=uint2(out.get_width(),out.get_height()))) return;\n"
@@ -107,44 +129,37 @@ static const char g_fg_msl[] =
 "struct FGVertex { float4 position [[position]]; float2 uv; };\n"
 "vertex FGVertex fg_present_vert(uint id [[vertex_id]]) { float2 uv=float2((id<<1)&2,id&2); FGVertex o; o.position=float4(uv*float2(2,-2)+float2(-1,1),0,1); o.uv=uv; return o; }\n"
 "fragment float4 fg_present_frag(FGVertex in [[stage_in]], texture2d<float,access::sample> interpolated [[texture(0)]], texture2d<float,access::sample> realCur [[texture(1)]], device const FGSceneStats *stats [[buffer(0)]]) { constexpr sampler s(coord::normalized,address::clamp_to_edge,filter::nearest); return stats->sceneCut>0.5 ? realCur.sample(s,in.uv) : interpolated.sample(s,in.uv); }\n"
-"struct FGAdaptiveUniforms { float t, mvScale, bwdScale, hudStrength; int lumaStep, pad0, pad1, pad2; };\n"
-"fragment float4 fg_adaptive_synth(FGVertex in [[stage_in]], texture2d<float,access::sample> prevCol [[texture(0)]], texture2d<float,access::sample> curCol [[texture(1)]], texture2d<half,access::sample> fwdFlow [[texture(2)]], texture2d<half,access::sample> bwdFlow [[texture(3)]], texture2d<half,access::sample> hudMask [[texture(4)]], device const FGSceneStats *stats [[buffer(0)]], constant FGAdaptiveUniforms &u [[buffer(1)]]) {\n"
+"struct FGAdaptiveUniforms { float t, mvScale, bwdScale, hudStrength; int lumaStep, disableSharpen, pad1, pad2; };\n"
+"fragment float4 fg_adaptive_synth(FGVertex in [[stage_in]], texture2d<half,access::sample> prevCol [[texture(0)]], texture2d<half,access::sample> curCol [[texture(1)]], texture2d<half,access::sample> fwdFlow [[texture(2)]], texture2d<half,access::sample> bwdFlow [[texture(3)]], texture2d<half,access::sample> hudMask [[texture(4)]], device const FGSceneStats *stats [[buffer(0)]], constant FGAdaptiveUniforms &u [[buffer(1)]]) {\n"
 "  constexpr sampler linNorm(coord::normalized,address::clamp_to_edge,filter::linear);\n"
 "  constexpr sampler linPx(coord::pixel,address::clamp_to_edge,filter::linear);\n"
-"  if(stats->sceneCut>0.5 || u.t>=0.94) return curCol.sample(linNorm,in.uv);\n"
-"  if(u.t<=0.06) return prevCol.sample(linNorm,in.uv);\n"
+"  if(stats->sceneCut>0.5 || u.t>=0.94) return float4(curCol.sample(linNorm,in.uv));\n"
+"  if(u.t<=0.06) return float4(prevCol.sample(linNorm,in.uv));\n"
 "  float2 sz=float2(curCol.get_width(),curCol.get_height());\n"
 "  float2 invSz=1.0/sz; float2 p=in.uv*sz;\n"
 "  float invStep=1.0/float(max(u.lumaStep,1)); float2 q=p*invStep;\n"
 "  half conf=hudMask.sample(linPx,q).r;\n"
 "  half hMask=smoothstep(half(0.38),half(0.72),conf)*half(u.hudStrength);\n"
-"  float4 curCenter=curCol.sample(linNorm,in.uv);\n"
-"  float4 prevCenter=prevCol.sample(linNorm,in.uv);\n"
-"  if(hMask>half(0.25)) { float3 cd=abs(curCenter.rgb-prevCenter.rgb); if(max(cd.r,max(cd.g,cd.b))<0.025) return curCenter; }\n"
+"  half4 curCenter=curCol.sample(linNorm,in.uv);\n"
+"  half4 prevCenter=prevCol.sample(linNorm,in.uv);\n"
+"  if(hMask>half(0.25)) { half3 cd=abs(curCenter.rgb-prevCenter.rgb); if(max(cd.r,max(cd.g,cd.b))<half(0.025)) return float4(curCenter); }\n"
 "  float2 v0=float2(fwdFlow.sample(linPx,q).rg)*u.mvScale;\n"
 "  float2 vAdv=float2(fwdFlow.sample(linPx,(p-(1.0-u.t)*v0)*invStep).rg)*u.mvScale;\n"
 "  float2 bestV=vAdv;\n"
-"  float4 bestC0=prevCol.sample(linNorm,(p+u.t*vAdv)*invSz);\n"
-"  float4 bestC1=curCol.sample(linNorm,(p-(1.0-u.t)*vAdv)*invSz);\n"
-"  float bestErr=dot(abs(bestC0.rgb-bestC1.rgb),float3(0.299,0.587,0.114));\n"
+"  half4 bestC0=prevCol.sample(linNorm,(p+u.t*vAdv)*invSz);\n"
+"  half4 bestC1=curCol.sample(linNorm,(p-(1.0-u.t)*vAdv)*invSz);\n"
+"  float bestErr=float(dot(abs(bestC0.rgb-bestC1.rgb),half3(0.299,0.587,0.114)));\n"
 "  if(length(vAdv-v0)>1.5 || bestErr>0.045) {\n"
 "    float2 vBwd=-float2(bwdFlow.sample(linPx,(p+u.t*v0)*(invStep*0.5)).rg)*u.bwdScale;\n"
-"    float2 cands[3]={vAdv,v0,vBwd};\n"
-"    float bias[3]={0.0,0.005,0.010};\n"
-"    float2 offs[4]={float2(2,0),float2(-2,0),float2(0,2),float2(0,-2)};\n"
-"    bestErr=1e9;\n"
-"    for(int i=0;i<3;i++) {\n"
+"    // vAdv's center samples are already in bestC0/bestC1.\n"
+"    float2 cands[2]={v0,vBwd};\n"
+"    float bias[2]={0.005,0.010};\n"
+"    for(int i=0;i<2;i++) {\n"
 "      float2 v=cands[i];\n"
 "      float2 base0=p+u.t*v, base1=p-(1.0-u.t)*v;\n"
-"      float4 c0=prevCol.sample(linNorm,base0*invSz);\n"
-"      float4 c1=curCol.sample(linNorm,base1*invSz);\n"
-"      float err=dot(abs(c0.rgb-c1.rgb),float3(0.299,0.587,0.114))*2.0;\n"
-"      for(int k=0;k<4;k++) {\n"
-"        float3 n0=prevCol.sample(linNorm,(base0+offs[k])*invSz).rgb;\n"
-"        float3 n1=curCol.sample(linNorm,(base1+offs[k])*invSz).rgb;\n"
-"        err+=dot(abs(n0-n1),float3(0.299,0.587,0.114));\n"
-"      }\n"
-"      err=err*(1.0/6.0)+bias[i];\n"
+"      half4 c0=prevCol.sample(linNorm,base0*invSz);\n"
+"      half4 c1=curCol.sample(linNorm,base1*invSz);\n"
+"      float err=float(dot(abs(c0.rgb-c1.rgb),half3(0.299,0.587,0.114)))+bias[i];\n"
 "      if(err<bestErr) { bestErr=err; bestC0=c0; bestC1=c1; bestV=v; }\n"
 "    }\n"
 "  }\n"
@@ -157,24 +172,24 @@ static const char g_fg_msl[] =
 "  float pref=clamp(0.5+0.5*fbDiff,0.0,1.0);\n"
 "  float disoccPref=mix(smoothstep(0.32,0.68,u.t),pref,smoothstep(0.5,2.2,abs(fb0-fb1)));\n"
 "  float w=mix(sharpT,disoccPref,occ);\n"
-"  float4 outCol=mix(bestC0,bestC1,w);\n"
+"  half4 outCol=mix(bestC0,bestC1,half(w));\n"
 "  float fail=smoothstep(0.22,0.40,bestErr);\n"
-"  float4 nearestReal=mix(prevCenter,curCenter,smoothstep(0.42,0.58,u.t));\n"
-"  outCol=mix(outCol,nearestReal,fail*0.70);\n"
+"  half4 nearestReal=mix(prevCenter,curCenter,half(smoothstep(0.42,0.58,u.t)));\n"
+"  outCol=mix(outCol,nearestReal,half(fail*0.70));\n"
 "  float sharpAmt=(1.0-float(hMask))*(1.0-fail)*0.32;\n"
-"  if(sharpAmt>0.02) {\n"
-"    float3 avgN, sc;\n"
+"  if(u.disableSharpen==0 && sharpAmt>0.02) {\n"
+"    half3 avgN, sc;\n"
 "    if(w>=0.5) {\n"
 "      sc=bestC1.rgb;\n"
-"      avgN=0.25*(curCol.sample(linNorm,(p1+float2(-1,0))*invSz).rgb+curCol.sample(linNorm,(p1+float2(1,0))*invSz).rgb+curCol.sample(linNorm,(p1+float2(0,-1))*invSz).rgb+curCol.sample(linNorm,(p1+float2(0,1))*invSz).rgb);\n"
+"      avgN=half(0.25)*(curCol.sample(linNorm,(p1+float2(-1,0))*invSz).rgb+curCol.sample(linNorm,(p1+float2(1,0))*invSz).rgb+curCol.sample(linNorm,(p1+float2(0,-1))*invSz).rgb+curCol.sample(linNorm,(p1+float2(0,1))*invSz).rgb);\n"
 "    } else {\n"
 "      sc=bestC0.rgb;\n"
-"      avgN=0.25*(prevCol.sample(linNorm,(p0+float2(-1,0))*invSz).rgb+prevCol.sample(linNorm,(p0+float2(1,0))*invSz).rgb+prevCol.sample(linNorm,(p0+float2(0,-1))*invSz).rgb+prevCol.sample(linNorm,(p0+float2(0,1))*invSz).rgb);\n"
+"      avgN=half(0.25)*(prevCol.sample(linNorm,(p0+float2(-1,0))*invSz).rgb+prevCol.sample(linNorm,(p0+float2(1,0))*invSz).rgb+prevCol.sample(linNorm,(p0+float2(0,-1))*invSz).rgb+prevCol.sample(linNorm,(p0+float2(0,1))*invSz).rgb);\n"
 "    }\n"
-"    outCol.rgb=clamp(outCol.rgb+clamp(sc-avgN,-0.07,0.07)*sharpAmt,0.0,1.0);\n"
+"    outCol.rgb=clamp(outCol.rgb+clamp(sc-avgN,half(-0.07),half(0.07))*half(sharpAmt),half(0.0),half(1.0));\n"
 "  }\n"
-"  outCol=mix(outCol,curCenter,float(hMask)*0.85);\n"
-"  return float4(outCol.rgb,1.0);\n"
+"  outCol=mix(outCol,curCenter,hMask*half(0.85));\n"
+"  return float4(float3(outCol.rgb),1.0);\n"
 "}\n";
 // === MADEIRA_FRAMEGEN_MSL_END ===
 
@@ -187,9 +202,10 @@ typedef struct {
     int lumaStep;
 } FGParams;
 typedef struct { float sceneCut, mad, changedFrac, pad; } FGSceneStats;
-typedef struct { float t, mvScale, bwdScale, hudStrength; int lumaStep, pad0, pad1, pad2; } FGAdaptiveUniforms;
+typedef struct { float t, mvScale, bwdScale, hudStrength; int lumaStep, disableSharpen, pad1, pad2; } FGAdaptiveUniforms;
+_Static_assert(sizeof(FGAdaptiveUniforms) == 32, "Metal uniform layout");
 
-enum { kAdaptiveSlots = 8, kOffscreenSlots = 6 };
+enum { kAdaptiveSlots = 5, kOffscreenSlots = 3 };
 
 static int currentVsyncMode(void) {
     typedef int (*VsyncFn)(void);
@@ -238,6 +254,24 @@ static _Atomic int g_panel = 60;
 static double g_offscreen_last_ts = 0.0;
 static _Atomic unsigned long long g_offscreen_acquired = 0;
 
+int madeira_fg_should_skip_deferred_present_pass(id<MTLCommandBuffer> cb, id<MTLTexture> color0Tex) {
+    if (!cb || !color0Tex || madeira_fg_hook_enabled() <= 0 ||
+        !madeira_fsr_has_deferred || !madeira_fsr_has_deferred(cb)) return 0;
+    int owned = 0;
+    pthread_mutex_lock(&g_offscreen_mu);
+    if (g_adaptive_active_layer && g_offscreen_layer == g_adaptive_active_layer) {
+        for (int i = 0; i < kOffscreenSlots; i++)
+            if (g_offscreen_busy[i] && color0Tex == g_offscreen_tex[i]) { owned = 1; break; }
+    }
+    pthread_mutex_unlock(&g_offscreen_mu);
+    return owned;
+}
+
+@class MadeiraFGState, MadeiraFGOffscreenDrawable;
+static void releaseAdaptiveReservation(MadeiraFGState *state, int slot, unsigned epoch, uint64_t seq);
+static MadeiraFGOffscreenDrawable *reserveAdaptiveDrawable(CAMetalLayer *layer, NSUInteger w,
+                                                          NSUInteger h, MTLPixelFormat fmt);
+
 static void releaseOffscreenSlot(int slot, unsigned gen) {
     if (slot < 0 || slot >= kOffscreenSlots) return;
     pthread_mutex_lock(&g_offscreen_mu);
@@ -273,9 +307,23 @@ static void clearOffscreenPool(BOOL releaseTextures) {
     int _slot;
     unsigned _gen;
     atomic_bool _released;
+    MadeiraFGState *_adaptState;
+    int _adaptSlot;
+    unsigned _adaptEpoch;
+    uint64_t _adaptSeq;
+    atomic_bool _consumed;
 }
 @end
 @implementation MadeiraFGOffscreenDrawable
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _slot = _adaptSlot = -1;
+        atomic_init(&_released, false);
+        atomic_init(&_consumed, false);
+    }
+    return self;
+}
 - (id<MTLTexture>)texture { return _tex; }
 - (CAMetalLayer *)layer { return _layer; }
 - (NSUInteger)drawableID { return (NSUInteger)(_slot + 1); }
@@ -287,6 +335,8 @@ static void clearOffscreenPool(BOOL releaseTextures) {
 - (void)dealloc {
     if (!atomic_exchange(&_released, true)) {
         releaseOffscreenSlot(_slot, _gen);
+        if (!atomic_load(&_consumed))
+            releaseAdaptiveReservation(_adaptState, _adaptSlot, _adaptEpoch, _adaptSeq);
     }
 }
 @end
@@ -299,9 +349,13 @@ static void attachOffscreenRelease(id<MTLCommandBuffer> cb, MadeiraFGOffscreenDr
     if (cb) {
         [cb addCompletedHandler:^(__unused id<MTLCommandBuffer> finished) {
             releaseOffscreenSlot(slot, gen);
+            if (!atomic_load(&off->_consumed))
+                releaseAdaptiveReservation(off->_adaptState, off->_adaptSlot, off->_adaptEpoch, off->_adaptSeq);
         }];
     } else {
         releaseOffscreenSlot(slot, gen);
+        if (!atomic_load(&off->_consumed))
+            releaseAdaptiveReservation(off->_adaptState, off->_adaptSlot, off->_adaptEpoch, off->_adaptSeq);
     }
 }
 
@@ -323,7 +377,7 @@ static id<CAMetalDrawable> materializeOffscreenToReal(id<MTLCommandBuffer> cb, M
 }
 
 id<CAMetalDrawable> madeira_fg_acquire_offscreen_drawable(CAMetalLayer *layer) {
-    if (!layer || madeira_fg_hook_enabled() != 2) return nil;
+    if (!layer || madeira_fg_hook_enabled() <= 0) return nil;
     if (currentVsyncMode() == 2) return nil;
     pthread_mutex_lock(&g_offscreen_mu);
     if (layer != g_adaptive_active_layer) {
@@ -360,6 +414,19 @@ id<CAMetalDrawable> madeira_fg_acquire_offscreen_drawable(CAMetalLayer *layer) {
     }
     NSUInteger w = (NSUInteger)llround(ds.width);
     NSUInteger h = (NSUInteger)llround(ds.height);
+    // Lock order: g_fg_mu -> adaptMu or g_fg_mu -> g_offscreen_mu.
+    // Drop g_offscreen_mu BEFORE entering reserveAdaptiveDrawable (g_fg_mu).
+    pthread_mutex_unlock(&g_offscreen_mu);
+    BOOL upscaling = madeira_fsr_is_upscaling_active && madeira_fsr_is_upscaling_active();
+    if (!upscaling) {
+        MadeiraFGOffscreenDrawable *direct = reserveAdaptiveDrawable(layer, w, h, fmt);
+        if (direct) return direct;
+    }
+    pthread_mutex_lock(&g_offscreen_mu);
+    if (layer != g_adaptive_active_layer) {
+        pthread_mutex_unlock(&g_offscreen_mu);
+        return nil;
+    }
     if (g_offscreen_layer != layer || g_offscreen_w != w || g_offscreen_h != h || g_offscreen_fmt != fmt) {
         g_offscreen_gen++;
         g_offscreen_layer = layer;
@@ -380,15 +447,8 @@ id<CAMetalDrawable> madeira_fg_acquire_offscreen_drawable(CAMetalLayer *layer) {
             pick = i;
         }
     }
-    if (pick < 0) {
-        for (int i = 0; i < kOffscreenSlots; i++) {
-            if (g_offscreen_seq[i] < bestSeq) {
-                bestSeq = g_offscreen_seq[i];
-                pick = i;
-            }
-        }
-    }
-    if (pick < 0) pick = 0;
+    // Never reuse a busy texture: its game CB may still be writing it.
+    if (pick < 0) { pthread_mutex_unlock(&g_offscreen_mu); return nil; }
     id<MTLTexture> tex = g_offscreen_tex[pick];
     if (!tex) {
         MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:w height:h mipmapped:NO];
@@ -418,7 +478,7 @@ id<CAMetalDrawable> madeira_fg_acquire_offscreen_drawable(CAMetalLayer *layer) {
 
 id<CAMetalDrawable> madeira_fg_unwrap_offscreen_if_needed(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
     if (!drawable || ![drawable isKindOfClass:[MadeiraFGOffscreenDrawable class]]) return drawable;
-    if (madeira_fg_hook_enabled() == 2 && currentVsyncMode() != 2) {
+    if (madeira_fg_hook_enabled() > 0 && currentVsyncMode() != 2) {
         return drawable;
     }
     return materializeOffscreenToReal(cb, (MadeiraFGOffscreenDrawable *)drawable);
@@ -441,6 +501,9 @@ static inline void fg_atomic_store_double(_Atomic uint64_t *p, double v) {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     id<MTLCommandQueue> displayQueue;
+    id<MTLCommandQueue> flowQueue;
+    id<MTLSharedEvent> adaptIngestEvent;
+    uint64_t adaptIngestSeq;
     id<MTLLibrary> library;
     id<MTLFXFrameInterpolator> interpolator API_AVAILABLE(ios(26.0), macos(26.0));
     id<MTLComputePipelineState> luma, down, scene, coarse, refine8, refine4, filter, hudDilate, upsample;
@@ -449,7 +512,7 @@ static inline void fg_atomic_store_double(_Atomic uint64_t *p, double v) {
     id<MTLTexture> hist[3], pyramid[2][3], hud[2], hudDilated, flow16, fwd8, bwd8, raw4, clean4, motion, depth, out;
     id<MTLBuffer> sceneBuf[3];
     atomic_bool busy[3];
-    // Adaptive 120 Hz ring (8 slots with explicit GPU write/read/pin locks)
+    // Adaptive 120 Hz ring (5 slots with explicit GPU write/read/pin locks)
     id<MTLTexture> adaptColor[kAdaptiveSlots];
     id<MTLTexture> adaptClean4[kAdaptiveSlots];
     id<MTLTexture> adaptBwd8[kAdaptiveSlots];
@@ -464,19 +527,35 @@ static inline void fg_atomic_store_double(_Atomic uint64_t *p, double v) {
     pthread_mutex_t adaptMu;
     int adaptLastWritten, adaptPrevWritten;
     int adaptPinnedPrev, adaptPinnedCur;
-    uint64_t adaptSeqCounter, adaptLastPresentedSeq;
-    double adaptEmaDt, adaptLag, adaptDispTime, adaptLastReadyTs;
+    uint64_t adaptSeqCounter, adaptLastPresentedSeq, adaptLastPresentedRealSeq, adaptLastReadySeq;
+    double adaptEmaDt, adaptLag, adaptDispTime, adaptLastReadyTs, adaptLastPresentedTs;
     float adaptMvScale, adaptBwdScale, adaptHudStrength;
-    int fgMode; // 1 = MetalFX 2x, 2 = Adaptive 120Hz
+    int adaptHighFpsBypass, adaptHighFpsStreak;
+    int adaptivePaceMode, adaptPanelHz;
+    _Atomic int adaptDisplayHz;
+    double adaptRefreshSince; // main/display-link thread only
+    double adaptThermalPollTs; // main/display-link thread only
+    uint64_t adaptSynthSeq;
+    unsigned adaptSynthCountForSeq;
+    unsigned long long zerocopy;
+    // Scalers and scratch outputs are confined to their encoding queues:
+    // displayScaler/realScaler/adaptSynthOut: presentQueue; genScaler/genResolved: game CB.
+    id displayScaler, genScaler, realScaler;
+    id<MTLTexture> adaptSynthOut, genResolved;
+    int fgMode, requestedMode; // active mode may fall back from MetalFX 2x to Adaptive
     unsigned epoch;
     dispatch_queue_t presentQueue;
-    _Atomic uint64_t realToken, realPresented, realDropped, adaptiveClamped, lastRealWaitUs, gpuTimeUsEma, lastGpuEndBits;
+    _Atomic uint64_t realToken, realPresented, realDropped, adaptiveClamped, lastRealWaitUs, gpuTimeUsEma, lastGpuEndBits, dispSkipped;
+    _Atomic int dispGpuInFlight;
+    _Atomic uint64_t dispGpuUsEma, paceSkipped;
+    _Atomic bool adaptResetRequested;
     _Atomic bool tickInFlight, displayLinkArmed;
 #if TARGET_OS_IOS
     CADisplayLink *displayLink;
 #endif
     __weak CAMetalLayer *layer;
-    NSUInteger width, height, inWidth, inHeight, lumaStep;
+    NSUInteger width, height, inWidth, inHeight, outWidth, outHeight, lumaStep;
+    BOOL deferredUpscale;
     MTLPixelFormat format;
     int index, histIndex, havePrev, resetHud, depthReady, waitStreak;
     double lastInput, ema, lastReal, lastActive, lastExtraWait, lastGen, estGpuEnd;
@@ -517,13 +596,85 @@ static void stopDisplayLink(MadeiraFGState *s) {
 #endif
 }
 
+// Call only after removing the state from g_fg under g_fg_mu. Submitted CBs
+// retain their own resources; presenter caches are released on presentQueue.
+static void releaseScalerResources(MadeiraFGState *s) {
+    if (!s) return;
+    s->genScaler = nil;
+    s->genResolved = nil;
+    dispatch_async(s->presentQueue, ^{
+        s->displayScaler = nil;
+        s->realScaler = nil;
+        s->adaptSynthOut = nil;
+    });
+}
+
 static pthread_mutex_t g_fg_mu = PTHREAD_MUTEX_INITIALIZER;
 static MadeiraFGState *g_fg;
+// Fallbacks can run after a failed g_fg_mu trylock; use their own cache lock.
+static pthread_mutex_t g_fallback_mu = PTHREAD_MUTEX_INITIALIZER;
+static id fallbackScaler;
+static __weak id<MTLCommandQueue> fallbackQueue;
 static NSHashTable<CAMetalLayer *> *g_layers;
 static double g_last_present_time;
 static _Atomic int g_live = -1, g_pending_reset_history;
 static _Atomic unsigned g_epoch;
 static _Atomic unsigned long long g_fg_scene_cuts;
+
+static void releaseAdaptiveReservation(MadeiraFGState *state, int slot, unsigned epoch, uint64_t seq) {
+    if (!state || slot < 0 || slot >= kAdaptiveSlots || state->epoch != epoch) return;
+    pthread_mutex_lock(&state->adaptMu);
+    if (state->slotSeq[slot] == seq) state->slotWriting[slot] = 0;
+    pthread_mutex_unlock(&state->adaptMu);
+}
+
+static MadeiraFGOffscreenDrawable *reserveAdaptiveDrawable(CAMetalLayer *layer, NSUInteger w,
+                                                          NSUInteger h, MTLPixelFormat fmt) {
+    MadeiraFGOffscreenDrawable *off = nil;
+    pthread_mutex_lock(&g_fg_mu);
+    MadeiraFGState *s = g_fg;
+    if (madeira_fg_hook_enabled() > 0 && currentVsyncMode() != 2 &&
+        s && s->fgMode == 2 && !s->deferredUpscale && s->layer == layer &&
+        s->width == w && s->height == h && s->format == fmt) {
+        pthread_mutex_lock(&s->adaptMu);
+        int slot = -1;
+        uint64_t oldest = UINT64_MAX;
+        for (int pass = 0; pass < 2 && slot < 0; pass++) {
+            for (int i = 0; i < kAdaptiveSlots; i++) {
+                if (s->slotWriting[i] || s->slotReaders[i] || i == s->adaptLastWritten ||
+                    i == s->adaptPinnedPrev || i == s->adaptPinnedCur ||
+                    (pass == 0 && i == s->adaptPrevWritten)) continue;
+                if (s->slotSeq[i] < oldest) { oldest = s->slotSeq[i]; slot = i; }
+            }
+        }
+        if (slot >= 0) {
+            for (int j = 0; j < kAdaptiveSlots; j++)
+                if (s->slotPrev[j] == slot) s->slotPrev[j] = -1;
+            s->slotWriting[slot] = 1;
+            s->slotReady[slot] = 0;
+            s->slotPrev[slot] = -1;
+            uint64_t seq = s->slotSeq[slot] = ++s->adaptSeqCounter;
+            off = [MadeiraFGOffscreenDrawable new];
+            off->_tex = s->adaptColor[slot];
+            off->_layer = layer;
+            off->_adaptState = s;
+            off->_adaptSlot = slot;
+            off->_adaptEpoch = s->epoch;
+            off->_adaptSeq = seq;
+            atomic_fetch_add_explicit(&g_offscreen_acquired, 1, memory_order_relaxed);
+        }
+        pthread_mutex_unlock(&s->adaptMu);
+    }
+    pthread_mutex_unlock(&g_fg_mu);
+    return off;
+}
+
+static void clearFallbackScaler(void) {
+    pthread_mutex_lock(&g_fallback_mu);
+    fallbackScaler = nil;
+    fallbackQueue = nil;
+    pthread_mutex_unlock(&g_fallback_mu);
+}
 
 int madeira_fg_hook_enabled(void) {
     int live = atomic_load(&g_live);
@@ -552,10 +703,49 @@ void madeira_fg_release_memory(void) {
     atomic_store(&g_pending_reset_history, 0);
     pthread_mutex_unlock(&g_fg_mu);
     clearOffscreenPool(YES);
+    clearFallbackScaler();
     stopDisplayLink(old);
+    releaseScalerResources(old);
     if (old)
         fprintf(stderr, "[framegen] released GPU textures (memory pressure / idle)\n");
 }
+static _Atomic int g_fg_thermal_state = 0;
+
+static const char *fgThermalName(int state) {
+    switch (state) {
+    case 0: return "nominal";
+    case 1: return "fair";
+    case 2: return "serious";
+    case 3: return "critical";
+    default: return "unknown";
+    }
+}
+
+static int fgRefreshThermalState(void) {
+    int st = (int)[NSProcessInfo processInfo].thermalState;
+    atomic_store_explicit(&g_fg_thermal_state, st, memory_order_relaxed);
+    return st;
+}
+
+static void ensureThermalObserver(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        fgRefreshThermalState();
+        [[NSNotificationCenter defaultCenter]
+            addObserverForName:NSProcessInfoThermalStateDidChangeNotification
+                        object:nil
+                         queue:nil
+                    usingBlock:^(__unused NSNotification *note) {
+            fgRefreshThermalState();
+        }];
+    });
+}
+
+static inline int adaptivePaceActive(MadeiraFGState *s) {
+    return madeira_fg_adaptive_pace_active(
+        s->adaptivePaceMode, atomic_load_explicit(&g_fg_thermal_state, memory_order_relaxed));
+}
+
 static void ensureMemoryWarningObserver(void) {
 #if TARGET_OS_IOS
     static dispatch_once_t once;
@@ -584,7 +774,9 @@ void madeira_fg_reset_session(void) {
     atomic_store(&g_offscreen_acquired, 0);
     pthread_mutex_unlock(&g_fg_mu);
     clearOffscreenPool(YES);
+    clearFallbackScaler();
     stopDisplayLink(old);
+    releaseScalerResources(old);
 }
 void madeira_fg_set_live_enabled(int enabled) {
     int modeVal = enabled < 0 ? -1 : (enabled >= 2 ? 2 : (enabled ? 1 : 0));
@@ -599,7 +791,9 @@ void madeira_fg_set_live_enabled(int enabled) {
     NSArray<CAMetalLayer *> *layers = g_layers.allObjects;
     pthread_mutex_unlock(&g_fg_mu);
     clearOffscreenPool(modeVal != 2);
+    clearFallbackScaler();
     stopDisplayLink(old);
+    releaseScalerResources(old);
     if (old && !madeira_fg_hook_enabled())
         fprintf(stderr, "[framegen] released GPU textures (memory pressure / idle)\n");
     if (madeira_fg_hook_enabled()) dispatch_async(dispatch_get_main_queue(), ^{
@@ -613,6 +807,14 @@ void madeira_fg_hook_layer_props(CAMetalLayer *layer, BOOL *fb) {
     [g_layers addObject:layer];
     pthread_mutex_unlock(&g_fg_mu);
     if (madeira_fg_hook_enabled()) *fb = NO;
+}
+
+static inline MTLPixelFormat fgNonSrgbFormat(MTLPixelFormat fmt) {
+    switch (fmt) {
+    case MTLPixelFormatBGRA8Unorm_sRGB: return MTLPixelFormatBGRA8Unorm;
+    case MTLPixelFormatRGBA8Unorm_sRGB: return MTLPixelFormatRGBA8Unorm;
+    default: return fmt;
+    }
 }
 
 static id<MTLTexture> texture(id<MTLDevice> dev, MTLPixelFormat fmt, NSUInteger w,
@@ -640,8 +842,10 @@ static id<MTLRenderPipelineState> adaptivePipeline(MadeiraFGState *s, MTLPixelFo
 static MadeiraFGState *setup(id<MTLCommandBuffer> cb, CAMetalLayer *layer, id<MTLTexture> src, int fgMode, unsigned epoch) {
     MadeiraFGState *s = [MadeiraFGState new];
     s->device = cb.device; s->queue = cb.commandQueue; s->layer = layer;
-    s->width = src.width; s->height = src.height; s->format = src.pixelFormat;
+    s->width = src.width; s->height = src.height; s->format = fgNonSrgbFormat(src.pixelFormat);
+    s->outWidth = src.width; s->outHeight = src.height;
     s->fgMode = fgMode;
+    s->requestedMode = fgMode;
     s->epoch = epoch;
     s->resetHud = 1;
     s->lastActive = s->lastGen = CACurrentMediaTime();
@@ -678,7 +882,7 @@ static MadeiraFGState *setup(id<MTLCommandBuffer> cb, CAMetalLayer *layer, id<MT
     s->library = [s->device newLibraryWithSource:@(g_fg_msl) options:opts error:&error];
     if (!s->library) { NSLog(@"[framegen] shader compile: %@", error); return nil; }
     int stepEnv = (int)envf("MADEIRA_FRAMEGEN_LUMA_STEP", 0);
-    s->lumaStep = (stepEnv == 4 || stepEnv == 8) ? (NSUInteger)stepEnv : ((s->width > 1440 || s->height > 1440) ? 8 : 4);
+    s->lumaStep = (stepEnv == 4 || stepEnv == 8) ? (NSUInteger)stepEnv : ((s->width > 1200 || s->height > 1200) ? 8 : 4);
     s->luma = kernel(s, @"fg_luma_down"); s->down = kernel(s, @"fg_downsample_2x");
     s->scene = kernel(s, @"fg_scene_reduce"); s->coarse = kernel(s, @"fg_flow_coarse");
     s->refine8 = kernel(s, @"fg_flow_refine_8"); s->refine4 = kernel(s, @"fg_flow_refine_4_subpx");
@@ -696,6 +900,18 @@ static MadeiraFGState *setup(id<MTLCommandBuffer> cb, CAMetalLayer *layer, id<MT
     atomic_init(&s->lastRealWaitUs, 0);
     atomic_init(&s->gpuTimeUsEma, 8000);
     atomic_init(&s->lastGpuEndBits, 0);
+    atomic_init(&s->dispSkipped, 0);
+    atomic_init(&s->dispGpuInFlight, 0);
+    atomic_init(&s->dispGpuUsEma, 0);
+    atomic_init(&s->paceSkipped, 0);
+    atomic_init(&s->adaptResetRequested, false);
+    atomic_init(&s->adaptDisplayHz, 0);
+    // MADEIRA_FRAMEGEN_ADAPTIVE_PACE: auto (default) enables redundant-synth
+    // skipping and 120/80 Hz stepping only when iOS thermal state is serious or
+    // critical (nominal/fair keep full interpolation); 0 forces always off; 1
+    // forces always on.
+    s->adaptivePaceMode = madeira_fg_adaptive_pace_mode(getenv("MADEIRA_FRAMEGEN_ADAPTIVE_PACE"));
+    ensureThermalObserver();
     atomic_init(&s->tickInFlight, false);
     atomic_init(&s->displayLinkArmed, false);
     MTLTextureUsage rw = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
@@ -716,9 +932,14 @@ static MadeiraFGState *setup(id<MTLCommandBuffer> cb, CAMetalLayer *layer, id<MT
 
     if (s->fgMode == 2) {
         s->displayQueue = [s->device newCommandQueue];
-        if (!s->displayQueue) return nil;
+        s->flowQueue = [s->device newCommandQueue];
+        s->adaptIngestEvent = [s->device newSharedEvent];
+        if (!s->displayQueue || !s->flowQueue || !s->adaptIngestEvent) return nil;
+        s->flowQueue.label = @"Madeira optical flow";
+        s->adaptIngestEvent.label = @"Madeira ingest ready";
         for (int i = 0; i < kAdaptiveSlots; i++) {
-            s->adaptColor[i] = texture(s->device, s->format, s->width, s->height, MTLTextureUsageShaderRead);
+            s->adaptColor[i] = texture(s->device, s->format, s->width, s->height,
+                MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView);
             s->adaptClean4[i] = texture(s->device, MTLPixelFormatRG16Float, s->raw4.width, s->raw4.height, rw);
             s->adaptBwd8[i] = texture(s->device, MTLPixelFormatRG16Float, s->fwd8.width, s->fwd8.height, rw);
             s->adaptHud[i] = texture(s->device, MTLPixelFormatR8Unorm, s->raw4.width, s->raw4.height, rw);
@@ -734,7 +955,8 @@ static MadeiraFGState *setup(id<MTLCommandBuffer> cb, CAMetalLayer *layer, id<MT
 
     if (@available(iOS 26.0, macOS 26.0, *)) {
         for (int i = 0; i < 3; i++) {
-            s->hist[i] = texture(s->device, s->format, s->width, s->height, s->interpolator.colorTextureUsage | MTLTextureUsageShaderRead);
+            s->hist[i] = texture(s->device, s->format, s->width, s->height,
+                s->interpolator.colorTextureUsage | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
             if (!s->hist[i]) return nil;
         }
         s->hudDilated = texture(s->device, MTLPixelFormatR8Unorm, s->pyramid[0][0].width, s->pyramid[0][0].height, rw);
@@ -770,9 +992,38 @@ static id<MTLRenderPipelineState> presentPipeline(MadeiraFGState *s, MTLPixelFor
     return p;
 }
 
+static BOOL encodeGeneratedFrame(MadeiraFGState *s, id<MTLCommandBuffer> cb,
+                                  id<MTLTexture> dst, id<MTLTexture> real,
+                                  id<MTLBuffer> stats) {
+    id<MTLTexture> target = dst;
+    if (s->deferredUpscale) {
+        if (!s->genResolved)
+            s->genResolved = texture(s->device, s->format, s->width, s->height,
+                MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView);
+        target = s->genResolved;
+    }
+    id<MTLRenderPipelineState> pipeline = target ? presentPipeline(s, target.pixelFormat) : nil;
+    if (!pipeline) return NO;
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = target;
+    rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> render = [cb renderCommandEncoderWithDescriptor:rp];
+    if (!render) return NO;
+    [render setRenderPipelineState:pipeline];
+    [render setFragmentTexture:s->out atIndex:0];
+    [render setFragmentTexture:real atIndex:1];
+    [render setFragmentBuffer:stats offset:0 atIndex:0];
+    [render drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [render endEncoding];
+    return !s->deferredUpscale || (madeira_fsr_encode_to_output &&
+        madeira_fsr_encode_to_output(s->device, cb, target, dst, s->width, s->height,
+            s->outWidth, s->outHeight, 0, nil, &s->genScaler));
+}
+
 #if TARGET_OS_IOS
 static void renderAdaptiveTick(MadeiraFGState *state, double sampleNow) {
-    if (!state || state->epoch != atomic_load(&g_epoch) || madeira_fg_hook_enabled() != 2) return;
+    if (!state || state->epoch != atomic_load(&g_epoch) || madeira_fg_hook_enabled() <= 0) return;
     id<MTLTexture> prevCol = nil, curCol = nil, fwdFlow = nil, bwdFlow = nil, hudMask = nil;
     id<MTLBuffer> sceneBuf = nil;
     int s0 = -1, s1 = -1;
@@ -790,9 +1041,26 @@ static void renderAdaptiveTick(MadeiraFGState *state, double sampleNow) {
         return;
     }
     double now = CACurrentMediaTime();
-    if (state->adaptLastReadyTs > 0 && (now - state->adaptLastReadyTs) > 1.0 &&
-        state->adaptLastPresentedSeq == state->slotSeq[sample.cur_slot] && sample.t >= 0.99) {
+    // slotReady[sample.cur_slot] is true, so GPU completion guarantees coherent stats.
+    BOOL isCutEarly = (((FGSceneStats *)state->adaptSceneBuf[sample.cur_slot].contents)->sceneCut > 0.5f);
+    BOOL willPresentRealCur = (sample.prev_slot == sample.cur_slot || isCutEarly || sample.t >= 0.94);
+    uint64_t sampleSeq = state->slotSeq[sample.cur_slot];
+    unsigned synthCount = state->adaptSynthSeq == sampleSeq ? state->adaptSynthCountForSeq : 0;
+    if (!willPresentRealCur && madeira_fg_adaptive_skip_synth(
+        adaptivePaceActive(state), state->adaptEmaDt,
+        (double)atomic_load_explicit(&state->dispGpuUsEma, memory_order_relaxed) / 1000.0,
+        synthCount, sample.t)) {
         pthread_mutex_unlock(&state->adaptMu);
+        atomic_fetch_add_explicit(&state->paceSkipped, 1, memory_order_relaxed);
+        return;
+    }
+    // Avoid re-running 120Hz upscaling on an unchanged real frame (clamped stalls or
+    // hi_bypass ticks between game presents). Refresh every 0.5s when fully idle.
+    if (willPresentRealCur &&
+        state->adaptLastPresentedRealSeq == state->slotSeq[sample.cur_slot] &&
+        state->adaptLastPresentedTs > 0 && (now - state->adaptLastPresentedTs) < 0.5) {
+        pthread_mutex_unlock(&state->adaptMu);
+        atomic_fetch_add_explicit(&state->dispSkipped, 1, memory_order_relaxed);
         return;
     }
     state->adaptLag = sample.lag;
@@ -830,16 +1098,9 @@ static void renderAdaptiveTick(MadeiraFGState *state, double sampleNow) {
     id<CAMetalDrawable> dispDrawable = realNextDrawable(capturedLayer);
     double rWait = CACurrentMediaTime() - w0;
     atomic_store_explicit(&state->lastRealWaitUs, (uint64_t)(fmax(0.0, rWait) * 1e6), memory_order_relaxed);
-    if (!dispDrawable || state->epoch != atomic_load(&g_epoch) || madeira_fg_hook_enabled() != 2 ||
-        dispDrawable.texture.width != state->width || dispDrawable.texture.height != state->height) {
-        releaseReaders();
-        atomic_fetch_add(&state->realDropped, 1);
-        return;
-    }
-    pthread_mutex_lock(&state->adaptMu);
-    id<MTLRenderPipelineState> pipe = adaptivePipeline(state, dispDrawable.texture.pixelFormat);
-    pthread_mutex_unlock(&state->adaptMu);
-    if (!pipe) {
+    BOOL matchingSize = (dispDrawable.texture.width == state->width && dispDrawable.texture.height == state->height) ||
+        (state->deferredUpscale && dispDrawable.texture.width == state->outWidth && dispDrawable.texture.height == state->outHeight);
+    if (!dispDrawable || state->epoch != atomic_load(&g_epoch) || madeira_fg_hook_enabled() <= 0 || !matchingSize) {
         releaseReaders();
         atomic_fetch_add(&state->realDropped, 1);
         return;
@@ -850,36 +1111,91 @@ static void renderAdaptiveTick(MadeiraFGState *state, double sampleNow) {
         atomic_fetch_add(&state->realDropped, 1);
         return;
     }
-    FGAdaptiveUniforms u = {
-        .t = (s0 == s1) ? 1.0f : (float)tVal,
-        .mvScale = mvScale,
-        .bwdScale = bwdScale,
-        .hudStrength = hudStrength,
-        .lumaStep = lumaStep,
-        .pad0 = 0, .pad1 = 0, .pad2 = 0
-    };
-    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
-    rp.colorAttachments[0].texture = dispDrawable.texture;
-    rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-    id<MTLRenderCommandEncoder> enc = [dispCb renderCommandEncoderWithDescriptor:rp];
-    [enc setRenderPipelineState:pipe];
-    [enc setFragmentTexture:prevCol atIndex:0];
-    [enc setFragmentTexture:curCol atIndex:1];
-    [enc setFragmentTexture:fwdFlow atIndex:2];
-    [enc setFragmentTexture:bwdFlow atIndex:3];
-    [enc setFragmentTexture:hudMask atIndex:4];
-    [enc setFragmentBuffer:sceneBuf offset:0 atIndex:0];
-    [enc setFragmentBytes:&u length:sizeof(u) atIndex:1];
-    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-    [enc endEncoding];
-    [dispCb addCompletedHandler:^(__unused id<MTLCommandBuffer> finished) {
+    BOOL needUpscale = (dispDrawable.texture.width != state->width || dispDrawable.texture.height != state->height);
+    // slotReady[s1] only becomes true after GPU completion: shared stats are coherent.
+    BOOL isCut = (((FGSceneStats *)sceneBuf.contents)->sceneCut > 0.5f);
+    BOOL direct = (s0 == s1 || isCut || tVal >= 0.94 || tVal <= 0.06);
+    id<MTLTexture> directSrc = (s0 != s1 && !isCut && tVal <= 0.06) ? prevCol : curCol;
+    BOOL encoded = NO;
+    if (needUpscale && direct && madeira_fsr_encode_to_output) {
+        encoded = madeira_fsr_encode_to_output(state->device, dispCb, directSrc, dispDrawable.texture,
+            state->width, state->height, dispDrawable.texture.width, dispDrawable.texture.height,
+            0, nil, &state->displayScaler);
+    } else if (!needUpscale && direct && directSrc.pixelFormat == dispDrawable.texture.pixelFormat) {
+        id<MTLBlitCommandEncoder> blit = [dispCb blitCommandEncoder];
+        [blit copyFromTexture:directSrc toTexture:dispDrawable.texture];
+        [blit endEncoding];
+        encoded = (blit != nil);
+    } else {
+        // For non-pixel-art backends, render fg_adaptive_synth directly into the display
+        // drawable at output resolution in one single pass (sub-pixel temporal upscale +
+        // source sampling), avoiding 120Hz 3-pass synth->MetalFX->copy GPU starvation.
+        BOOL pixelArtTwoPass = needUpscale && madeira_fsr_is_pixel_art_backend && madeira_fsr_is_pixel_art_backend();
+        id<MTLTexture> target = dispDrawable.texture;
+        if (pixelArtTwoPass) {
+            if (!state->adaptSynthOut)
+                state->adaptSynthOut = texture(state->device, state->format, state->width, state->height,
+                    MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView);
+            target = state->adaptSynthOut;
+        }
+        pthread_mutex_lock(&state->adaptMu);
+        id<MTLRenderPipelineState> pipe = target ? adaptivePipeline(state, target.pixelFormat) : nil;
+        pthread_mutex_unlock(&state->adaptMu);
+        if (!pipe) { releaseReaders(); atomic_fetch_add(&state->realDropped, 1); return; }
+        FGAdaptiveUniforms u = {
+            .t = (s0 == s1) ? 1.0f : (float)tVal,
+            .mvScale = mvScale,
+            .bwdScale = bwdScale,
+            .hudStrength = hudStrength,
+            .lumaStep = lumaStep,
+            .disableSharpen = needUpscale ? 1 : 0, .pad1 = 0, .pad2 = 0
+        };
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = target;
+        rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc = [dispCb renderCommandEncoderWithDescriptor:rp];
+        [enc setRenderPipelineState:pipe];
+        [enc setFragmentTexture:prevCol atIndex:0];
+        [enc setFragmentTexture:curCol atIndex:1];
+        [enc setFragmentTexture:fwdFlow atIndex:2];
+        [enc setFragmentTexture:bwdFlow atIndex:3];
+        [enc setFragmentTexture:hudMask atIndex:4];
+        [enc setFragmentBuffer:sceneBuf offset:0 atIndex:0];
+        [enc setFragmentBytes:&u length:sizeof(u) atIndex:1];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+        encoded = enc != nil;
+        if (pixelArtTwoPass) {
+            encoded = encoded && madeira_fsr_encode_to_output &&
+                madeira_fsr_encode_to_output(state->device, dispCb, target, dispDrawable.texture,
+                    state->width, state->height, dispDrawable.texture.width, dispDrawable.texture.height,
+                    0, nil, &state->displayScaler);
+        }
+    }
+    if (!encoded) { releaseReaders(); atomic_fetch_add(&state->realDropped, 1); return; }
+    atomic_fetch_add_explicit(&state->dispGpuInFlight, 1, memory_order_acq_rel);
+    [dispCb addCompletedHandler:^(id<MTLCommandBuffer> finished) {
+        double us = (finished.GPUEndTime - finished.GPUStartTime) * 1e6;
+        if (finished.status == MTLCommandBufferStatusCompleted && us > 0 && us < 100000) {
+            uint64_t old = atomic_load_explicit(&state->dispGpuUsEma, memory_order_relaxed);
+            atomic_store_explicit(&state->dispGpuUsEma, old ? (uint64_t)(old * .85 + us * .15) : (uint64_t)us,
+                                  memory_order_relaxed);
+        }
+        atomic_fetch_sub_explicit(&state->dispGpuInFlight, 1, memory_order_acq_rel);
         releaseReaders();
     }];
     [dispCb presentDrawable:dispDrawable];
     [dispCb commit];
     pthread_mutex_lock(&state->adaptMu);
     state->adaptLastPresentedSeq = curSeq;
+    state->adaptLastPresentedTs = now;
+    if (state->adaptSynthSeq != curSeq) {
+        state->adaptSynthSeq = curSeq;
+        state->adaptSynthCountForSeq = 0;
+    }
+    if (!direct) state->adaptSynthCountForSeq++;
+    if (direct && directSrc == curCol) state->adaptLastPresentedRealSeq = curSeq;
     pthread_mutex_unlock(&state->adaptMu);
     atomic_fetch_add(&state->realPresented, 1);
 }
@@ -893,8 +1209,29 @@ static void renderAdaptiveTick(MadeiraFGState *state, double sampleNow) {
 @implementation MadeiraFGDisplayLinkTarget
 - (void)tick:(CADisplayLink *)link {
     MadeiraFGState *s = state;
-    if (!s || s->epoch != atomic_load(&g_epoch) || madeira_fg_hook_enabled() != 2) {
+    if (!s || s->epoch != atomic_load(&g_epoch) || madeira_fg_hook_enabled() <= 0) {
         [link invalidate];
+        return;
+    }
+    double tickNow = CACurrentMediaTime();
+    if (tickNow - s->adaptThermalPollTs >= 1.0) {
+        s->adaptThermalPollTs = tickNow;
+        fgRefreshThermalState();
+    }
+    pthread_mutex_lock(&s->adaptMu);
+    double emaDt = s->adaptEmaDt;
+    pthread_mutex_unlock(&s->adaptMu);
+    int hz = madeira_fg_adaptive_refresh(adaptivePaceActive(s), s->adaptPanelHz,
+        atomic_load(&s->adaptDisplayHz), emaDt, tickNow, &s->adaptRefreshSince);
+    if (hz != atomic_load(&s->adaptDisplayHz)) {
+        if (@available(iOS 15.0, *))
+            link.preferredFrameRateRange = CAFrameRateRangeMake(MIN(60, hz), hz, hz);
+        atomic_store(&s->adaptDisplayHz, hz);
+    }
+    // Keep at most 1 display CB in flight on the GPU so 120Hz DisplayLink never
+    // builds a 3-drawable backlog that starves the game's render queue.
+    if (atomic_load_explicit(&s->dispGpuInFlight, memory_order_acquire) >= 1) {
+        atomic_fetch_add_explicit(&s->dispSkipped, 1, memory_order_relaxed);
         return;
     }
     if (atomic_exchange(&s->tickInFlight, true)) return;
@@ -910,8 +1247,10 @@ static void ensureDisplayLink(MadeiraFGState *s, int panel) {
     if (atomic_exchange(&s->displayLinkArmed, true)) return;
     MadeiraFGState *state = s;
     int maxHz = panel >= 30 && panel <= 240 ? panel : 120;
+    s->adaptPanelHz = maxHz;
+    atomic_store(&s->adaptDisplayHz, maxHz);
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (state->epoch != atomic_load(&g_epoch) || madeira_fg_hook_enabled() != 2) {
+        if (state->epoch != atomic_load(&g_epoch) || madeira_fg_hook_enabled() <= 0) {
             atomic_store(&state->displayLinkArmed, false);
             return;
         }
@@ -927,7 +1266,28 @@ static void ensureDisplayLink(MadeiraFGState *s, int panel) {
 }
 #endif
 
-static int presentAdaptiveLocked(MadeiraFGState *s, id<MTLCommandBuffer> cb, id<MTLTexture> src, BOOL isOffscreen, int panel) {
+static BOOL ingestFrame(MadeiraFGState *s, id<MTLCommandBuffer> cb, id<MTLTexture> src,
+                        id<MTLTexture> dst, const MadeiraFSRDeferredUpscale *def) {
+    if (def && def->flipY) {
+        return madeira_fsr_copy_flip_y && madeira_fsr_copy_flip_y(s->device, cb, src, dst, def->waitFence);
+    }
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    if (!blit) return NO;
+    if (def && def->waitFence) [blit waitForFence:def->waitFence];
+    [blit copyFromTexture:src toTexture:dst];
+    if (def && def->waitFence) [blit updateFence:def->waitFence];
+    [blit endEncoding];
+    return YES;
+}
+
+static int presentAdaptiveLocked(MadeiraFGState *s, id<MTLCommandBuffer> cb, id<MTLTexture> src,
+                                  MadeiraFGOffscreenDrawable *offscreen,
+                                  const MadeiraFSRDeferredUpscale *def, int panel) {
+    BOOL isOffscreen = offscreen != nil;
+    if (atomic_exchange_explicit(&s->adaptResetRequested, false, memory_order_acq_rel)) {
+        s->havePrev = 0;
+        s->resetHud = 1;
+    }
     double now = CACurrentMediaTime();
     double gap = s->lastInput > 0 ? now - s->lastInput : 0;
     s->lastInput = now;
@@ -938,12 +1298,23 @@ static int presentAdaptiveLocked(MadeiraFGState *s, id<MTLCommandBuffer> cb, id<
     if (gap > 0.002 && gap < 0.080) {
         s->ema = s->ema > 0 ? (s->ema * 0.85 + gap * 0.15) : gap;
     }
+    s->adaptHighFpsBypass = madeira_fg_adaptive_high_fps_bypass(
+        s->ema, panel, s->adaptHighFpsBypass, &s->adaptHighFpsStreak);
     // Pick the oldest completely free slot: never overwrite a slot currently
     // being written by an in-flight CB, read by DisplayLink, pinned as the
     // active interpolation pair, or holding the previous two written frames.
     int wSlot = -1;
     uint64_t bestSeq = UINT64_MAX;
     pthread_mutex_lock(&s->adaptMu);
+    BOOL zerocopy = offscreen && offscreen->_adaptSlot >= 0 &&
+        offscreen->_adaptSlot < kAdaptiveSlots && offscreen->_adaptState == s &&
+        offscreen->_adaptEpoch == s->epoch && !def &&
+        s->slotSeq[offscreen->_adaptSlot] == offscreen->_adaptSeq &&
+        !atomic_exchange(&offscreen->_consumed, true);
+    if (zerocopy) {
+        wSlot = offscreen->_adaptSlot;
+        s->zerocopy++;
+    }
     for (int pass = 0; pass < 2 && wSlot < 0; pass++) {
         for (int i = 0; i < kAdaptiveSlots; i++) {
             if (s->slotWriting[i] != 0 || s->slotReaders[i] != 0) continue;
@@ -968,7 +1339,7 @@ static int presentAdaptiveLocked(MadeiraFGState *s, id<MTLCommandBuffer> cb, id<
     s->slotWriting[wSlot] = 1;
     s->slotReady[wSlot] = 0;
     s->slotPrev[wSlot] = -1;
-    uint64_t mySeq = ++s->adaptSeqCounter;
+    uint64_t mySeq = zerocopy ? offscreen->_adaptSeq : ++s->adaptSeqCounter;
     s->slotSeq[wSlot] = mySeq;
     float mvSign = envf("MADEIRA_FRAMEGEN_MVSIGN", 1) * envf("MADEIRA_FRAMEGEN_MVSCALE", 1);
     float hudStr = fminf(1, fmaxf(0, envf("MADEIRA_FRAMEGEN_HUD_MASK", 1)));
@@ -981,7 +1352,7 @@ static int presentAdaptiveLocked(MadeiraFGState *s, id<MTLCommandBuffer> cb, id<
     id<MTLBuffer> stats = s->adaptSceneBuf[wSlot];
     memset(stats.contents, 0, sizeof(FGSceneStats));
     FGParams cfg = {
-        .radius = (int)fminf(8, fmaxf(1, envf("MADEIRA_FRAMEGEN_RADIUS", 7))),
+        .radius = (int)fminf(8, fmaxf(1, envf("MADEIRA_FRAMEGEN_RADIUS", 5))),
         .coarseScale = 2,
         .mvScale = (float)s->lumaStep * mvSign,
         .hudStrength = hudStr,
@@ -991,66 +1362,105 @@ static int presentAdaptiveLocked(MadeiraFGState *s, id<MTLCommandBuffer> cb, id<
         .lumaStep = (int)s->lumaStep
     };
 
-    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-    [blit copyFromTexture:src toTexture:s->adaptColor[wSlot]];
-    [blit endEncoding];
-    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
-    [e setTexture:s->adaptColor[wSlot] atIndex:0]; [e setTexture:s->pyramid[ni][0] atIndex:1];
-    [e setBytes:&cfg length:sizeof(cfg) atIndex:0];
-    dispatch(e, s->luma, s->pyramid[ni][0]);
-    for (int level = 1; level < 3; level++) {
-        [e setTexture:s->pyramid[ni][level-1] atIndex:0]; [e setTexture:s->pyramid[ni][level] atIndex:1];
-        dispatch(e, s->down, s->pyramid[ni][level]);
+    if (!zerocopy && !ingestFrame(s, cb, src, s->adaptColor[wSlot], def)) {
+        releaseAdaptiveReservation(s, wSlot, s->epoch, mySeq);
+        return 0;
     }
-    s->index = ni;
-    BOOL havePair = (s->havePrev && prevSlot >= 0);
-    if (havePair) {
-        [e setTexture:s->pyramid[ni][2] atIndex:0]; [e setTexture:s->pyramid[pi][2] atIndex:1];
-        [e setBuffer:stats offset:0 atIndex:0]; [e setBytes:&cfg length:sizeof(cfg) atIndex:1];
-        [e setComputePipelineState:s->scene];
-        [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-        [e setTexture:s->flow16 atIndex:2]; [e setBytes:&cfg length:sizeof(cfg) atIndex:0];
-        dispatch(e, s->coarse, s->flow16);
-        for (int backward = 0; backward < 2; backward++) {
-            cfg.coarseScale = backward ? -2 : 2;
-            [e setTexture:s->pyramid[backward ? pi : ni][1] atIndex:0];
-            [e setTexture:s->pyramid[backward ? ni : pi][1] atIndex:1];
-            [e setTexture:s->flow16 atIndex:2];
-            [e setTexture:backward ? s->adaptBwd8[wSlot] : s->fwd8 atIndex:3];
-            [e setBytes:&cfg length:sizeof(cfg) atIndex:0];
-            dispatch(e, s->refine8, backward ? s->adaptBwd8[wSlot] : s->fwd8);
-        }
-        [e setTexture:s->pyramid[ni][0] atIndex:0]; [e setTexture:s->pyramid[pi][0] atIndex:1];
-        [e setTexture:s->fwd8 atIndex:2]; [e setTexture:s->raw4 atIndex:3];
-        dispatch(e, s->refine4, s->raw4);
-        [e setTexture:s->raw4 atIndex:0]; [e setTexture:s->adaptBwd8[wSlot] atIndex:1];
-        [e setTexture:s->pyramid[ni][0] atIndex:2]; [e setTexture:s->pyramid[pi][0] atIndex:3];
-        [e setTexture:s->hud[pi] atIndex:4]; [e setTexture:s->hud[ni] atIndex:5];
-        [e setTexture:s->adaptClean4[wSlot] atIndex:6];
-        [e setBytes:&cfg length:sizeof(cfg) atIndex:0];
-        dispatch(e, s->filter, s->adaptClean4[wSlot]);
-        [e setTexture:s->hud[ni] atIndex:0]; [e setTexture:s->adaptHud[wSlot] atIndex:1];
-        dispatch(e, s->hudDilate, s->adaptHud[wSlot]);
-        s->resetHud = 0;
-    } else {
+    BOOL havePair = NO;
+    id<MTLCommandBuffer> flowCb = nil;
+    if (s->adaptHighFpsBypass) {
         ((FGSceneStats *)stats.contents)->sceneCut = 1.0f;
+        s->resetHud = 1;
+        s->havePrev = 0;
+        s->fast++;
+    } else {
+        flowCb = [s->flowQueue commandBuffer];
+        if (!flowCb) {
+            releaseAdaptiveReservation(s, wSlot, s->epoch, mySeq);
+            s->havePrev = 0;
+            s->resetHud = 1;
+            return 0;
+        }
+        uint64_t ingestVal = ++s->adaptIngestSeq;
+        id<MTLSharedEvent> ingestEvent = s->adaptIngestEvent;
+        [cb encodeSignalEvent:ingestEvent value:ingestVal];
+        // Some GPU errors abort commands before the event signal. A CPU signal
+        // on completion prevents a permanently blocked flow queue in that case.
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> finished) {
+            if (finished.status == MTLCommandBufferStatusError && ingestEvent.signaledValue < ingestVal)
+                ingestEvent.signaledValue = ingestVal;
+        }];
+        [flowCb encodeWaitForEvent:ingestEvent value:ingestVal];
+        id<MTLComputeCommandEncoder> e = [flowCb computeCommandEncoder];
+        if (!e) {
+            releaseAdaptiveReservation(s, wSlot, s->epoch, mySeq);
+            s->havePrev = 0;
+            s->resetHud = 1;
+            return 0;
+        }
+        [e setTexture:s->adaptColor[wSlot] atIndex:0]; [e setTexture:s->pyramid[ni][0] atIndex:1];
+        [e setBytes:&cfg length:sizeof(cfg) atIndex:0];
+        dispatch(e, s->luma, s->pyramid[ni][0]);
+        for (int level = 1; level < 3; level++) {
+            [e setTexture:s->pyramid[ni][level-1] atIndex:0]; [e setTexture:s->pyramid[ni][level] atIndex:1];
+            dispatch(e, s->down, s->pyramid[ni][level]);
+        }
+        s->index = ni;
+        havePair = (s->havePrev && prevSlot >= 0);
+        if (havePair) {
+            [e setTexture:s->pyramid[ni][2] atIndex:0]; [e setTexture:s->pyramid[pi][2] atIndex:1];
+            [e setBuffer:stats offset:0 atIndex:0]; [e setBytes:&cfg length:sizeof(cfg) atIndex:1];
+            [e setComputePipelineState:s->scene];
+            [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+            [e setTexture:s->flow16 atIndex:2]; [e setBytes:&cfg length:sizeof(cfg) atIndex:0];
+            dispatch(e, s->coarse, s->flow16);
+            for (int backward = 0; backward < 2; backward++) {
+                cfg.coarseScale = backward ? -2 : 2;
+                [e setTexture:s->pyramid[backward ? pi : ni][1] atIndex:0];
+                [e setTexture:s->pyramid[backward ? ni : pi][1] atIndex:1];
+                [e setTexture:s->flow16 atIndex:2];
+                [e setTexture:backward ? s->adaptBwd8[wSlot] : s->fwd8 atIndex:3];
+                [e setBytes:&cfg length:sizeof(cfg) atIndex:0];
+                dispatch(e, s->refine8, backward ? s->adaptBwd8[wSlot] : s->fwd8);
+            }
+            [e setTexture:s->pyramid[ni][0] atIndex:0]; [e setTexture:s->pyramid[pi][0] atIndex:1];
+            [e setTexture:s->fwd8 atIndex:2]; [e setTexture:s->raw4 atIndex:3];
+            dispatch(e, s->refine4, s->raw4);
+            [e setTexture:s->raw4 atIndex:0]; [e setTexture:s->adaptBwd8[wSlot] atIndex:1];
+            [e setTexture:s->pyramid[ni][0] atIndex:2]; [e setTexture:s->pyramid[pi][0] atIndex:3];
+            [e setTexture:s->hud[pi] atIndex:4]; [e setTexture:s->hud[ni] atIndex:5];
+            [e setTexture:s->adaptClean4[wSlot] atIndex:6];
+            [e setBytes:&cfg length:sizeof(cfg) atIndex:0];
+            dispatch(e, s->filter, s->adaptClean4[wSlot]);
+            [e setTexture:s->hud[ni] atIndex:0]; [e setTexture:s->adaptHud[wSlot] atIndex:1];
+            dispatch(e, s->hudDilate, s->adaptHud[wSlot]);
+            s->resetHud = 0;
+        } else {
+            ((FGSceneStats *)stats.contents)->sceneCut = 1.0f;
+        }
+        [e endEncoding];
+        s->havePrev = 1;
     }
-    [e endEncoding];
-    s->havePrev = 1;
     pthread_mutex_lock(&s->adaptMu);
     s->adaptPrevWritten = prevSlot;
     s->adaptLastWritten = wSlot;
+    if (havePair) s->slotReaders[prevSlot]++;
     pthread_mutex_unlock(&s->adaptMu);
 
     MadeiraFGState *state = s;
     unsigned epoch = s->epoch;
-    [cb addCompletedHandler:^(id<MTLCommandBuffer> finished) {
-        BOOL ok = (finished.status == MTLCommandBufferStatusCompleted && epoch == atomic_load(&g_epoch));
+    id<MTLCommandBuffer> readyCb = flowCb ?: cb;
+    [readyCb addCompletedHandler:^(id<MTLCommandBuffer> finished) {
+        // The GPU event orders ingest before flow; the producer's CPU completion
+        // notification may lag behind this queue's notification.
+        BOOL ok = (finished.status == MTLCommandBufferStatusCompleted &&
+            cb.status != MTLCommandBufferStatusError && epoch == atomic_load(&g_epoch));
+        if (!ok) atomic_store_explicit(&state->adaptResetRequested, true, memory_order_release);
         double readyTs = 0.0;
         if (ok) {
             readyTs = finished.GPUEndTime > 0 ? finished.GPUEndTime : CACurrentMediaTime();
             double gDur = finished.GPUEndTime - finished.GPUStartTime;
-            if (gDur > 0.0002 && gDur < 0.100) {
+            if (gDur > 0.0 && gDur < 0.100) {
                 uint64_t prevUs = atomic_load_explicit(&state->gpuTimeUsEma, memory_order_relaxed);
                 double prevSec = prevUs ? (double)prevUs / 1e6 : gDur;
                 atomic_store_explicit(&state->gpuTimeUsEma, (uint64_t)((prevSec * 0.80 + gDur * 0.20) * 1e6), memory_order_relaxed);
@@ -1059,9 +1469,13 @@ static int presentAdaptiveLocked(MadeiraFGState *s, id<MTLCommandBuffer> cb, id<
             if (isCut) atomic_fetch_add(&g_fg_scene_cuts, 1);
         }
         pthread_mutex_lock(&state->adaptMu);
+        if (havePair && state->slotReaders[prevSlot] > 0) state->slotReaders[prevSlot]--;
         if (state->slotSeq[wSlot] == mySeq) {
             state->slotWriting[wSlot] = 0;
-            if (ok) {
+            // Bypass completes on gameQueue and can overtake older flow work.
+            // Never republish that older frame with a newer completion timestamp.
+            if (ok && mySeq > state->adaptLastReadySeq) {
+                state->adaptLastReadySeq = mySeq;
                 if (state->adaptLastReadyTs > 0) {
                     double realGap = readyTs - state->adaptLastReadyTs;
                     if (realGap > 0.003 && realGap < 0.080) {
@@ -1070,12 +1484,17 @@ static int presentAdaptiveLocked(MadeiraFGState *s, id<MTLCommandBuffer> cb, id<
                 }
                 state->adaptLastReadyTs = readyTs;
                 state->slotTs[wSlot] = readyTs;
-                state->slotPrev[wSlot] = havePair ? prevSlot : -1;
+                BOOL validPair = havePair && state->slotReady[prevSlot];
+                state->slotPrev[wSlot] = validPair ? prevSlot : -1;
+                if (!validPair) ((FGSceneStats *)stats.contents)->sceneCut = 1.0f;
                 state->slotReady[wSlot] = 1;
             }
         }
         pthread_mutex_unlock(&state->adaptMu);
     }];
+    // DXMT and WiniosGL always commit cb after the present hook. The event
+    // makes this safe even though flowCb is committed before that return.
+    if (flowCb) [flowCb commit];
 
     // Frame 1 only (real drawable, DisplayLink not yet started): let DXMT
     // present it directly with zero race, while g_adaptive_active_layer is
@@ -1095,30 +1514,52 @@ static int presentAdaptiveLocked(MadeiraFGState *s, id<MTLCommandBuffer> cb, id<
         pthread_mutex_lock(&s->adaptMu);
         lagMs = s->adaptLag * 1000.0;
         pthread_mutex_unlock(&s->adaptMu);
-        fprintf(stderr, "[framegen] %llu real / %llu frames (shown=%llu clamp=%llu drop=%llu offscreen=%llu scenecut=%llu nodraw=%llu), dt=%.1f ms lag=%.1f ms wait=%.1f ms gpu=%.1f ms step=%lu panel=%dHz adaptive=1\n",
+        int th = fgRefreshThermalState();
+        int paceOn = adaptivePaceActive(s);
+        fprintf(stderr, "[framegen] %llu real / %llu frames (shown=%llu clamp=%llu drop=%llu offscreen=%llu scenecut=%llu nodraw=%llu), dt=%.1f ms lag=%.1f ms wait=%.1f ms gpu=%.1f ms step=%lu panel=%dHz adaptive=1 in=%lux%lu out=%lux%lu deferred_up=%d zerocopy=%llu hi_bypass=%llu dskip=%llu dgpu=%.1f ms pskip=%llu hz=%d thermal=%s pace=%d\n",
                 s->generated, s->frames, (unsigned long long)atomic_load(&s->realPresented),
                 (unsigned long long)atomic_load(&s->adaptiveClamped),
                 (unsigned long long)atomic_load(&s->realDropped),
                 (unsigned long long)atomic_load(&g_offscreen_acquired),
                 atomic_load(&g_fg_scene_cuts), s->nodraw,
-                s->ema*1000, lagMs, realWaitMs, gpuEmaMs, (unsigned long)s->lumaStep, panel);
+                s->ema*1000, lagMs, realWaitMs, gpuEmaMs, (unsigned long)s->lumaStep, panel,
+                (unsigned long)s->width, (unsigned long)s->height,
+                (unsigned long)s->outWidth, (unsigned long)s->outHeight,
+                s->deferredUpscale, s->zerocopy, s->fast,
+                (unsigned long long)atomic_load(&s->dispSkipped),
+                (double)atomic_load(&s->dispGpuUsEma) / 1000.0,
+                (unsigned long long)atomic_load(&s->paceSkipped), atomic_load(&s->adaptDisplayHz),
+                fgThermalName(th), paceOn);
     }
     return 1; // Sole presenter: 120 Hz CADisplayLink owns CAMetalLayer presentation
 }
 
-static int presentLocked(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable, BOOL isOffscreen, int mode, int panel, MadeiraFGState **outOld) {
+static int presentLocked(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable,
+                         MadeiraFGOffscreenDrawable *offscreen, const MadeiraFSRDeferredUpscale *def,
+                         int mode, int panel, MadeiraFGState **outOld) {
+    BOOL isOffscreen = offscreen != nil;
     CAMetalLayer *layer = drawable.layer;
-    id<MTLTexture> src = drawable.texture;
+    id<MTLTexture> dstTex = drawable.texture;
+    id<MTLTexture> src = def ? def->srcTex : dstTex;
+    if (!src) return 0;
+    NSUInteger outW = def ? (dstTex ? dstTex.width : def->outW) : src.width;
+    NSUInteger outH = def ? (dstTex ? dstTex.height : def->outH) : src.height;
     double now = CACurrentMediaTime();
     int fgMode = madeira_fg_hook_enabled();
     if (fgMode <= 0) return 0;
     // A drawable obtained just before a live toggle still has the old usage.
-    if (!isOffscreen && (layer.framebufferOnly || !(src.usage & MTLTextureUsageShaderRead))) {
+    // Deferred non-flipY inputs (DX11/D3D9 backbuffers) are ingested via MTLBlitCommandEncoder,
+    // which does NOT require MTLTextureUsageShaderRead on src (DX11 backbuffers often only have RenderTarget).
+    BOOL needSrcShaderRead = (!def || def->flipY != 0);
+    if (!isOffscreen && layer.framebufferOnly) {
         static double lastRequest;
         if (now-lastRequest > 0.25) {
             lastRequest = now;
             dispatch_async(dispatch_get_main_queue(), ^{ layer.framebufferOnly = NO; });
         }
+        if (!def) return 0;
+    }
+    if (!isOffscreen && needSrcShaderRead && !(src.usage & MTLTextureUsageShaderRead)) {
         return 0;
     }
     BOOL oneLayer = envf("MADEIRA_FRAMEGEN_ONE_LAYER", 1) != 0;
@@ -1135,19 +1576,28 @@ static int presentLocked(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable, 
             if (cap == 0 && dt < 1.0 / (panel * 0.78)) return 0;
         }
     }
-    if (!g_fg || g_fg->fgMode != fgMode || g_fg->layer != layer || g_fg->queue != cb.commandQueue ||
-        g_fg->width != src.width || g_fg->height != src.height || g_fg->format != src.pixelFormat) {
+    MTLPixelFormat normFmt = fgNonSrgbFormat(src.pixelFormat);
+    if (!g_fg || g_fg->requestedMode != fgMode || g_fg->layer != layer || g_fg->queue != cb.commandQueue ||
+        g_fg->width != src.width || g_fg->height != src.height || g_fg->format != normFmt ||
+        g_fg->deferredUpscale != (def != NULL) || g_fg->outWidth != outW || g_fg->outHeight != outH) {
         if (outOld) *outOld = g_fg;
+        clearOffscreenPool(NO); // setup re-arms only an actual Adaptive state.
         unsigned newEpoch = atomic_fetch_add(&g_epoch, 1) + 1;
         g_fg = setup(cb, layer, src, fgMode, newEpoch);
+        if (g_fg) {
+            g_fg->outWidth = outW;
+            g_fg->outHeight = outH;
+            g_fg->deferredUpscale = def != NULL;
+        }
         if (!g_fg && fgMode == 2) clearOffscreenPool(NO);
     }
     MadeiraFGState *s = g_fg;
     if (!s) return 0;
     s->lastActive = now; s->frames++;
     if (s->fgMode == 2) {
-        return presentAdaptiveLocked(s, cb, src, isOffscreen, panel);
+        return presentAdaptiveLocked(s, cb, src, offscreen, def, panel);
     }
+    if (offscreen) return 0;
     if (@available(iOS 26.0, macOS 26.0, *)) {
         BOOL decoupled = envf("MADEIRA_FRAMEGEN_DECOUPLED", 1) != 0;
         BOOL reset = atomic_exchange(&g_pending_reset_history, 0) != 0;
@@ -1206,9 +1656,7 @@ static int presentLocked(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable, 
         };
         int pi = s->index, ni = 1 - pi;
         int hpi = s->histIndex, hni = (hpi + 1) % 3;
-        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-        [blit copyFromTexture:src toTexture:s->hist[hni]];
-        [blit endEncoding];
+        if (!ingestFrame(s, cb, src, s->hist[hni], def)) return 0;
         id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
         [e setTexture:s->hist[hni] atIndex:0]; [e setTexture:s->pyramid[ni][0] atIndex:1];
         [e setBytes:&cfg length:sizeof(cfg) atIndex:0];
@@ -1280,17 +1728,9 @@ static int presentLocked(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable, 
             // with the generated frame so `cb` holds only 1 drawable (breaking iOS's
             // 3-drawable 80 Hz cap), then present the saved real frame from `hist[hni]`
             // on a separate command buffer once `cb` is scheduled.
-            id<MTLRenderPipelineState> pipeline = presentPipeline(s, src.pixelFormat);
-            if (!pipeline) { atomic_fetch_add(&s->realToken, 1); s->nodraw++; s->lastReal = 0; return 0; }
-            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
-            rp.colorAttachments[0].texture = src;
-            rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-            id<MTLRenderCommandEncoder> render = [cb renderCommandEncoderWithDescriptor:rp];
-            [render setRenderPipelineState:pipeline];
-            [render setFragmentTexture:s->out atIndex:0]; [render setFragmentTexture:s->hist[hni] atIndex:1];
-            [render setFragmentBuffer:stats offset:0 atIndex:0];
-            [render drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [render endEncoding];
+            if (!encodeGeneratedFrame(s, cb, drawable.texture, s->hist[hni], stats)) {
+                atomic_fetch_add(&s->realToken, 1); s->nodraw++; s->lastReal = 0; return 0;
+            }
             now = CACurrentMediaTime();
             double gpuEma = (double)atomic_load_explicit(&s->gpuTimeUsEma, memory_order_relaxed) / 1e6;
             double actualGpuEnd = fg_atomic_load_double(&s->lastGpuEndBits);
@@ -1309,8 +1749,9 @@ static int presentLocked(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable, 
             CAMetalLayer *capturedLayer = layer;
             id<MTLCommandQueue> capturedQueue = s->queue;
             id<MTLTexture> realTex = s->hist[hni];
-            NSUInteger expW = s->width, expH = s->height;
-            MTLPixelFormat expFmt = s->format;
+            NSUInteger expW = s->outWidth, expH = s->outHeight;
+            MTLPixelFormat expFmt = drawable.texture.pixelFormat;
+            BOOL deferredUpscale = s->deferredUpscale;
             double tReal = dt.t_real;
             [cb addScheduledHandler:^(__unused id<MTLCommandBuffer> scheduledCb) {
                 if (epoch != atomic_load(&g_epoch) || !madeira_fg_hook_enabled() ||
@@ -1340,9 +1781,17 @@ static int presentLocked(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable, 
                     }
                     id<MTLCommandBuffer> realCb = [capturedQueue commandBuffer];
                     if (!realCb) { atomic_fetch_add(&state->realDropped, 1); return; }
-                    id<MTLBlitCommandEncoder> rBlit = [realCb blitCommandEncoder];
-                    [rBlit copyFromTexture:realTex toTexture:realDrawable.texture];
-                    [rBlit endEncoding];
+                    if (deferredUpscale) {
+                        if (!madeira_fsr_encode_to_output ||
+                            !madeira_fsr_encode_to_output(state->device, realCb, realTex, realDrawable.texture,
+                                realTex.width, realTex.height, expW, expH, 0, nil, &state->realScaler)) {
+                            atomic_fetch_add(&state->realDropped, 1); return;
+                        }
+                    } else {
+                        id<MTLBlitCommandEncoder> rBlit = [realCb blitCommandEncoder];
+                        [rBlit copyFromTexture:realTex toTexture:realDrawable.texture];
+                        [rBlit endEncoding];
+                    }
                     double nowR = CACurrentMediaTime();
                     if (tReal <= nowR + 0.001) [realCb presentDrawable:realDrawable];
                     else [realCb presentDrawable:realDrawable atTime:tReal];
@@ -1353,11 +1802,13 @@ static int presentLocked(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable, 
             if (s->generated == 1 || s->frames % 600 == 0) {
                 double realWaitMs = (double)atomic_load_explicit(&s->lastRealWaitUs, memory_order_relaxed) / 1000.0;
                 double gpuEmaMs = (double)atomic_load_explicit(&s->gpuTimeUsEma, memory_order_relaxed) / 1000.0;
-                fprintf(stderr, "[framegen] %llu generated / %llu frames (bypass fast=%llu slow=%llu cap=%llu scenecut=%llu nodraw=%llu real=%llu drop=%llu), dt=%.1f ms target=%.1f ms wait=%.1f ms gpu=%.1f ms in=%lux%lu step=%lu panel=%dHz mode=%d decoupled=1\n",
+                fprintf(stderr, "[framegen] %llu generated / %llu frames (bypass fast=%llu slow=%llu cap=%llu scenecut=%llu nodraw=%llu real=%llu drop=%llu), dt=%.1f ms target=%.1f ms wait=%.1f ms gpu=%.1f ms in=%lux%lu out=%lux%lu deferred_up=%d step=%lu panel=%dHz mode=%d decoupled=1\n",
                         s->generated, s->frames, s->fast, s->slow, s->cap, atomic_load(&g_fg_scene_cuts), s->nodraw,
                         (unsigned long long)atomic_load(&s->realPresented), (unsigned long long)atomic_load(&s->realDropped),
                         s->ema*1000, pacing.target_dt*1000, realWaitMs, gpuEmaMs,
-                        (unsigned long)s->inWidth, (unsigned long)s->inHeight, (unsigned long)s->lumaStep, panel, mode);
+                        (unsigned long)s->inWidth, (unsigned long)s->inHeight,
+                        (unsigned long)s->outWidth, (unsigned long)s->outHeight, s->deferredUpscale,
+                        (unsigned long)s->lumaStep, panel, mode);
             }
             return 1;
         }
@@ -1368,20 +1819,17 @@ static int presentLocked(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable, 
         if (extraWait > 0.010) s->waitStreak++;
         else if (extraWait <= 0.004) s->waitStreak = 0;
         else if (s->waitStreak > 0) s->waitStreak--;
-        if (!extra || extra.texture.width != s->width || extra.texture.height != s->height) {
+        if (!extra || extra.texture.width != s->outWidth || extra.texture.height != s->outHeight) {
             s->nodraw++; s->lastReal = 0; return 0;
         }
-        id<MTLRenderPipelineState> pipeline = presentPipeline(s, extra.texture.pixelFormat);
-        if (!pipeline) { s->nodraw++; s->lastReal = 0; return 0; }
-        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
-        rp.colorAttachments[0].texture = extra.texture;
-        rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-        id<MTLRenderCommandEncoder> render = [cb renderCommandEncoderWithDescriptor:rp];
-        [render setRenderPipelineState:pipeline];
-        [render setFragmentTexture:s->out atIndex:0]; [render setFragmentTexture:s->hist[hni] atIndex:1];
-        [render setFragmentBuffer:stats offset:0 atIndex:0];
-        [render drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [render endEncoding];
+        if (!encodeGeneratedFrame(s, cb, extra.texture, s->hist[hni], stats)) {
+            s->nodraw++; s->lastReal = 0; return 0;
+        }
+        if (s->deferredUpscale && (!madeira_fsr_encode_to_output ||
+            !madeira_fsr_encode_to_output(s->device, cb, s->hist[hni], drawable.texture,
+                s->width, s->height, s->outWidth, s->outHeight, 0, nil, &s->genScaler))) {
+            s->nodraw++; s->lastReal = 0; return 0;
+        }
         now = CACurrentMediaTime();
         pacing = madeira_fg_pacing_v2(0, extraWait, s->ema, now, s->lastReal, mode, panel);
         if (extraWait > 0.002 || pacing.t_gen <= now + 0.001) [cb presentDrawable:extra];
@@ -1397,16 +1845,51 @@ static int presentLocked(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable, 
     }
     return 0;
 }
+static int finishDeferredFallback(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable,
+                                   MadeiraFGOffscreenDrawable *offscreen,
+                                   const MadeiraFSRDeferredUpscale *def) {
+    if (def && madeira_fsr_encode_to_output) {
+        // Upscale the guest image directly. The offscreen output was deliberately
+        // left empty by the deferred handoff, so copying it would show black.
+        id<CAMetalDrawable> real = offscreen ? realNextDrawable(offscreen->_layer) : drawable;
+        attachOffscreenRelease(cb, offscreen);
+        if (real) {
+            pthread_mutex_lock(&g_fallback_mu);
+            // A scaler owns reusable scratch textures. Recreate it when the
+            // command queue changes so independent GPU queues cannot race.
+            if (fallbackQueue != cb.commandQueue) {
+                fallbackScaler = nil;
+                fallbackQueue = cb.commandQueue;
+            }
+            NSUInteger dstW = real.texture ? real.texture.width : def->outW;
+            NSUInteger dstH = real.texture ? real.texture.height : def->outH;
+            int encoded = madeira_fsr_encode_to_output(cb.device, cb, def->srcTex, real.texture,
+                def->inW, def->inH, dstW, dstH, def->flipY, def->waitFence, &fallbackScaler);
+            pthread_mutex_unlock(&g_fallback_mu);
+            if (encoded && offscreen) [cb presentDrawable:real];
+        }
+        return offscreen ? 1 : 0;
+    }
+    if (offscreen) {
+        id<CAMetalDrawable> real = materializeOffscreenToReal(cb, offscreen);
+        if (real) [cb presentDrawable:real];
+        return 1;
+    }
+    return 0;
+}
+
 int madeira_fg_hook_present(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable, int mode, int panel) {
     if (!cb || !drawable) return 0;
     ensureMemoryWarningObserver();
     MadeiraFGOffscreenDrawable *offscreen =
         [drawable isKindOfClass:[MadeiraFGOffscreenDrawable class]] ? (MadeiraFGOffscreenDrawable *)drawable : nil;
+    MadeiraFSRDeferredUpscale def = {0};
+    BOOL hasDeferred = madeira_fsr_take_deferred && madeira_fsr_take_deferred(cb, &def);
     if (offscreen) {
         attachOffscreenRelease(cb, offscreen);
         pthread_mutex_lock(&g_fg_mu);
     } else if (pthread_mutex_trylock(&g_fg_mu)) {
-        return 0;
+        return finishDeferredFallback(cb, drawable, offscreen, hasDeferred ? &def : NULL);
     }
     int result = 0;
     MadeiraFGState *released = nil;
@@ -1426,7 +1909,8 @@ int madeira_fg_hook_present(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawabl
             atomic_store(&g_pending_reset_history, 0);
         }
     } else @autoreleasepool {
-        result = presentLocked(cb, drawable, offscreen != nil, mode, panel >= 30 && panel <= 240 ? panel : atomic_load(&g_panel), &replaced);
+        result = presentLocked(cb, drawable, offscreen, hasDeferred ? &def : NULL,
+            mode, panel >= 30 && panel <= 240 ? panel : atomic_load(&g_panel), &replaced);
         if (!result && g_fg && CACurrentMediaTime() - g_fg->lastGen > 10.0) {
             released = g_fg;
             g_fg = nil;
@@ -1438,15 +1922,14 @@ int madeira_fg_hook_present(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawabl
     if (released) clearOffscreenPool(YES);
     stopDisplayLink(replaced);
     stopDisplayLink(released);
+    releaseScalerResources(replaced);
+    releaseScalerResources(released);
     if (released)
         fprintf(stderr, "[framegen] released GPU textures (memory pressure / idle)\n");
     // Safety invariant: a virtual MadeiraFGOffscreenDrawable must NEVER escape
     // to caller's [cb presentDrawable:drawable]. Materialize and present if
     // Adaptive couldn't consume it (e.g. concurrent live toggle / mode change).
-    if (offscreen && !result) {
-        id<CAMetalDrawable> real = materializeOffscreenToReal(cb, offscreen);
-        if (real) [cb presentDrawable:real];
-        result = 1;
-    }
+    if (!result)
+        result = finishDeferredFallback(cb, drawable, offscreen, hasDeferred ? &def : NULL);
     return result;
 }

@@ -21,7 +21,7 @@ def run(*args, **kwargs):
 def main():
     header = HEADER.read_text()
     source = SOURCE.read_text()
-    for token in ("madeira_fg_pacing_v2(", "madeira_fg_pacing(", "madeira_fg_decoupled_times(", "madeira_fg_adaptive_sample(", "void madeira_fg_release_memory(void);"):
+    for token in ("madeira_fg_pacing_v2(", "madeira_fg_pacing(", "madeira_fg_decoupled_times(", "madeira_fg_adaptive_sample(", "madeira_fg_adaptive_high_fps_bypass(", "madeira_fg_adaptive_pace_mode(", "madeira_fg_adaptive_pace_active(", "madeira_fg_adaptive_skip_synth(", "madeira_fg_adaptive_refresh(", "void madeira_fg_release_memory(void);"):
         assert token in header, f"missing {token} in MadeiraFrameGen.h"
     for token in (
         "#if TARGET_OS_IOS",
@@ -40,6 +40,16 @@ def main():
         "decoupled=1",
         "adaptive=1",
         "wait=%.1f ms",
+        "in=%lux%lu out=%lux%lu deferred_up=%d zerocopy=%llu hi_bypass=%llu dskip=%llu",
+        "dispGpuInFlight",
+        "adaptLastPresentedRealSeq",
+        "kAdaptiveSlots = 5, kOffscreenSlots = 3",
+        "[flowCb encodeWaitForEvent:",
+        "[cb encodeSignalEvent:",
+        "if (flowCb) [flowCb commit]",
+        ".disableSharpen = needUpscale ? 1 : 0",
+        "NSProcessInfoThermalStateDidChangeNotification",
+        "thermal=%s pace=%d",
     ):
         assert token in source, f"missing {token} in MadeiraFrameGen.m"
     block = source.split("// === MADEIRA_FRAMEGEN_MSL_BEGIN ===")[1].split("// === MADEIRA_FRAMEGEN_MSL_END ===")[0]
@@ -49,8 +59,68 @@ def main():
     assert len(names) == 12, names
     for expected in ("fg_luma_down", "fg_hud_dilate", "fg_motion_upsample", "fg_adaptive_synth"):
         assert expected in names, names
+    assert "y+=2" in msl and "base+float2(x,y)" in msl
+    assert "any(robust!=base) && best>0.035" in msl
+    assert "u.disableSharpen==0" in msl
+    adaptive = msl.split("fragment float4 fg_adaptive_synth", 1)[1]
+    assert "float2 cands[2]={v0,vBwd}" in adaptive and "offs[4]" not in adaptive
+    assert "texture2d<half,access::sample> prevCol" in adaptive
+    assert "for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) { float2 v=robust+" in msl
+    # Both source files must remain independently linkable with weak hooks.
+    for hook in ("take_deferred", "has_deferred", "is_upscaling_active", "encode_to_output", "copy_flip_y", "is_pixel_art_backend"):
+        assert re.search(r"extern int madeira_fsr_" + hook + r"\([^;]+__attribute__\(\(weak\)\)", source)
     with tempfile.TemporaryDirectory(prefix="madeira-framegen-") as tmp:
         tmp = Path(tmp)
+        pacing = tmp / "adaptive-pacing.c"
+        pacing.write_text(r'''
+#include <assert.h>
+#include "MadeiraFrameGen.h"
+int main(void) {
+    for (int fps = 30; fps <= 120; fps++) {
+        double dt = 1.0/fps;
+        assert(!madeira_fg_adaptive_skip_synth(0, dt, 1, 2, .85));
+        assert(!madeira_fg_adaptive_skip_synth(1, dt, 1, 0, .85));
+        assert(!madeira_fg_adaptive_skip_synth(1, dt, 1, 2, .95));
+        assert(!madeira_fg_adaptive_skip_synth(1, dt, 1, 2, .05));
+        assert(madeira_fg_adaptive_skip_synth(1, dt, .2, 1, .85) == (fps < 58));
+        assert(madeira_fg_adaptive_skip_synth(1, dt, .6, 1, .5) == (fps < 58));
+        assert(!madeira_fg_adaptive_skip_synth(1, dt, .2, 1, .5));
+    }
+    double since = 0;
+    assert(madeira_fg_adaptive_refresh(1,120,120,1./45,10,&since)==120);
+    assert(madeira_fg_adaptive_refresh(1,120,120,1./45,11.49,&since)==120);
+    assert(madeira_fg_adaptive_refresh(1,120,120,1./45,11.51,&since)==80);
+    assert(madeira_fg_adaptive_refresh(1,120,80,1./53,12,&since)==80 && since==0);
+    assert(madeira_fg_adaptive_refresh(1,120,80,1./54,13,&since)==80);
+    assert(madeira_fg_adaptive_refresh(1,120,80,1./54,14.51,&since)==120);
+    assert(madeira_fg_adaptive_refresh(1,120,120,1./45,15,&since)==120);
+    assert(madeira_fg_adaptive_refresh(1,120,120,1./46,16,&since)==120 && since==0);
+    assert(madeira_fg_adaptive_refresh(0,120,80,1./40,17,&since)==120);
+    assert(madeira_fg_adaptive_refresh(1,60,60,1./40,18,&since)==60);
+    assert(madeira_fg_adaptive_refresh(1,120,120,0,19,&since)==120 && since==0);
+    // Thermal-driven adaptive pace mode parsing & activation.
+    assert(madeira_fg_adaptive_pace_mode(0) == MADEIRA_FG_PACE_THERMAL);
+    assert(madeira_fg_adaptive_pace_mode("") == MADEIRA_FG_PACE_THERMAL);
+    assert(madeira_fg_adaptive_pace_mode("auto") == MADEIRA_FG_PACE_THERMAL);
+    assert(madeira_fg_adaptive_pace_mode("AUTO") == MADEIRA_FG_PACE_THERMAL);
+    assert(madeira_fg_adaptive_pace_mode("thermal") == MADEIRA_FG_PACE_THERMAL);
+    assert(madeira_fg_adaptive_pace_mode("0") == MADEIRA_FG_PACE_OFF);
+    assert(madeira_fg_adaptive_pace_mode("off") == MADEIRA_FG_PACE_OFF);
+    assert(madeira_fg_adaptive_pace_mode("false") == MADEIRA_FG_PACE_OFF);
+    assert(madeira_fg_adaptive_pace_mode("1") == MADEIRA_FG_PACE_ON);
+    assert(madeira_fg_adaptive_pace_mode("on") == MADEIRA_FG_PACE_ON);
+    assert(madeira_fg_adaptive_pace_mode("true") == MADEIRA_FG_PACE_ON);
+    for (int th = 0; th <= 3; th++) {
+        assert(madeira_fg_adaptive_pace_active(MADEIRA_FG_PACE_OFF, th) == 0);
+        assert(madeira_fg_adaptive_pace_active(MADEIRA_FG_PACE_ON, th) == 1);
+        assert(madeira_fg_adaptive_pace_active(MADEIRA_FG_PACE_THERMAL, th) == (th >= 2));
+    }
+    return 0;
+}
+''')
+        run("xcrun", "clang", "-Wall", "-Wextra", "-Werror", "-I", HEADER.parent,
+            pacing, "-o", tmp / "adaptive-pacing")
+        run(tmp / "adaptive-pacing")
         metal = tmp / "framegen.metal"
         metal.write_text(msl)
         run("xcrun", "-sdk", "iphoneos", "metal", "-std=metal3.0", "-Wall", "-Wextra", "-Werror", "-c", metal, "-o", tmp / "framegen.air")
@@ -58,8 +128,18 @@ def main():
             "-fobjc-arc", "-fsyntax-only", "-Wall", "-Wextra", "-Werror", SOURCE)
         run("xcrun", "-sdk", "macosx", "clang", "-fobjc-arc", "-Wall", "-Wextra", "-Werror",
             SOURCE, ROOT / "tests/host/framegen-gpu.m", "-framework", "Foundation", "-framework", "Metal",
-            "-framework", "MetalFX", "-framework", "QuartzCore", "-o", tmp / "gpu")
+            "-framework", "MetalFX", "-framework", "QuartzCore",
+            # Darwin requires -U for weak imports absent from every linked image.
+            # Keep an exact allow-list; ordinary undefined symbols remain errors.
+            *[f"-Wl,-U,_madeira_fsr_{hook}" for hook in
+              ("take_deferred", "has_deferred", "is_upscaling_active", "encode_to_output", "copy_flip_y", "is_pixel_art_backend")],
+            "-o", tmp / "gpu")
         run(tmp / "gpu")
+        run("xcrun", "-sdk", "macosx", "clang", "-fobjc-arc", "-Wall", "-Wextra", "-Werror",
+            ROOT / "tests/host/framegen-handoff-gpu.m", ROOT / "app/Madeira/Winios/MadeiraFSR1.m",
+            "-framework", "Foundation", "-framework", "Metal", "-framework", "MetalFX",
+            "-framework", "QuartzCore", "-o", tmp / "handoff-gpu")
+        run(tmp / "handoff-gpu")
         sandbox = tmp / "dxmt"
         sandbox.mkdir()
         archive = subprocess.check_output(["git", "-C", str(ROOT / "dxmt"), "archive", "HEAD"])
@@ -67,11 +147,19 @@ def main():
         for patch in sorted((ROOT / "build/dxmt-patches").glob("*.patch")):
             run("git", "apply", "--check", patch, cwd=sandbox)
             run("git", "apply", patch, cwd=sandbox)
+        patched = (sandbox / "src/winemetal/unix/winemetal_unix.c").read_text()
+        for token in ("madeira_fg_should_skip_deferred_present_pass", "color0Only",
+                      "!info->depth.texture", "!info->stencil.texture",
+                      "!info->colors[0].resolve_texture", "MadeiraDeferredPresentEncoder",
+                      "if (!wmtr_enabled() && [(id)params->encoder isKindOfClass:[MadeiraDeferredPresentEncoder class]])",
+                      "if ([(id)enc isKindOfClass:[MadeiraDeferredPresentEncoder class]])"):
+            assert token in patched, token
         symbols = subprocess.check_output(["xcrun", "nm", "-u", str(ROOT / "build/dxmt-ios/libdxmt_combined.a")], env=ENV, text=True)
         for hook in ("enabled", "layer_props", "present"):
             assert "_madeira_fg_hook_" + hook in symbols
+        assert "_madeira_fg_should_skip_deferred_present_pass" in symbols
     assert not subprocess.check_output(["git", "-C", str(ROOT / "dxmt"), "status", "--porcelain"], text=True)
-    print("PASS: exact production shaders, iOS ARC, native Metal GPU, pacer, patch stack, archive hooks")
+    print("PASS: exact 12 production shaders, iOS ARC, native Metal GPU, high-FPS hysteresis, pacer, patch stack, archive hooks")
 
 
 if __name__ == "__main__":
