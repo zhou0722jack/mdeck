@@ -1868,6 +1868,7 @@ static int ios_cage_holdback_live;
  * before Wine publishes the child. Legacy cage consumers use holdback_live. */
 static int ios_steam_cef_cage_held;
 static int ios_steam_cef_session_active;
+static int ios_steam_cef_no_rehold_cage;
 /* Set only after the lower window is carved. The unregistered PROT_NONE
  * remainder stays ours; the original whole-cage grant is then disabled. */
 static int ios_cage_window_tail_live;
@@ -7973,6 +7974,7 @@ struct file_view
 #define IOS_VIEW_DEAD_ADVISED 0x10  /* [dead-reclaim]: MADV_FREE applied after owner process exited */
 #define IOS_VIEW_JIT_ALIASED  0x20  /* [dead-reclaim]: view had anon-RWX vm_remap onto JIT pool (never MADV_FREE) */
 #define IOS_VIEW_THREAD_STACK 0x40  /* [dead-reclaim]: thread stack view (may host shared futex_entry nodes) */
+#define IOS_VIEW_TEB 0x80           /* Shared TEB blocks can contain live threads from other PEBs. */
 
 /* per-page protection flags */
 #define VPROT_READ       0x01
@@ -13855,7 +13857,7 @@ static int ios_dead_reclaim_view_eligible( const struct file_view *view, void *d
         return 0;
     if (view->ios_flags & (IOS_VIEW_QUARANTINED | IOS_VIEW_WOW_CPU |
                            IOS_VIEW_DEAD_ADVISED | IOS_VIEW_JIT_ALIASED |
-                           IOS_VIEW_THREAD_STACK))
+                           IOS_VIEW_THREAD_STACK | IOS_VIEW_TEB))
         return 0;
     if (view->size < IOS_DEAD_VIEW_MIN_SIZE) return 0;
     if (ios_dead_reclaim_overlaps_jit_pool( (uintptr_t)view->base, view->size,
@@ -29305,6 +29307,16 @@ TEB *virtual_alloc_first_teb(void)
 
         NtAllocateVirtualMemory( NtCurrentProcess(), &teb_block, teb_zbits, &total,
                                  MEM_RESERVE | MEM_TOP_DOWN, PAGE_READWRITE );
+        /* NtAllocateVirtualMemory drops virtual_mutex before returning. */
+        {
+            sigset_t sigset;
+            struct file_view *teb_view;
+
+            server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+            teb_view = find_view( teb_block, 0 );
+            if (teb_view) teb_view->ios_flags |= IOS_VIEW_TEB;
+            server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+        }
     }
 #else
     NtAllocateVirtualMemory( NtCurrentProcess(), &teb_block, is_win64 ? limit_2g - 1 : 0, &total,
@@ -29435,6 +29447,12 @@ NTSTATUS virtual_alloc_teb( TEB **ret_teb )
                 return status;
             }
             *p_teb_block = ptr;
+#ifdef WINE_IOS
+            {
+                struct file_view *teb_view = find_view( ptr, 0 );
+                if (teb_view) teb_view->ios_flags |= IOS_VIEW_TEB;
+            }
+#endif
             *p_teb_block_pos = 32;
         }
         ptr = ((char *)*p_teb_block + --*p_teb_block_pos * block_size);
@@ -33605,6 +33623,7 @@ unsigned int ios_steam_cef_prepare_cage(void)
     sigset_t sigset;
     NTSTATUS status;
     server_enter_uninterrupted_section(&virtual_mutex, &sigset);
+    __atomic_store_n(&ios_steam_cef_no_rehold_cage, 0, __ATOMIC_RELEASE);
     status = ios_steam_cef_complete_cage_hold("before-spawn");
     server_leave_uninterrupted_section(&virtual_mutex, &sigset);
     if (status == STATUS_SUCCESS)
@@ -33670,7 +33689,9 @@ static struct {
 } ios_steam_cef_grants[IOS_STEAM_CEF_GRANT_MAX];
 static int ios_steam_cef_grant_n;
 static int ios_steam_cef_grant_dead_n;
+static int ios_steam_cef_no_rehold_cage;
 static pthread_mutex_t ios_steam_cef_grant_lock = PTHREAD_MUTEX_INITIALIZER;
+static void ios_steam_cef_reap_dead_core(int skip_grace, int allow_cage_rehold);
 
 static uint64_t ios_steam_cef_now_ms(void)
 {
@@ -33819,6 +33840,11 @@ static void ios_wow_reclaim_settled_spilled_windows(void)
 
 void ios_steam_cef_reap_dead(void)
 {
+    ios_steam_cef_reap_dead_core(0, !__atomic_load_n(&ios_steam_cef_no_rehold_cage, __ATOMIC_ACQUIRE));
+}
+
+static void ios_steam_cef_reap_dead_core(int skip_grace, int allow_cage_rehold)
+{
     void *cur_peb = NtCurrentTeb() ? NtCurrentTeb()->Peb : NULL;
     ios_wow_reclaim_settled_spilled_windows();
     for (;;)
@@ -33840,7 +33866,7 @@ void ios_steam_cef_reap_dead(void)
         {
             if (!ios_steam_cef_grants[i].dead) continue;
             if (ios_steam_cef_grants[i].peb == cur_peb) continue;
-            if (now_ms < ios_steam_cef_grants[i].dead_at_ms + IOS_STEAM_CEF_REAP_GRACE_MS) continue;
+            if (!skip_grace && now_ms < ios_steam_cef_grants[i].dead_at_ms + IOS_STEAM_CEF_REAP_GRACE_MS) continue;
             peb = ios_steam_cef_grants[i].peb;
             base = ios_steam_cef_grants[i].base;
             size = ios_steam_cef_grants[i].size;
@@ -33871,15 +33897,22 @@ void ios_steam_cef_reap_dead(void)
         if (!st) ios_steam_cef_grant_untrack(base);
         if (!st && is_cage && base == IOS_CAGE_BASE && size == 0x200000000ULL)
         {
-            stage = "rehold-blocked";
-            if (!ios_steam_cef_cage_held && !ios_cage_holdback_live && !ios_cage_window_tail_live &&
-                !find_view_range((void *)(uintptr_t)IOS_CAGE_BASE, 0x200000000ULL))
+            if (!allow_cage_rehold)
             {
-                mach_vm_address_t addr = IOS_CAGE_BASE;
-                rehold_kr = mach_vm_map(mach_task_self(), &addr, 0x200000000ULL, 0, VM_FLAGS_FIXED,
-                                        MEMORY_OBJECT_NULL, 0, 0, VM_PROT_NONE, VM_PROT_ALL, VM_INHERIT_COPY);
-                if (rehold_kr == KERN_SUCCESS) ios_steam_cef_cage_held = 1;
-                stage = rehold_kr == KERN_SUCCESS ? "rehold-ready" : "rehold-failed";
+                stage = "released-for-game";
+            }
+            else
+            {
+                stage = "rehold-blocked";
+                if (!ios_steam_cef_cage_held && !ios_cage_holdback_live && !ios_cage_window_tail_live &&
+                    !find_view_range((void *)(uintptr_t)IOS_CAGE_BASE, 0x200000000ULL))
+                {
+                    mach_vm_address_t addr = IOS_CAGE_BASE;
+                    rehold_kr = mach_vm_map(mach_task_self(), &addr, 0x200000000ULL, 0, VM_FLAGS_FIXED,
+                                            MEMORY_OBJECT_NULL, 0, 0, VM_PROT_NONE, VM_PROT_ALL, VM_INHERIT_COPY);
+                    if (rehold_kr == KERN_SUCCESS) ios_steam_cef_cage_held = 1;
+                    stage = rehold_kr == KERN_SUCCESS ? "rehold-ready" : "rehold-failed";
+                }
             }
         }
         dprintf(2, "[steam-cef-reap] stage=%s peb=%p base=0x%llx size=0x%llx is_cage=%d free_st=0x%x rehold_kr=%d cage_held=%d\n",
@@ -33950,6 +33983,63 @@ void ios_steam_cef_reap_dead_wait(uint64_t max_wait_ms)
         }
         ios_steam_cef_reap_dead();
     }
+}
+#endif
+
+#ifdef WINE_IOS
+int ios_steam_cef_has_va_footprint(void)
+{
+    int live = 0;
+    if (__atomic_load_n(&ios_steam_cef_session_active, __ATOMIC_ACQUIRE)) return 1;
+    if (ios_steam_cef_cage_held) return 1;
+    pthread_mutex_lock(&ios_steam_cef_grant_lock);
+    live = (ios_steam_cef_grant_n > 0);
+    pthread_mutex_unlock(&ios_steam_cef_grant_lock);
+    return live;
+}
+
+void ios_steam_cef_reap_dead_for_game(int skip_grace)
+{
+    sigset_t sigset;
+    ULONG_PTR guard = 0;
+    int released_cage = 0;
+
+    __atomic_store_n(&ios_steam_cef_no_rehold_cage, 1, __ATOMIC_RELEASE);
+    ios_steam_cef_pool_release_early();
+    ios_steam_cef_reap_dead_core(skip_grace, 0);
+
+    server_enter_uninterrupted_section(&virtual_mutex, &sigset);
+    guard = ios_wow_live_window_count() ? ios_wow_guard_size() : 0;
+    if (guard && !ios_steam_cef_cage_held && !ios_cage_holdback_live && !ios_cage_window_tail_live &&
+        !find_view_range((void *)(uintptr_t)IOS_CAGE_BASE, guard))
+    {
+        mach_vm_address_t gaddr = IOS_CAGE_BASE;
+        (void)mach_vm_map(mach_task_self(), &gaddr, guard, 0, VM_FLAGS_FIXED,
+                          MEMORY_OBJECT_NULL, 0, 0, VM_PROT_NONE, VM_PROT_ALL, VM_INHERIT_COPY);
+    }
+    if (ios_steam_cef_cage_held)
+    {
+        if (mach_vm_deallocate(mach_task_self(), IOS_CAGE_BASE + guard, 0x200000000ULL - guard) == KERN_SUCCESS)
+        {
+            ios_steam_cef_cage_held = 0;
+            released_cage = 1;
+        }
+    }
+    if (ios_cage_holdback_live)
+    {
+        if (munmap((void *)(uintptr_t)(IOS_CAGE_BASE + guard), IOS_CAGE_REAL_SIZE - guard) == 0)
+        {
+            ios_cage_holdback_live = 0;
+            released_cage = 1;
+        }
+    }
+    __atomic_store_n(&ios_steam_cef_session_active, 0, __ATOMIC_RELEASE);
+    ios_va_release_note();
+    server_leave_uninterrupted_section(&virtual_mutex, &sigset);
+
+    if (released_cage)
+        dprintf(2, "[steam-cef-reap] released unadopted 8 GiB cage at 0x%llx (guard=0x%lx) for game launch\n",
+                (unsigned long long)(IOS_CAGE_BASE + guard), (unsigned long)guard);
 }
 #endif
 
@@ -34097,6 +34187,8 @@ NTSTATUS WINAPI NtAllocateVirtualMemory( HANDLE process, PVOID *ret, ULONG_PTR z
         void  *jumbo_hint = *ret;
         size_t jumbo_size = *size_ptr;
         int    is_jumbo   = (jumbo_size >= 0x40000000 && (type & MEM_RESERVE));
+        if (__builtin_expect(ios_steam_cef_grant_dead_n > 0 && jumbo_size >= 0x1000000ULL && (type & MEM_RESERVE), 0))
+            ios_steam_cef_reap_dead();
         if (is_jumbo && !zero_bits && *ret && type==MEM_RESERVE && protect==PAGE_NOACCESS)
         {
             TEB *teb=NtCurrentTeb();

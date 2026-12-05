@@ -255,6 +255,8 @@ static void winios_bg_observe(void) {
  * again. Not while the app is in the background, and a watcher that was itself
  * stopped (a task suspension, see GAP) starts the wait over. Logging only. */
 extern void ios_dump_all_thread_stacks(void);
+extern uint64_t madeira_frame_count(void);
+uint64_t madeira_shown_frame_count(void);
 static _Atomic double wms_queued;        /* mono time the pending heartbeat was queued; 0 = none pending */
 static _Atomic int wms_reported;         /* this stall was reported: the main block says when it ran */
 static double wms_next_report;           /* watcher thread only, from here down */
@@ -302,6 +304,47 @@ static void winios_main_heartbeat(double now, double slept, double t0) {
     wms_next_report = wms_next_report < 5.0 ? 5.0 : wms_next_report * 2.0;
 }
 
+/* The main run loop can stay healthy while the game stops presenting. Keep
+ * this independent from the main-queue heartbeat and cap expensive dumps. */
+static void winios_game_stall_check(double now, double slept, double t0) {
+    static uint64_t last_frames;
+    static double last_change;
+    static int dumped_this_stall, reported_this_stall;
+    static unsigned total_dumps;
+    uint64_t frames = madeira_shown_frame_count();
+
+    if (!frames) {
+        last_frames = 0;
+        last_change = now;
+        dumped_this_stall = reported_this_stall = 0;
+        return;
+    }
+    if (wfz_bg_now || slept > 1.0) {
+        last_change = now;
+        return;
+    }
+    if (frames != last_frames) {
+        if (reported_this_stall)
+            dprintf(STDERR_FILENO, "[game-stall] presents resumed after %.1f s (frames=%llu)\n",
+                    now - last_change, (unsigned long long)frames);
+        last_frames = frames;
+        last_change = now;
+        dumped_this_stall = reported_this_stall = 0;
+        return;
+    }
+    if (!dumped_this_stall && now - last_change >= 10.0) {
+        dprintf(STDERR_FILENO, "[game-stall] presents stalled at %llu for %.1f s "
+                "(t+%.1fs, dump %u/2)%s\n", (unsigned long long)frames,
+                now - last_change, now - t0, total_dumps < 2 ? total_dumps + 1 : total_dumps,
+                total_dumps < 2 ? "..." : "; dump limit reached");
+        reported_this_stall = dumped_this_stall = 1;
+        if (total_dumps < 2) {
+            total_dumps++;
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ ios_dump_all_thread_stacks(); });
+        }
+    }
+}
+
 static void *winios_freeze_watch(void *arg) {
     const double SLEEP_S = 0.25;
     const double GAP_S   = 2.0;    /* well above any scheduling delay */
@@ -332,6 +375,7 @@ static void *winios_freeze_watch(void *arg) {
         double wall  = (double)(w1.tv_sec - w0.tv_sec) + (double)(w1.tv_usec - w0.tv_usec) / 1e6;
 
         winios_main_heartbeat(now, slept, t0);   /* madeira-bcd: [main-stall] */
+        winios_game_stall_check(now, slept, t0);
 
         {   /* ml522: report transitions immediately, with t+ so they can be
              * placed exactly against the gap boundaries. Which SIDE of a gap
@@ -1930,7 +1974,6 @@ static unsigned long long winios_hidden_present_interval_ns(void) {
  * MADEIRA_FPS_COUNT_HIDDEN=1 counts them again. The launch checks keep
  * madeira_frame_count (any window's first frame). */
 static _Atomic unsigned long long g_hidden_layer_frames;
-extern uint64_t madeira_frame_count(void);
 uint64_t madeira_shown_frame_count(void) {
     static _Atomic unsigned long long last;   /* never goes back: a hidden drawable is counted before its present */
     const char *e = getenv("MADEIRA_FPS_COUNT_HIDDEN");   /* 1: the FPS readouts count hidden windows' presents too (as before 2026-10-26) */

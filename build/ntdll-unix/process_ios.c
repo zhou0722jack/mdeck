@@ -2791,6 +2791,58 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
         status = STATUS_NO_MEMORY;
         goto done;
     }
+    /* Retire live Win64 steamwebhelper.exe and reclaim its ~28 GiB VA footprint
+     * right before launching a game executable so 64-bit games have full VA headroom. */
+    {
+        const char *controlled_setup = getenv("MADEIRA_STEAM_CONTROLLED_SETUP");
+        if (!(controlled_setup && controlled_setup[0] == '1') && ios_steam_cef_has_va_footprint())
+        {
+            void *wh_pebs[8];
+            int armed = 0;
+            int n_wh = madeira_proc_qos_cef_retire_for_game(
+                params->ImagePathName.Buffer, params->ImagePathName.Length / sizeof(WCHAR),
+                1, wh_pebs, 8, &armed);
+            if (armed)
+            {
+                extern int ios_end_child_process_sync( void *peb, int status, const char *reason );
+                extern int ios_thread_registry_stop_dead_peb( void *dead_peb, int *kept );
+                int wi, total_stopped = 0, total_kept = 0, pass = 0;
+                dprintf(2, "[cef-mem-gate] retiring Win64 steamwebhelper.exe (%d live) before launching %s to reclaim VA\n",
+                        n_wh, debugstr_us(&params->ImagePathName));
+                for (wi = 0; wi < n_wh; wi++)
+                {
+                    ios_end_child_process_sync(wh_pebs[wi], 0, "cef-retire");
+                    ios_steam_cef_pool_forget(getenv("MADEIRA_STEAM_RUN_ID"), (uintptr_t)wh_pebs[wi]);
+                    ios_steam_cef_grants_mark_dead(wh_pebs[wi]);
+                    madeira_proc_qos_unregister(wh_pebs[wi]);
+                }
+                if (n_wh > 0)
+                {
+                    struct timespec settle = { 0, 50000000L }; /* 50 ms for server-waiting threads to exit cleanly */
+                    nanosleep(&settle, NULL);
+                    for (pass = 0; pass < 15; pass++)
+                    {
+                        total_kept = 0;
+                        for (wi = 0; wi < n_wh; wi++)
+                        {
+                            int kept = 0;
+                            total_stopped += ios_thread_registry_stop_dead_peb(wh_pebs[wi], &kept);
+                            total_kept += kept;
+                        }
+                        if (total_kept == 0) break;
+                        {
+                            struct timespec step = { 0, 25000000L }; /* 25 ms retry */
+                            nanosleep(&step, NULL);
+                        }
+                    }
+                    dprintf(2, "[cef-mem-gate] webhelper teardown complete: stopped=%d kept=%d passes=%d -> %s\n",
+                            total_stopped, total_kept, pass + 1,
+                            total_kept == 0 ? "immediate 28 GiB VA reclaim" : "grace-delayed VA reclaim");
+                }
+                ios_steam_cef_reap_dead_for_game(n_wh > 0 && total_kept == 0);
+            }
+        }
+    }
     /* a 32-bit child is about to need a guest window (see ios_wow_session_arm) */
     if (machine == IMAGE_FILE_MACHINE_I386 && !(pe_info.image_flags & IMAGE_FLAGS_ComPlusNativeReady))
         ios_wow_session_arm();

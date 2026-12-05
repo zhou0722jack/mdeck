@@ -53,6 +53,9 @@ void madeira_proc_qos_cef_note_alloc_fail(void *peb, const uint16_t *wstr, size_
 void madeira_proc_qos_cef_note_exit(void *peb, const uint16_t *wstr, size_t wchars,
                                     unsigned int exit_code);
 int madeira_proc_qos_cef_spawn_blocked(const uint16_t *wstr, size_t wchars, int is_crashpad);
+int madeira_proc_qos_cef_retire_for_game(const uint16_t *wstr, size_t wchars, int has_win64_cef_va,
+                                         void **out_pebs, int max_pebs, int *out_armed);
+int madeira_proc_qos_cef_is_retired_for_game(void);
 
 /* App / SwiftUI public controls. */
 int madeira_proc_qos_list(MadeiraProcQosInfo *out, int max_count);

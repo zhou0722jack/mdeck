@@ -909,11 +909,28 @@ int ios_fill_thread_context( struct thread *thread,
     mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
     kern_return_t kr;
     int have_native = 0;
+    int want_fp, inherit_hold;
+    static int ctx_frame_env = -1, n_sub, n_ctx;
+    int frame_log = 0, context_log = 0;
+    uint64_t log_mach_pc = 0, log_sp = 0, log_frame = 0, log_fpc = 0, log_fsp = 0;
+    uint64_t log_native_pc, log_native_sp, log_rip, log_rsp;
+    unsigned int log_wow_flags;
 
     if (thread->unix_pid == -1 || thread->unix_tid == (unsigned int)-1) return 0;
     if (mach_port_extract_right( mach_task_self(), thread->unix_tid,
                                  MACH_MSG_TYPE_COPY_SEND, &port, &type ))
         return 0;
+
+    /* Resolve anything that can take allocator, environment or stdio locks before
+     * halting a thread that may own those same process-wide locks. */
+    want_fp = ios_ctx_fp_enabled();
+    if (ctx_frame_env < 0)
+    {
+        const char *e = getenv( "MADEIRA_CTX_FRAME" ); /* 1: use the saved syscall frame for a thread paused inside a syscall. */
+        ctx_frame_env = (e && e[0] == '1') ? 1 : 0;
+    }
+    inherit_hold = ios_pending_persistent_hold == thread && ios_real_suspend_enabled() &&
+                   rs_flag_ok( thread, "capture" ) && !thread->ios_mach_suspended;
 
     if (thread_suspend( port )) { mach_port_deallocate( mach_task_self(), port ); return 0; }
 
@@ -939,7 +956,7 @@ int ios_fill_thread_context( struct thread *thread,
      * reads its floating-point context into a CONTEXT in the image and jumps to the
      * XMM13 slot. A thread blocked in a syscall is overridden below from the saved frame.
      * MADEIRA_CTX_FP=0 restores the zeroed vector registers. */
-    if (have_native && ios_ctx_fp_enabled())
+    if (have_native && want_fp)
     {
         arm_neon_state64_t neon;
         mach_msg_type_number_t ncount = ARM_NEON_STATE64_COUNT;
@@ -1007,12 +1024,6 @@ int ios_fill_thread_context( struct thread *thread,
      * through to the old behaviour rather than inventing state. */
     if (have_native)
     {
-        static int ctx_frame_env = -1;
-        if (ctx_frame_env < 0)
-        {
-            const char *e = getenv( "MADEIRA_CTX_FRAME" );
-            ctx_frame_env = (e && e[0] == '1') ? 1 : 0;
-        }
         if (ctx_frame_env && thread->teb)
         {
             uint64_t frame = 0, kstack = 0;
@@ -1031,7 +1042,6 @@ int ios_fill_thread_context( struct thread *thread,
                     if (fpc && fsp)
                     {
                         unsigned int i;
-                        static int n_sub;
                         for (i = 0; i < 29; i++)
                             native->integer.arm64_regs.x[i] = *(uint64_t *)(f + i * 8);
                         native->integer.arm64_regs.x[29] = *(uint64_t *)(f + IOS_SCF_FP);
@@ -1039,12 +1049,12 @@ int ios_fill_thread_context( struct thread *thread,
                         native->ctl.arm64_regs.sp     = fsp;
                         native->ctl.arm64_regs.pc     = fpc;
                         native->ctl.arm64_regs.pstate = *(uint32_t *)(f + IOS_SCF_CPSR);
-                        if (n_sub++ < 48)
-                            fprintf( stderr, "[ctx-frame] ml716 #%d tid=%04x source=syscall-frame "
-                                     "mach_pc=%p sp=%p inside_syscall=1 frame=%p frame_pc=%p frame_sp=%p\n",
-                                     n_sub, thread->id, (void *)(uintptr_t)mach_pc,
-                                     (void *)(uintptr_t)sp, (void *)(uintptr_t)frame,
-                                     (void *)(uintptr_t)fpc, (void *)(uintptr_t)fsp );
+                        frame_log = 1;
+                        log_mach_pc = mach_pc;
+                        log_sp = sp;
+                        log_frame = frame;
+                        log_fpc = fpc;
+                        log_fsp = fsp;
                     }
                 }
             }
@@ -1119,17 +1129,12 @@ int ios_fill_thread_context( struct thread *thread,
      * ntdll side; correlate on tid/teb + native pc, NOT on line order, because the two
      * counters live in different modules. Log-only, capped. */
     {
-        static int n_ctx;
-        if (n_ctx++ < 48)
-            fprintf( stderr, "[srv-getctx] ml715 #%d tid=%04x teb=%p native_pc=%p native_sp=%p | "
-                     "saved_amd64 flags=%08x rip=%p rsp=%p | have_native=%d\n",
-                     n_ctx, thread->id, (void *)(uintptr_t)thread->teb,
-                     (void *)(uintptr_t)(have_native ? native->ctl.arm64_regs.pc : 0),
-                     (void *)(uintptr_t)(have_native ? native->ctl.arm64_regs.sp : 0),
-                     wow ? wow->flags : 0,
-                     (void *)(uintptr_t)(wow ? wow->ctl.x86_64_regs.rip : 0),
-                     (void *)(uintptr_t)(wow ? wow->ctl.x86_64_regs.rsp : 0),
-                     have_native );
+        context_log = 1;
+        log_native_pc = have_native ? native->ctl.arm64_regs.pc : 0;
+        log_native_sp = have_native ? native->ctl.arm64_regs.sp : 0;
+        log_wow_flags = wow ? wow->flags : 0;
+        log_rip = wow ? wow->ctl.x86_64_regs.rip : 0;
+        log_rsp = wow ? wow->ctl.x86_64_regs.rsp : 0;
     }
 
     /* ml730: if this capture IS the first logical suspend, keep the halt we
@@ -1137,8 +1142,7 @@ int ios_fill_thread_context( struct thread *thread,
      * exactly where the target would leave its blocking region. A snapshot-only
      * capture (ios_pending_persistent_hold == NULL) resumes as it always did,
      * and never releases a hold established by an earlier suspend. */
-    if (ios_pending_persistent_hold == thread && ios_real_suspend_enabled() &&
-        rs_flag_ok( thread, "capture" ) && !thread->ios_mach_suspended)
+    if (inherit_hold)
     {
         thread->ios_mach_suspended = 1;   /* inherit THIS thread_suspend(): do not resume */
         rs_holds++;
@@ -1151,6 +1155,25 @@ int ios_fill_thread_context( struct thread *thread,
         thread_resume( port );
     }
     mach_port_deallocate( mach_task_self(), port );
+
+    /* A persistent hold can outlive this capture. Its target may own stderr's
+     * FILE lock, so neither log nor consume the log budget until it is running. */
+    if (!thread->ios_mach_suspended)
+    {
+        if (frame_log && n_sub++ < 48)
+            fprintf( stderr, "[ctx-frame] ml716 #%d tid=%04x source=syscall-frame "
+                     "mach_pc=%p sp=%p inside_syscall=1 frame=%p frame_pc=%p frame_sp=%p\n",
+                     n_sub, thread->id, (void *)(uintptr_t)log_mach_pc,
+                     (void *)(uintptr_t)log_sp, (void *)(uintptr_t)log_frame,
+                     (void *)(uintptr_t)log_fpc, (void *)(uintptr_t)log_fsp );
+        if (context_log && n_ctx++ < 48)
+            fprintf( stderr, "[srv-getctx] ml715 #%d tid=%04x teb=%p native_pc=%p native_sp=%p | "
+                     "saved_amd64 flags=%08x rip=%p rsp=%p | have_native=%d\n",
+                     n_ctx, thread->id, (void *)(uintptr_t)thread->teb,
+                     (void *)(uintptr_t)log_native_pc, (void *)(uintptr_t)log_native_sp,
+                     log_wow_flags, (void *)(uintptr_t)log_rip, (void *)(uintptr_t)log_rsp,
+                     have_native );
+    }
 
     return have_native;
 }

@@ -334,6 +334,7 @@ for symbol in ios_steam_cef_allocation_result ios_steam_cef_process_exit ios_ste
               ios_steam_cef_pool_forget ios_steam_cef_pool_image ios_steam_cef_pool_reserve \
               ios_steam_cef_pool_take_early ios_steam_cef_pool_validate_hold \
               ios_steam_cef_grants_mark_dead ios_steam_cef_reap_dead ios_steam_cef_reap_dead_wait \
+              ios_steam_cef_has_va_footprint ios_steam_cef_pool_release_early ios_steam_cef_reap_dead_for_game \
               madeira_steam_cef_prepare_pools madeira_steam_cef_prepare_pools_logged madeira_steam_cef_prepared_pool_count \
               ios_steam_hotspot_set_main ios_steam_hotspot_set_active ios_steam_hotspot_configure \
               ios_steam_compile_log_configure ios_steam_compile_log_set_active \
@@ -345,6 +346,7 @@ for symbol in ios_steam_cef_allocation_result ios_steam_cef_process_exit ios_ste
               madeira_proc_qos_reload_rules madeira_proc_qos_reset_session \
               madeira_proc_qos_has_active_game madeira_proc_qos_cef_note_alloc_fail \
               madeira_proc_qos_cef_note_exit madeira_proc_qos_cef_spawn_blocked \
+              madeira_proc_qos_cef_retire_for_game madeira_proc_qos_cef_is_retired_for_game \
               ios_dead_reclaim_register_peb; do
     if ! grep -Eq "[[:space:]]_${symbol}$" <<<"$cef_symbols"; then
         echo "ERROR: libntdll_unix.a is missing $symbol" >&2

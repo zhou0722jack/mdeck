@@ -81,6 +81,7 @@ static uint64_t cage_base;
 #define IOS_CAGE_REAL_SIZE 0x1ffff0000ull
 static int ios_cage_holdback_live, ios_cage_window_tail_live, ios_steam_cef_cage_held;
 static int ios_steam_cef_session_active;
+static int ios_steam_cef_no_rehold_cage;
 /* The boot hold uses the actual anonymous mmap body. These hooks report or
  * guard the app's JIT ranges, which the isolated test does not create. */
 static void ios_pool_va_warn(const char *operation, void *base, size_t size)

@@ -21,6 +21,7 @@ assert "uint32_t      owner_gen;" in virtual
 assert "#define IOS_VIEW_DEAD_ADVISED 0x10" in virtual
 assert "#define IOS_VIEW_JIT_ALIASED  0x20" in virtual
 assert "#define IOS_VIEW_THREAD_STACK 0x40" in virtual
+assert "#define IOS_VIEW_TEB 0x80" in virtual
 assert "ios_dead_reclaim_current_owner( &view->owner_peb, &view->owner_gen );" in virtual
 assert "new_view->owner_peb = view->owner_peb;" in virtual
 assert "new_view->owner_gen = view->owner_gen;" in virtual
@@ -31,6 +32,15 @@ stack_fn_start = virtual.index("NTSTATUS virtual_alloc_thread_stack(")
 stack_fn_end = virtual.index("\n}\n", stack_fn_start)
 stack_fn = virtual[stack_fn_start:stack_fn_end]
 assert stack_fn.index("map_view(") < stack_fn.index("view->ios_flags |= IOS_VIEW_THREAD_STACK;")
+for signature in ("TEB *virtual_alloc_first_teb(", "NTSTATUS virtual_alloc_teb("):
+    start = virtual.index(signature)
+    fn = virtual[start:virtual.index("\n}\n", start)]
+    assert "teb_view->ios_flags |= IOS_VIEW_TEB;" in fn
+    assert fn.index("server_enter_uninterrupted_section( &virtual_mutex") < fn.index(
+        "teb_view->ios_flags |= IOS_VIEW_TEB;"
+    ) < fn.index("server_leave_uninterrupted_section( &virtual_mutex", fn.index(
+        "teb_view->ios_flags |= IOS_VIEW_TEB;"
+    ))
 assert virtual.count("madeira_proc_qos_cef_note_alloc_fail(") == 4  # 2 extern decls + 2 calls
 assert virtual.count("ios_steam_cef_allocation_result(getenv(") == 2
 
@@ -111,6 +121,7 @@ typedef unsigned char BYTE;
 #define IOS_VIEW_DEAD_ADVISED 0x10
 #define IOS_VIEW_JIT_ALIASED  0x20
 #define IOS_VIEW_THREAD_STACK 0x40
+#define IOS_VIEW_TEB 0x80
 
 struct file_view
 {
@@ -360,7 +371,7 @@ static void test_eligibility_and_jit_pool_exclusion( void )
     {
         unsigned int bad_flags[] = {
             IOS_VIEW_QUARANTINED, IOS_VIEW_WOW_CPU, IOS_VIEW_DEAD_ADVISED,
-            IOS_VIEW_JIT_ALIASED, IOS_VIEW_THREAD_STACK
+            IOS_VIEW_JIT_ALIASED, IOS_VIEW_THREAD_STACK, IOS_VIEW_TEB
         };
         size_t i;
         for (i = 0; i < sizeof(bad_flags) / sizeof(bad_flags[0]); i++)

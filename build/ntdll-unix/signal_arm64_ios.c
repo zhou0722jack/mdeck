@@ -1112,6 +1112,7 @@ struct ios_thread_entry {
     thread_t mach_thread;
     uintptr_t teb;
     void *trampoline;
+    void *owner_peb;
 };
 static struct ios_thread_entry ios_thread_registry[IOS_MAX_WINE_THREADS];
 static volatile int32_t ios_thread_count = 0;
@@ -1176,6 +1177,30 @@ static int ios_teb_is_registered(uintptr_t teb)
     return 0;
 }
 
+/* Signal/fault paths must not take the registry mutex or dereference a dead
+ * TEB. A published port and matching TEB identify the cached owner; recheck
+ * both after reading it in case a writer purged/reused the slot. */
+static void *ios_lookup_thread_owner_peb( thread_t mach_thread, uintptr_t teb )
+{
+    int count = ios_thread_registry_count();
+
+    if (!mach_thread && !teb) return NULL;
+    for (int i = 0; i < count; i++)
+    {
+        struct ios_thread_entry *entry = &ios_thread_registry[i];
+        thread_t port = __atomic_load_n( &entry->mach_thread, __ATOMIC_ACQUIRE );
+        uintptr_t entry_teb = __atomic_load_n( &entry->teb, __ATOMIC_RELAXED );
+        void *owner;
+
+        if (!port || (mach_thread && port != mach_thread) || (teb && entry_teb != teb)) continue;
+        owner = __atomic_load_n( &entry->owner_peb, __ATOMIC_ACQUIRE );
+        if (port == __atomic_load_n( &entry->mach_thread, __ATOMIC_ACQUIRE ) &&
+            entry_teb == __atomic_load_n( &entry->teb, __ATOMIC_RELAXED ))
+            return owner;
+    }
+    return NULL;
+}
+
 /* A released guest window is about to become PROT_NONE, and every TEB inside
  * it with it.  Entries naming those TEBs must go first: the registry is keyed
  * by Mach port, ports are recycled, and the exception path's port lookup would
@@ -1192,9 +1217,10 @@ int ios_thread_registry_purge_range( uintptr_t base, uintptr_t size )
         uintptr_t teb = ios_thread_registry[i].teb;
 
         if (!teb || teb < base || teb - base >= size) continue;
-        ios_thread_registry[i].mach_thread = 0;
+        __atomic_store_n( &ios_thread_registry[i].mach_thread, 0, __ATOMIC_RELEASE );
         __sync_synchronize();
-        ios_thread_registry[i].teb = 0;
+        __atomic_store_n( &ios_thread_registry[i].teb, 0, __ATOMIC_RELAXED );
+        __atomic_store_n( &ios_thread_registry[i].owner_peb, NULL, __ATOMIC_RELEASE );
         ios_thread_registry[i].trampoline = NULL;
         purged++;
     }
@@ -1342,7 +1368,8 @@ static int ios_thread_registry_add( thread_t pe_thread, uintptr_t teb, void *tra
             ERR( "[thread-registry] REUSE #%u idx=%d port=0x%x old_port=0x%x old_teb=%p new_teb=%p\n",
                  reused, idx, pe_thread, ios_thread_registry[idx].mach_thread,
                  (void *)ios_thread_registry[idx].teb, (void *)teb );
-        ios_thread_registry[idx].mach_thread = 0;
+        __atomic_store_n( &ios_thread_registry[idx].mach_thread, 0, __ATOMIC_RELEASE );
+        __atomic_store_n( &ios_thread_registry[idx].owner_peb, NULL, __ATOMIC_RELEASE );
         __sync_synchronize();
     }
     else
@@ -1355,10 +1382,19 @@ static int ios_thread_registry_add( thread_t pe_thread, uintptr_t teb, void *tra
     }
     if (idx >= 0)
     {
-        ios_thread_registry[idx].teb = teb;
+        void *owner_peb = NULL;
+        vm_size_t got = 0;
+
+        __atomic_store_n( &ios_thread_registry[idx].mach_thread, 0, __ATOMIC_RELEASE );
+        if (!teb || vm_read_overwrite( mach_task_self(), (vm_address_t)(teb + offsetof(TEB, Peb)),
+                                      sizeof(owner_peb), (vm_address_t)&owner_peb, &got ) != KERN_SUCCESS ||
+            got != sizeof(owner_peb))
+            owner_peb = NULL;
+        __atomic_store_n( &ios_thread_registry[idx].teb, teb, __ATOMIC_RELAXED );
+        __atomic_store_n( &ios_thread_registry[idx].owner_peb, owner_peb, __ATOMIC_RELEASE );
         ios_thread_registry[idx].trampoline = trampoline;
         __sync_synchronize();
-        ios_thread_registry[idx].mach_thread = pe_thread;
+        __atomic_store_n( &ios_thread_registry[idx].mach_thread, pe_thread, __ATOMIC_RELEASE );
         /* ml401 (tasks #60/#66): EVERY registry port name proved
          * MACH_SEND_INVALID_DEST when the census sampler tried to use it —
          * something deallocates the mach_thread_self() ref after we store the
@@ -2915,6 +2951,125 @@ int ios_thread_registry_end_dead_range( uintptr_t base, uintptr_t size, void *de
                      (unsigned long long)pc, kr == KERN_SUCCESS ? "ended" : "parked, suspended for good", (int)kr );
     }
     return ended;
+}
+
+/* [cef-retire]: safely stop or park every remaining thread of an exited 64-bit
+ * pseudo-process (e.g. Win64 steamwebhelper.exe retired on game launch) before
+ * its 28 GiB of PartitionAlloc/V8 VA grants are unmapped.
+ * - Threads in translated/JIT code hold no host locks: terminated (or parked).
+ * - Threads in idle libsystem_kernel waits (NtWaitForAlertByThreadId, kevent,
+ *   read, poll, select, cvwait, semwait, mach_msg — excluding mutexwait and
+ *   os_unfair_lock) are kept permanently suspended (parked) rather than
+ *   terminated so their native stacks stay mapped for any queued futex_entry.
+ * - Threads anywhere else (malloc, FEX compiler, Wine C code) are resumed and
+ *   counted in *kept so the caller can retry or fall back to grace-delayed reap. */
+int ios_thread_registry_stop_dead_peb( void *dead_peb, int *kept )
+{
+    extern int ios_peb_is_dead( const void *peb );
+    int count = ios_thread_registry_count(), i, stopped = 0;
+    thread_t self = pthread_mach_thread_np( pthread_self() );
+    static int said;
+
+    if (kept) *kept = 0;
+    if (!dead_peb || !ios_peb_is_dead( dead_peb )) return 0;
+    for (i = 0; i < count; i++)
+    {
+        uintptr_t teb = ios_thread_registry[i].teb;
+        thread_t port = ios_thread_registry[i].mach_thread;
+        struct thread_basic_info info;
+        mach_msg_type_number_t info_len = THREAD_BASIC_INFO_COUNT;
+        void *peb = NULL;
+        vm_size_t got = sizeof(peb);
+        arm_thread_state64_t st;
+        mach_msg_type_number_t n = ARM_THREAD_STATE64_COUNT;
+        Dl_info di = {0}, lr_di = {0};
+        uint64_t pc, lr;
+        kern_return_t kr;
+        int is_jit = 0, is_safe_wait = 0;
+
+        if (!port || port == self || !teb) continue;
+        kr = thread_info( port, THREAD_BASIC_INFO, (thread_info_t)&info, &info_len );
+        if (kr == KERN_INVALID_ARGUMENT || kr == MACH_SEND_INVALID_DEST || kr == KERN_TERMINATED) continue;
+        if (vm_read_overwrite( mach_task_self(), (vm_address_t)(teb + offsetof(TEB, Peb)), sizeof(peb),
+                               (vm_address_t)&peb, &got ) != KERN_SUCCESS || got != sizeof(peb) || !peb)
+            peb = ios_lookup_thread_owner_peb( port, teb );
+        if (peb != dead_peb) continue;
+        if (kr == KERN_SUCCESS && info.suspend_count > 0) continue; /* already parked */
+
+        kr = thread_suspend( port );
+        if (kr == KERN_INVALID_ARGUMENT || kr == MACH_SEND_INVALID_DEST || kr == KERN_TERMINATED) continue;
+        if (kr != KERN_SUCCESS) { if (kept) (*kept)++; continue; }
+        if (thread_get_state( port, ARM_THREAD_STATE64, (thread_state_t)&st, &n ) != KERN_SUCCESS)
+        {
+            thread_resume( port );
+            if (kept) (*kept)++;
+            continue;
+        }
+        pc = (uint64_t)__darwin_arm_thread_state64_get_pc( st ) & 0x0000007fffffffffull;
+        lr = (uint64_t)__darwin_arm_thread_state64_get_lr( st ) & 0x0000007fffffffffull;
+        if (ios_fault_pc_is_jit( pc ))
+        {
+            is_jit = 1;
+        }
+        else if (dladdr( (const void *)(uintptr_t)pc, &di ) && di.dli_fname &&
+                 strstr( di.dli_fname, "libsystem_kernel" ) && di.dli_sname)
+        {
+            if (!strstr( di.dli_sname, "mutex" ) && !strstr( di.dli_sname, "ulock_wake" ))
+            {
+                if (strstr( di.dli_sname, "ulock_wait" ))
+                {
+                    uint32_t ulock_op = (uint32_t)(st.__x[0] & 0xffu);
+                    dladdr( (const void *)(uintptr_t)lr, &lr_di );
+                    int is_os_sync_wait = lr_di.dli_sname &&
+                                          strstr( lr_di.dli_sname, "os_sync_wait_on_address" ) != NULL;
+                    int host_lock = lr_di.dli_fname &&
+                                    ((strstr( lr_di.dli_fname, "libsystem_platform" ) && !is_os_sync_wait) ||
+                                     strstr( lr_di.dli_fname, "libsystem_malloc" ) ||
+                                     strstr( lr_di.dli_fname, "libsystem_pthread" ));
+                    /* Only Wine compare-and-wait ops. An unknown/PE/JIT caller
+                     * or os_sync_wait_on_address wrapper is fine; unfair-lock
+                     * ops 2/4 and other host lock callers are not. */
+                    if ((ulock_op == 1 || ulock_op == 5) && !host_lock) is_safe_wait = 1;
+                }
+                else
+                {
+                    is_safe_wait = 1;
+                }
+            }
+        }
+        if (!is_jit && !is_safe_wait)
+        {
+            thread_resume( port );
+            if (kept) (*kept)++;
+            if (said++ < 16)
+            {
+                memset( &di, 0, sizeof(di) );
+                memset( &lr_di, 0, sizeof(lr_di) );
+                dladdr( (const void *)(uintptr_t)pc, &di );
+                dladdr( (const void *)(uintptr_t)lr, &lr_di );
+                dprintf( 2, "[cef-retire] teb=%p peb=%p kept: pc=0x%llx (%s %s) "
+                            "x0=0x%llx lr=0x%llx (%s %s)\n",
+                         (void *)teb, dead_peb, (unsigned long long)pc,
+                         di.dli_fname ? di.dli_fname : "?",
+                         (di.dli_sname ? di.dli_sname : "?"),
+                         (unsigned long long)st.__x[0], (unsigned long long)lr,
+                         lr_di.dli_fname ? lr_di.dli_fname : "?",
+                         (lr_di.dli_sname ? lr_di.dli_sname : "?") );
+            }
+            continue;
+        }
+        if (is_jit)
+        {
+            kr = thread_terminate( port );
+            if (said++ < 16)
+                dprintf( 2, "[cef-retire] teb=%p peb=%p in jit (pc=0x%llx): %s (kr=%d)\n",
+                         (void *)teb, dead_peb, (unsigned long long)pc,
+                         kr == KERN_SUCCESS ? "ended" : "parked", (int)kr );
+        }
+        /* is_safe_wait threads stay permanently suspended (parked) so stacks stay mapped. */
+        stopped++;
+    }
+    return stopped;
 }
 
 /* [redeliv] guest RIP, env.MADEIRA_FAULT_GUARD_GUEST_RIP = 1 (opt-in; contributed by le0-VV).
@@ -6799,8 +6954,10 @@ dispatch_guest_fault:
                 void *zpeb = NULL;
                 vm_size_t zsz = sizeof(zpeb);
                 if (vm_read_overwrite( mach_task_self(), (vm_address_t)(thread_teb + offsetof(TEB, Peb)),
-                                       sizeof(zpeb), (vm_address_t)&zpeb, &zsz ) == KERN_SUCCESS &&
-                    zsz == sizeof(zpeb) && ios_peb_is_dead( zpeb ))
+                                       sizeof(zpeb), (vm_address_t)&zpeb, &zsz ) != KERN_SUCCESS ||
+                    zsz != sizeof(zpeb) || !zpeb)
+                    zpeb = ios_lookup_thread_owner_peb( thread, thread_teb );
+                if (ios_peb_is_dead( zpeb ))
                 {
                     static int zombie_n;
                     kern_return_t zkr = thread_terminate( thread );
@@ -13215,10 +13372,15 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *sigcontext )
             {
                 ERR("SEGV LOOP DETECTED: pc=%p addr=%p repeated %d times, dumping TEB+PEB\n",
                     (void*)this_pc, siginfo->si_addr, *cntp);
-                /* Dump TEB */
-                if (ios_teb_for_signals)
+                /* Do not re-fault before the terminal guard can use the registry. */
+                uint64_t teb_snapshot[16];
+                vm_size_t snapshot_size = 0;
+                if (ios_teb_for_signals &&
+                    vm_read_overwrite( mach_task_self(), (vm_address_t)ios_teb_for_signals,
+                                       sizeof(teb_snapshot), (vm_address_t)teb_snapshot,
+                                       &snapshot_size ) == KERN_SUCCESS && snapshot_size == sizeof(teb_snapshot))
                 {
-                    uint64_t *teb = (uint64_t *)ios_teb_for_signals;
+                    uint64_t *teb = teb_snapshot;
                     ERR("  TEB[0x00]=%p TEB[0x08]=%p TEB[0x10]=%p TEB[0x18]=%p\n",
                         (void*)teb[0], (void*)teb[1], (void*)teb[2], (void*)teb[3]);
                     ERR("  TEB[0x20]=%p TEB[0x28]=%p TEB[0x30]=%p TEB[0x38]=%p\n",
@@ -13229,9 +13391,13 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *sigcontext )
                         (void*)teb[12], (void*)teb[13], (void*)teb[14], (void*)teb[15]);
                     /* Dump PEB (TEB+0x60 is PEB pointer) */
                     uint64_t peb_addr = teb[12]; /* TEB[0x60] */
-                    if (peb_addr > 0x10000)
+                    uint64_t peb[16];
+                    snapshot_size = 0;
+                    if (peb_addr > 0x10000 &&
+                        vm_read_overwrite( mach_task_self(), (vm_address_t)peb_addr, sizeof(peb),
+                                           (vm_address_t)peb, &snapshot_size ) == KERN_SUCCESS &&
+                        snapshot_size == sizeof(peb))
                     {
-                        uint64_t *peb = (uint64_t *)peb_addr;
                         ERR("  PEB @ %p:\n", (void*)peb_addr);
                         ERR("  PEB[0x00]=%p PEB[0x08]=%p PEB[0x10]=%p PEB[0x18]=%p\n",
                             (void*)peb[0], (void*)peb[1], (void*)peb[2], (void*)peb[3]);
@@ -13243,10 +13409,14 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *sigcontext )
                             (void*)peb[12], (void*)peb[13], (void*)peb[14], (void*)peb[15]);
                         /* Dump PEB->Ldr (PEB+0x18) if it looks valid */
                         uint64_t ldr_addr = peb[3]; /* PEB[0x18] */
+                        uint64_t ldr[8];
+                        snapshot_size = 0;
                         ERR("  PEB->Ldr = %p\n", (void*)ldr_addr);
-                        if (ldr_addr > 0x10000)
+                        if (ldr_addr > 0x10000 &&
+                            vm_read_overwrite( mach_task_self(), (vm_address_t)ldr_addr, sizeof(ldr),
+                                               (vm_address_t)ldr, &snapshot_size ) == KERN_SUCCESS &&
+                            snapshot_size == sizeof(ldr))
                         {
-                            uint64_t *ldr = (uint64_t *)ldr_addr;
                             ERR("  LDR[0x00]=%p LDR[0x08]=%p LDR[0x10]=%p LDR[0x18]=%p\n",
                                 (void*)ldr[0], (void*)ldr[1], (void*)ldr[2], (void*)ldr[3]);
                             ERR("  LDR[0x20]=%p LDR[0x28]=%p LDR[0x30]=%p LDR[0x38]=%p\n",
@@ -13261,7 +13431,23 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *sigcontext )
             }
             if (*cntp >= 5)
             {
-                ERR("SEGV LOOP FATAL: pc=%p addr=%p after %d repeats, forcing thread exit\n",
+                extern int ios_peb_is_dead( const void *peb );
+                void *owner_peb = NULL;
+                vm_size_t got = 0;
+                uintptr_t teb = ios_teb_for_signals;
+
+                if (!teb || vm_read_overwrite( mach_task_self(), (vm_address_t)(teb + offsetof(TEB, Peb)),
+                                              sizeof(owner_peb), (vm_address_t)&owner_peb, &got ) != KERN_SUCCESS ||
+                    got != sizeof(owner_peb) || !owner_peb)
+                    owner_peb = ios_lookup_thread_owner_peb( pthread_mach_thread_np( pthread_self() ), 0 );
+                if (ios_peb_is_dead( owner_peb ))
+                {
+                    dprintf( STDERR_FILENO, "SEGV LOOP FATAL: pc=%p addr=%p after %d repeats, "
+                             "exited peb=%p, forcing thread exit\n",
+                             (void *)this_pc, siginfo->si_addr, *cntp, owner_peb );
+                    pthread_exit( NULL );
+                }
+                ERR("SEGV LOOP FATAL: pc=%p addr=%p after %d repeats, skipping instruction\n",
                     (void*)this_pc, siginfo->si_addr, *cntp);
                 /* Skip the faulting instruction and set return value to indicate failure */
                 PC_sig(context) = PC_sig(context) + 4;
@@ -18057,7 +18243,7 @@ void ios_dump_all_thread_stacks(void)
     thread_t self = mach_thread_self();
 
     if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS) return;
-    fprintf(stderr, "[thread-stacks] ---- %u threads ----\n", count);
+    dprintf(STDERR_FILENO, "[thread-stacks] ---- %u threads ----\n", count);
     for (i = 0; i < count; i++)
     {
         arm_thread_state64_t st;
@@ -18130,7 +18316,7 @@ void ios_dump_all_thread_stacks(void)
                              (unsigned long long)st.__x[18],
                              have_wtid ? (unsigned long long)wtid : 0ull);
             }
-            fprintf(stderr, "[thread-stacks] port=0x%x \"%s\" pc=%s`%s+0x%llx run=%d susp=%d "
+            dprintf(STDERR_FILENO, "[thread-stacks] port=0x%x \"%s\" pc=%s`%s+0x%llx run=%d susp=%d "
                     "cpu=%d x8=0x%llx x18=0x%llx sp=0x%llx%s\n",
                     threads[i], tname, img, sym, (unsigned long long)off,
                     bi.run_state, bi.suspend_count, bi.cpu_usage,
@@ -18209,7 +18395,7 @@ void ios_dump_all_thread_stacks(void)
                             }
                         }
 
-                        fprintf(stderr, "[spin] ml677 THREAD \"%s\" port=0x%x SPINNING cpu=%d "
+                        dprintf(STDERR_FILENO, "[spin] ml677 THREAD \"%s\" port=0x%x SPINNING cpu=%d "
                                         "pc=0x%llx sp=0x%llx lr=0x%llx fp=0x%llx (hits=%u in one 4KB window)\n",
                                 tname, threads[i], bi.cpu_usage,
                                 (unsigned long long)st.__pc,
@@ -18220,7 +18406,7 @@ void ios_dump_all_thread_stacks(void)
                         /* every GP register -- x8/x28 matter most, but an
                          * invariant register anywhere names the loop's input */
                         for (k = 0; k < 29; k += 4)
-                            fprintf(stderr, "[spin]   x%-2d=0x%016llx x%-2d=0x%016llx x%-2d=0x%016llx x%-2d=0x%016llx\n",
+                            dprintf(STDERR_FILENO, "[spin]   x%-2d=0x%016llx x%-2d=0x%016llx x%-2d=0x%016llx x%-2d=0x%016llx\n",
                                     k,   (unsigned long long)st.__x[k],
                                     k+1, (unsigned long long)(k+1 < 29 ? st.__x[k+1] : 0),
                                     k+2, (unsigned long long)(k+2 < 29 ? st.__x[k+2] : 0),
@@ -18260,7 +18446,7 @@ void ios_dump_all_thread_stacks(void)
                                 const char *why = "ok";
                                 uint64_t exact = ok1 ? ios_native_rip_from_hostpc( blockbegin, st.__pc, &why ) : 0;
                                 if (!ok1) why = "CPUState+0 unreadable (no BlockBegin)";
-                                fprintf(stderr, "[spin]   EXACT guest RIP=0x%llx why=%s\n"
+                                dprintf(STDERR_FILENO, "[spin]   EXACT guest RIP=0x%llx why=%s\n"
                                                 "[spin]     BlockBegin=0x%llx hostPC=0x%llx delta=+0x%llx "
                                                 "State.rip=0x%llx (block-granular) resolved=%d cb=%p\n",
                                         (unsigned long long)exact, why,
@@ -18272,7 +18458,7 @@ void ios_dump_all_thread_stacks(void)
                                     if (blockbegin && mach_vm_read_overwrite(mach_task_self(),
                                             (mach_vm_address_t)blockbegin, sizeof(bh),
                                             (mach_vm_address_t)bh, &bg) == KERN_SUCCESS && bg == sizeof(bh))
-                                        fprintf(stderr, "[spin]     block hdr: %016llx %016llx %016llx %016llx %016llx %016llx\n",
+                                        dprintf(STDERR_FILENO, "[spin]     block hdr: %016llx %016llx %016llx %016llx %016llx %016llx\n",
                                                 (unsigned long long)bh[0], (unsigned long long)bh[1],
                                                 (unsigned long long)bh[2], (unsigned long long)bh[3],
                                                 (unsigned long long)bh[4], (unsigned long long)bh[5]);
@@ -18288,12 +18474,12 @@ void ios_dump_all_thread_stacks(void)
                                         char hex[100]; int q;
                                         for (q = 0; q < 32; q++)
                                             snprintf(hex + q * 3, 4, "%02x ", gb[q]);
-                                        fprintf(stderr, "[spin]   guest bytes @0x%llx: %s\n",
+                                        dprintf(STDERR_FILENO, "[spin]   guest bytes @0x%llx: %s\n",
                                                 (unsigned long long)exact, hex);
                                     }
                                 }
                             }
-                            fprintf(stderr, "[spin]   x28=0x%llx BlockBegin=%s0x%llx State.rip=%s0x%llx\n",
+                            dprintf(STDERR_FILENO, "[spin]   x28=0x%llx BlockBegin=%s0x%llx State.rip=%s0x%llx\n",
                                     (unsigned long long)st.__x[28],
                                     ok1 ? "" : "UNREADABLE:", (unsigned long long)blockbegin,
                                     ok2 ? "" : "UNREADABLE:", (unsigned long long)griprip);
@@ -18310,7 +18496,7 @@ void ios_dump_all_thread_stacks(void)
                                 {
                                     int q;
                                     for (q = 0; q < 64; q += 4)
-                                        fprintf(stderr, "[spin]   TS+0x%03x: %016llx %016llx %016llx %016llx\n",
+                                        dprintf(STDERR_FILENO, "[spin]   TS+0x%03x: %016llx %016llx %016llx %016llx\n",
                                                 q * 8,
                                                 (unsigned long long)ts[q],   (unsigned long long)ts[q+1],
                                                 (unsigned long long)ts[q+2], (unsigned long long)ts[q+3]);
@@ -18342,7 +18528,7 @@ void ios_dump_all_thread_stacks(void)
                                         const char *cname[2] = { "gregs[RSP]", "x23(SRA)" };
                                         int ci;
 
-                                        fprintf(stderr, "[mono-state] guest args: rcx=0x%llx rdx=0x%llx "
+                                        dprintf(STDERR_FILENO, "[mono-state] guest args: rcx=0x%llx rdx=0x%llx "
                                                         "r8=0x%llx r9=0x%llx  (rip=0x%llx)\n",
                                                 (unsigned long long)ts[5],  (unsigned long long)ts[6],
                                                 (unsigned long long)ts[12], (unsigned long long)ts[13],
@@ -18355,7 +18541,7 @@ void ios_dump_all_thread_stacks(void)
                                             int w;
                                             if (rsp < 0x10000 || (rsp & 7))
                                             {
-                                                fprintf(stderr, "[mono-state] %s=0x%llx -- implausible, skipped\n",
+                                                dprintf(STDERR_FILENO, "[mono-state] %s=0x%llx -- implausible, skipped\n",
                                                         cname[ci], (unsigned long long)rsp);
                                                 continue;
                                             }
@@ -18363,7 +18549,7 @@ void ios_dump_all_thread_stacks(void)
                                                     sizeof(sv), (mach_vm_address_t)sv, &g4) != KERN_SUCCESS ||
                                                 g4 != sizeof(sv))
                                             {
-                                                fprintf(stderr, "[mono-state] %s=0x%llx -- UNREADABLE\n",
+                                                dprintf(STDERR_FILENO, "[mono-state] %s=0x%llx -- UNREADABLE\n",
                                                         cname[ci], (unsigned long long)rsp);
                                                 continue;
                                             }
@@ -18393,7 +18579,7 @@ void ios_dump_all_thread_stacks(void)
                                                         if (t >= 3) { txt[t] = 0; printable = 1; }
                                                     }
                                                 }
-                                                fprintf(stderr, "[mono-state] %s+0x%02x = %016llx%s%s%s\n",
+                                                dprintf(STDERR_FILENO, "[mono-state] %s+0x%02x = %016llx%s%s%s\n",
                                                         cname[ci], w * 8, (unsigned long long)sv[w],
                                                         printable ? "  \"" : "",
                                                         printable ? txt : "",
@@ -18405,7 +18591,7 @@ void ios_dump_all_thread_stacks(void)
                             }
                         }
                         else
-                            fprintf(stderr, "[spin]   x28=0x%llx -- not a plausible CPU-state pointer\n",
+                            dprintf(STDERR_FILENO, "[spin]   x28=0x%llx -- not a plausible CPU-state pointer\n",
                                     (unsigned long long)st.__x[28]);
 
                         /* ============ ml681 IS THE LOOP MAKING PROGRESS? =====
@@ -18452,7 +18638,7 @@ void ios_dump_all_thread_stacks(void)
                                         }
                                         v1 = vn;
                                     }
-                                    fprintf(stderr, "[spin]   watch addr=0x%llx over 1.2s: samples=120 "
+                                    dprintf(STDERR_FILENO, "[spin]   watch addr=0x%llx over 1.2s: samples=120 "
                                                     "transitions=%llu distinct=%llu first=%016llx last=%016llx %s\n",
                                             (unsigned long long)a, (unsigned long long)changes,
                                             (unsigned long long)distinct,
@@ -18467,7 +18653,7 @@ void ios_dump_all_thread_stacks(void)
                                     if (mach_vm_read_overwrite(mach_task_self(), (mach_vm_address_t)base,
                                             sizeof(nb), (mach_vm_address_t)nb, &g2) == KERN_SUCCESS &&
                                         g2 == sizeof(nb))
-                                        fprintf(stderr, "[spin]     0x%llx: %016llx %016llx %016llx %016llx "
+                                        dprintf(STDERR_FILENO, "[spin]     0x%llx: %016llx %016llx %016llx %016llx "
                                                         "%016llx %016llx %016llx %016llx\n",
                                                 (unsigned long long)base,
                                                 (unsigned long long)nb[0], (unsigned long long)nb[1],
@@ -18517,11 +18703,11 @@ void ios_dump_all_thread_stacks(void)
                                     root = nxt;
                                 }
                                 if (cyc >= 0)
-                                    fprintf(stderr, "[tree] ml690 CYCLE from x%d: node 0x%llx repeats at hop %d "
+                                    dprintf(STDERR_FILENO, "[tree] ml690 CYCLE from x%d: node 0x%llx repeats at hop %d "
                                                     "(walked %d) -- structure is circular\n",
                                             ci, (unsigned long long)seen[cyc], cyc, hops);
                                 else if (hops >= 8)
-                                    fprintf(stderr, "[tree] ml690 x%d chain depth %d, terminated cleanly "
+                                    dprintf(STDERR_FILENO, "[tree] ml690 x%d chain depth %d, terminated cleanly "
                                                     "(no cycle in %d hops)\n", ci, hops, hops);
                             }
                         }
@@ -18533,7 +18719,7 @@ void ios_dump_all_thread_stacks(void)
                         {
                             for (k = 0; k < 128; k += 8)
                             {
-                                fprintf(stderr, "[spin]   %c0x%llx: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                                dprintf(STDERR_FILENO, "[spin]   %c0x%llx: %08x %08x %08x %08x %08x %08x %08x %08x\n",
                                         (lo + k*4 <= st.__pc && st.__pc < lo + k*4 + 32) ? '>' : ' ',
                                         (unsigned long long)(lo + (uint64_t)k*4),
                                         insn[k], insn[k+1], insn[k+2], insn[k+3],
@@ -18541,7 +18727,7 @@ void ios_dump_all_thread_stacks(void)
                             }
                         }
                         else
-                            fprintf(stderr, "[spin]   instruction window at 0x%llx UNREADABLE\n",
+                            dprintf(STDERR_FILENO, "[spin]   instruction window at 0x%llx UNREADABLE\n",
                                     (unsigned long long)lo);
                     }
                 }
@@ -18551,7 +18737,7 @@ void ios_dump_all_thread_stacks(void)
             extern uint64_t ios_jit_reverse_translate( uint64_t addr, uint64_t *module_base );
             uint64_t mod = 0, pe_va = ios_jit_reverse_translate(st.__pc, &mod);
             if (pe_va)
-                fprintf(stderr, "[thread-stacks]   pc is PE code: %.32s+0x%llx (base=0x%llx va=0x%llx)\n",
+                dprintf(STDERR_FILENO, "[thread-stacks]   pc is PE code: %.32s+0x%llx (base=0x%llx va=0x%llx)\n",
                         ios_pe_module_name(mod), (unsigned long long)(pe_va - mod),
                         (unsigned long long)mod, (unsigned long long)pe_va);
         }
@@ -18578,11 +18764,11 @@ void ios_dump_all_thread_stacks(void)
                 extern uint64_t ios_jit_reverse_translate( uint64_t addr, uint64_t *module_base );
                 uint64_t mod = 0, pe_va = ios_jit_reverse_translate(ret_pc, &mod);
                 if (pe_va)
-                    fprintf(stderr, "[thread-stacks]   bt[%d] PE %.32s+0x%llx (va=0x%llx)\n",
+                    dprintf(STDERR_FILENO, "[thread-stacks]   bt[%d] PE %.32s+0x%llx (va=0x%llx)\n",
                             fr, ios_pe_module_name(mod), (unsigned long long)(pe_va - mod),
                             (unsigned long long)pe_va);
                 else
-                    fprintf(stderr, "[thread-stacks]   bt[%d] %s`%s+0x%llx\n", fr, img, sym, (unsigned long long)off);
+                    dprintf(STDERR_FILENO, "[thread-stacks]   bt[%d] %s`%s+0x%llx\n", fr, img, sym, (unsigned long long)off);
             }
             fp_walk = frame_buf[0];
         }
@@ -18591,5 +18777,4 @@ next:
     }
     vm_deallocate(mach_task_self(), (vm_address_t)threads, count * sizeof(*threads));
     mach_port_deallocate(mach_task_self(), self);
-    fflush(stderr);
 }

@@ -192,6 +192,33 @@ int madeira_steam_cef_prepared_pool_count(void)
     return count;
 }
 
+void ios_steam_cef_pool_release_early(void)
+{
+    unsigned int i, released = 0;
+    pthread_mutex_lock(&pool_lock);
+    if (early_release)
+    {
+        for (i = 0; i < CEF_POOL_COUNT; i++)
+        {
+            if (early_pools[i].state == POOL_HELD)
+            {
+                unsigned int st = early_release(early_context, early_pools[i].base, early_pools[i].size);
+                if (!st)
+                {
+                    early_pools[i].state = POOL_EMPTY;
+                    released++;
+                }
+            }
+        }
+    }
+    if (released)
+    {
+        early_ready = 0;
+        early_log("[steam-cef-early] released %u unadopted early pool(s) for game launch\n", released);
+    }
+    pthread_mutex_unlock(&pool_lock);
+}
+
 unsigned int ios_steam_cef_pool_validate_hold(uint64_t base, uint64_t size)
 {
     uint64_t cursor = base, end;

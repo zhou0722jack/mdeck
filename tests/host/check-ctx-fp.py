@@ -52,7 +52,33 @@ fill = function(src, "int ios_fill_thread_context(")
 neon = fill.index("thread_get_state( port, ARM_NEON_STATE64")
 assert fill.index("thread_suspend( port )") < fill.index("thread_get_state( port, ARM_THREAD_STATE64") < neon
 assert neon < fill.index("f + IOS_SCF_V") < fill.rindex("thread_resume( port );")
-assert "if (have_native && ios_ctx_fp_enabled())" in fill[:neon]
+halt = fill.index("thread_suspend( port )")
+assert fill.index("want_fp = ios_ctx_fp_enabled();") < halt
+assert "if (have_native && want_fp)" in fill[:neon]
+suspended = fill[halt:fill.rindex("thread_resume( port );")]
+for call in ("ios_ctx_fp_enabled", "madeira_cfg_get", "getenv", "malloc", "free",
+             "fprintf", "ios_real_suspend_enabled", "rs_flag_ok"):
+    assert not re.search(rf"\b{call}\s*\(", suspended), call
+# Audit the full helper chain reached while halted, not just direct calls.
+for helper in ("static int ios_safe_read(", "static uint64_t ios_wow_syscall_frame(",
+               "static unsigned int ios_wow_frame_seq(", "static uint64_t ios_wow_cpu_context(",
+               "static void ios_wow_capture("):
+    body = function(src, helper)
+    for call in ("madeira_cfg_get", "getenv", "malloc", "free", "fprintf"):
+        assert not re.search(rf"\b{call}\s*\(", body), (helper, call)
+assert ('ios_pending_persistent_hold == thread && ios_real_suspend_enabled() &&'
+        in fill[:halt])
+assert 'rs_flag_ok( thread, "capture" ) && !thread->ios_mach_suspended' in fill[:halt]
+release = fill.rindex("mach_port_deallocate( mach_task_self(), port );")
+assert fill.index('fprintf( stderr, "[ctx-frame]') > release
+assert fill.index('fprintf( stderr, "[srv-getctx]') > release
+logs = function(fill[release:], "if (!thread->ios_mach_suspended)")
+for diagnostic in ('"[ctx-frame]', '"[srv-getctx]', "n_sub++", "n_ctx++"):
+    assert diagnostic in logs, diagnostic
+assert "n_sub++" not in fill[:release] and "n_ctx++" not in fill[:release]
+wow_predicate = function((root / "wine/server/process.h").read_text(),
+                         "static inline int ios_process_is_wow64(")
+assert "return process->machine == IMAGE_FILE_MACHINE_I386;" in wow_predicate
 assert "(native->flags & SERVER_CTX_FLOATING_POINT)" in fill[neon:fill.index("f + IOS_SCF_V")]
 assert "native->flags |= SERVER_CTX_FLOATING_POINT;" in fill
 print("PASS: the vector capture is gated by MADEIRA_CTX_FP, runs while the thread is halted, and the "

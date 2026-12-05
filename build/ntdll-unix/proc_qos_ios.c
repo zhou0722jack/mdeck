@@ -125,6 +125,8 @@ typedef struct {
 static _Atomic int pq_cef_game_gate_cached = -1;
 static _Atomic int pq_cef_crash_breaker_cached = -1;
 static _Atomic int pq_cef_headless_cached = -1;
+static _Atomic int pq_cef_retire_on_game_cached = -1;
+static _Atomic int pq_cef_retired_for_game = 0;         /* 1 while a launched game retired Win64 CEF */
 static _Atomic int pq_cef_oom_breaker_tripped = 0;      /* permanent for session (4-32 GiB reserve fail + fatal exit) */
 static _Atomic uint64_t pq_cef_cooldown_until_ns = 0;   /* non-OOM crash-loop cooldown expiry (0 = inactive) */
 static PQCefFailedPeb pq_cef_failed_pebs[PQ_CEF_MAX_FAILED_PEBS];
@@ -142,6 +144,17 @@ static const char *const pq_companions[] = {
     "steamwebhelper.exe",
     "steamservice.exe",
     "steamerrorreporter.exe",
+    "steamerrorreporter64.exe",
+    "steamsysinfo.exe",
+    "steamcmd.exe",
+    "steammonitor.exe",
+    "steamsetup.exe",
+    "hardwareupdater.exe",
+    "gldriverquery.exe",
+    "gldriverquery64.exe",
+    "vulkandriverquery.exe",
+    "vulkandriverquery64.exe",
+    "write_mini_dump.exe",
     "gameoverlayui.exe",
     "gameoverlayui64.exe",
     "fossilize_replay.exe",
@@ -158,10 +171,16 @@ static const char *const pq_companions[] = {
     "tabtip.exe",
     "cmd.exe",
     "rundll32.exe",
+    "regsvr32.exe",
     "msiexec.exe",
     "wineconsole.exe",
     "crashhandler.exe",
     "crashhandler64.exe",
+    "crashpad_handler.exe",
+    "unitycrashhandler32.exe",
+    "unitycrashhandler64.exe",
+    "dxsetup.exe",
+    "dxwebsetup.exe",
     "madeira-dock.exe",
     NULL
 };
@@ -366,6 +385,55 @@ static int pq_cef_game_gate_enabled(void)
     return val;
 }
 
+static int pq_cef_retire_on_game_enabled(void)
+{
+    int cached = atomic_load_explicit(&pq_cef_retire_on_game_cached, memory_order_acquire);
+    if (cached >= 0) return cached;
+    const char *e = getenv("MADEIRA_CEF_RETIRE_ON_GAME"); /* Default 1: retire Win64 steamwebhelper.exe and reclaim its ~28 GB VA when a game launches (0 disables) */
+    int val = (e && strcmp(e, "0") == 0) ? 0 : 1;
+    atomic_store_explicit(&pq_cef_retire_on_game_cached, val, memory_order_release);
+    return val;
+}
+
+static int pq_is_game_launch_candidate(const char *lower)
+{
+    if (!lower || !*lower) return 0;
+    if (pq_name_in_list(lower, pq_companions)) return 0;
+    /* Skip common Steam first-time redistributables and Windows CLI helpers so
+     * steamwebhelper.exe stays alive until the actual game executable starts. */
+    static const char *const non_game_prefixes[] = {
+        "vcredist",
+        "vc_redist",
+        "dotnet",
+        "ndp3",
+        "ndp4",
+        "ue4prereq",
+        "ueprereq",
+        "directx",
+        "physx-",
+        "oalinst",
+        "powershell",
+        "wscript",
+        "cscript",
+        "taskkill",
+        "icacls",
+        "robocopy",
+        "xcopy",
+        "certutil",
+        "bcdedit",
+        "findstr",
+        NULL
+    };
+    for (int i = 0; non_game_prefixes[i]; i++) {
+        size_t len = strlen(non_game_prefixes[i]);
+        if (strncmp(lower, non_game_prefixes[i], len) == 0) return 0;
+    }
+    if (!strcmp(lower, "net.exe") || !strcmp(lower, "sc.exe") ||
+        !strcmp(lower, "attrib.exe") || !strcmp(lower, "where.exe"))
+        return 0;
+    return 1;
+}
+
 static int pq_cef_crash_breaker_enabled(void)
 {
     int cached = atomic_load_explicit(&pq_cef_crash_breaker_cached, memory_order_acquire);
@@ -496,10 +564,14 @@ PQ_EXPORT void madeira_proc_qos_unregister(void *peb)
 {
     if (!peb) return;
     int bump = 0;
+    int cleared_retired = 0;
+    char exited_name[64] = "";
     pthread_mutex_lock(&pq_lock);
     int idx = pq_find_slot_locked(peb);
     pq_cef_pop_failed_peb_locked(peb, NULL);
     if (idx >= 0) {
+        int was_game = !pq_slots[idx].is_companion;
+        snprintf(exited_name, sizeof(exited_name), "%s", pq_slots[idx].name);
         if (atomic_load_explicit(&pq_active_peb, memory_order_acquire) == (uintptr_t)peb) {
             atomic_store_explicit(&pq_active_peb, 0, memory_order_release);
             atomic_store_explicit(&pq_active_recent, 0, memory_order_release);
@@ -508,8 +580,25 @@ PQ_EXPORT void madeira_proc_qos_unregister(void *peb)
             bump = 1;
         }
         memset(&pq_slots[idx], 0, sizeof(pq_slots[idx]));
+        if (was_game && atomic_load_explicit(&pq_cef_retired_for_game, memory_order_acquire)) {
+            int other_game = 0;
+            for (int i = 0; i < PQ_MAX_PROCS; i++) {
+                if (pq_slots[i].peb && !pq_slots[i].is_companion) {
+                    other_game = 1;
+                    break;
+                }
+            }
+            if (!other_game) {
+                atomic_store_explicit(&pq_cef_retired_for_game, 0, memory_order_release);
+                cleared_retired = 1;
+            }
+        }
     }
     pthread_mutex_unlock(&pq_lock);
+    if (cleared_retired) {
+        dprintf(STDERR_FILENO, "[cef-mem-gate] game '%s' exited; clearing game-launch CEF retirement gate\n",
+                exited_name[0] ? exited_name : "process");
+    }
     if (bump) pq_bump_gen();
 }
 
@@ -790,15 +879,19 @@ PQ_EXPORT int madeira_proc_qos_cef_spawn_blocked(const uint16_t *wstr, size_t wc
         }
     }
 
-    int reason_game = !reason_headless && !reason_oom && !reason_cooldown && pq_cef_game_gate_enabled() &&
-                      madeira_proc_qos_has_active_game();
-    if (!reason_headless && !reason_oom && !reason_cooldown && !reason_game) return 0;
+    int reason_retired = !reason_headless && !reason_oom && !reason_cooldown && pq_cef_game_gate_enabled() &&
+                         pq_cef_retire_on_game_enabled() &&
+                         atomic_load_explicit(&pq_cef_retired_for_game, memory_order_acquire);
+    int reason_game = !reason_headless && !reason_oom && !reason_cooldown && !reason_retired &&
+                      pq_cef_game_gate_enabled() && madeira_proc_qos_has_active_game();
+    if (!reason_headless && !reason_oom && !reason_cooldown && !reason_retired && !reason_game) return 0;
 
-    int cur_reason = reason_headless ? 4 : (reason_oom ? 1 : (reason_cooldown ? 2 : 3));
+    int cur_reason = reason_headless ? 4 : (reason_oom ? 1 : (reason_cooldown ? 2 : (reason_retired ? 5 : 3)));
     const char *reason_str = reason_headless ? "headless Steam -applaunch"
                              : (reason_oom ? "crash-loop breaker active"
                              : (reason_cooldown ? "crash-loop cooldown active"
-                                                : "active game rendering"));
+                             : (reason_retired ? "retired for game launch"
+                                               : "active game rendering")));
     int should_log = 0;
     uint64_t count = 0;
     if (!now_ns) now_ns = pq_now_ns();
@@ -819,6 +912,38 @@ PQ_EXPORT int madeira_proc_qos_cef_spawn_blocked(const uint16_t *wstr, size_t wc
                 reason_str, (unsigned long long)count);
     }
     return 1;
+}
+
+PQ_EXPORT int madeira_proc_qos_cef_retire_for_game(const uint16_t *wstr, size_t wchars, int has_win64_cef_va,
+                                                   void **out_pebs, int max_pebs, int *out_armed)
+{
+    if (out_armed) *out_armed = 0;
+    if (!has_win64_cef_va) return 0;
+    if (!pq_cef_retire_on_game_enabled()) return 0;
+
+    char lower[64];
+    pq_extract_basename_utf16(wstr, wchars, lower, sizeof(lower));
+    if (!pq_is_game_launch_candidate(lower)) return 0;
+
+    int found = 0;
+    pthread_mutex_lock(&pq_lock);
+    for (int i = 0; i < PQ_MAX_PROCS; i++) {
+        if (pq_slots[i].peb && strcmp(pq_slots[i].name, "steamwebhelper.exe") == 0) {
+            if (out_pebs && found < max_pebs)
+                out_pebs[found] = pq_slots[i].peb;
+            found++;
+        }
+    }
+    atomic_store_explicit(&pq_cef_retired_for_game, 1, memory_order_release);
+    pthread_mutex_unlock(&pq_lock);
+
+    if (out_armed) *out_armed = 1;
+    return found > max_pebs && out_pebs ? max_pebs : found;
+}
+
+PQ_EXPORT int madeira_proc_qos_cef_is_retired_for_game(void)
+{
+    return atomic_load_explicit(&pq_cef_retired_for_game, memory_order_acquire) != 0;
 }
 
 PQ_EXPORT int madeira_proc_qos_list(MadeiraProcQosInfo *out, int max_count)
@@ -923,6 +1048,7 @@ PQ_EXPORT void madeira_proc_qos_reload_rules(void)
     atomic_store_explicit(&pq_cef_game_gate_cached, -1, memory_order_release);
     atomic_store_explicit(&pq_cef_crash_breaker_cached, -1, memory_order_release);
     atomic_store_explicit(&pq_cef_headless_cached, -1, memory_order_release);
+    atomic_store_explicit(&pq_cef_retire_on_game_cached, -1, memory_order_release);
     for (int i = 0; i < PQ_MAX_PROCS; i++) {
         if (pq_slots[i].peb && pq_slots[i].name[0])
             pq_slots[i].rule_mode = pq_match_rules_locked(pq_slots[i].name);
@@ -945,6 +1071,8 @@ PQ_EXPORT void madeira_proc_qos_reset_session(void)
     atomic_store_explicit(&pq_cef_game_gate_cached, -1, memory_order_release);
     atomic_store_explicit(&pq_cef_crash_breaker_cached, -1, memory_order_release);
     atomic_store_explicit(&pq_cef_headless_cached, -1, memory_order_release);
+    atomic_store_explicit(&pq_cef_retire_on_game_cached, -1, memory_order_release);
+    atomic_store_explicit(&pq_cef_retired_for_game, 0, memory_order_release);
     atomic_store_explicit(&pq_cef_oom_breaker_tripped, 0, memory_order_release);
     atomic_store_explicit(&pq_cef_cooldown_until_ns, 0, memory_order_release);
     memset(pq_cef_failed_pebs, 0, sizeof(pq_cef_failed_pebs));

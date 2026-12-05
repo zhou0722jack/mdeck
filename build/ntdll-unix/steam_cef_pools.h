@@ -39,4 +39,7 @@ int ios_steam_cef_pool_reserve(const char *run, uintptr_t owner, const uint16_t 
 void ios_steam_cef_grants_mark_dead(void *peb);
 void ios_steam_cef_reap_dead(void);
 void ios_steam_cef_reap_dead_wait(uint64_t max_wait_ms);
+int ios_steam_cef_has_va_footprint(void);
+void ios_steam_cef_pool_release_early(void);
+void ios_steam_cef_reap_dead_for_game(int skip_grace);
 #endif

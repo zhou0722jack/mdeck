@@ -389,10 +389,63 @@ int main(void) {
     /* reset_session with env unset clears breaker and restores defaults cleanly. */
     unsetenv("MADEIRA_CEF_CRASH_BREAKER");
     unsetenv("MADEIRA_CEF_GAME_GATE");
+    unsetenv("MADEIRA_CEF_RETIRE_ON_GAME");
     madeira_proc_qos_reset_session();
     assert(madeira_proc_qos_cef_spawn_blocked(w_cef, l_cef, 0) == 0);
 
-    printf("PASS: proc_qos_ios rules, priority, auto-companion, expiry, exit/reuse, snapshot, CEF game-gate & crash-breaker\n");
+    /* 7. Retire Win64 steamwebhelper.exe on game launch (Build 114). */
+    {
+        uint16_t w_sysinfo[128], w_vcredist[128], w_wce[128];
+        size_t l_sysinfo = 0, l_vcredist = 0, l_wce = 0;
+        to_utf16("C:\\Program Files\\Steam Client\\steamsysinfo.exe", w_sysinfo, &l_sysinfo);
+        to_utf16("C:\\Games\\vcredist_x64.exe", w_vcredist, &l_vcredist);
+        to_utf16("C:\\Program Files (x86)\\Steam\\steamapps\\common\\Worst Class Ever\\Worst Class Ever.exe", w_wce, &l_wce);
+
+        void *wh_out[4] = {0};
+        int armed = 0;
+        madeira_proc_qos_register(peb_steam, 0x20, "C:\\Program Files\\Steam Client\\steam.exe");
+        madeira_proc_qos_register_utf16(peb_cef1, 0x50, w_cef, l_cef);
+
+        /* Without Win64 CEF VA footprint (e.g. 32-bit Steam), never retire. */
+        assert(madeira_proc_qos_cef_retire_for_game(w_wce, l_wce, 0, wh_out, 4, &armed) == 0);
+        assert(armed == 0);
+        assert(madeira_proc_qos_cef_is_retired_for_game() == 0);
+        assert(madeira_proc_qos_cef_spawn_blocked(w_cef, l_cef, 0) == 0);
+
+        /* Steam utilities and redistributables must NOT trigger retirement. */
+        assert(madeira_proc_qos_cef_retire_for_game(w_sysinfo, l_sysinfo, 1, wh_out, 4, &armed) == 0);
+        assert(armed == 0);
+        assert(madeira_proc_qos_cef_retire_for_game(w_vcredist, l_vcredist, 1, wh_out, 4, &armed) == 0);
+        assert(armed == 0);
+        assert(madeira_proc_qos_cef_retire_for_game(w_cef, l_cef, 1, wh_out, 4, &armed) == 0);
+        assert(armed == 0);
+
+        /* MADEIRA_CEF_RETIRE_ON_GAME=0 disables retirement cleanly. */
+        setenv("MADEIRA_CEF_RETIRE_ON_GAME", "0", 1);
+        madeira_proc_qos_reload_rules();
+        assert(madeira_proc_qos_cef_retire_for_game(w_wce, l_wce, 1, wh_out, 4, &armed) == 0);
+        assert(armed == 0);
+        unsetenv("MADEIRA_CEF_RETIRE_ON_GAME");
+        madeira_proc_qos_reload_rules();
+
+        /* Real game spawn with Win64 CEF VA retires live webhelper and blocks respawns before first frame. */
+        assert(madeira_proc_qos_cef_retire_for_game(w_wce, l_wce, 1, wh_out, 4, &armed) == 1);
+        assert(armed == 1 && wh_out[0] == peb_cef1);
+        assert(madeira_proc_qos_cef_is_retired_for_game() == 1);
+        assert(madeira_proc_qos_cef_spawn_blocked(w_cef, l_cef, 0) == 1);
+        assert(madeira_proc_qos_cef_spawn_blocked(w_cef, l_cef, 1) == 0); /* crashpad still allowed */
+
+        /* Registering the game and then unregistering it clears the retirement gate. */
+        madeira_proc_qos_unregister(peb_cef1);
+        assert(madeira_proc_qos_cef_is_retired_for_game() == 1);
+        madeira_proc_qos_register_utf16(peb_game, 0x70, w_wce, l_wce);
+        assert(madeira_proc_qos_cef_spawn_blocked(w_cef, l_cef, 0) == 1);
+        madeira_proc_qos_unregister(peb_game);
+        assert(madeira_proc_qos_cef_is_retired_for_game() == 0);
+        assert(madeira_proc_qos_cef_spawn_blocked(w_cef, l_cef, 0) == 0);
+    }
+
+    printf("PASS: proc_qos_ios rules, priority, auto-companion, expiry, exit/reuse, snapshot, CEF game-gate, retire-on-game & crash-breaker\n");
     return 0;
 }
 '''
@@ -416,6 +469,8 @@ EXPECTED_SYMBOLS = [
     "madeira_proc_qos_cef_note_alloc_fail",
     "madeira_proc_qos_cef_note_exit",
     "madeira_proc_qos_cef_spawn_blocked",
+    "madeira_proc_qos_cef_retire_for_game",
+    "madeira_proc_qos_cef_is_retired_for_game",
     "madeira_guest_qos_self",
 ]
 

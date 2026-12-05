@@ -394,9 +394,14 @@ struct ios_storm_end { void *peb; int status; };
 static struct ios_storm_end ios_storm_end_args[8];   /* no malloc on the Mach exception thread; a few at a time at most */
 static unsigned ios_storm_end_next;
 
-static void *ios_storm_end_thread( void *arg )
+/* Synchronously retire a child pseudo-process from outside its own threads:
+ * claims its master socket entry (CAS so an ordinary process_exit_wrapper
+ * never double-closes), closes the socket so wineserver tears down all
+ * server-side threads/handles/windows, marks the PEB dead for the Mach
+ * [zombie] guard, and releases child bookkeeping/JIT/WoW resources.
+ * Returns 1 if this call closed the child, 0 if it had already exited. */
+int ios_end_child_process_sync( void *peb, int status, const char *reason )
 {
-    struct ios_storm_end a = *(struct ios_storm_end *)arg;
     extern int ios_child_slot_name( void *peb, char *out, size_t len );
     extern void ios_child_slot_exited( void *peb );
     extern int ios_child_slot_note_exit( void *peb, int status );
@@ -406,37 +411,46 @@ static void *ios_storm_end_thread( void *arg )
     extern void ios_wow_window_release( void *peb_id );
     char name[64];
     int i, n, fd = -1;
+    const char *tag = (reason && *reason) ? reason : "storm-end";
 
-    pthread_setname_np( "wine-storm-end" );
-    ios_child_slot_name( a.peb, name, sizeof(name) );
+    if (!peb) return 0;
+    ios_child_slot_name( peb, name, sizeof(name) );
     n = ios_proc_socket_count;
     if (n > IOS_MAX_PROC_SOCKETS) n = IOS_MAX_PROC_SOCKETS;
     for (i = 0; i < n; i++)
     {
         /* claim the entry the way an ordinary exit clears it: whoever gets there first does the closing, once */
-        if (ios_proc_sockets[i].peb != a.peb) continue;
+        if (ios_proc_sockets[i].peb != peb) continue;
         fd = ios_proc_sockets[i].fd;
-        if (!__sync_bool_compare_and_swap( &ios_proc_sockets[i].peb, a.peb, NULL )) fd = -1;
+        if (!__sync_bool_compare_and_swap( &ios_proc_sockets[i].peb, peb, NULL )) fd = -1;
         break;
     }
     if (fd < 0)
     {
-        wine_log_write( "[redeliv] the Windows process %s (peb=%p) had already ended; nothing more to release rev=storm-end", name, a.peb );
-        return NULL;
+        wine_log_write( "[%s] the Windows process %s (peb=%p) had already ended; nothing more to release", tag, name, peb );
+        return 0;
     }
-    wine_log_write( "[redeliv] ending only the Windows process %s (peb=%p, master socket %d): the app and the other processes keep running "
-                    "rev=storm-end", name, a.peb, fd );
-    ios_fdt_note_close( fd, "exit-master-storm", a.peb );
+    wine_log_write( "[%s] ending only the Windows process %s (peb=%p, master socket %d): the app and the other processes keep running",
+                    tag, name, peb, fd );
+    ios_fdt_note_close( fd, tag, peb );
     close( fd );
-    ios_child_slot_exited( a.peb );
-    ios_child_slot_note_exit( a.peb, a.status );
-    ios_dead_pebs[__sync_fetch_and_add( &ios_dead_peb_next, 1 ) % IOS_DEAD_PEB_MAX] = a.peb;
-    ios_fd_cache_release( a.peb );
-    ios_subfloor_release_owner( a.peb );
-    ios_jit_reclaim_process( a.peb );
-    ios_wow_window_release( a.peb );
-    wine_log_write( "[redeliv] the Windows process %s (peb=%p) is released: socket, child table, JIT allocations, guest window rev=storm-end",
-                    name, a.peb );
+    ios_child_slot_exited( peb );
+    ios_child_slot_note_exit( peb, status );
+    ios_dead_pebs[__sync_fetch_and_add( &ios_dead_peb_next, 1 ) % IOS_DEAD_PEB_MAX] = peb;
+    ios_fd_cache_release( peb );
+    ios_subfloor_release_owner( peb );
+    ios_jit_reclaim_process( peb );
+    ios_wow_window_release( peb );
+    wine_log_write( "[%s] the Windows process %s (peb=%p) is released: socket, child table, JIT allocations, guest window",
+                    tag, name, peb );
+    return 1;
+}
+
+static void *ios_storm_end_thread( void *arg )
+{
+    struct ios_storm_end a = *(struct ios_storm_end *)arg;
+    pthread_setname_np( "wine-storm-end" );
+    ios_end_child_process_sync( a.peb, a.status, "redeliv" );
     return NULL;
 }
 

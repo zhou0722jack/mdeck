@@ -72,14 +72,15 @@ with tempfile.TemporaryDirectory(prefix='madeira-app-link-') as folder:
     print('PASS real TLS objects require all six defined backend tables; disabled GnuTLS skips the check')
 
     # Compile the actual CEF owners, execute the production ar command, and
-    # link all six APIs. Other archive members are placeholders: this gate
+    # link their APIs. Other archive members are placeholders: this gate
     # specifically catches compiled-but-not-archived CEF translation units.
     cef = folder / 'cef-archive'
     cef.mkdir()
     archive_head = 'ar rcs "$OBJ_DIR/libntdll_unix.a"'
     archive_command = archive_head + native_build.split(archive_head, 1)[1].split('\n\n', 1)[0]
     members = re.findall(r'"\$OBJ_DIR/([^"/]+\.o)"', archive_command)
-    for member in ['steam_cef_guard.o', 'steam_cef_pools.o', 'steam_hotspot.o', 'steam_compile_log.o']:
+    real_modules = ['steam_cef_guard', 'steam_cef_pools', 'steam_hotspot', 'steam_compile_log', 'proc_qos_ios']
+    for member in [module + '.o' for module in real_modules] + ['virtual.o']:
         assert members.count(member) == 1, (member, 'required once in production archive')
     export_check = native_build.split('# Verify CEF APIs in the archive,', 1)[1]
     export_check = export_check[export_check.index('cef_symbols='):export_check.index('# End CEF export check.')]
@@ -90,7 +91,20 @@ with tempfile.TemporaryDirectory(prefix='madeira-app-link-') as folder:
                    input='void fixture_unused_archive_member(void) {}\n', text=True, check=True)
     for member in members:
         shutil.copyfile(empty, cef / member)
-    for module in ['steam_cef_guard', 'steam_cef_pools', 'steam_hotspot', 'steam_compile_log']:
+    # virtual_ios.c needs the full Wine runtime. Model only its exports and
+    # dependencies here, while compiling all standalone owners from production.
+    subprocess.run(['xcrun', 'clang', '-x', 'c', '-c', '-', '-o', str(cef / 'virtual.o')],
+                   input='''#include <stdint.h>
+volatile int ios_eco_gen = 1;
+void *ios_jit_current_peb(void) { return 0; }
+void ios_steam_cef_grants_mark_dead(void *peb) { (void)peb; }
+void ios_steam_cef_reap_dead(void) {}
+void ios_steam_cef_reap_dead_wait(uint64_t ms) { (void)ms; }
+int ios_steam_cef_has_va_footprint(void) { return 0; }
+void ios_steam_cef_reap_dead_for_game(int skip_grace) { (void)skip_grace; }
+void ios_dead_reclaim_register_peb(void *peb, int initial) { (void)peb; (void)initial; }
+''', text=True, check=True)
+    for module in real_modules:
         subprocess.run(['xcrun', 'clang', '-O2', '-fvisibility=hidden', '-c',
                         str(root / 'build/ntdll-unix' / (module + '.c')), '-o', str(cef / (module + '.o'))], check=True)
     subprocess.run(['bash', '-c', archive_probe, 'cef-archive', str(cef)], check=True)
@@ -102,6 +116,8 @@ with tempfile.TemporaryDirectory(prefix='madeira-app-link-') as folder:
 #include "steam_cef_pools.h"
 #include "steam_hotspot.h"
 #include "steam_compile_log.h"
+#include "proc_qos_ios.h"
+void ios_dead_reclaim_register_peb(void *peb, int initial);
 void madeira_steam_cef_address_failure(const char *run) { (void)run; }
 void madeira_steam_initial_window_failure(const char *run) { (void)run; }
 /* Runtime owners are deliberately placeholders in this archive fixture.
@@ -116,7 +132,8 @@ static volatile const uintptr_t required[] = {
     (uintptr_t)ios_steam_cef_spawn_blocked, (uintptr_t)ios_steam_cef_pool_forget,
     (uintptr_t)ios_steam_cef_pool_image, (uintptr_t)ios_steam_cef_pool_reserve,
     (uintptr_t)ios_steam_hotspot_set_main, (uintptr_t)ios_steam_hotspot_set_active, (uintptr_t)ios_steam_hotspot_configure,
-    (uintptr_t)ios_steam_compile_log_configure, (uintptr_t)ios_steam_compile_log_set_active
+    (uintptr_t)ios_steam_compile_log_configure, (uintptr_t)ios_steam_compile_log_set_active,
+    (uintptr_t)madeira_proc_qos_list, (uintptr_t)ios_dead_reclaim_register_peb
 };
 int main(void) { for (unsigned i=0;i<sizeof(required)/sizeof(required[0]);i++) assert(required[i]); return 0; }
 ''')
@@ -124,14 +141,14 @@ int main(void) { for (unsigned i=0;i<sizeof(required)/sizeof(required[0]);i++) a
                     str(cef / 'libntdll_unix.a'), '-o', str(cef / 'linked')]
     subprocess.run(link_command, check=True)
     subprocess.run([str(cef / 'linked')], check=True)
-    for missing in ['steam_cef_guard.o', 'steam_cef_pools.o', 'steam_hotspot.o', 'steam_compile_log.o']:
+    for missing in [module + '.o' for module in real_modules] + ['virtual.o']:
         subprocess.run(['xcrun', 'ar', '-d', str(cef / 'libntdll_unix.a'), missing], check=True)
         absent = subprocess.run(['bash', '-c', export_probe, 'cef-export', str(cef)], capture_output=True, text=True)
-        assert absent.returncode != 0 and 'is missing ios_steam_' in absent.stderr, absent.stderr
+        assert absent.returncode != 0 and 'is missing ' in absent.stderr, absent.stderr
         absent = subprocess.run(link_command, capture_output=True, text=True)
         assert absent.returncode != 0 and 'Undefined symbols' in absent.stderr, absent.stderr
         subprocess.run(['bash', '-c', archive_probe, 'cef-archive', str(cef)], check=True)
-    print('PASS real production archive contains CEF, hotspot and compile-log objects and links all APIs; omitting any owner fails export and link checks')
+    print('PASS production archive check covers real CEF, hotspot, compile-log and QoS objects plus virtual exports; omitting any owner fails export and link checks')
 
     def run_probe(name, source, flags=()):
         path = folder / name

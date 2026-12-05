@@ -278,10 +278,6 @@ enum SteamClient {
             allowInstalledClientSkips: entry.id != installerID
         )
         setenv("MADEIRA_CHILD_ARGS", "steam.exe " + childArguments, 1)
-        if owns(entry), entry.steamClientAppID != nil, entry.id != installerID, architecture == .x64 {
-            setenv("MADEIRA_CEF_HEADLESS", "1", 1)
-            LogStore.shared.log("[cef-mem-gate] headless Win64 Steam -applaunch active (MADEIRA_CEF_HEADLESS=1)")
-        }
         // Desktop shortcuts may already contain -applaunch and game flags.
         // Steam options belong before that selector, not among game options.
         if entry.desktop == true { setenv("MADEIRA_CHILD_ARGS_FIRST", "1", 1) }
