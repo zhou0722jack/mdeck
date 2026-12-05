@@ -30,6 +30,9 @@ def main():
         "void madeira_fg_release_memory(void)",
         "[framegen] released GPU textures (memory pressure / idle)",
         "lastExtraWait",
+        "waitStreak",
+        "lumaStep",
+        "hudDilated",
         "madeira_fg_pacing_v2(",
         "wait=%.1f ms",
     ):
@@ -38,7 +41,9 @@ def main():
     msl = "".join(ast.literal_eval(line.strip().removesuffix(";"))
                   for line in block.splitlines() if line.lstrip().startswith('"'))
     names = re.findall(r"(?:kernel|vertex|fragment)\s+\w+\s+(fg_\w+)\(", msl)
-    assert len(names) == 10, names
+    assert len(names) == 11, names
+    for expected in ("fg_luma_down", "fg_hud_dilate", "fg_motion_upsample"):
+        assert expected in names, names
     with tempfile.TemporaryDirectory(prefix="madeira-framegen-") as tmp:
         tmp = Path(tmp)
         metal = tmp / "framegen.metal"

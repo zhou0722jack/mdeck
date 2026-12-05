@@ -15,19 +15,18 @@ static inline MadeiraFGPacing madeira_fg_pacing_v2(double gap, double extra_wait
     double wait = fmax(0.0, extra_wait);
     double work_gap = gap > 0 ? fmax(0.001, gap - wait) : 0.0;
     double base_dt = cap > 0 ? cap : (1.0 / fmin((double)panel * 0.5, 60.0));
-    if (wait > 0.002) {
-        p.ema_dt = ema > 0 ? ema * 0.65 + base_dt * 0.35 : base_dt;
-    } else if (work_gap > 0 && work_gap <= 1.0 / 15.0) {
+    if (work_gap > 0 && work_gap <= 0.055) {
+        double sample = wait > 0.002 ? fmax(work_gap, base_dt) : work_gap;
         if (ema > 0) {
-            double alpha = work_gap < ema ? 0.30 : 0.12;
-            p.ema_dt = ema * (1.0 - alpha) + work_gap * alpha;
+            double alpha = wait > 0.002 ? 0.12 : (sample < ema ? 0.30 : 0.12);
+            p.ema_dt = ema * (1.0 - alpha) + sample * alpha;
         } else {
-            p.ema_dt = work_gap;
+            p.ema_dt = sample;
         }
     } else {
         p.ema_dt = ema;
     }
-    if (work_gap > 1.0 / 15.0 || gap > 0.12) p.bypass = 2;
+    if (work_gap > 0.055 || gap > 0.12 || (p.ema_dt > 0.045 && gap > 0)) p.bypass = 2;
     else if (cap > 0 && cap * 0.5 < 1.0 / (panel * 1.08)) p.bypass = 3;
     else if (cap == 0 && p.ema_dt > 0 && p.ema_dt < 1.0 / (panel * 0.78)) p.bypass = 1;
     p.target_dt = cap > 0 ? fmax(cap, p.ema_dt) : p.ema_dt;

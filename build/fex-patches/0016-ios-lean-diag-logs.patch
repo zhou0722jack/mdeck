@@ -2,10 +2,10 @@ diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/C
 index 98beb63..892d5a3 100644
 --- a/FEXCore/Source/Interface/Core/Core.cpp
 +++ b/FEXCore/Source/Interface/Core/Core.cpp
-@@ -128,6 +128,14 @@ static volatile uint64_t g_madeira_thr_last_rip[4] = {0,0,0,0};
+@@ -124,6 +124,14 @@ static volatile uint64_t g_madeira_thr_last_rip[4] = {0,0,0,0};
+ /* iOS-Madeira 2026-05-18 low-noise CompileBlock instrumentation counters. */
  static volatile uint64_t g_cb_total = 0;
  static volatile uint64_t g_cb_real_compiles = 0;
- static volatile uint64_t g_cb_bcache_hits = 0;
 +static bool IosLeanDiagCoreLogs() {
 +  static const bool Active = []() {
 +    const char* E = std::getenv("MADEIRA_LEAN_DIAG");

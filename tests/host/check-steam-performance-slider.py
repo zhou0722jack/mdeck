@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""Verify the Steam home performance slider model, config persistence and UI wiring."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+root = Path(__file__).resolve().parents[2]
+config_src = (root / "app/Madeira/MadeiraConfig.swift").read_text(encoding="utf-8")
+library_src = (root / "app/Madeira/Library.swift").read_text(encoding="utf-8")
+strings_json = json.loads((root / "app/Madeira/Localizable.xcstrings").read_text(encoding="utf-8"))
+
+failures = []
+
+
+def check(cond, msg):
+    print(("PASS: " if cond else "FAIL: ") + msg)
+    if not cond:
+        failures.append(msg)
+
+
+# 1. Source & localization wiring checks.
+home_slice = library_src[library_src.index("    var deckSteamHome:"):library_src.index("    var deckDesktop:")]
+check("DeckSteamPerformanceCard(refresh: settingsRefresh)" in home_slice,
+      "deckSteamCompanionPanel renders DeckSteamPerformanceCard")
+check("private struct DeckSteamPerformanceCard: View" in library_src,
+      "DeckSteamPerformanceCard is defined in Library.swift")
+check("DeckLiquidGlassSlider(value: sliderBinding, in: 0...3, step: 1)" in library_src,
+      "DeckSteamPerformanceCard uses DeckLiquidGlassSlider with 4 stops (0...3)")
+check('accessibilityIdentifier("steam-home-performance-slider")' in library_src,
+      "slider exposes accessibilityIdentifier")
+check('accessibilityIdentifier("steam-home-low-latency-toggle")' in library_src,
+      "low-latency toggle exposes accessibilityIdentifier")
+
+required_keys = [
+    "Performance mode",
+    "Power saver",
+    "Balanced",
+    "High performance",
+    "Maximum",
+    "Low latency 1F",
+    "30 FPS · Eco cores · Coolest",
+    "40 FPS · P-cores · Steady thermals",
+    "60 FPS · P-cores · Steady thermals",
+    "MAX · P-cores · Zero-probe overhead",
+    "MAX · Direct server · D3D12 fast paths",
+    "Applies on next Steam launch",
+    "1-frame queue",
+    "2-frame queue",
+]
+strings = strings_json["strings"]
+for key in required_keys:
+    zh = strings.get(key, {}).get("localizations", {}).get("zh-Hans", {}).get("stringUnit", {}).get("value")
+    check(bool(zh), f"Localizable.xcstrings has zh-Hans translation for {key!r}")
+
+# 2. Compile & execute the real MadeiraConfig.swift model on host.
+swift_test = config_src + r'''
+var failed = 0
+func expect(_ cond: Bool, _ what: String) {
+    print((cond ? "PASS: " : "FAIL: ") + what)
+    if !cond { failed += 1 }
+}
+
+let docs = MadeiraConfig.documents!
+try! FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
+let cfg = docs.appendingPathComponent("madeira.cfg")
+
+// Seed user runtime defaults + custom comment.
+let initial = """
+# User custom note
+pool = 1152
+donor-pool-mb = 6144
+swap-mb = 4096
+env.MADEIRA_SWAP_COVERAGE = classic
+env.MADEIRA_PROBES = light
+env.MADEIRA_PROBES = 1
+"""
+try! initial.write(to: cfg, atomically: true, encoding: .utf8)
+
+// Round-trip all 4 stops with both lowLatency states.
+for level in SteamPerformanceLevel.allCases {
+    for lowLatency in [false, true] {
+        expect(SteamPerformancePreset.applyGlobal(level: level, lowLatency: lowLatency, at: cfg),
+               "applyGlobal succeeds for level=\(level.rawValue) lowLatency=\(lowLatency)")
+        let text1 = try! String(contentsOf: cfg, encoding: .utf8)
+        let parsed = MadeiraConfig.parse(text1)
+        let fps = level.preferredFPSMode(has30Cap: true, has40Cap: true)
+        expect(SteamPerformancePreset.detectLevel(global: parsed, profile: "", fpsMode: fps) == level,
+               "detectLevel round-trips level=\(level.rawValue) lowLatency=\(lowLatency)")
+        expect(SteamPerformancePreset.isLowLatency(global: parsed, profile: "") == lowLatency,
+               "isLowLatency round-trips level=\(level.rawValue) lowLatency=\(lowLatency)")
+        expect(parsed["pool"] == "1152" && parsed["donor-pool-mb"] == "6144" && parsed["swap-mb"] == "4096"
+               && parsed["env.MADEIRA_SWAP_COVERAGE"] == "classic" && text1.contains("# User custom note"),
+               "preserves memory/swap settings and comments for level=\(level.rawValue)")
+        expect(parsed["env.MADEIRA_PROBES"] == "0" && parsed["env.MADEIRA_FRAME_STATS"] == "0"
+               && parsed["env.MADEIRA_LEAN_DIAG"] == "1" && parsed["env.MADEIRA_CEF_VERBOSE"] == "0",
+               "disables diagnostic probes for level=\(level.rawValue)")
+        expect(parsed["env.MADEIRA_D3D11_GETDATA_BACKOFF"] == "1"
+               && parsed["env.MADEIRA_D3D11_MAX_LATENCY"] == (lowLatency ? "1" : "2"),
+               "writes Build 106 D3D11 backoff and latency=\(lowLatency ? 1 : 2)")
+        expect(text1.components(separatedBy: "env.MADEIRA_PROBES").count == 2,
+               "deduplicates repeated keys for level=\(level.rawValue)")
+
+        // Repeated apply is idempotent.
+        expect(SteamPerformancePreset.applyGlobal(level: level, lowLatency: lowLatency, at: cfg),
+               "second applyGlobal succeeds for level=\(level.rawValue)")
+        let text2 = try! String(contentsOf: cfg, encoding: .utf8)
+        expect(text2 == text1, "applyGlobal is idempotent for level=\(level.rawValue) lowLatency=\(lowLatency)")
+    }
+}
+
+// Verify 60 Hz device (has40Cap == false) balanced detection & FPS mapping.
+expect(SteamPerformanceLevel.powerSaver.preferredFPSMode(has30Cap: true, has40Cap: false) == 3, "powerSaver 30 FPS when supported")
+expect(SteamPerformanceLevel.powerSaver.preferredFPSMode(has30Cap: false, has40Cap: false) == 1, "powerSaver falls back to 60 FPS without 30 cap")
+expect(SteamPerformanceLevel.balanced.preferredFPSMode(has30Cap: true, has40Cap: true) == 4, "balanced picks 40 FPS on 120 Hz")
+expect(SteamPerformanceLevel.balanced.preferredFPSMode(has30Cap: true, has40Cap: false) == 1, "balanced picks 60 FPS on 60 Hz")
+expect(SteamPerformanceLevel.performance.preferredFPSMode(has30Cap: true, has40Cap: true) == 0, "performance picks Display MAX")
+expect(SteamPerformanceLevel.maximum.preferredFPSMode(has30Cap: true, has40Cap: true) == 0, "maximum picks Display MAX")
+
+// Verify explicit Madsync (inproc-sync = 1) is never clobbered by MADEIRA_FASTSYNC.
+let madsyncCfg = docs.appendingPathComponent("madsync.cfg")
+try! "inproc-sync = 1\npool = 1152\n".write(to: madsyncCfg, atomically: true, encoding: .utf8)
+expect(SteamPerformancePreset.applyGlobal(level: .maximum, lowLatency: true, at: madsyncCfg), "applyGlobal on Madsync cfg")
+let madsyncParsed = MadeiraConfig.parse(try! String(contentsOf: madsyncCfg, encoding: .utf8))
+expect(madsyncParsed["inproc-sync"] == "1" && madsyncParsed["env.MADEIRA_FASTSYNC"] == nil,
+       "explicit Madsync is preserved without injecting MADEIRA_FASTSYNC")
+
+// Verify Steam profile override cleanup strips stale diagnostic/latency overrides while preserving unrelated FEX keys.
+let dirtyProfile = """
+# Steam custom profile
+env.MADEIRA_FEX_L1_HASH = 1
+env.MADEIRA_PROBES = light
+env.MADEIRA_FRAME_STATS = 1
+env.MADEIRA_D3D11_MAX_LATENCY = 3
+env.MADEIRA_FEX_DFE_REUSE = 1
+"""
+let cleaned = SteamPerformancePreset.cleanedProfileText(dirtyProfile)
+let cleanedMap = MadeiraConfig.parse(cleaned)
+expect(cleaned.contains("# Steam custom profile")
+       && cleanedMap["env.MADEIRA_FEX_L1_HASH"] == "1"
+       && cleanedMap["env.MADEIRA_FEX_DFE_REUSE"] == "1",
+       "cleanedProfileText preserves comments and unrelated Steam FEX settings")
+expect(cleanedMap["env.MADEIRA_PROBES"] == nil
+       && cleanedMap["env.MADEIRA_FRAME_STATS"] == nil
+       && cleanedMap["env.MADEIRA_D3D11_MAX_LATENCY"] == nil,
+       "cleanedProfileText strips stale diagnostic and latency overrides")
+
+let onlyManaged = "env.MADEIRA_PROBES = light\nenv.MADEIRA_FRAME_STATS = 1\n"
+expect(SteamPerformancePreset.cleanedProfileText(onlyManaged) == "",
+       "cleanedProfileText returns empty string when only managed keys existed")
+
+exit(failed == 0 ? 0 : 1)
+'''
+
+with tempfile.TemporaryDirectory() as tmp:
+    src = Path(tmp) / "test.swift"
+    src.write_text(swift_test, encoding="utf-8")
+    env = os.environ.copy()
+    env["HOME"] = tmp
+    env.pop("MADEIRA_DOCS_DIR", None)
+    env.pop("CFFIXED_USER_HOME", None)
+    res = subprocess.run(["swift", str(src)], env=env)
+    check(res.returncode == 0, "Swift runtime checks for SteamPerformancePreset")
+
+sys.exit(0 if not failures else 1)

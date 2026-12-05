@@ -3640,7 +3640,7 @@ struct LibraryView: View {
         deckLayout
             .toolbar(.hidden, for: .navigationBar)
             .modifier(LibrarySheets(model: model, browser: $browser, selected: $selected, play: play, jit: jit))
-            .sheet(item: $deckSettingsPage) { route in
+            .sheet(item: $deckSettingsPage, onDismiss: { settingsRefresh += 1 }) { route in
                 if route.page == .steam {
                     LibraryDetail(entry: SteamClient.settingsEntry, play: play, scope: .steamGlobal)
                 } else {
@@ -4400,6 +4400,22 @@ private extension LibraryView {
                 .overlay(alignment: .bottom) { Rectangle().fill(palette.line).frame(height: 1) }
             if wide {
                 ScrollView(showsIndicators: false) {
+                    VStack(spacing: 14) {
+                        DeckSteamPerformanceCard(refresh: settingsRefresh)
+                        DeckSteamRecentCard(
+                            play: play,
+                            openLibrary: { navigateDeck(to: .library) },
+                            openSignIn: { deckSteamAccount = true },
+                            openWorkshop: { deckWorkshop = true },
+                            openEntry: { selected = $0 },
+                            embedded: true
+                        )
+                    }
+                    .padding(16)
+                }
+            } else {
+                VStack(spacing: 14) {
+                    DeckSteamPerformanceCard(refresh: settingsRefresh)
                     DeckSteamRecentCard(
                         play: play,
                         openLibrary: { navigateDeck(to: .library) },
@@ -4408,17 +4424,7 @@ private extension LibraryView {
                         openEntry: { selected = $0 },
                         embedded: true
                     )
-                    .padding(16)
                 }
-            } else {
-                DeckSteamRecentCard(
-                    play: play,
-                    openLibrary: { navigateDeck(to: .library) },
-                    openSignIn: { deckSteamAccount = true },
-                    openWorkshop: { deckWorkshop = true },
-                    openEntry: { selected = $0 },
-                    embedded: true
-                )
                 .padding(16)
             }
         }
@@ -5400,6 +5406,250 @@ private struct DeckSteamKPIStrip: View {
     }
 }
 
+private struct DeckSteamPerformanceCard: View {
+    var refresh: Int
+    @Environment(\.deckPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @ObservedObject private var library = LibraryModel.shared
+    @ObservedObject private var appearance = DeckAppearance.shared
+    @State private var level: SteamPerformanceLevel = .balanced
+    @State private var lowLatency: Bool = false
+
+    private var locked: Bool { library.current != nil || library.startingScreen }
+    private var motion: Animation? {
+        reduceMotion || !appearance.animations ? nil : .spring(duration: 0.28, bounce: 0.14)
+    }
+
+    private func tint(for target: SteamPerformanceLevel) -> Color {
+        switch target {
+        case .powerSaver:
+            return palette.isLight
+                ? Color(red: 5 / 255, green: 150 / 255, blue: 105 / 255)
+                : Color(red: 52 / 255, green: 211 / 255, blue: 153 / 255)
+        case .balanced:
+            return palette.isLight
+                ? Color(red: 2 / 255, green: 132 / 255, blue: 199 / 255)
+                : Color(red: 56 / 255, green: 189 / 255, blue: 248 / 255)
+        case .performance:
+            return palette.isLight
+                ? Color(red: 217 / 255, green: 119 / 255, blue: 6 / 255)
+                : Color(red: 251 / 255, green: 191 / 255, blue: 36 / 255)
+        case .maximum:
+            return palette.isLight
+                ? Color(red: 220 / 255, green: 38 / 255, blue: 38 / 255)
+                : Color(red: 249 / 255, green: 115 / 255, blue: 22 / 255)
+        }
+    }
+
+    private func symbol(for target: SteamPerformanceLevel) -> String {
+        switch target {
+        case .powerSaver: return "leaf.fill"
+        case .balanced: return "gauge.with.dots.needle.50percent"
+        case .performance: return "bolt.fill"
+        case .maximum: return "flame.fill"
+        }
+    }
+
+    private func title(for target: SteamPerformanceLevel) -> String {
+        switch target {
+        case .powerSaver: return L("Power saver")
+        case .balanced: return L("Balanced")
+        case .performance: return L("High performance")
+        case .maximum: return L("Maximum")
+        }
+    }
+
+    private var summary: String {
+        if locked { return L("Applies on next Steam launch") }
+        switch level {
+        case .powerSaver:
+            return L("30 FPS · Eco cores · Coolest")
+        case .balanced:
+            return ProMotionIntent.has40Cap
+                ? L("40 FPS · P-cores · Steady thermals")
+                : L("60 FPS · P-cores · Steady thermals")
+        case .performance:
+            return L("MAX · P-cores · Zero-probe overhead")
+        case .maximum:
+            return L("MAX · Direct server · D3D12 fast paths")
+        }
+    }
+
+    private func syncFromDisk() {
+        let global = MadeiraConfig.all()
+        let profileText = GameProfile(windowsPath: SteamClient.settingsWindowsExecutable).text
+        let entry = SteamClient.settingsEntry
+        level = SteamPerformancePreset.detectLevel(global: global, profile: profileText, fpsMode: entry.fpsMode)
+        lowLatency = SteamPerformancePreset.isLowLatency(global: global, profile: profileText)
+    }
+
+    private func applySelection(level nextLevel: SteamPerformanceLevel, lowLatency nextLowLatency: Bool) {
+        SteamPerformancePreset.applyGlobal(level: nextLevel, lowLatency: nextLowLatency)
+        let profile = GameProfile(windowsPath: SteamClient.settingsWindowsExecutable)
+        let cleaned = SteamPerformancePreset.cleanedProfileText(profile.text)
+        if cleaned != profile.text {
+            profile.text = cleaned
+        }
+        var entry = SteamClient.settingsEntry
+        let targetFPS = nextLevel.preferredFPSMode(
+            has30Cap: ProMotionIntent.has30Cap,
+            has40Cap: ProMotionIntent.has40Cap
+        )
+        let needsSave = entry.fpsMode != targetFPS
+            || entry.autoCompanionEco != true
+            || !library.entries.contains(where: { $0.id == SteamClient.clientID })
+        if needsSave {
+            entry.fpsMode = targetFPS
+            entry.autoCompanionEco = true
+            library.save(entry)
+        }
+        LogStore.shared.log(
+            "[steam-perf] level=\(nextLevel.rawValue) fpsMode=\(targetFPS) lowLatency=\(nextLowLatency ? 1 : 0)"
+        )
+    }
+
+    private func selectLevel(_ nextLevel: SteamPerformanceLevel) {
+        guard !locked, nextLevel != level else { return }
+        UISelectionFeedbackGenerator().selectionChanged()
+        withAnimation(motion) { level = nextLevel }
+        applySelection(level: nextLevel, lowLatency: lowLatency)
+    }
+
+    private func toggleLowLatency() {
+        guard !locked else { return }
+        let next = !lowLatency
+        UISelectionFeedbackGenerator().selectionChanged()
+        withAnimation(motion) { lowLatency = next }
+        applySelection(level: level, lowLatency: next)
+    }
+
+    var body: some View {
+        let accent = tint(for: level)
+        let sliderBinding = Binding<Double>(
+            get: { Double(level.rawValue) },
+            set: { raw in
+                let idx = min(SteamPerformanceLevel.maximum.rawValue, max(SteamPerformanceLevel.powerSaver.rawValue, Int(raw.rounded())))
+                if let next = SteamPerformanceLevel(rawValue: idx) {
+                    selectLevel(next)
+                }
+            }
+        )
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: symbol(for: level))
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(accent)
+                    .frame(width: 26, height: 26)
+                    .background(accent.opacity(palette.isLight ? 0.14 : 0.20), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                Text(L("Performance mode"))
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(palette.text)
+                Spacer(minLength: 4)
+                Text(title(for: level))
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(accent)
+                    .padding(.horizontal, 10)
+                    .frame(height: 24)
+                    .background(accent.opacity(palette.isLight ? 0.13 : 0.20), in: Capsule())
+            }
+
+            VStack(spacing: 6) {
+                DeckLiquidGlassSlider(value: sliderBinding, in: 0...3, step: 1)
+                    .tint(accent)
+                    .disabled(locked)
+                    .accessibilityLabel(L("Performance mode"))
+                    .accessibilityValue(title(for: level))
+                    .accessibilityIdentifier("steam-home-performance-slider")
+
+                HStack(spacing: 0) {
+                    ForEach(SteamPerformanceLevel.allCases) { stop in
+                        let selected = stop == level
+                        let alignment: Alignment = stop == .powerSaver ? .leading : (stop == .maximum ? .trailing : .center)
+                        Button { selectLevel(stop) } label: {
+                            Text(title(for: stop))
+                                .font(.caption2.weight(selected ? .bold : .medium))
+                                .foregroundStyle(selected ? tint(for: stop) : palette.muted)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                                .frame(maxWidth: .infinity, alignment: alignment)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(locked)
+                    }
+                }
+            }
+
+            HStack(spacing: 8) {
+                Text(summary)
+                    .font(.caption2)
+                    .foregroundStyle(palette.muted)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.82)
+                Spacer(minLength: 4)
+                lowLatencyChip(accent: accent)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(
+            palette.raised.opacity(palette.isLight ? 0.56 : 0.58),
+            in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .stroke(level == .maximum ? accent.opacity(0.32) : palette.line, lineWidth: 1)
+        )
+        .opacity(locked ? 0.72 : 1)
+        .accessibilityIdentifier("steam-home-performance-card")
+        .onAppear { syncFromDisk() }
+        .onChange(of: refresh) { _, _ in syncFromDisk() }
+        .onChange(of: library.entries.first(where: { $0.id == SteamClient.clientID })?.fpsMode) { _, _ in
+            syncFromDisk()
+        }
+    }
+
+    @ViewBuilder
+    private func lowLatencyChip(accent: Color) -> some View {
+        let label = HStack(spacing: 4) {
+            Image(systemName: lowLatency ? "bolt.horizontal.fill" : "timer")
+                .font(.system(size: 10, weight: .semibold))
+            Text(L("Low latency 1F"))
+                .font(.caption2.weight(.semibold))
+                .lineLimit(1)
+        }
+        .foregroundStyle(lowLatency ? accent : palette.muted)
+        .padding(.horizontal, 9)
+        .frame(height: 24)
+
+        Button(action: toggleLowLatency) {
+            if #available(iOS 26.0, *), !reduceTransparency {
+                label
+                    .glassEffect(
+                        lowLatency ? .regular.tint(accent.opacity(0.22)).interactive() : .clear.interactive(),
+                        in: Capsule()
+                    )
+            } else {
+                label
+                    .background(
+                        lowLatency ? accent.opacity(palette.isLight ? 0.14 : 0.22) : palette.surface,
+                        in: Capsule()
+                    )
+                    .overlay(
+                        Capsule().stroke(lowLatency ? accent.opacity(0.45) : palette.line, lineWidth: 1)
+                    )
+            }
+        }
+        .buttonStyle(.plain)
+        .disabled(locked)
+        .accessibilityLabel(L("Low latency 1F"))
+        .accessibilityValue(lowLatency ? L("1-frame queue") : L("2-frame queue"))
+        .accessibilityIdentifier("steam-home-low-latency-toggle")
+    }
+}
+
 private struct DeckSteamRecentCard: View {
     var play: (LibraryEntry) -> Void
     var openLibrary: () -> Void
@@ -5730,7 +5980,6 @@ struct LibraryDetail: View {
     /// Settings › Sync engine, read when the details open: the fastsync switches
     /// below only apply while it is Fastsync.
     @State private var syncEngine = SyncEngine.current
-    @State private var fexBlockCacheStats = FEXBlockCacheStorage.stats()
     /// madeira-bcd: one storage for a game's own options -- where the fork keeps
     /// them and BCDLaunch exports them at every launch (library, Madeira Dock,
     /// Home Screen shortcuts): AVX, NVIDIA and Wine's C++ runtime in LibraryPrefs,
@@ -6373,35 +6622,6 @@ struct LibraryDetail: View {
                 .disabled(model.current != nil || model.startingScreen ||
                           !SteamDualCodeSegmentsSettings.enabled(global: MadeiraConfig.all(), profile: bcd.configText))
                 .accessibilityIdentifier("steam-dual-owner-migration")
-                Toggle("Persistent JIT code cache", isOn: Binding(get: {
-                    FEXBlockCacheSettings.enabled(global: MadeiraConfig.all(), profile: bcd.configText)
-                }, set: { enabled in
-                    let file = GameProfile(windowsPath: entry.windowsPath)
-                    let text = FEXBlockCacheSettings.text(file.text, enabled: enabled)
-                    file.text = text
-                    guard file.text == text else {
-                        error = L("The persistent JIT code cache setting could not be saved."); return
-                    }
-                    reloadBCD()
-                }))
-                .disabled(model.current != nil || model.startingScreen)
-                .accessibilityIdentifier("steam-fex-block-cache")
-                Text("Save translated x86-to-ARM64 code blocks on disk across launches to speed up Steam and game startups. On by default; takes effect on the next Steam launch. Games following this profile inherit the choice.")
-                    .font(.footnote).foregroundStyle(.secondary)
-                LabeledContent("JIT code cache size", value: fexBlockCacheStats.files == 0
-                    ? L("Empty")
-                    : ByteCountFormatter.string(fromByteCount: Int64(clamping: fexBlockCacheStats.bytes), countStyle: .file))
-                    .onAppear { fexBlockCacheStats = FEXBlockCacheStorage.stats() }
-                Button("Clear JIT code cache", role: .destructive) {
-                    do {
-                        try FEXBlockCacheStorage.clear()
-                        fexBlockCacheStats = FEXBlockCacheStorage.stats()
-                    } catch {
-                        self.error = L("The JIT code cache could not be cleared.")
-                    }
-                }
-                .disabled(model.current != nil || model.startingScreen || fexBlockCacheStats.files == 0)
-                .accessibilityIdentifier("steam-fex-block-cache-clear")
             }
             Section("Diagnostics") {
                 Toggle("Compilation reason logging", isOn: Binding(get: {

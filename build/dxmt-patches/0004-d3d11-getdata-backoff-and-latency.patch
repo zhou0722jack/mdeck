@@ -1,0 +1,339 @@
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index 0635a0d..b64f7a2 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -6,6 +6,8 @@
+ #include "d3d11_context_impl.cpp"
+ #include "dxmt_context.hpp"
+ #include "dxmt_staging.hpp"
++#include "util_env.hpp"
++#include <cstdlib>
+ 
+ namespace dxmt {
+ struct ContextInternalState {
+@@ -420,6 +422,31 @@ public:
+     }
+   }
+ 
++  static bool GetDataBackoffEnabled() {
++    static const bool enabled = []() {
++      auto v = env::getEnvVar("MADEIRA_D3D11_GETDATA_BACKOFF");
++      return v != "0";
++    }();
++    return enabled;
++  }
++
++  static void SleepShortUs(int64_t usec) {
++    using PFN_NtDelayExecution = LONG (NTAPI *)(BOOLEAN, const LARGE_INTEGER *);
++    static const PFN_NtDelayExecution fn = []() -> PFN_NtDelayExecution {
++      HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
++      return ntdll ? reinterpret_cast<PFN_NtDelayExecution>(
++                         GetProcAddress(ntdll, "NtDelayExecution"))
++                   : nullptr;
++    }();
++    if (fn) {
++      LARGE_INTEGER interval;
++      interval.QuadPart = -(usec * 10);
++      fn(FALSE, &interval);
++    } else {
++      ::Sleep(1);
++    }
++  }
++
+   HRESULT
+   STDMETHODCALLTYPE
+   GetData(ID3D11Asynchronous *pAsync, void *pData, UINT DataSize, UINT GetDataFlags) override {
+@@ -430,80 +457,121 @@ public:
+     if (DataSize && DataSize != pAsync->GetDataSize())
+       return E_INVALIDARG;
+ 
+-    HRESULT hr = S_FALSE;
+-
+     D3D11_QUERY_DESC desc;
+     ((ID3D11Query *)pAsync)->GetDesc(&desc);
+-    switch (desc.Query) {
+-    case D3D11_QUERY_EVENT:
+-    case D3D11_QUERY_TIMESTAMP:
+-    case D3D11_QUERY_TIMESTAMP_DISJOINT: {
+-      switch (static_cast<MTLD3D11EventQuery *>(pAsync)->CheckEventState(cmd_queue.SignaledEventSeqId())) {
+-      case EventState::Pending:
++    if (desc.Query == D3D11_QUERY_PIPELINE_STATISTICS) {
++      if (pData) {
++        (*static_cast<D3D11_QUERY_DATA_PIPELINE_STATISTICS *>(pData)) = {};
++      }
++      return S_OK;
++    }
++
++    auto evaluate = [&](UINT &flags_io) -> HRESULT {
++      HRESULT status = S_FALSE;
++      switch (desc.Query) {
++      case D3D11_QUERY_EVENT:
++      case D3D11_QUERY_TIMESTAMP:
++      case D3D11_QUERY_TIMESTAMP_DISJOINT: {
++        switch (static_cast<MTLD3D11EventQuery *>(pAsync)->CheckEventState(cmd_queue.SignaledEventSeqId())) {
++        case EventState::Pending:
++          break;
++        case EventState::Stall:
++          flags_io &= ~D3D11_ASYNC_GETDATA_DONOTFLUSH;
++          break;
++        case EventState::Signaled:
++          status = S_OK;
++          break;
++        case EventState::Invalid:
++          return DXGI_ERROR_INVALID_CALL;
++        }
+         break;
+-      case EventState::Stall:
+-        GetDataFlags &= ~D3D11_ASYNC_GETDATA_DONOTFLUSH;
++      }
++      default:
+         break;
+-      case EventState::Signaled:
+-        hr = S_OK;
++      }
++      switch (desc.Query) {
++      case D3D11_QUERY_EVENT: {
++        if (pData)
++          *static_cast<BOOL *>(pData) = (status == S_OK);
+         break;
+-      case EventState::Invalid:
+-        return DXGI_ERROR_INVALID_CALL;
+       }
+-      break;
+-    }
+-    default:
+-      break;
+-    }
+-    switch (desc.Query) {
+-    case D3D11_QUERY_EVENT: {
+-      if (pData)
+-        *static_cast<BOOL *>(pData) = (hr == S_OK);
+-      break;
+-    }
+-    case D3D11_QUERY_OCCLUSION: {
+-      uint64_t null_data;
+-      uint64_t *data_ptr = pData ? (uint64_t *)pData : &null_data;
+-      hr = ((IMTLD3DOcclusionQuery *)pAsync)->GetData(data_ptr);
+-      break;
+-    }
+-    case D3D11_QUERY_OCCLUSION_PREDICATE: {
+-      BOOL null_data;
+-      BOOL *data_ptr = pData ? (BOOL *)pData : &null_data;
+-      hr = ((IMTLD3DOcclusionQuery *)pAsync)->GetData(data_ptr);
+-      break;
+-    }
+-    case D3D11_QUERY_TIMESTAMP: {
+-      if (pData)
+-        *static_cast<UINT64 *>(pData) = 0;
+-      break;
+-    }
+-    case D3D11_QUERY_TIMESTAMP_DISJOINT: {
+-      if (pData) {
+-        (*static_cast<D3D11_QUERY_DATA_TIMESTAMP_DISJOINT *>(pData)) = {1'000'000'000, FALSE};
++      case D3D11_QUERY_OCCLUSION: {
++        uint64_t null_data;
++        uint64_t *data_ptr = pData ? (uint64_t *)pData : &null_data;
++        status = ((IMTLD3DOcclusionQuery *)pAsync)->GetData(data_ptr);
++        break;
+       }
+-      break;
+-    }
+-    case D3D11_QUERY_PIPELINE_STATISTICS: {
+-      if (pData) {
+-        (*static_cast<D3D11_QUERY_DATA_PIPELINE_STATISTICS *>(pData)) = {};
++      case D3D11_QUERY_OCCLUSION_PREDICATE: {
++        BOOL null_data;
++        BOOL *data_ptr = pData ? (BOOL *)pData : &null_data;
++        status = ((IMTLD3DOcclusionQuery *)pAsync)->GetData(data_ptr);
++        break;
+       }
+-      return S_OK;
+-    }
+-    default:
+-      ERR("Unknown query type ", desc.Query);
+-      return E_FAIL;
++      case D3D11_QUERY_TIMESTAMP: {
++        if (pData)
++          *static_cast<UINT64 *>(pData) = 0;
++        break;
++      }
++      case D3D11_QUERY_TIMESTAMP_DISJOINT: {
++        if (pData) {
++          (*static_cast<D3D11_QUERY_DATA_TIMESTAMP_DISJOINT *>(pData)) = {1'000'000'000, FALSE};
++        }
++        break;
++      }
++      default:
++        ERR("Unknown query type ", desc.Query);
++        return E_FAIL;
++      }
++      return status;
++    };
++
++    HRESULT hr = evaluate(GetDataFlags);
++    if (hr != S_FALSE) {
++      last_poll_async_.store(nullptr, std::memory_order_relaxed);
++      poll_spin_count_.store(0, std::memory_order_relaxed);
++      return hr;
+     }
+-    if (hr == S_FALSE)   /* ml1254 */
+-      (desc.Query == D3D11_QUERY_EVENT || desc.Query == D3D11_QUERY_TIMESTAMP ||
+-               desc.Query == D3D11_QUERY_TIMESTAMP_DISJOINT
+-           ? g_perf.polls_event
+-           : g_perf.polls_other)
+-          .fetch_add(1, std::memory_order_relaxed);
+-    if (hr == S_FALSE && (GetDataFlags & D3D11_ASYNC_GETDATA_DONOTFLUSH) == 0) {
++
++    /* ml1254 */
++    (desc.Query == D3D11_QUERY_EVENT || desc.Query == D3D11_QUERY_TIMESTAMP ||
++             desc.Query == D3D11_QUERY_TIMESTAMP_DISJOINT
++         ? g_perf.polls_event
++         : g_perf.polls_other)
++        .fetch_add(1, std::memory_order_relaxed);
++
++    if ((GetDataFlags & D3D11_ASYNC_GETDATA_DONOTFLUSH) == 0) {
+       cmd_queue.CurrentFrameStatistics().event_stall++;
+       Flush();
+     }
++
++    if (GetDataBackoffEnabled()) {
++      uint32_t spins = 1;
++      if (last_poll_async_.load(std::memory_order_relaxed) == pAsync) {
++        spins = poll_spin_count_.fetch_add(1, std::memory_order_relaxed) + 1;
++      } else {
++        last_poll_async_.store(pAsync, std::memory_order_relaxed);
++        poll_spin_count_.store(1, std::memory_order_relaxed);
++      }
++      // First 4 polls stay zero-overhead for non-blocking single-probe callers.
++      // Sustained spin-wait loops (e.g. UnityGfxDeviceWorker) yield briefly then
++      // park off-CPU via sub-ms NtDelayExecution, and re-check immediately on wake.
++      if (spins > 4) {
++        if (spins == 8 && (GetDataFlags & D3D11_ASYNC_GETDATA_DONOTFLUSH) != 0) {
++          Flush();
++        }
++        if (spins <= 12) {
++          this_thread::yield();
++        } else {
++          SleepShortUs(spins < 24 ? 150 : 300);
++        }
++        UINT recheck_flags = GetDataFlags | D3D11_ASYNC_GETDATA_DONOTFLUSH;
++        hr = evaluate(recheck_flags);
++        if (hr != S_FALSE) {
++          last_poll_async_.store(nullptr, std::memory_order_relaxed);
++          poll_spin_count_.store(0, std::memory_order_relaxed);
++        }
++      }
++    }
+     return hr;
+   }
+ 
+@@ -647,6 +715,8 @@ private:
+   bool ignore_map_flag_no_wait_;
+   uint64_t staging_rename_budget_;
+   uint64_t staging_rename_refusals_ = 0;
++  std::atomic<void *> last_poll_async_ = nullptr;
++  std::atomic<uint32_t> poll_spin_count_ = 0;
+ };
+ 
+ std::unique_ptr<MTLD3D11DeviceContextBase>
+diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
+index 3cb10ab..189c5b7 100644
+--- a/src/d3d11/d3d11_device.cpp
++++ b/src/d3d11/d3d11_device.cpp
+@@ -22,6 +22,8 @@
+ #include "ftl.hpp"
+ #include "d3d11_resource.hpp"
+ #include "dxgi_object.hpp"
++#include "util_env.hpp"
++#include <cstdlib>
+ #include <memory>
+ #include <mutex>
+ #include <vector>
+@@ -1296,12 +1298,29 @@ class MTLD3D11DXGIDevice final : public MTLDXGIObject<IMTLDXGIDevice> {
+ public:
+   friend class MTLDXGIMetalLayerFactory;
+ 
++  static UINT GetMadeiraMaxFrameLatencyCap() {
++    static const UINT cap = []() -> UINT {
++      auto v = env::getEnvVar("MADEIRA_D3D11_MAX_LATENCY");
++      if (v.empty())
++        return 2; // Default cap 2 (down from 3) cuts 1 full frame of GPU-bound latency.
++      int parsed = std::atoi(v.c_str());
++      if (parsed <= 0)
++        return 0; // 0 disables the cap (stock behavior).
++      return static_cast<UINT>(parsed > 16 ? 16 : parsed);
++    }();
++    return cap;
++  }
++
+   MTLD3D11DXGIDevice(std::unique_ptr<Device> &&device, IMTLDXGIAdapter *adapter,
+                      D3D_FEATURE_LEVEL feature_level, UINT feature_flags)
+       : adapter_(adapter), device(std::move(device)),
+         cmd_queue_(this->device->queue()),
+         d3d11_device_(this, adapter, feature_level, feature_flags,
+                       *this->device.get()) {
++    UINT latency_cap = GetMadeiraMaxFrameLatencyCap();
++    if (latency_cap > 0 && cmd_queue_.GetMaxLatency() > latency_cap) {
++      cmd_queue_.SetMaxLatency(latency_cap);
++    }
+     if (adapter_->GetLocalD3DKMT()) {
+       D3DKMT_CREATEDEVICE create = {};
+       create.hAdapter = adapter_->GetLocalD3DKMT();
+@@ -1407,6 +1426,10 @@ public:
+   }
+ 
+   HRESULT STDMETHODCALLTYPE SetMaximumFrameLatency(UINT MaxLatency) override {
++    UINT latency_cap = GetMadeiraMaxFrameLatencyCap();
++    if (latency_cap > 0 && (MaxLatency == 0 || MaxLatency > latency_cap)) {
++      MaxLatency = latency_cap;
++    }
+     cmd_queue_.SetMaxLatency(MaxLatency);
+     return S_OK;
+   }
+diff --git a/src/d3d11/d3d11_query.hpp b/src/d3d11/d3d11_query.hpp
+index c7ab42c..5683833 100644
+--- a/src/d3d11/d3d11_query.hpp
++++ b/src/d3d11/d3d11_query.hpp
+@@ -119,7 +119,9 @@ enum class EventState {
+   Invalid,
+ };
+ 
+-constexpr size_t kEventStallThreshold = 64;
++// Trigger automatic flush before GetData cooperative sleep backoff begins (poll #13)
++// so callers polling with D3D11_ASYNC_GETDATA_DONOTFLUSH never sleep on an unsubmitted chunk.
++constexpr size_t kEventStallThreshold = 8;
+ 
+ struct MTLD3D11EventQuery : public ID3D11Query {
+   virtual void Issue(uint64_t current_seq_id) = 0;
+diff --git a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
+index aeb3673..e988c60 100644
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -1013,10 +1013,27 @@ public:
+     return S_OK;
+   };
+ 
++  static UINT GetMadeiraSwapchainLatencyCap() {
++    static const UINT cap = []() -> UINT {
++      auto v = env::getEnvVar("MADEIRA_D3D11_MAX_LATENCY");
++      if (v.empty())
++        return 2;
++      int parsed = std::atoi(v.c_str());
++      if (parsed <= 0)
++        return 0;
++      return static_cast<UINT>(parsed > DXGI_MAX_SWAP_CHAIN_BUFFERS ? DXGI_MAX_SWAP_CHAIN_BUFFERS : parsed);
++    }();
++    return cap;
++  }
++
+   HRESULT STDMETHODCALLTYPE SetMaximumFrameLatency(UINT max_latency) override {
+     if (max_latency == 0 || max_latency > DXGI_MAX_SWAP_CHAIN_BUFFERS) {
+       return E_INVALIDARG;
+     }
++    UINT latency_cap = GetMadeiraSwapchainLatencyCap();
++    if (latency_cap > 0 && max_latency > latency_cap) {
++      max_latency = latency_cap;
++    }
+     if (max_latency > frame_latency) {
+       ReleaseSemaphore(present_semaphore_, max_latency - frame_latency,
+                        nullptr);

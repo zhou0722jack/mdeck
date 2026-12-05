@@ -106,60 +106,6 @@ enum SteamDFEScratchSettings {
     }
 }
 
-/// Persistent per-module FEX JIT code cache (default on, stored in Wine AppData).
-enum FEXBlockCacheSettings {
-    static let key = "env.MADEIRA_FEX_BLOCK_CACHE"
-
-    static func enabled(global: [String: String], profile: String) -> Bool {
-        global.merging(MadeiraConfig.parse(profile)) { _, own in own }[key] != "0"
-    }
-
-    static func text(_ previous: String, enabled: Bool) -> String {
-        SteamDualCodeSegmentsSettings.text(previous, enabled: enabled, key: key)
-    }
-}
-
-enum FEXBlockCacheStorage {
-    static let relativePath = "drive_c/users/madeira/AppData/Local/Madeira/FEXBlockCache"
-
-    static func directory(prefix: URL? = MadeiraConfig.documents?.appendingPathComponent("wine", isDirectory: true)) -> URL? {
-        prefix?.appendingPathComponent(relativePath, isDirectory: true)
-    }
-
-    static func stats(prefix: URL? = MadeiraConfig.documents?.appendingPathComponent("wine", isDirectory: true)) -> (bytes: UInt64, files: Int) {
-        guard let dir = directory(prefix: prefix) else { return (0, 0) }
-        let fm = FileManager.default
-        guard let entries = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
-                                                        options: .skipsHiddenFiles) else {
-            return (0, 0)
-        }
-        var totalBytes: UInt64 = 0
-        var count = 0
-        for url in entries {
-            let name = url.lastPathComponent
-            guard name.hasSuffix(".mbc") || name.hasSuffix(".tmp") else { continue }
-            guard let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
-                  vals.isRegularFile == true else { continue }
-            totalBytes += UInt64(max(0, vals.fileSize ?? 0))
-            count += 1
-        }
-        return (totalBytes, count)
-    }
-
-    static func clear(prefix: URL? = MadeiraConfig.documents?.appendingPathComponent("wine", isDirectory: true)) throws {
-        guard let dir = directory(prefix: prefix) else { return }
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: dir.path) else { return }
-        let entries = try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isRegularFileKey],
-                                                 options: .skipsHiddenFiles)
-        for url in entries {
-            let name = url.lastPathComponent
-            guard name.hasSuffix(".mbc") || name.hasSuffix(".tmp") else { continue }
-            try fm.removeItem(at: url)
-        }
-    }
-}
-
 /// Steam's software window path has a separate opt-in from CPU/DXMT sampling.
 enum SteamSurfaceLogSettings {
     static let key = "env.MADEIRA_STEAM_SURFACE_STATS"
@@ -250,6 +196,199 @@ enum PerformanceLogSettings {
         let values = [enabled ? "light" : "0", "1", enabled ? "1" : "0"]
         lines += zip(keys, values).map { "\($0.0) = \($0.1)" }
         return lines.joined(separator: "\n") + "\n"
+    }
+}
+
+/// Four-stop performance tuning slider exposed on the Steam home screen.
+enum SteamPerformanceLevel: Int, CaseIterable, Identifiable {
+    case powerSaver = 0
+    case balanced = 1
+    case performance = 2
+    case maximum = 3
+
+    var id: Int { rawValue }
+
+    /// Preferred Steam global `fpsMode` for this level (3 = 30 FPS, 4 = 40 FPS,
+    /// 1 = 60 FPS, 0 = Display maximum).
+    func preferredFPSMode(has30Cap: Bool, has40Cap: Bool) -> Int {
+        switch self {
+        case .powerSaver: return has30Cap ? 3 : 1
+        case .balanced: return has40Cap ? 4 : 1
+        case .performance, .maximum: return 0
+        }
+    }
+}
+
+/// Pure config model for the Steam home performance slider and its 1-frame low-latency toggle.
+/// Keeps all keys read at session launch (never touching pool/swap/inproc-sync), so changes
+/// apply immediately on the next Steam/game launch without restarting the app.
+enum SteamPerformancePreset {
+    static let managedKeys: Set<String> = [
+        "eco",
+        "env.MADEIRA_ECO_NATIVE",
+        "env.MADEIRA_PROC_AUTO_ECO",
+        "env.MADEIRA_PROBES",
+        "env.MADEIRA_LEAN_DIAG",
+        "env.MADEIRA_FRAME_STATS",
+        "env.MADEIRA_SPIN_DIAG",
+        "env.MADEIRA_CEF_VERBOSE",
+        "env.MADEIRA_DISPLAY_SYNC",
+        "env.MADEIRA_PROMOTE",
+        "env.MADEIRA_D3D11_GETDATA_BACKOFF",
+        "env.MADEIRA_D3D11_MAX_LATENCY",
+        "env.MADEIRA_SRV_DIRECT",
+        "env.MADEIRA_SRV_FGETPATH",
+        "env.MADEIRA_FASTSYNC",
+        "quiet-log",
+        "ind-probe",
+        "perf-log",
+        "pso-archive",
+        "fence-early",
+        "indirect-fast",
+        "ring-share",
+    ]
+
+    static func detectLevel(global: [String: String], profile: String, fpsMode: Int) -> SteamPerformanceLevel {
+        let merged = global.merging(MadeiraConfig.parse(profile)) { _, own in own }
+        let ecoValue = (merged["eco"] ?? "").lowercased()
+        if ["1", "on", "true", "yes"].contains(ecoValue) {
+            return .powerSaver
+        }
+        if merged["env.MADEIRA_SRV_DIRECT"] == "1" ||
+            merged["env.MADEIRA_SRV_DIRECT"] == "2" ||
+            merged["fence-early"] == "1" {
+            return .maximum
+        }
+        if fpsMode == 0 || fpsMode == 2 ||
+            merged["pso-archive"] == "1" ||
+            merged["env.MADEIRA_FASTSYNC"] == "1" {
+            return .performance
+        }
+        return .balanced
+    }
+
+    static func isLowLatency(global: [String: String], profile: String) -> Bool {
+        let merged = global.merging(MadeiraConfig.parse(profile)) { _, own in own }
+        return merged["env.MADEIRA_D3D11_MAX_LATENCY"] == "1"
+    }
+
+    static func configUpdates(
+        for level: SteamPerformanceLevel,
+        lowLatency: Bool,
+        existingGlobal: [String: String]
+    ) -> [(String, String?)] {
+        var updates: [(String, String?)] = [
+            // Zero-overhead diagnostics and Build 106 D3D11/core scheduling defaults.
+            ("env.MADEIRA_PROBES", "0"),
+            ("env.MADEIRA_LEAN_DIAG", "1"),
+            ("env.MADEIRA_FRAME_STATS", "0"),
+            ("env.MADEIRA_SPIN_DIAG", "0"),
+            ("env.MADEIRA_CEF_VERBOSE", "0"),
+            ("env.MADEIRA_ECO_NATIVE", "1"),
+            ("env.MADEIRA_PROC_AUTO_ECO", "1"),
+            ("env.MADEIRA_DISPLAY_SYNC", "0"),
+            ("env.MADEIRA_D3D11_GETDATA_BACKOFF", "1"),
+            ("env.MADEIRA_D3D11_MAX_LATENCY", lowLatency ? "1" : "2"),
+        ]
+        // Only tune MADEIRA_FASTSYNC when the user has not explicitly picked Madsync or Wine standard sync.
+        let usesDefaultFastsync = existingGlobal["inproc-sync"] == nil
+        switch level {
+        case .powerSaver:
+            updates += [
+                ("eco", "1"),
+                ("env.MADEIRA_PROMOTE", nil),
+                ("env.MADEIRA_SRV_DIRECT", nil),
+                ("env.MADEIRA_SRV_FGETPATH", nil),
+                ("quiet-log", nil),
+                ("ind-probe", nil),
+                ("perf-log", nil),
+                ("pso-archive", nil),
+                ("fence-early", nil),
+                ("indirect-fast", nil),
+                ("ring-share", nil),
+            ]
+            if usesDefaultFastsync { updates.append(("env.MADEIRA_FASTSYNC", nil)) }
+        case .balanced:
+            updates += [
+                ("eco", nil),
+                ("env.MADEIRA_PROMOTE", "1"),
+                ("env.MADEIRA_SRV_DIRECT", nil),
+                ("env.MADEIRA_SRV_FGETPATH", "1"),
+                ("quiet-log", "1"),
+                ("ind-probe", "0"),
+                ("perf-log", "0"),
+                ("pso-archive", nil),
+                ("fence-early", nil),
+                ("indirect-fast", nil),
+                ("ring-share", nil),
+            ]
+            if usesDefaultFastsync { updates.append(("env.MADEIRA_FASTSYNC", nil)) }
+        case .performance:
+            updates += [
+                ("eco", nil),
+                ("env.MADEIRA_PROMOTE", "1"),
+                ("env.MADEIRA_SRV_DIRECT", nil),
+                ("env.MADEIRA_SRV_FGETPATH", "1"),
+                ("quiet-log", "1"),
+                ("ind-probe", "0"),
+                ("perf-log", "0"),
+                ("pso-archive", "1"),
+                ("fence-early", nil),
+                ("indirect-fast", nil),
+                ("ring-share", nil),
+            ]
+            if usesDefaultFastsync { updates.append(("env.MADEIRA_FASTSYNC", "1")) }
+        case .maximum:
+            updates += [
+                ("eco", nil),
+                ("env.MADEIRA_PROMOTE", "1"),
+                ("env.MADEIRA_SRV_DIRECT", "1"),
+                ("env.MADEIRA_SRV_FGETPATH", "1"),
+                ("quiet-log", "1"),
+                ("ind-probe", "0"),
+                ("perf-log", "0"),
+                ("pso-archive", "1"),
+                ("fence-early", "1"),
+                ("indirect-fast", "1"),
+                ("ring-share", "1"),
+            ]
+            if usesDefaultFastsync { updates.append(("env.MADEIRA_FASTSYNC", "1")) }
+        }
+        return updates
+    }
+
+    /// Removes conflicting slider-managed keys from Steam's per-profile config file so stale
+    /// overrides (e.g. MADEIRA_PROBES=light or MADEIRA_FRAME_STATS=1) cannot silently defeat
+    /// the slider choice, while keeping comments and all unrelated keys intact.
+    static func cleanedProfileText(_ previous: String) -> String {
+        var lines = previous.components(separatedBy: .newlines).filter { line in
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.hasPrefix("#"), let equals = trimmed.firstIndex(of: "=") else { return true }
+            return !managedKeys.contains(trimmed[..<equals].trimmingCharacters(in: .whitespaces))
+        }
+        while lines.last == "" { lines.removeLast() }
+        while lines.first == "" { lines.removeFirst() }
+        return lines.isEmpty ? "" : lines.joined(separator: "\n") + "\n"
+    }
+
+    @discardableResult
+    static func applyGlobal(
+        level: SteamPerformanceLevel,
+        lowLatency: Bool,
+        at destination: URL? = MadeiraConfig.url
+    ) -> Bool {
+        let existing: [String: String]
+        if destination == MadeiraConfig.url {
+            existing = MadeiraConfig.all()
+        } else if let destination, let text = try? String(contentsOf: destination, encoding: .utf8) {
+            existing = MadeiraConfig.parse(text)
+        } else {
+            existing = [:]
+        }
+        return MadeiraConfig.setMany(
+            configUpdates(for: level, lowLatency: lowLatency, existingGlobal: existing),
+            at: destination
+        )
     }
 }
 
@@ -503,20 +642,44 @@ enum MadeiraConfig {
     /// switches that still live in madeira-*.txt files.
     @discardableResult
     static func set(_ key: String, _ value: String?) -> Bool {
-        guard let u = url else { return false }
-        if !present { migrateLegacy(log: { _ in }) }
+        setMany([(key, value)], at: url)
+    }
+
+    /// Atomically set or remove multiple keys in madeira.cfg in a single write.
+    /// Comments and unrelated lines are preserved; earlier occurrences of each
+    /// updated key are removed and non-nil values are appended in order.
+    @discardableResult
+    static func setMany(_ updates: [(String, String?)], at destination: URL? = MadeiraConfig.url) -> Bool {
+        guard let u = destination else { return false }
+        let isDefault = (u == url)
+        if isDefault && !present { migrateLegacy(log: { _ in }) }
         let text = (try? String(contentsOf: u, encoding: .utf8)) ?? ""
         var lines = text.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r\n" }).map(String.init)
         if lines.last == "" { lines.removeLast() }
+        let keys = Set(updates.map(\.0))
         lines.removeAll { line in
             let t = line.trimmingCharacters(in: .whitespaces)
             guard !t.hasPrefix("#"), let eq = t.firstIndex(of: "=") else { return false }
-            return t[..<eq].trimmingCharacters(in: .whitespaces) == key
+            return keys.contains(t[..<eq].trimmingCharacters(in: .whitespaces))
         }
-        if let value { lines.append("\(key) = \(value)") }
+        // Keep the last value if a caller repeats a key in `updates`.
+        var seen = Set<String>()
+        var deduped: [(String, String?)] = []
+        for item in updates.reversed() where seen.insert(item.0).inserted {
+            deduped.append(item)
+        }
+        for (key, value) in deduped.reversed() {
+            if let value { lines.append("\(key) = \(value)") }
+        }
         let out = lines.joined(separator: "\n") + (lines.isEmpty ? "" : "\n")
-        defer { invalidate() }
-        do { try out.write(to: u, atomically: true, encoding: .utf8); return true } catch { return false }
+        defer { if isDefault { invalidate() } }
+        do {
+            try FileManager.default.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try out.write(to: u, atomically: true, encoding: .utf8)
+            return true
+        } catch {
+            return false
+        }
     }
 
     /// An app-side switch spelled like the native ones: `env.NAME = value` in
