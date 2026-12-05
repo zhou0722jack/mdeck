@@ -1,0 +1,236 @@
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -210,11 +210,17 @@
+ 
+   uintptr_t FindBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) {
+     MDECK_STEAM_SCOPE(SF_LOOKUP);
+-    // Try L1, no lock needed
+-    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[L1Index(Address, L1PointerMask)];
+-    if (L1Entry.GuestCode == Address) {
++    // Try L1 (2-way buddy pair in the same 32-byte half-cacheline), no lock needed
++    auto* L1Table = reinterpret_cast<LookupCacheEntry*>(L1Pointer);
++    const size_t PrimaryIdx = L1Index(Address, L1PointerMask);
++    auto& L1Entry = L1Table[PrimaryIdx];
++    if (L1Entry.GuestCode == Address && L1Entry.HostCode != 0) {
+       return L1Entry.HostCode;
+     }
++    auto& L1Buddy = L1Table[PrimaryIdx ^ 1];
++    if (L1Buddy.GuestCode == Address && L1Buddy.HostCode != 0) {
++      return L1Buddy.HostCode;
++    }
+ 
+     // L2 and L3 need to be locked
+     uintptr_t HostPtr {};
+@@ -377,10 +383,16 @@
+     // code it runs, failed one launch in three). Entries past the current size were decommitted when
+     // the cache shrank.
+     for (size_t Entries = DynamicL1Cache() ? MIN_L1_ENTRIES : L1PointerMask + 1; Entries <= L1PointerMask + 1; Entries <<= 1) {
+-      auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[L1Index(Address, Entries - 1)];
++      const size_t Idx = L1Index(Address, Entries - 1);
++      auto* L1Table = reinterpret_cast<LookupCacheEntry*>(L1Pointer);
++      auto& L1Entry = L1Table[Idx];
++      auto& L1Buddy = L1Table[Idx ^ 1];
+ #else
+     {
+-      auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[L1Index(Address, L1PointerMask)];
++      const size_t Idx = L1Index(Address, L1PointerMask);
++      auto* L1Table = reinterpret_cast<LookupCacheEntry*>(L1Pointer);
++      auto& L1Entry = L1Table[Idx];
++      auto& L1Buddy = L1Table[Idx ^ 1];
+ #endif
+       if (L1Entry.GuestCode == Address) {
+         L1Entry.GuestCode = 0;
+@@ -388,6 +400,9 @@
+         // This is a soft guarantee for cross thread invalidation, as atomics are not used
+         // and it hasn't been thoroughly tested
+       }
++      if (L1Buddy.GuestCode == Address) {
++        L1Buddy.GuestCode = 0;
++      }
+     }
+ 
+     if (!DisableL2Cache()) {
+@@ -473,10 +488,25 @@
+       CachedCodePages[CodePage >> 12].insert(Address);
+     }
+ 
+-    // Do L1
+-    auto& L1Entry = reinterpret_cast<LookupCacheEntry*>(L1Pointer)[L1Index(Address, L1PointerMask)];
+-    L1Entry.GuestCode = Address;
+-    L1Entry.HostCode = Entry.HostCode;
++    // Do L1 (2-way buddy slot: primary first, else empty/matching buddy, else demote primary to buddy)
++    auto* L1Table = reinterpret_cast<LookupCacheEntry*>(L1Pointer);
++    const size_t PrimaryIdx = L1Index(Address, L1PointerMask);
++    auto& L1Entry = L1Table[PrimaryIdx];
++    if (L1Entry.GuestCode == 0 || L1Entry.GuestCode == Address) {
++      L1Entry.HostCode = Entry.HostCode;
++      L1Entry.GuestCode = Address;
++    } else {
++      auto& L1Buddy = L1Table[PrimaryIdx ^ 1];
++      if (L1Buddy.GuestCode == 0 || L1Buddy.GuestCode == Address) {
++        L1Buddy.HostCode = Entry.HostCode;
++        L1Buddy.GuestCode = Address;
++      } else {
++        L1Buddy.HostCode = L1Entry.HostCode;
++        L1Buddy.GuestCode = L1Entry.GuestCode;
++        L1Entry.HostCode = Entry.HostCode;
++        L1Entry.GuestCode = Address;
++      }
++    }
+ 
+     if (!DisableL2Cache() && !L1Only) {
+       // Do ful map
+@@ -560,18 +590,16 @@
+   // Start with 8k entries in L1 to give 128KB of L1 cache to each thread.
+   // Max out at 1 million entries to give each thread 16MB of L1 cache maximum.
+   constexpr static size_t MIN_L1_ENTRIES = 8 * 1024;        // Must be a power of 2
+-#ifdef FEX_IOS_HOST
++#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
++  /* Build 108: 64-bit ARM64EC Unity/Mono titles compile 170K+ blocks while L2 is
++   * disabled (ml606). Raising the dynamic ceiling to 512K entries (8 MB VA max in
++   * the 16 GB high band) keeps idle threads at 8K (128 KB) via DynamicL1Cache and
++   * demand-faulted pages, while eliminating 140K/s L1->CompileBlock conflict exits
++   * on the 1-2 hot game threads. */
++  constexpr static size_t MAX_L1_ENTRIES = 512 * 1024; // Must be a power of 2
++#elif defined(FEX_IOS_HOST)
+   /* iOS-Madeira ml363: cap the dynamic-L1 growth ceiling at 128K entries (2MB)
+-   * instead of 1M (16MB). A hot thread's L1 inserts hash-scatter across the
+-   * whole array, so a few thousand cached blocks dirty nearly every 16KB page
+-   * of whatever the ceiling allows — ml362 [phys-map] measured ~29MB dirty
+-   * per thread cache with ~40 guest threads ≈ 1GB against the 4096MB jetsam
+-   * limit, even with construction memsets removed (zero-scrub stale=0 on all
+-   * 42 threads). 2MB bounds that at ~80MB fleet-wide; hot threads fall back
+-   * to L2 more often (hit rate was 77% at the 8K MINIMUM, so the ceiling cut
+-   * is expected to cost little). Also shrinks each per-thread allocation by
+-   * 14MB ([TI-IC] lookupcache-alloc size drops 0x6000000 → 0x5200000, which
+-   * doubles as the deploy marker). */
++   * on 32-bit WOW64 where VA is tighter. */
+   constexpr static size_t MAX_L1_ENTRIES = 128 * 1024; // Must be a power of 2
+ #else
+   constexpr static size_t MAX_L1_ENTRIES = 1 * 1024 * 1024; // Must be a power of 2
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -208,14 +208,22 @@
+     // An L1 hit is a block compiled for this address, never ARM64EC code: enter it with RET, which pops the
+     // predictor entry the guest CALL pushed when it left the JIT with BLR. The trap flag, a miss and an
+     // ARM64EC target (never in L1) take the loop top as before.
++    ARMEmitter::ForwardLabel EcL1TryBuddy, EcL1Hit;
+     ldrb(TMP1, STATE_PTR(CpuStateFrame, State.flags[X86State::RFLAG_TF_RAW_LOC]));
+     (void)cbnz(ARMEmitter::Size::i32Bit, TMP1, &LoopTop);
+     MDeckL1::EmitAddress(*this, TMP1, TMP2, STATE, EC_CALL_CHECKER_PC_REG,
+         offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer), MDeckL1::Enabled());
++    ldp<ARMEmitter::IndexType::OFFSET>(TMP4, TMP2, TMP1, 0);
++    sub(TMP2, TMP2, EC_CALL_CHECKER_PC_REG);
++    (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &EcL1TryBuddy);
++    (void)cbnz(ARMEmitter::Size::i64Bit, TMP4, &EcL1Hit);
++    (void)Bind(&EcL1TryBuddy);
++    eor(ARMEmitter::Size::i64Bit, TMP1, TMP1, 16);
+     ldp<ARMEmitter::IndexType::OFFSET>(TMP4, TMP2, TMP1, 0);
+     sub(TMP2, TMP2, EC_CALL_CHECKER_PC_REG);
+     (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &LoopTop);
+     (void)cbz(ARMEmitter::Size::i64Bit, TMP4, &LoopTop);
++    (void)Bind(&EcL1Hit);
+     ret(TMP4);
+   } else {
+     (void)b(&LoopTop);
+@@ -306,13 +314,20 @@
+    * Register use mirrors the L2 sequence below (TMP1/2/4 scratch, RipReg
+    * preserved); no flag-setting instructions (NZCV must survive here). */
+   {
+-    ARMEmitter::ForwardLabel L1Miss;
++    ARMEmitter::ForwardLabel L1Miss, L1TryBuddy, L1Hit;
+     MDeckL1::EmitAddress(*this, TMP1, TMP2, STATE, RipReg,
+         offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer), MDeckL1::Enabled());
++    ldp<ARMEmitter::IndexType::OFFSET>(TMP4, TMP2, TMP1, 0);
++    sub(TMP2, TMP2, RipReg);
++    (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &L1TryBuddy);
++    (void)cbnz(ARMEmitter::Size::i64Bit, TMP4, &L1Hit);
++    (void)Bind(&L1TryBuddy);
++    eor(ARMEmitter::Size::i64Bit, TMP1, TMP1, 16);
+     ldp<ARMEmitter::IndexType::OFFSET>(TMP4, TMP2, TMP1, 0);
+     sub(TMP2, TMP2, RipReg);
+     (void)cbnz(ARMEmitter::Size::i64Bit, TMP2, &L1Miss);
+     (void)cbz(ARMEmitter::Size::i64Bit, TMP4, &L1Miss);
++    (void)Bind(&L1Hit);
+     br(TMP4);
+     (void)Bind(&L1Miss);
+   }
+diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+--- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -359,13 +359,17 @@
+     }
+ #endif // !FEX_CALLRET_STACK_UNUSED
+ 
+-    // L1 Cache
++    // L1 Cache (2-way buddy pair in the same 32-byte half-cacheline)
+     MDeckL1::EmitAddress(*this, TMP1, TMP2, STATE, RipReg,
+         offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer), MDeckL1::Enabled());
+ 
+-    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
++    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP3, TMP1, 0);
+ 
+-    // Note: sub+cbnz used over cmp+br to preserve flags.
++    // Note: sub+cbz used over cmp+br to preserve flags.
++    sub(TMP3, TMP3, RipReg.X());
++    (void)cbz(ARMEmitter::Size::i64Bit, TMP3, &SkipFullLookup);
++    eor(ARMEmitter::Size::i64Bit, TMP1, TMP1, 16);
++    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
+     sub(TMP1, TMP1, RipReg.X());
+     (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &SkipFullLookup);
+     ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -2019,7 +2019,7 @@
+    * every CompileBlock call; g_cb_real_compiles bumped after cache miss
+    * proves we actually compile (see below at LookupCache fallthrough).
+    * Boyer-Moore-style 1-slot hot-RIP estimator. Summary every 16K calls. */
+-  {
++  if (!IosLeanDiagCoreLogs()) {
+     static volatile uint64_t g_cb_last_summary_total = 0;
+     static volatile uint64_t g_cb_hot_rip = 0;
+     static volatile uint64_t g_cb_hot_rip_count = 0;
+@@ -2091,7 +2091,7 @@
+    * block dispatch, not just hot RIPs). 4-slot hash table keyed by Frame
+    * pointer (unique per FEX thread). Identifies WHICH thread is leaking
+    * callret entries vs healthy. */
+-  {
++  if (!IosLeanDiagCoreLogs()) {
+     uintptr_t fk = reinterpret_cast<uintptr_t>(Frame);
+     int slot = (int)((fk >> 6) & 3);
+     /* Claim the slot if empty, or use if matches; ignore on collision. */
+@@ -2113,7 +2113,7 @@
+    * initialization, which appears to trip a stack-cookie check on
+    * ARM64EC mingw. POD types only — no constructors. Atomicity isn't
+    * critical for telemetry; occasional torn reads are fine. */
+-  {
++  if (!IosLeanDiagCoreLogs()) {
+     /* RIPs depend on FMOD's mapped base (0xeaa1d0000 in current runs).
+      * The two critsection wrappers GPT identified live at fmod+0xba27a
+      * and fmod+0xba2fa. Match on the FMOD-relative range rather than
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -926,10 +926,18 @@
+   constexpr uint32_t IosStrImmMask = 0x3FC0'0000, IosStrImmInst = 0x3900'0000;  // STR/STRB/STRH Rt, [Xn, #uimm12]
+   constexpr uint32_t IosSturMask = 0x3BE0'0C00, IosSturInst = 0x3800'0000;      // STUR*, including STURB
+   constexpr uint32_t IosStrRegMask = 0x3FFF'FC00, IosStrRegInst = 0x383F'6800;  // STR* [Xn, xzr], the backpatch form
++  // Build 108: SIMD/FP stores (V=1) are never atomic/backpatched by HandleUnalignedAccess;
++  // match them directly to avoid taking the code-buffer spinlock and logging Unhandled JIT SIGBUS.
++  constexpr uint32_t IosSimdStrImmMask = 0x3F40'0000, IosSimdStrImmInst = 0x3D00'0000;  // STR Bt/Ht/St/Dt/Qt, [Xn, #uimm12]
++  constexpr uint32_t IosSimdSturMask = 0x3F40'0000, IosSimdSturInst = 0x3C00'0000;      // STUR/STR (imm9/reg) Bt/Ht/St/Dt/Qt
++  constexpr uint32_t IosSimdStpMask = 0x3E40'0000, IosSimdStpInst = 0x2C00'0000;        // STP/STNP St/Dt/Qt
+   constexpr uint32_t IosDmbIsh = 0xD503'3BBF;
+   const auto* Pc = reinterpret_cast<const uint32_t*>(Context.Pc);
+   const uint32_t Instr = __atomic_load_n(&Pc[0], __ATOMIC_ACQUIRE);
+-  if ((Instr & IosStrImmMask) == IosStrImmInst) {
++  if ((Instr & IosStrImmMask) == IosStrImmInst ||
++      (Instr & IosSimdStrImmMask) == IosSimdStrImmInst ||
++      (Instr & IosSimdSturMask) == IosSimdSturInst ||
++      (Instr & IosSimdStpMask) == IosSimdStpInst) {
+     return true;  // no handler family matches: it declines, Pc unchanged
+   }
+   if ((Instr & IosSturMask) != IosSturInst && (Instr & IosStrRegMask) != IosStrRegInst) {

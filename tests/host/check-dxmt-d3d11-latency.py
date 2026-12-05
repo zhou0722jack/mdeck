@@ -86,7 +86,7 @@ def main():
         archive = subprocess.check_output(["git", "-C", str(ROOT / "dxmt"), "archive", "HEAD"])
         subprocess.run(["tar", "-xf", "-", "-C", str(dxmt_copy)], input=archive, check=True)
         patches = sorted((ROOT / "build/dxmt-patches").glob("*.patch"))
-        assert patches[-1].name == PATCH.name, [p.name for p in patches]
+        assert PATCH.name in [p.name for p in patches], [p.name for p in patches]
         for p in patches:
             run(["git", "apply", "--check", str(p)], cwd=dxmt_copy)
             run(["git", "apply", str(p)], cwd=dxmt_copy)

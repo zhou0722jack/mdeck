@@ -1134,28 +1134,36 @@ static void *ios_pool_warmer_thread( void *arg )
             volatile char sink = 0;
             if (head > total) head = total;
             if (tail > total) tail = total;
-            /* madeira-bcd split pool: the hole is not pool memory (its RW side
-             * is PROT_NONE, its RX side the main thread's stack) -- skip it. */
-            for (o = 0; o < head; o += 0x4000) { if (IOS_POOL_IN_HOLE(o)) continue; sink += rw[o]; touched++; }
-            for (o = total - tail; o < total; o += 0x4000) { if (IOS_POOL_IN_HOLE(o)) continue; sink += rw[o]; touched++; }
-            if (rx)
+            /* Build 108: under MADEIRA_LEAN_DIAG, pace the full JIT-pool touch
+             * to every 5th cycle (~10 s) instead of every 2 s to cut 1.8 GB
+             * background memory-bandwidth churn during gameplay while keeping
+             * pages well inside XNU's residency window and preserving the 2 s
+             * cadence for orphan-lock reaping and pressure checks. */
+            if (!ios_lean_diag_virtual() || cycle == 0 || (cycle % 5) == 0)
             {
-                for (o = 0; o < head; o += 0x4000) { if (IOS_POOL_IN_HOLE(o)) continue; sink += rx[o]; touched++; }
-                for (o = total - tail; o < total; o += 0x4000) { if (IOS_POOL_IN_HOLE(o)) continue; sink += rx[o]; touched++; }
-            }
-            /* madeira-bcd pool-low: region C's carved part holds FEX code buffers
-             * exactly like the tail -- warm both of its aliases too. */
-            if (ios_jit_low_size_global)
-            {
-                volatile const char *lrw = (volatile const char *)ios_jit_low_rw_global;
-                volatile const char *lrx = (volatile const char *)ios_jit_low_rx_global;
-                size_t used = ios_jit_low_reserved;
-                if (used > ios_jit_low_size_global) used = ios_jit_low_size_global;
-                for (o = 0; o < used; o += 0x4000) { sink += lrw[o]; sink += lrx[o]; touched += 2; }
+                /* madeira-bcd split pool: the hole is not pool memory (its RW side
+                 * is PROT_NONE, its RX side the main thread's stack) -- skip it. */
+                for (o = 0; o < head; o += 0x4000) { if (IOS_POOL_IN_HOLE(o)) continue; sink += rw[o]; touched++; }
+                for (o = total - tail; o < total; o += 0x4000) { if (IOS_POOL_IN_HOLE(o)) continue; sink += rw[o]; touched++; }
+                if (rx)
+                {
+                    for (o = 0; o < head; o += 0x4000) { if (IOS_POOL_IN_HOLE(o)) continue; sink += rx[o]; touched++; }
+                    for (o = total - tail; o < total; o += 0x4000) { if (IOS_POOL_IN_HOLE(o)) continue; sink += rx[o]; touched++; }
+                }
+                /* madeira-bcd pool-low: region C's carved part holds FEX code buffers
+                 * exactly like the tail -- warm both of its aliases too. */
+                if (ios_jit_low_size_global)
+                {
+                    volatile const char *lrw = (volatile const char *)ios_jit_low_rw_global;
+                    volatile const char *lrx = (volatile const char *)ios_jit_low_rx_global;
+                    size_t used = ios_jit_low_reserved;
+                    if (used > ios_jit_low_size_global) used = ios_jit_low_size_global;
+                    for (o = 0; o < used; o += 0x4000) { sink += lrw[o]; sink += lrx[o]; touched += 2; }
+                }
             }
             (void)sink;
             cycle++;
-            if (cycle == 1 || (cycle % 30) == 0)
+            if (touched && (cycle == 1 || (cycle % (ios_lean_diag_virtual() ? 150 : 30)) == 0))
                 dprintf(2, "[pool-warmer] cycle=%u touched=%lu pages (head=0x%lx tail=0x%lx)\n",
                         cycle, (unsigned long)touched, (unsigned long)head, (unsigned long)tail);
             {

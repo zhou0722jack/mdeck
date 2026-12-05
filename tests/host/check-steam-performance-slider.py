@@ -151,6 +151,37 @@ let onlyManaged = "env.MADEIRA_PROBES = light\nenv.MADEIRA_FRAME_STATS = 1\n"
 expect(SteamPerformancePreset.cleanedProfileText(onlyManaged) == "",
        "cleanedProfileText returns empty string when only managed keys existed")
 
+// Verify Build 108 safe CPU speedup defaults seed once into madeira.cfg, migrate v1 TSO=0 away, and maximum preset writes safe keys.
+let cpuCfg = docs.appendingPathComponent("cpu-defaults.cfg")
+try! "# mdeck runtime defaults v1\npool = 1152\n# mdeck cpu defaults v1\nenv.FEX_TSOENABLED = 0\nenv.MADEIRA_SRV_DIRECT = 1\n".write(to: cpuCfg, atomically: true, encoding: .utf8)
+expect(MadeiraConfig.installMdeckCpuDefaults(at: cpuCfg), "installMdeckCpuDefaults upgrades existing v1 madeira.cfg once")
+let cpuText1 = try! String(contentsOf: cpuCfg, encoding: .utf8)
+let cpuMap1 = MadeiraConfig.parse(cpuText1)
+expect(cpuMap1["pool"] == "1152"
+       && cpuMap1["env.FEX_TSOENABLED"] == nil
+       && cpuMap1["env.MADEIRA_SRV_DIRECT"] == "2"
+       && cpuMap1["env.MADEIRA_CS_X64"] == "1"
+       && cpuMap1["env.MADEIRA_TLS_X64"] == "1"
+       && cpuText1.components(separatedBy: "env.MADEIRA_SRV_DIRECT").count == 2,
+       "installMdeckCpuDefaults writes 3 safe CPU keys, drops legacy v1 FEX_TSOENABLED=0, and deduplicates SRV_DIRECT")
+expect(!MadeiraConfig.installMdeckCpuDefaults(at: cpuCfg), "installMdeckCpuDefaults is idempotent")
+// User opt-in after v2 marker stays untouched.
+expect(MadeiraConfig.setMany([("env.FEX_TSOENABLED", "0")], at: cpuCfg), "user can still manually opt into FEX_TSOENABLED=0")
+expect(!MadeiraConfig.installMdeckCpuDefaults(at: cpuCfg), "subsequent launch does not overwrite user edit")
+expect(MadeiraConfig.parse(try! String(contentsOf: cpuCfg, encoding: .utf8))["env.FEX_TSOENABLED"] == "0",
+       "user override of FEX_TSOENABLED survives subsequent launches")
+
+// Verify maximum slider preset writes Build 108 safe CPU speedup keys without injecting FEX_TSOENABLED=0.
+let maxCfg = docs.appendingPathComponent("max-preset.cfg")
+try! "pool = 1152\n".write(to: maxCfg, atomically: true, encoding: .utf8)
+expect(SteamPerformancePreset.applyGlobal(level: .maximum, lowLatency: true, at: maxCfg), "applyGlobal(.maximum) succeeds")
+let maxMap = MadeiraConfig.parse(try! String(contentsOf: maxCfg, encoding: .utf8))
+expect(maxMap["env.MADEIRA_SRV_DIRECT"] == "2"
+       && maxMap["env.MADEIRA_CS_X64"] == "1"
+       && maxMap["env.MADEIRA_TLS_X64"] == "1"
+       && maxMap["env.FEX_TSOENABLED"] == nil,
+       "maximum preset enforces SRV_DIRECT=2, CS_X64=1, TLS_X64=1 while leaving FEX TSO on its safe default")
+
 exit(failed == 0 ? 0 : 1)
 '''
 

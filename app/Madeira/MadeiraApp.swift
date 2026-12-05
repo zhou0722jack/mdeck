@@ -28,6 +28,7 @@ struct MadeiraApp: App {
         ProfileUnification.run()
         MadeiraConfig.installMdeckRuntimeDefaults()
         MadeiraConfig.installPerformanceLogDefaults()
+        MadeiraConfig.installMdeckCpuDefaults()
         GameRecommendations.installSteamRuntimeDefaults(windowsPath: SteamClient.settingsWindowsExecutable)
         SteamClientSignInSync.shared.start()
         // Games and downloads keep going when Madeira leaves the screen (BackgroundRun.swift).

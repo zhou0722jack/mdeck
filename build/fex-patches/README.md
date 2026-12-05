@@ -26,6 +26,7 @@ These patches are for Madeira only and are not to be sent to FEX-Emu.
 | `0014-write-priority-mutex-lean-read.patch` | Removes the 16-slot CASAL scan from every shared acquire/release of `WritePriorityMutex` (top CPU hotspot in Steam and games). The per-thread TEB 0x16f0/0x16f8 stamps stay; the global read-holder ring is opt-in via `MADEIRA_FEX_LOCK_READ_RING=1`. The lock word gets its own 128-byte cache line (padding, alignment unchanged). |
 | `0016-ios-lean-diag-logs.patch` | Rate-limits noisy startup/invalidation diagnostic log lines when `MADEIRA_LEAN_DIAG` is set. |
 | `0017-ios-invalidation-exec-guard.patch` | Guards `InvalidationTracker::InvalidateContainingSection` against `MEM_FREE`/null `AllocationBase`, gates `[iOS-xrem]` removal/logging on `XIntervals.Intersect(...)`, and logs guest page MBI state via `NtQueryVirtualMemory` on `[iOS-xquery] MISS`. |
+| `0018-ios-l1-2way-512k-and-simd-smc.patch` | Adds 2-way buddy L1 lookup/insert/invalidation (same 32-byte half-cacheline) across C++, `Dispatcher.cpp`, and `BranchOps.cpp`, raises ARM64EC dynamic L1 ceiling to 512K entries (8 MB VA, demand-faulted), gates `CompileBlock` `[CB_SUMMARY]`/`HOTRIP` atomic counters under `MADEIRA_LEAN_DIAG`, and extends `IosSmcStoreFastPath` to 128-bit SIMD/FP stores (`STR`/`STUR`/`STP` `V=1`) to eliminate `Unhandled JIT SIGBUS` spinlock storms. |
 
 A patch must apply on the current FEX pin. When the pin moves, rebase the
 patches onto it (or drop a patch the new pin already covers).

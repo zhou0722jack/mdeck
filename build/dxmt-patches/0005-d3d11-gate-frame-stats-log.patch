@@ -1,0 +1,45 @@
+diff --git a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -742,7 +742,7 @@
+      * (game sim/render/its own frame limiter). gap≈50ms with inside≈0 ⇒
+      * the game paces itself between presents; inside≈50ms ⇒ we block.
+      * Also logs the SyncInterval the game passes (3 @60Hz would = 20). */
+-    {
++    if (MadeiraFrameStatsEnabled()) {
+       auto now = std::chrono::steady_clock::now();
+       if (madeira_gap_last_entry_.time_since_epoch().count() != 0) {
+         double gap_ms = std::chrono::duration<double, std::milli>(now - madeira_gap_last_entry_).count();
+@@ -864,7 +864,7 @@
+ 
+     cmd_queue.PresentBoundary();
+ 
+-    {
++    if (MadeiraFrameStatsEnabled()) {
+       double inside_ms = std::chrono::duration<double, std::milli>(
+           std::chrono::steady_clock::now() - madeira_gap_last_entry_).count();
+       madeira_inside_sum_ms_ += inside_ms;
+@@ -937,7 +937,7 @@
+      * numbers split the measured ~10-12ms-per-draw frame cost into
+      * game/encode/commit/GPU-sync so the bottleneck is attributable from a
+      * pulled device log alone. Averages are per-frame, in ms. */
+-    {
++    if (MadeiraFrameStatsEnabled()) {
+       static uint64_t madeira_stats_frame = 0;
+       if ((++madeira_stats_frame % 64) == 0) {
+         Logger::info(std::format(
+@@ -1012,6 +1012,14 @@
+     IMPLEMENT_ME
+     return S_OK;
+   };
++
++  static bool MadeiraFrameStatsEnabled() {
++    static const bool enabled = []() {
++      auto v = env::getEnvVar("MADEIRA_FRAME_STATS");
++      return v != "0";
++    }();
++    return enabled;
++  }
+ 
+   static UINT GetMadeiraSwapchainLatencyCap() {
+     static const UINT cap = []() -> UINT {

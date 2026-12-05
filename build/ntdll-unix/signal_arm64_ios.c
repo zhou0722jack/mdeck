@@ -1433,6 +1433,18 @@ static int ios_lookup_thread(thread_t mach_thread, uintptr_t *teb_out, void **tr
  * the ml404 __ulock_wait signature (WAITING + x0==0x1000001) — lock address
  * (x1), lock word (owner name for os_unfair_lock), and an 8-frame fp walk.
  * Each thread reported once (dedupe by port), 60 reports max. */
+/* Build 108: suppress pure diagnostic stack walks and periodic waiter dumps
+ * when MADEIRA_LEAN_DIAG=1 or MADEIRA_PROBES=0, while keeping orphan-lock
+ * reaping and SRW hang recovery active. Evaluated live (called on 2s cadence)
+ * so toggling diagnostics between sessions takes effect immediately. */
+static int ios_lean_diag_signal( void )
+{
+    const char *lean = getenv( "MADEIRA_LEAN_DIAG" );
+    const char *probes = getenv( "MADEIRA_PROBES" );
+    return (lean && *lean && strcmp( lean, "0" ) != 0) ||
+           (probes && strcmp( probes, "0" ) == 0);
+}
+
 static void ios_lock_census(void)
 {
     static int total_logged;
@@ -1484,7 +1496,7 @@ static void ios_lock_census(void)
                  * livelock never got to wedge anything. */
                 static int crumb_logged;
                 uint64_t crumb_owner = 0, crumb_heap = 0;
-                if (crumb_logged >= 12) continue;
+                if (crumb_logged >= 12 || ios_lean_diag_signal()) continue;
                 mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)(cteb + 0x16d8), 8,
                                         (mach_vm_address_t)&crumb_owner, &mgot );
                 mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)(cteb + 0x16e0), 8,
@@ -1545,11 +1557,12 @@ static void ios_lock_census(void)
                         ios_wpm_reap_shared( held, depth, (unsigned long long)cteb );
                         if (srw_stamp) ios_srw_reap_exclusive( srw_stamp, (unsigned long long)cteb );
                     }
-                    else if (!already && live)
+                    else if (!already && live && !ios_lean_diag_signal())
                         dprintf(2, "[lock-reap] dead port=0x%x teb=0x%llx stamp=0x%llx SKIPPED (teb recycled to live thread) rev=ml445\n",
                                 cand, (unsigned long long)cteb, (unsigned long long)held);
                 }
             }
+            if (ios_lean_diag_signal()) continue;
             if (thread_get_state( cand, ARM_THREAD_STATE64, (thread_state_t)&st, &cnt ) != KERN_SUCCESS)
                 memset( &st, 0, sizeof(st) );
             fp = st.__fp;
@@ -1616,7 +1629,7 @@ static void ios_lock_census(void)
         }
     }
 
-    if (total_logged >= 60) return;
+    if (total_logged >= 60 || ios_lean_diag_signal()) return;
     for (i = count - 1; i >= 0; i--)
     {
         thread_t cand = ios_thread_registry[i].mach_thread;
@@ -1663,7 +1676,7 @@ static void ios_lock_census(void)
                 (unsigned long long)frames[2], (unsigned long long)frames[3],
                 (unsigned long long)frames[4], (unsigned long long)frames[5],
                 (unsigned long long)frames[6], (unsigned long long)frames[7]);
-        if (total_logged >= 60) return;
+        if (total_logged >= 60 || ios_lean_diag_signal()) return;
     }
 }
 
@@ -1861,8 +1874,11 @@ void ios_pump_sample(void)
     int count = __sync_fetch_and_add(&ios_thread_count, 0);
     if (count > IOS_MAX_WINE_THREADS) count = IOS_MAX_WINE_THREADS;
 
-    ios_alert_ring_dump();   /* ml439: static ring during a parked-stall = wakes dying PE-side */
-    ios_alert_waiter_dump(); /* ml440: name the lock the parked crowd is starving on */
+    if (!ios_lean_diag_signal())
+    {
+        ios_alert_ring_dump();   /* ml439: static ring during a parked-stall = wakes dying PE-side */
+        ios_alert_waiter_dump(); /* ml440: name the lock the parked crowd is starving on */
+    }
     ios_srw_hang_census( count );   /* ml2250: who holds a 32-bit SRW lock a thread starves on */
     /* ml447: orphan-lock detector — collect live threads' TEB Instr[6]
      * CodeBufferWriteMutex stamps; a held-exclusive SRW with >=3 waiters that
@@ -1889,11 +1905,14 @@ void ios_pump_sample(void)
                  * detector correctly silent (holder alive+stamped) while the
                  * whole world queued behind S; this line is the only view of
                  * who owns it and pairs with its thread-stacks/census rows. */
-                uint32_t stid = 0;
-                mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)(steb + 0x48), 4,
-                                        (mach_vm_address_t)&stid, &sgot );
-                dprintf(2, "[stamp-set] LIVE S-holder tid=%04x teb=0x%llx mutex=0x%llx rev=ml448\n",
-                        stid, (unsigned long long)steb, (unsigned long long)stamp);
+                if (!ios_lean_diag_signal())
+                {
+                    uint32_t stid = 0;
+                    mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)(steb + 0x48), 4,
+                                            (mach_vm_address_t)&stid, &sgot );
+                    dprintf(2, "[stamp-set] LIVE S-holder tid=%04x teb=0x%llx mutex=0x%llx rev=ml448\n",
+                            stid, (unsigned long long)steb, (unsigned long long)stamp);
+                }
                 stamps[ns++] = stamp;
             }
             /* ml468: the ml467 false orphan was a FEX lock whose LIVE holder
@@ -1913,7 +1932,7 @@ void ios_pump_sample(void)
     }
     ios_lock_census();
     ios_watch_after_protect( (const void *)ios_watch_page, IOS_WATCH_PAGE, "sweep" );   /* ml1201 */
-    if (samples >= 120) return;
+    if (samples >= 120 || ios_lean_diag_signal()) return;
     /* discover beacon TEBs (ml399: server thread and pump can differ) */
     if (nbeacons < IOS_PUMP_MAX)
     {

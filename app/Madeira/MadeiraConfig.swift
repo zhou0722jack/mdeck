@@ -342,8 +342,10 @@ enum SteamPerformancePreset {
             updates += [
                 ("eco", nil),
                 ("env.MADEIRA_PROMOTE", "1"),
-                ("env.MADEIRA_SRV_DIRECT", "1"),
+                ("env.MADEIRA_SRV_DIRECT", "2"),
                 ("env.MADEIRA_SRV_FGETPATH", "1"),
+                ("env.MADEIRA_CS_X64", "1"),
+                ("env.MADEIRA_TLS_X64", "1"),
                 ("quiet-log", "1"),
                 ("ind-probe", "0"),
                 ("perf-log", "0"),
@@ -470,6 +472,53 @@ enum MadeiraConfig {
             return true
         } catch {
             fputs("[runtime-defaults] could not update config: \(error.localizedDescription)\n", stderr)
+            return false
+        }
+    }
+
+    /// Build 108 safe CPU fast-path defaults seeded once into madeira.cfg.
+    /// Keeps FEX TSO enabled by default (disabling TSO deadlocked Unity/Mono
+    /// worker threads in device testing) and migrates any v1 `FEX_TSOENABLED = 0`
+    /// line away once while leaving later manual edits untouched.
+    private static let cpuDefaultsLegacyMarker = "# mdeck cpu defaults v1"
+    private static let cpuDefaultsMarker = "# mdeck cpu defaults v2"
+    private static let cpuDefaults: [(String, String)] = [
+        ("env.MADEIRA_SRV_DIRECT", "2"),
+        ("env.MADEIRA_CS_X64", "1"),
+        ("env.MADEIRA_TLS_X64", "1"),
+    ]
+
+    @discardableResult
+    static func installMdeckCpuDefaults(at destination: URL? = MadeiraConfig.url) -> Bool {
+        guard let destination else { return false }
+        let fm = FileManager.default
+        do {
+            let previous = fm.fileExists(atPath: destination.path)
+                ? try String(contentsOf: destination, encoding: .utf8) : ""
+            let rawLines = previous.components(separatedBy: .newlines)
+            guard !rawLines.contains(cpuDefaultsMarker) else { return false }
+            let upgradingFromV1 = rawLines.contains(cpuDefaultsLegacyMarker)
+            let keys = Set(cpuDefaults.map(\.0))
+            var lines = rawLines.filter { line in
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if trimmed == cpuDefaultsLegacyMarker { return false }
+                guard !trimmed.hasPrefix("#"), let equals = trimmed.firstIndex(of: "=") else { return true }
+                let key = trimmed[..<equals].trimmingCharacters(in: .whitespaces)
+                let val = trimmed[trimmed.index(after: equals)...].trimmingCharacters(in: .whitespaces)
+                if upgradingFromV1 && key == "env.FEX_TSOENABLED" && val == "0" { return false }
+                return !keys.contains(key)
+            }
+            while lines.last == "" { lines.removeLast() }
+            if !lines.isEmpty { lines.append("") }
+            lines.append(cpuDefaultsMarker)
+            for (key, value) in cpuDefaults { lines.append("\(key) = \(value)") }
+            try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try (lines.joined(separator: "\n") + "\n").write(to: destination, atomically: true, encoding: .utf8)
+            invalidate()
+            fputs("[cpu-defaults] installed v2: SRV_DIRECT=2 CS_X64=1 TLS_X64=1 (FEX TSO safe default)\n", stderr)
+            return true
+        } catch {
+            fputs("[cpu-defaults] could not update config: \(error.localizedDescription)\n", stderr)
             return false
         }
     }

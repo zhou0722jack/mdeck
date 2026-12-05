@@ -1637,24 +1637,26 @@ void main_loop(void)
             }
 
             /* [srv-queues] desktop-mode diagnostic: dump every thread's
-             * message-queue state every ~10s (SendMessage stall triage) */
+             * message-queue state every ~10s (SendMessage stall triage).
+             * Build 108: re-check env at the 10s cadence (wineserver outlives
+             * individual sessions) and suppress when MADEIRA_LEAN_DIAG=1 or
+             * MADEIRA_PROBES=0. */
             {
-                static int qdump_on = -1;
                 static struct timespec qdump_last;
-                if (qdump_on < 0)
+                struct timespec now;
+                clock_gettime(CLOCK_MONOTONIC, &now);
+                if (now.tv_sec - qdump_last.tv_sec >= 10)
                 {
                     const char *d = getenv("MADEIRA_DESKTOP");
-                    qdump_on = (d && *d == '1');
-                }
-                if (qdump_on)
-                {
-                    struct timespec now;
-                    clock_gettime(CLOCK_MONOTONIC, &now);
-                    if (now.tv_sec - qdump_last.tv_sec >= 10)
+                    const char *lean = getenv("MADEIRA_LEAN_DIAG");
+                    const char *probes = getenv("MADEIRA_PROBES");
+                    int quiet_diag = (lean && *lean && strcmp(lean, "0") != 0) ||
+                                     (probes && strcmp(probes, "0") == 0);
+                    qdump_last = now;
+                    if (d && *d == '1' && !quiet_diag)
                     {
                         extern void ios_dump_msg_queues(void);
                         extern void ios_dump_stuck_waits(void);
-                        qdump_last = now;
                         ios_dump_msg_queues();
                         /* ml585: name the object behind any wait that has
                          * been outstanding >5s (see queue_ios.c). Rides the
