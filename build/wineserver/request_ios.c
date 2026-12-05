@@ -351,6 +351,19 @@ static void ios_req_census( struct thread *thread, enum request req )
      * names through wine/server/request_trace.h req_names[]. */
     static unsigned long counts[REQ_NB_REQUESTS], total;
     static struct timespec t0;
+    /* Build 109: skip per-request census work (including REQ_select handle
+     * lookups and 200k-req dumps) when MADEIRA_LEAN_DIAG=1. Re-checked live
+     * every 4096 requests so per-session madeira.cfg changes take effect. */
+    static unsigned int lean_tick;
+    static int lean_cached = -1;
+    if (lean_cached < 0 || (++lean_tick & 4095u) == 0)
+    {
+        const char *ld = getenv( "MADEIRA_LEAN_DIAG" );
+        const char *pr = getenv( "MADEIRA_PROBES" );
+        lean_cached = (ld && *ld && strcmp( ld, "0" ) != 0) ||
+                      (pr && strcmp( pr, "0" ) == 0);
+    }
+    if (lean_cached) return;
     /* madeira-bcd: and from whom. Four heavy-hitter slots per request
      * (space-saving: a newcomer replaces the smallest and inherits its
      * count), so a storm (set_cursor 2,400/s in build 437) names its
@@ -473,6 +486,11 @@ static void ios_req_census( struct thread *thread, enum request req )
     }
 }
 
+#ifdef WINE_IOS
+static inline void ios_reg_cache_on_req( struct thread *thread, enum request req );
+static void ios_reg_cache_record( struct thread *thread, const union generic_reply *reply );
+#endif
+
 /* call a request handler */
 static void call_req_handler( struct thread *thread )
 {
@@ -487,10 +505,17 @@ static void call_req_handler( struct thread *thread )
     if (debug_level) trace_request();
 
     ios_req_census( thread, req );
+#ifdef WINE_IOS
+    ios_reg_cache_on_req( thread, req );
+#endif
     if (req < REQ_NB_REQUESTS)
         req_handlers[req]( &current->req, &reply );
     else
         set_error( STATUS_NOT_IMPLEMENTED );
+#ifdef WINE_IOS
+    if (req == REQ_get_key_value && current)
+        ios_reg_cache_record( current, &reply );
+#endif
     if (req == REQ_flush_key && current && !current->error) ios_regflush_request();   /* ml1310 */
 
     if (current)
@@ -512,6 +537,192 @@ static void call_req_handler( struct thread *thread )
 }
 
 #ifdef WINE_IOS
+/* Build 109: lock-free seqlock read cache for REQ_get_key_value (env.MADEIRA_REG_CACHE,
+ * default on; "0" disables). All writes and invalidations happen while holding
+ * ios_srv_lock (both direct calls and pipe calls), so writers are strictly
+ * serialized. Readers in server_ios.c run before pthread_sigmask / ios_srv_lock. */
+#define IOS_REG_CACHE_SLOTS 256u
+#define IOS_REG_CACHE_MAX_NAME 128u
+#define IOS_REG_CACHE_MAX_DATA 128u
+
+struct ios_reg_cache_entry
+{
+    uint32_t     seq;
+    uint64_t     gen;
+    unsigned int pid;
+    obj_handle_t hkey;
+    uint32_t     name_len;
+    uint32_t     data_len;
+    unsigned int error;
+    int          type;
+    data_size_t  total;
+    uint8_t      name[IOS_REG_CACHE_MAX_NAME];
+    uint8_t      data[IOS_REG_CACHE_MAX_DATA];
+};
+
+static struct ios_reg_cache_entry ios_reg_cache[IOS_REG_CACHE_SLOTS];
+static uint64_t ios_reg_cache_gen = 1;
+static uint64_t ios_reg_hkey_bloom[4];
+static int ios_reg_cache_enabled = 1;
+
+static inline unsigned int ios_reg_cache_slot( unsigned int pid, obj_handle_t hkey,
+                                               const uint8_t *name, data_size_t name_len )
+{
+    uint64_t h = 14695981039346656037ULL;
+    data_size_t i;
+    h = (h ^ pid) * 1099511628211ULL;
+    h = (h ^ hkey) * 1099511628211ULL;
+    for (i = 0; i < name_len; i++)
+        h = (h ^ name[i]) * 1099511628211ULL;
+    return (unsigned int)((h ^ (h >> 32)) & (IOS_REG_CACHE_SLOTS - 1u));
+}
+
+static inline void ios_reg_cache_invalidate_all( void )
+{
+    __atomic_fetch_add( &ios_reg_cache_gen, 1, __ATOMIC_RELEASE );
+    ios_reg_hkey_bloom[0] = 0;
+    ios_reg_hkey_bloom[1] = 0;
+    ios_reg_hkey_bloom[2] = 0;
+    ios_reg_hkey_bloom[3] = 0;
+}
+
+static inline void ios_reg_cache_on_req( struct thread *thread, enum request req )
+{
+    switch (req)
+    {
+    case REQ_init_first_thread:
+    {
+        const char *e = getenv( "MADEIRA_REG_CACHE" );
+        __atomic_store_n( &ios_reg_cache_enabled, !(e && e[0] == '0' && e[1] == '\0'), __ATOMIC_RELEASE );
+        ios_reg_cache_invalidate_all();
+        break;
+    }
+    case REQ_set_key_value:
+    case REQ_delete_key_value:
+    case REQ_delete_key:
+    case REQ_rename_key:
+    case REQ_load_registry:
+    case REQ_unload_registry:
+    case REQ_terminate_process:
+        ios_reg_cache_invalidate_all();
+        break;
+    case REQ_close_handle:
+    {
+        obj_handle_t h = thread->req.close_handle_request.handle;
+        unsigned int bit = (h >> 2) & 255u;
+        if (ios_reg_hkey_bloom[bit >> 6] & (1ULL << (bit & 63u)))
+            ios_reg_cache_invalidate_all();
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+static void ios_reg_cache_record( struct thread *thread, const union generic_reply *reply )
+{
+    unsigned int err = thread->error;
+    data_size_t name_len = thread->req.request_header.request_size;
+    obj_handle_t hkey = thread->req.get_key_value_request.hkey;
+    unsigned int pid = thread->process ? thread->process->id : 0;
+    unsigned int idx, bit;
+    struct ios_reg_cache_entry *e;
+    uint32_t s;
+
+    if (!__atomic_load_n( &ios_reg_cache_enabled, __ATOMIC_RELAXED )) return;
+    if (!pid || !hkey || name_len > IOS_REG_CACHE_MAX_NAME) return;
+    if (name_len && !thread->req_data) return;
+
+    if (err == STATUS_SUCCESS)
+    {
+        data_size_t total = reply->get_key_value_reply.total;
+        if (total > IOS_REG_CACHE_MAX_DATA || thread->reply_size != total) return;
+        if (total && !thread->reply_data) return;
+    }
+    else if (err != STATUS_OBJECT_NAME_NOT_FOUND)
+    {
+        return;
+    }
+
+    idx = ios_reg_cache_slot( pid, hkey, (const uint8_t *)thread->req_data, name_len );
+    e = &ios_reg_cache[idx];
+    s = __atomic_load_n( &e->seq, __ATOMIC_RELAXED );
+    __atomic_store_n( &e->seq, s + 1u, __ATOMIC_RELEASE );
+    __atomic_thread_fence( __ATOMIC_RELEASE );
+
+    e->gen = __atomic_load_n( &ios_reg_cache_gen, __ATOMIC_RELAXED );
+    e->pid = pid;
+    e->hkey = hkey;
+    e->name_len = name_len;
+    e->error = err;
+    e->type = reply->get_key_value_reply.type;
+    e->total = reply->get_key_value_reply.total;
+    if (name_len) memcpy( e->name, thread->req_data, name_len );
+    if (err == STATUS_SUCCESS && e->total)
+    {
+        e->data_len = e->total;
+        memcpy( e->data, thread->reply_data, e->total );
+    }
+    else
+    {
+        e->data_len = 0;
+    }
+
+    bit = (hkey >> 2) & 255u;
+    ios_reg_hkey_bloom[bit >> 6] |= (1ULL << (bit & 63u));
+    __atomic_store_n( &e->seq, s + 2u, __ATOMIC_RELEASE );
+}
+
+int ios_reg_cache_try_read( unsigned int pid, obj_handle_t hkey, const void *name,
+                            data_size_t name_len, data_size_t reply_max,
+                            struct get_key_value_reply *reply_out, void *reply_data )
+{
+    unsigned int idx;
+    const struct ios_reg_cache_entry *e;
+    uint32_t s1, s2;
+    uint64_t gen_now;
+    unsigned int err;
+    int type;
+    data_size_t total, copy_len;
+    uint8_t local_data[IOS_REG_CACHE_MAX_DATA];
+
+    if (!__atomic_load_n( &ios_reg_cache_enabled, __ATOMIC_RELAXED )) return 0;
+    if (!pid || !hkey || name_len > IOS_REG_CACHE_MAX_NAME) return 0;
+    if (name_len && !name) return 0;
+
+    gen_now = __atomic_load_n( &ios_reg_cache_gen, __ATOMIC_ACQUIRE );
+    idx = ios_reg_cache_slot( pid, hkey, (const uint8_t *)name, name_len );
+    e = &ios_reg_cache[idx];
+
+    s1 = __atomic_load_n( &e->seq, __ATOMIC_ACQUIRE );
+    if (s1 & 1u) return 0;
+    if (e->gen != gen_now || e->pid != pid || e->hkey != hkey || e->name_len != name_len) return 0;
+    if (name_len && memcmp( e->name, name, name_len ) != 0) return 0;
+
+    err = e->error;
+    type = e->type;
+    total = e->total;
+    copy_len = 0;
+    if (err == STATUS_SUCCESS)
+    {
+        if (total > IOS_REG_CACHE_MAX_DATA) return 0;
+        copy_len = total < reply_max ? total : reply_max;
+        if (copy_len) memcpy( local_data, e->data, copy_len );
+    }
+
+    __atomic_thread_fence( __ATOMIC_ACQUIRE );
+    s2 = __atomic_load_n( &e->seq, __ATOMIC_ACQUIRE );
+    if (s1 != s2 || __atomic_load_n( &ios_reg_cache_gen, __ATOMIC_ACQUIRE ) != gen_now) return 0;
+
+    memset( reply_out, 0, sizeof(*reply_out) );
+    reply_out->__header.error = err;
+    reply_out->__header.reply_size = copy_len;
+    reply_out->type = type;
+    reply_out->total = total;
+    if (copy_len && reply_data) memcpy( reply_data, local_data, copy_len );
+    return 1;
+}
+
 /* madeira-bcd: direct requests (env.MADEIRA_SRV_DIRECT = 1 or 2; off by default).
  *
  * A request normally costs two thread switches and five or more system calls: the client
@@ -594,8 +805,33 @@ static int ios_srv_direct_level( enum request req )
     }
 }
 
+/* Build 109: only direct requests that read current_time/monotonic_time need
+ * set_current_time() (skips gettimeofday+clock_gettime on ~25k sync/handle/read calls/s). */
+static inline int ios_srv_direct_needs_time( enum request req )
+{
+    switch (req)
+    {
+    case REQ_select:
+    case REQ_create_timer:
+    case REQ_open_timer:
+    case REQ_set_timer:
+    case REQ_cancel_timer:
+    case REQ_get_timer_info:
+    case REQ_create_file:
+    case REQ_open_file_object:
+    case REQ_create_key:
+    case REQ_set_key_value:
+    case REQ_add_completion:
+    case REQ_remove_completion:
+    case REQ_get_thread_completion:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 /* call_req_handler's steps with the reply copied out: 1 done, -1 the request ended the thread */
-static int ios_srv_run_direct( struct thread *thread, union generic_reply *reply, void *reply_data )
+static int ios_srv_run_direct( struct thread *thread, union generic_reply *reply, void *reply_data, int req_data_is_stack )
 {
     enum request req = thread->req.request_header.req;
     int ret = -1;
@@ -608,7 +844,10 @@ static int ios_srv_run_direct( struct thread *thread, union generic_reply *reply
     if (debug_level) trace_request();
 
     ios_req_census( thread, req );
+    ios_reg_cache_on_req( thread, req );
     req_handlers[req]( &current->req, reply );
+    if (req == REQ_get_key_value && current)
+        ios_reg_cache_record( current, reply );
 
     if (current)
     {
@@ -624,6 +863,7 @@ static int ios_srv_run_direct( struct thread *thread, union generic_reply *reply
         }
         else
         {
+            if (req_data_is_stack) current->req_data = NULL;
             current->exit_code = 1;
             kill_thread( current, 1 );  /* no way to continue without reply fd */
         }
@@ -644,14 +884,24 @@ int ios_srv_direct_call( unsigned int tid, client_ptr_t teb, const union generic
     int level = __atomic_load_n( &g_madeira_srv_direct, __ATOMIC_ACQUIRE ), need, ret, wake = 0;
     union generic_reply reply;
     struct thread *thread;
+    char stack_buf[512];
     void *data = NULL;
+    int req_data_is_stack = 0;
     unsigned int i;
 
     if (level <= 0 || (unsigned int)req >= REQ_NB_REQUESTS) return 0;
     if (!(need = ios_srv_direct_level( req )) || need > level) return 0;
-    if (size)   /* contiguous and malloc'd, as read_request leaves it (cleanup_thread frees it) */
+    if (size)   /* contiguous buffer; use stack for small payloads (<= 512 B) to avoid malloc/free */
     {
-        if (!(data = malloc( size ))) return 0;
+        if (size <= sizeof(stack_buf))
+        {
+            data = stack_buf;
+            req_data_is_stack = 1;
+        }
+        else if (!(data = malloc( size )))
+        {
+            return 0;
+        }
         for (i = 0; i < count; i++)
         {
             if (vec[i].iov_len > size - done) break;
@@ -660,7 +910,7 @@ int ios_srv_direct_call( unsigned int tid, client_ptr_t teb, const union generic
         }
         if (i < count || done != size)
         {
-            free( data );
+            if (!req_data_is_stack) free( data );
             return 0;
         }
     }
@@ -678,11 +928,13 @@ int ios_srv_direct_call( unsigned int tid, client_ptr_t teb, const union generic
         release_object( thread );
         goto pipe;
     }
-    set_current_time();
+    if (ios_srv_direct_needs_time( req ))
+        set_current_time();
     memcpy( &thread->req, request, sizeof(thread->req) );
     thread->req_data = data;
-    ret = ios_srv_run_direct( thread, &reply, reply_data );
-    free( thread->req_data );   /* NULL when kill_thread has freed it */
+    ret = ios_srv_run_direct( thread, &reply, reply_data, req_data_is_stack );
+    if (!req_data_is_stack)
+        free( thread->req_data );   /* NULL when kill_thread has freed it */
     thread->req_data = NULL;
     release_object( thread );
     __atomic_fetch_add( &ios_srv_direct_n, 1, __ATOMIC_RELAXED );
@@ -700,7 +952,7 @@ int ios_srv_direct_call( unsigned int tid, client_ptr_t teb, const union generic
 pipe:
     __atomic_fetch_add( &ios_srv_direct_fallback, 1, __ATOMIC_RELAXED );
     os_unfair_lock_unlock( &ios_srv_lock );
-    free( data );
+    if (!req_data_is_stack) free( data );
     return 0;
 }
 #endif

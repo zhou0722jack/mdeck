@@ -3730,6 +3730,9 @@ extern volatile int g_madeira_srv_direct;
 extern int ios_srv_direct_call( unsigned int tid, client_ptr_t teb, const union generic_request *request,
                                 const struct iovec *vec, unsigned int count,
                                 union generic_reply *reply, void *reply_data );
+extern int ios_reg_cache_try_read( unsigned int pid, obj_handle_t hkey, const void *name,
+                                   data_size_t name_len, data_size_t reply_max,
+                                   struct get_key_value_reply *reply_out, void *reply_data );
 
 static BOOL ios_srv_try_direct( struct __server_request_info *req, unsigned int *status )
 {
@@ -3791,6 +3794,26 @@ unsigned int CDECL wine_server_call( void *req_ptr )
 {
     sigset_t old_set;
     unsigned int ret;
+#ifdef WINE_IOS
+    /* Build 109: lock-free seqlock cache hit for REQ_get_key_value before
+     * pthread_sigmask / ios_srv_lock (skips 2 syscalls + server lock). */
+    struct __server_request_info * const req = req_ptr;
+    if (req->u.req.request_header.req == REQ_get_key_value && req->data_count <= 1)
+    {
+        const void *name_ptr = req->data_count ? req->data[0].ptr : NULL;
+        data_size_t name_len = req->data_count ? req->data[0].size : 0;
+        if (name_len == req->u.req.request_header.request_size &&
+            ios_reg_cache_try_read( HandleToULong( NtCurrentTeb()->ClientId.UniqueProcess ),
+                                    req->u.req.get_key_value_request.hkey,
+                                    name_ptr, name_len,
+                                    req->u.req.request_header.reply_size,
+                                    &req->u.reply.get_key_value_reply,
+                                    req->reply_data ))
+        {
+            return req->u.reply.reply_header.error;
+        }
+    }
+#endif
 
     pthread_sigmask( SIG_BLOCK, &server_block_set, &old_set );
     ret = server_call_unlocked( req_ptr );

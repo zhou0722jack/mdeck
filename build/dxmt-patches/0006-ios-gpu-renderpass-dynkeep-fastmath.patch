@@ -1,0 +1,249 @@
+diff --git a/src/airconv/nt/dxbc_converter_base.cpp b/src/airconv/nt/dxbc_converter_base.cpp
+index 1cc24a1e..0741e5e3 100644
+--- a/src/airconv/nt/dxbc_converter_base.cpp
++++ b/src/airconv/nt/dxbc_converter_base.cpp
+@@ -3045,6 +3045,17 @@ Converter::UseFastMath(bool OptOut) {
+     FMF.setAllowContract();
+     FMF.setAllowReassoc();
+     FMF.setAllowReciprocal();
++    static const bool extra_fastmath = [] {
++      const char *e = getenv("MADEIRA_DXMT_FASTMATH");
++      bool on = e && e[0] != '\0' && e[0] != '0';
++      if (on)
++        fprintf(stderr, "[airconv] Build 109 MADEIRA_DXMT_FASTMATH=1 (noNaNs+noInfs on PS/CS)\n");
++      return on;
++    }();
++    if (extra_fastmath) {
++      FMF.setNoNaNs();
++      FMF.setNoInfs();
++    }
+   }
+ 
+   FMF.setApproxFunc();
+diff --git a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
+index fe81a720..1619cb74 100644
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -169,8 +169,11 @@ public:
+         Config::getInstance().getOption<int>("d3d11.preferredMaxFrameRate", 0);
+     commit_before_present_ =
+         Config::getInstance().getOption<int>("d3d11.commitBeforePresent", 1) != 0;
++    if (auto cbp_env = env::getEnvVar("MADEIRA_D3D11_COMMIT_BEFORE_PRESENT"); !cbp_env.empty()) {
++      commit_before_present_ = cbp_env != "0";
++    }
+     WARN("[present] ml1175 commitBeforePresent=", commit_before_present_ ? 1 : 0,
+-         " (d3d11.commitBeforePresent=0 records the present into the frame's last chunk)");
++         " (d3d11.commitBeforePresent=0 or MADEIRA_D3D11_COMMIT_BEFORE_PRESENT=0 records the present into the frame's last chunk)");
+     wsi::WsiMode current_mode;
+     if (wsi::getCurrentDisplayMode(monitor_, &current_mode) &&
+         current_mode.refreshRate.denominator != 0 &&
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index 65ee79a5..2279adc1 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -1544,10 +1544,12 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
+       auto render = reinterpret_cast<RenderEncoderData *>(former);
+       auto clear = reinterpret_cast<ClearEncoderData *>(latter);
+ 
+-      // MADEIRA (ml1190): DXMT_CLEAR_DISCARD_STORE is a Madeira switch
+-      // (util_madeira_switch.hpp), on by default only in the i386 build.
++      // MADEIRA (ml1190 / Build 109): discard dead color stores overwritten by a
++      // full clear (WMTStoreActionDontCare). Enabled by default on 64-bit too;
++      // DXMT_CLEAR_DISCARD_STORE=0 disables.
+       static const bool discardColor = [] {
+-        const bool enabled = madeiraSwitch("DXMT_CLEAR_DISCARD_STORE");
++        const std::string v = env::getEnvVar("DXMT_CLEAR_DISCARD_STORE");
++        const bool enabled = v.empty() ? true : (v != "0");
+         if (enabled)
+           Logger::info("[clear-store] ml1190 enabled (DXMT_CLEAR_DISCARD_STORE=0 disables)");
+         return enabled;
+@@ -1611,14 +1613,50 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
+ 
+       r1->depth.load_action = r0->depth.load_action;
+       r1->depth.clear_depth = r0->depth.clear_depth;
+-      r1->depth.store_action = r0->depth.store_action;
++      if (r1->depth.store_action != WMTStoreActionDontCare)
++        r1->depth.store_action = r0->depth.store_action;
+       r1->stencil.load_action = r0->stencil.load_action;
+       r1->stencil.clear_stencil = r0->stencil.clear_stencil;
+-      r1->stencil.store_action = r0->stencil.store_action;
+-
+-      if ((void *)r0->cmd_tail != &r0->cmd_head) {
++      if (r1->stencil.store_action != WMTStoreActionDontCare)
++        r1->stencil.store_action = r0->stencil.store_action;
++
++      const bool r0_has_cmds = (void *)r0->cmd_tail != &r0->cmd_head;
++      const bool r1_has_cmds = (void *)r1->cmd_tail != &r1->cmd_head;
++      if (r0_has_cmds) {
++        if (r0->allocated_argbuf != r1->allocated_argbuf) {
++          if (r1_has_cmds) {
++            WMT::Buffer next_buf = r1->allocated_argbuf;
++            auto append_switch = [&](enum WMTRenderCommandType cmd_type, uint8_t slot) {
++              auto *cmd = reinterpret_cast<wmtcmd_render_setbuffer *>(
++                  allocate_cpu_heap(sizeof(wmtcmd_render_setbuffer), alignof(wmtcmd_render_setbuffer))
++              );
++              cmd->type = cmd_type;
++              cmd->reserved[0] = cmd->reserved[1] = cmd->reserved[2] = 0;
++              cmd->next.set(nullptr);
++              cmd->buffer = next_buf;
++              cmd->offset = 0;
++              cmd->index = slot;
++              r0->cmd_tail->next.set(cmd);
++              r0->cmd_tail = reinterpret_cast<wmtcmd_base *>(cmd);
++            };
++            append_switch(WMTRenderCommandSetVertexBuffer, 16);
++            append_switch(WMTRenderCommandSetVertexBuffer, 29);
++            append_switch(WMTRenderCommandSetVertexBuffer, 30);
++            append_switch(WMTRenderCommandSetFragmentBuffer, 29);
++            append_switch(WMTRenderCommandSetFragmentBuffer, 30);
++          }
++          r1->allocated_argbuf = r0->allocated_argbuf;
++          r1->allocated_argbuf_offset = r0->allocated_argbuf_offset;
++          r1->allocated_argbuf_mapping = r0->allocated_argbuf_mapping;
++#if defined(__i386__)
++          r1->allocated_argbuf_gpu_address = r0->allocated_argbuf_gpu_address;
++#endif
++        }
+         r0->cmd_tail->next.set(r1->cmd_head.next.get());
+         r1->cmd_head.next.set(r0->cmd_head.next.get());
++        if (!r1_has_cmds) {
++          r1->cmd_tail = r0->cmd_tail;
++        }
+         r0->cmd_head.next.set(nullptr);
+         r0->cmd_tail = (wmtcmd_base *)&r0->cmd_head;
+       }
+@@ -1650,6 +1688,56 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
+ 
+       return DXMT_ENCODER_LIST_OP_SYNCHRONIZE;
+     }
++
++    // Build 109: folded-clear dead-store elimination. Because flushCommands scans
++    // backwards, a Clear encoder between r0 and r1 has already been folded into
++    // r1's WMTLoadActionClear (leaving Clear as Null) before j reaches r0. When r1
++    // immediately overwrites an attachment with WMTLoadActionClear without reading
++    // it (and no intervening encoder depended on r0), r0's Store is dead on TBDR.
++    static const bool discardFolded = [] {
++      const std::string v = env::getEnvVar("DXMT_CLEAR_DISCARD_STORE");
++      return v.empty() ? true : (v != "0");
++    }();
++    if (discardFolded &&
++        r0->render_target_width == r1->render_target_width &&
++        r0->render_target_height == r1->render_target_height &&
++        r0->render_target_array_length == r1->render_target_array_length) {
++      auto isTexRead = [](EncoderData *enc, TextureAllocation *alloc) -> bool {
++        if (!alloc)
++          return true;
++        EncoderDepSet key_set;
++        key_set.add(alloc->depkey);
++        return !enc->tex_read.isDisjointWith(key_set);
++      };
++      for (unsigned i = 0; i < r0->render_target_count; ++i) {
++        auto &c0 = r0->colors[i];
++        if (!c0.attachment || c0.resolve_attachment || c0.store_action != WMTStoreActionStore)
++          continue;
++        for (unsigned k = 0; k < r1->render_target_count; ++k) {
++          const auto &c1 = r1->colors[k];
++          if (c1.attachment == c0.attachment && c1.load_action == WMTLoadActionClear &&
++              c1.level == c0.level && c1.slice == c0.slice && c1.depth_plane == c0.depth_plane &&
++              !isTexRead(r1, c0.attachment->allocation)) {
++            c0.store_action = WMTStoreActionDontCare;
++            break;
++          }
++        }
++      }
++      if (r0->depth.attachment && r0->depth.store_action == WMTStoreActionStore &&
++          r1->depth.attachment == r0->depth.attachment && r1->depth.load_action == WMTLoadActionClear &&
++          r1->depth.level == r0->depth.level && r1->depth.slice == r0->depth.slice &&
++          r1->depth.depth_plane == r0->depth.depth_plane &&
++          !isTexRead(r1, r0->depth.attachment->allocation)) {
++        r0->depth.store_action = WMTStoreActionDontCare;
++      }
++      if (r0->stencil.attachment && r0->stencil.store_action == WMTStoreActionStore &&
++          r1->stencil.attachment == r0->stencil.attachment && r1->stencil.load_action == WMTLoadActionClear &&
++          r1->stencil.level == r0->stencil.level && r1->stencil.slice == r0->stencil.slice &&
++          r1->stencil.depth_plane == r0->stencil.depth_plane &&
++          !isTexRead(r1, r0->stencil.attachment->allocation)) {
++        r0->stencil.store_action = WMTStoreActionDontCare;
++      }
++    }
+   }
+ 
+   return hasDataDependency(latter, former) ? DXMT_ENCODER_LIST_OP_SYNCHRONIZE : DXMT_ENCODER_LIST_OP_SWAP;
+@@ -1695,7 +1783,8 @@ ArgumentEncodingContext::isEncoderSignatureMatched(RenderEncoderData *r0, Render
+   It can be further optimized by inserting extra setBuffer() calls
+   but let's just simplify it, as it's a rather rare case.
+   */
+-  if (r0->allocated_argbuf != r1->allocated_argbuf)
++  if (r0->allocated_argbuf != r1->allocated_argbuf &&
++      (r0->use_geometry || r0->use_tessellation || r1->use_geometry || r1->use_tessellation))
+     return false;
+   if (r0->dsv_planar_flags & 1) {
+     if (r0->depth.attachment != r1->depth.attachment)
+diff --git a/src/dxmt/dxmt_dynamic.cpp b/src/dxmt/dxmt_dynamic.cpp
+index a8e0e1d3..493909fc 100644
+--- a/src/dxmt/dxmt_dynamic.cpp
++++ b/src/dxmt/dxmt_dynamic.cpp
+@@ -28,7 +28,15 @@ static uint32_t
+ dynKeepFor(uint64_t length) {
+   static const uint32_t keep_n = [] {
+     const std::string v = env::getEnvVar("DXMT_DYN_KEEP");
++    /* Build 109: default 256 on 64-bit builds (capped by DXMT_DYN_KEEP_KB=4096)
++     * so hot Map(WRITE_DISCARD) paths take the O(dropped) fast path instead of
++     * walking the whole FIFO on every rename and minting ~1900 fresh MTLBuffers/s.
++     * Explicit DXMT_DYN_KEEP=0 restores the diagnostic walk. */
++#if defined(__i386__) || defined(DXMT_MADEIRA)
+     long n = v.empty() ? 0 : std::strtol(v.c_str(), nullptr, 0);
++#else
++    long n = v.empty() ? 256 : std::strtol(v.c_str(), nullptr, 0);
++#endif
+     if (n < 0) n = 0;
+     if (n > 65536) n = 65536;
+     if (n)
+diff --git a/src/dxmt/dxmt_mem_census.cpp b/src/dxmt/dxmt_mem_census.cpp
+index 25ecfea3..278c9dc9 100644
+--- a/src/dxmt/dxmt_mem_census.cpp
++++ b/src/dxmt/dxmt_mem_census.cpp
+@@ -201,14 +201,21 @@ mem_census_throttled(const char *why) {
+   using clock = std::chrono::steady_clock;
+   static std::atomic<uint64_t> last_ns{0};
+   static const bool enabled = madeiraSwitch("DXMT_CENSUS_THROTTLE");
++  static const bool lean_diag = [] {
++    const std::string v = env::getEnvVar("MADEIRA_LEAN_DIAG");
++    return !v.empty() && v != "0";
++  }();
+   constexpr uint64_t kPeriodNs = 10ull * 1000 * 1000 * 1000;
+ 
+-  if (!enabled)
+-    return false;
+-
+   if (why && why[0] == 'w' && why[1] == 'a' && why[2] == 'r' && why[3] == 'n')
+     return false; /* memory warning: always reported */
+ 
++  if (lean_diag)
++    return true;
++
++  if (!enabled)
++    return false;
++
+   uint64_t now = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                      clock::now().time_since_epoch())
+                      .count();
+diff --git a/src/dxmt/dxmt_shader_cache.cpp b/src/dxmt/dxmt_shader_cache.cpp
+index 5387c629..fc110a26 100644
+--- a/src/dxmt/dxmt_shader_cache.cpp
++++ b/src/dxmt/dxmt_shader_cache.cpp
+@@ -60,9 +60,12 @@ ShaderCache::ShaderCache(WMTMetalVersion metal_version) {
+   if (env::getEnvVar("DXMT_SHADER_CACHE") == "0")
+     return;
+   std::string path = GetDXMTShaderCacheDirectory();
+-  /* madeira ml1382: shaders built with DXMT_PRECISE_MINMAX=0 (fast min/max) get their own file */
++  /* madeira ml1382 / Build 109: isolate shader caches when airconv math flags differ */
++  const std::string fm_env = env::getEnvVar("MADEIRA_DXMT_FASTMATH");
++  const bool fm_on = !fm_env.empty() && fm_env != "0";
+   path += str::format("shaders_", (unsigned int)metal_version,
+-                      env::getEnvVar("DXMT_PRECISE_MINMAX") == "0" ? "_fastminmax" : "", ".db");
++                      env::getEnvVar("DXMT_PRECISE_MINMAX") == "0" ? "_fastminmax" : "",
++                      fm_on ? "_fastmath" : "", ".db");
+   scache_writer_ = WMT::CacheWriter::alloc_init(path.c_str(), kDXMTShaderCacheVersion);
+   scache_reader_ = WMT::CacheReader::alloc_init(path.c_str(), kDXMTShaderCacheVersion);
+ }

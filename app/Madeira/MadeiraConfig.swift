@@ -239,6 +239,12 @@ enum SteamPerformancePreset {
         "env.MADEIRA_SRV_DIRECT",
         "env.MADEIRA_SRV_FGETPATH",
         "env.MADEIRA_FASTSYNC",
+        "env.DXMT_CLEAR_DISCARD_STORE",
+        "env.DXMT_DYN_KEEP",
+        "env.DXMT_WAIT_ON_ADDRESS",
+        "env.DXMT_RING_OVERSIZE_REUSE",
+        "env.DXMT_ZERO_BUFFER_POW2",
+        "env.MADEIRA_REG_CACHE",
         "quiet-log",
         "ind-probe",
         "perf-log",
@@ -289,6 +295,13 @@ enum SteamPerformancePreset {
             ("env.MADEIRA_DISPLAY_SYNC", "0"),
             ("env.MADEIRA_D3D11_GETDATA_BACKOFF", "1"),
             ("env.MADEIRA_D3D11_MAX_LATENCY", lowLatency ? "1" : "2"),
+            // Build 109 DXMT TBDR/buffer fast paths and lock-free registry read cache.
+            ("env.DXMT_CLEAR_DISCARD_STORE", "1"),
+            ("env.DXMT_DYN_KEEP", "256"),
+            ("env.DXMT_WAIT_ON_ADDRESS", "1"),
+            ("env.DXMT_RING_OVERSIZE_REUSE", "1"),
+            ("env.DXMT_ZERO_BUFFER_POW2", "1"),
+            ("env.MADEIRA_REG_CACHE", "1"),
         ]
         // Only tune MADEIRA_FASTSYNC when the user has not explicitly picked Madsync or Wine standard sync.
         let usesDefaultFastsync = existingGlobal["inproc-sync"] == nil
@@ -476,16 +489,26 @@ enum MadeiraConfig {
         }
     }
 
-    /// Build 108 safe CPU fast-path defaults seeded once into madeira.cfg.
+    /// Build 109 safe CPU + DXMT GPU fast-path defaults seeded once into madeira.cfg.
     /// Keeps FEX TSO enabled by default (disabling TSO deadlocked Unity/Mono
     /// worker threads in device testing) and migrates any v1 `FEX_TSOENABLED = 0`
     /// line away once while leaving later manual edits untouched.
-    private static let cpuDefaultsLegacyMarker = "# mdeck cpu defaults v1"
-    private static let cpuDefaultsMarker = "# mdeck cpu defaults v2"
+    private static let cpuDefaultsLegacyMarkers: Set<String> = [
+        "# mdeck cpu defaults v1",
+        "# mdeck cpu defaults v2",
+    ]
+    private static let cpuDefaultsV1Marker = "# mdeck cpu defaults v1"
+    private static let cpuDefaultsMarker = "# mdeck cpu defaults v3"
     private static let cpuDefaults: [(String, String)] = [
         ("env.MADEIRA_SRV_DIRECT", "2"),
         ("env.MADEIRA_CS_X64", "1"),
         ("env.MADEIRA_TLS_X64", "1"),
+        ("env.DXMT_CLEAR_DISCARD_STORE", "1"),
+        ("env.DXMT_DYN_KEEP", "256"),
+        ("env.DXMT_WAIT_ON_ADDRESS", "1"),
+        ("env.DXMT_RING_OVERSIZE_REUSE", "1"),
+        ("env.DXMT_ZERO_BUFFER_POW2", "1"),
+        ("env.MADEIRA_REG_CACHE", "1"),
     ]
 
     @discardableResult
@@ -497,11 +520,11 @@ enum MadeiraConfig {
                 ? try String(contentsOf: destination, encoding: .utf8) : ""
             let rawLines = previous.components(separatedBy: .newlines)
             guard !rawLines.contains(cpuDefaultsMarker) else { return false }
-            let upgradingFromV1 = rawLines.contains(cpuDefaultsLegacyMarker)
+            let upgradingFromV1 = rawLines.contains(cpuDefaultsV1Marker)
             let keys = Set(cpuDefaults.map(\.0))
             var lines = rawLines.filter { line in
                 let trimmed = line.trimmingCharacters(in: .whitespaces)
-                if trimmed == cpuDefaultsLegacyMarker { return false }
+                if cpuDefaultsLegacyMarkers.contains(trimmed) { return false }
                 guard !trimmed.hasPrefix("#"), let equals = trimmed.firstIndex(of: "=") else { return true }
                 let key = trimmed[..<equals].trimmingCharacters(in: .whitespaces)
                 let val = trimmed[trimmed.index(after: equals)...].trimmingCharacters(in: .whitespaces)
@@ -515,7 +538,7 @@ enum MadeiraConfig {
             try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
             try (lines.joined(separator: "\n") + "\n").write(to: destination, atomically: true, encoding: .utf8)
             invalidate()
-            fputs("[cpu-defaults] installed v2: SRV_DIRECT=2 CS_X64=1 TLS_X64=1 (FEX TSO safe default)\n", stderr)
+            fputs("[cpu-defaults] installed v3: SRV_DIRECT=2 CS_X64=1 TLS_X64=1 DXMT GPU/dynkeep + REG_CACHE=1\n", stderr)
             return true
         } catch {
             fputs("[cpu-defaults] could not update config: \(error.localizedDescription)\n", stderr)

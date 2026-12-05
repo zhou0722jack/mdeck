@@ -27,6 +27,7 @@ These patches are for Madeira only and are not to be sent to FEX-Emu.
 | `0016-ios-lean-diag-logs.patch` | Rate-limits noisy startup/invalidation diagnostic log lines when `MADEIRA_LEAN_DIAG` is set. |
 | `0017-ios-invalidation-exec-guard.patch` | Guards `InvalidationTracker::InvalidateContainingSection` against `MEM_FREE`/null `AllocationBase`, gates `[iOS-xrem]` removal/logging on `XIntervals.Intersect(...)`, and logs guest page MBI state via `NtQueryVirtualMemory` on `[iOS-xquery] MISS`. |
 | `0018-ios-l1-2way-512k-and-simd-smc.patch` | Adds 2-way buddy L1 lookup/insert/invalidation (same 32-byte half-cacheline) across C++, `Dispatcher.cpp`, and `BranchOps.cpp`, raises ARM64EC dynamic L1 ceiling to 512K entries (8 MB VA, demand-faulted), gates `CompileBlock` `[CB_SUMMARY]`/`HOTRIP` atomic counters under `MADEIRA_LEAN_DIAG`, and extends `IosSmcStoreFastPath` to 128-bit SIMD/FP stores (`STR`/`STUR`/`STP` `V=1`) to eliminate `Unhandled JIT SIGBUS` spinlock storms. |
+| `0019-ios-m4-frintts-ecv-rpres.patch` | Wires Apple Silicon hardware features reported `=1` by `FEX_MADEIRA_HOSTPROBE` into `CPUFeatures::FetchHostFeatures` on both ARM64EC and WOW64: `SupportsFRINTTS` (hardware `FRINT32Z/64Z` float-to-int conversions), `SupportsECV` (`CNTVCTSS_EL0` self-synchronizing RDTSC without `ISB` pipeline flush; `MADEIRA_FEX_ECV=0` disables), and AFP-gated `SupportsRPRES`. |
 
 A patch must apply on the current FEX pin. When the pin moves, rebase the
 patches onto it (or drop a patch the new pin already covers).

@@ -4777,7 +4777,7 @@ static void *ios_mach_exception_thread( void *arg )
                                 state, (void *)(uintptr_t)(fault_pc + 4));
                             static volatile int ex_count;
                             int n = __sync_add_and_fetch(&ex_count, 1);
-                            if (n <= 8 || (n % 256) == 0)
+                            if (n <= 4 || (!ios_lean_diag_signal() && (n % 256) == 0))
                                 dprintf(STDERR_FILENO,
                                         "[mach_exc] UNALIGNED-EXCL rev=ml431 #%d LDAXR pc=0x%llx addr=0x%llx "
                                         "size=%u val=0x%llx\n",
@@ -4824,7 +4824,7 @@ static void *ios_mach_exception_thread( void *arg )
                             state, (void *)(uintptr_t)(fault_pc + 4));
                         static volatile int sx_count;
                         int n = __sync_add_and_fetch(&sx_count, 1);
-                        if (n <= 8 || (n % 256) == 0)
+                        if (n <= 4 || (!ios_lean_diag_signal() && (n % 256) == 0))
                             dprintf(STDERR_FILENO,
                                     "[mach_exc] UNALIGNED-EXCL rev=ml431 #%d STLXR pc=0x%llx addr=0x%llx "
                                     "size=%u status=%llu\n",
@@ -4862,7 +4862,7 @@ static void *ios_mach_exception_thread( void *arg )
                                 state, (void *)(uintptr_t)(fault_pc + 4));
                             static volatile int cas_count;
                             int n = __sync_add_and_fetch(&cas_count, 1);
-                            if (n <= 8 || (n % 256) == 0)
+                            if (n <= 4 || (!ios_lean_diag_signal() && (n % 256) == 0))
                                 dprintf(STDERR_FILENO,
                                         "[mach_exc] UNALIGNED-EXCL rev=ml431 #%d CAS pc=0x%llx addr=0x%llx "
                                         "size=%u old=0x%llx swapped=%d\n",
@@ -4932,7 +4932,7 @@ static void *ios_mach_exception_thread( void *arg )
                             {
                                 static volatile int lse_count;
                                 int n = __sync_add_and_fetch(&lse_count, 1);
-                                if (n <= 8 || (n % 256) == 0)
+                                if (n <= 4 || (!ios_lean_diag_signal() && (n % 256) == 0))
                                     dprintf(STDERR_FILENO,
                                             "[mach_exc] UNALIGNED-LSE madeira-bcd #%d %s pc=0x%llx addr=0x%llx "
                                             "size=%u old=0x%llx new=0x%llx\n",

@@ -1,0 +1,66 @@
+diff --git a/Source/Windows/Common/CPUFeatures.cpp b/Source/Windows/Common/CPUFeatures.cpp
+index 57c8125c..49c3679d 100644
+--- a/Source/Windows/Common/CPUFeatures.cpp
++++ b/Source/Windows/Common/CPUFeatures.cpp
+@@ -113,26 +113,15 @@ FEXCore::HostFeatures CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostF
+     if (Absent("ATOMICS")) HostFeatures.SupportsAtomics = false;
+   }
+ #endif
+-#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+-  /* ml1231 (local Madeira change, not for upstream): two host features for the
+-   * 64-bit (ARM64EC) module, where Unity-class games spend their CPU.
+-   *
+-   * FEAT_LRCPC2 lets a TSO guest access [reg+disp] be one LDAPUR/STLUR instead of
+-   * an ADD plus LDAPR/STLR; in Ori and the Will of the Wisps' hot JIT code nearly every LDAPR had that ADD
+-   * in front of it. Armv8.4 made it mandatory, so every core that runs this has
+-   * it, but a wrong `true` is SIGILL, so it is taken only from an explicit
+-   * LRCPC2=1 in the app's sysctl probe (FEX_MADEIRA_HOSTPROBE). The WOW64 build is
+-   * left alone: its guest window folds every displacement into the address.
+-   *
+-   * FEAT_AFP is switched OFF by default. With it, FEX writes FPCR on every entry to
+-   * and exit from JIT code (FillSpecialRegs / SpillStaticRegs / ExitFunctionEC),
+-   * i.e. twice per x64 -> ARM64EC call, and an FPCR write is expensive on Apple
+-   * cores: ~9% of Ori and the Will of the Wisps' render-thread samples sat on the instruction after the
+-   * write in ExitFunctionEC. Without AFP, FEX takes its ordinary path for scalar
+-   * SSE (an extra INS per op), which is what most ARM64 hosts run.
+-   *
+-   * FEX_HOSTFEATURES=enableafp restores AFP (when the probe does not say AFP=0);
+-   * FEX_HOSTFEATURES=disablelrcpc2 turns the offset forms off. */
++#if defined(FEX_IOS_HOST)
++  /* Build 109: wire explicit-1 probe features available on Apple Silicon (M1–M4)
++   * without touching FPCR:
++   *  - FEAT_FRINTTS (FRINT32Z/FRINT64Z): replaces multi-instruction float->int
++   *    saturation/select sequences in CVTFPR_To_GPR / Vector_CVT_Float_To_Int.
++   *  - FEAT_ECV (CNTVCTSS_EL0): self-synchronizing counter read for RDTSC/RDTSCP
++   *    without emitting a pipeline-flushing ISB. (MADEIRA_FEX_ECV=0 disables.)
++   *  - FEAT_RPRES: only gives 12-bit FRECPE/FRSQRTE accuracy when FPCR.AH=1
++   *    (FEAT_AFP), so it is gated on SupportsAFP as well as RPRES=1. */
+   {
+     const char* Probe = getenv("FEX_MADEIRA_HOSTPROBE");
+     const auto Has = [Probe](const char* Key, char Want) {
+@@ -151,10 +140,23 @@ FEXCore::HostFeatures CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostF
+     FEX_CONFIG_OPT(HostFeaturesOverride, HOSTFEATURES);
+     const uint64_t Override = HostFeaturesOverride();
+ 
++#if defined(ARCHITECTURE_arm64ec)
++    /* ml1231: ARM64EC-specific LRCPC2 & AFP policy (see comments above). */
+     HostFeatures.SupportsTSOImm9 = Has("LRCPC2", '1') && !(Override & FEXCore::Config::HostFeatures::DISABLELRCPC2);
+     HostFeatures.SupportsAFP = (Override & FEXCore::Config::HostFeatures::ENABLEAFP) && !Has("AFP", '0');
+-    LogMan::Msg::IFmt("FEX: ml1231 iOS ARM64EC host features: LRCPC2={} AFP={} (probe {})", HostFeatures.SupportsTSOImm9,
+-                      HostFeatures.SupportsAFP, Probe ? Probe : "none");
++#endif
++
++    HostFeatures.SupportsFRINTTS = Has("FRINTTS", '1') && !(Override & FEXCore::Config::HostFeatures::DISABLEFRINTTS);
++    const char* EcvEnv = getenv("MADEIRA_FEX_ECV");
++    const bool EcvAllowed = !(EcvEnv && EcvEnv[0] == '0' && EcvEnv[1] == '\0');
++    HostFeatures.SupportsECV = EcvAllowed && Has("ECV", '1');
++    HostFeatures.SupportsRPRES =
++      HostFeatures.SupportsAFP && Has("RPRES", '1') && !(Override & FEXCore::Config::HostFeatures::DISABLERPRES);
++
++    LogMan::Msg::IFmt(
++      "FEX: ml1231 iOS host features: LRCPC2={} AFP={} FRINTTS={} ECV={} RPRES={} (probe {})",
++      HostFeatures.SupportsTSOImm9, HostFeatures.SupportsAFP, HostFeatures.SupportsFRINTTS,
++      HostFeatures.SupportsECV, HostFeatures.SupportsRPRES, Probe ? Probe : "none");
+   }
+ #endif
+   HostFeatures.CPUMIDRs.push_back(0u);
