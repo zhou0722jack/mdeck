@@ -288,7 +288,23 @@ struct LogAnalyzerHostCheck {
         expect(autoReport.frameGen?.mode == .auto, "auto=1 should parse as .auto, got \(String(describing: autoReport.frameGen?.mode))")
         expect(autoReport.frameGen?.mode.isAdaptive == true && autoReport.frameGen?.mode.isVT == true, "auto mode flags")
 
-        print("PASS: all 9 LogAnalyzer streaming & diagnostic test suites passed")
+        // Case 10: Metal Hardware VRR (Build 130)
+        let vrrLines = [
+            "[12:10:00.000] [INFO] [build] v0.2.0 (130)",
+            "[vrr] auto switch 100% -> 85% (gpu=82% thermal=nominal)",
+            "[vrr] mode=1 rate=85% passes=1200 skipped=320 resolve_ms=0.14 gpu_pct=81 sw=1",
+            "[vrr] auto switch 85% -> 75% (gpu=91% thermal=serious)",
+            "[vrr] mode=1 rate=75% passes=2600 skipped=640 resolve_ms=0.15 gpu_pct=88 sw=2",
+        ]
+        let vrrReport = LogAnalyzer.analyze(lines: vrrLines)
+        expect(vrrReport.vrr?.mode == .auto, "vrr mode=1 should parse as .auto")
+        expect(vrrReport.vrr?.lastRatePct == 75 && vrrReport.vrr?.minRatePct == 75, "vrr rates parsed")
+        expect(vrrReport.vrr?.totalPasses == 2600 && vrrReport.vrr?.totalSkipped == 640 && vrrReport.vrr?.switches == 2,
+               "vrr counters parsed")
+        expect(vrrReport.findings.contains(where: { $0.id == "vrr-active" }), "vrr-active finding emitted")
+        expect(vrrReport.exportText.contains("passes=2600 skipped=640 sw=2"), "vrr stats in exportText")
+
+        print("PASS: all 10 LogAnalyzer streaming & diagnostic test suites passed")
     }
 }
 """

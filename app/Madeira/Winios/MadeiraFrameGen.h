@@ -403,6 +403,7 @@ int madeira_fg_is_vt_supported(void);
 void madeira_fg_set_live_enabled(int enabled);
 void madeira_fg_set_panel_hz(int panel_hz);
 void madeira_fg_set_overlay_gpu_meter(int enabled);
+void madeira_fg_set_vrr_gpu_meter(int enabled);
 int madeira_fg_auto_active_submode(void);
 int madeira_fg_hook_enabled(void);
 const char *madeira_fg_msl_source(void);

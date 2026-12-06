@@ -226,6 +226,33 @@ enum LogAnalyzer {
         let lastPaceEnabled: Bool?
     }
 
+    struct VRRSummary: Sendable, Equatable {
+        enum Mode: Int, Sendable {
+            case off = 0
+            case auto = 1
+            case balanced = 2
+            case performance = 3
+
+            var title: String {
+                switch self {
+                case .off: return L("Off")
+                case .auto: return L("Smart Auto")
+                case .balanced: return L("Balanced (85%)")
+                case .performance: return L("Performance (75%)")
+                }
+            }
+        }
+
+        let mode: Mode
+        let samples: Int
+        let lastRatePct: Int
+        let minRatePct: Int
+        let totalPasses: UInt64
+        let totalSkipped: UInt64
+        let avgResolveMs: Double?
+        let switches: UInt64
+    }
+
     struct ThermalSummary: Sendable, Equatable {
         let initialState: ThermalLevel
         let peakState: ThermalLevel
@@ -320,13 +347,14 @@ enum LogAnalyzer {
         let findings: [Finding]
         let performance: PerformanceSummary?
         let frameGen: FrameGenSummary?
+        let vrr: VRRSummary?
         let thermal: ThermalSummary
         let memory: MemorySummary
         let anomalies: AnomalySummary
         let stability: StabilitySummary
 
         var hasPerformanceOrTelemetry: Bool {
-            performance != nil || frameGen != nil || memory.footprintSamples > 0
+            performance != nil || frameGen != nil || vrr != nil || memory.footprintSamples > 0
                 || thermal.peakState != .unknown || anomalies.promoteSamples > 0
         }
 
@@ -429,6 +457,17 @@ enum LogAnalyzer {
                 } else {
                     lines.append("Counters: generated=\(fg.totalGenerated) frames=\(fg.totalFrames) drop=\(fg.dropped) scenecut=\(fg.sceneCuts) nodraw=\(fg.noDraw)")
                 }
+            }
+
+            if let vrr {
+                lines.append("")
+                lines.append("## " + L("Dynamic rendering rate (VRR)"))
+                var modeLine = "\(vrr.mode.title) (rate \(vrr.lastRatePct)%, min \(vrr.minRatePct)%)"
+                if let rMs = vrr.avgResolveMs {
+                    modeLine += String(format: " · resolve %.2f ms", rMs)
+                }
+                lines.append(modeLine)
+                lines.append("Counters: passes=\(vrr.totalPasses) skipped=\(vrr.totalSkipped) sw=\(vrr.switches)")
             }
 
             lines.append("")
@@ -623,6 +662,22 @@ enum LogAnalyzer {
         private var fgVTLoadMs: Double?
         private var fgDispHzSum = 0.0
         private var fgDispHzCount = 0
+
+        // Hardware VRR telemetry accumulation
+        private var vrrMode: VRRSummary.Mode = .off
+        private var vrrSamples = 0
+        private var vrrLastRatePct = 100
+        private var vrrMinRatePct = 100
+        private var vrrLastPasses: UInt64 = 0
+        private var vrrLastSkipped: UInt64 = 0
+        private var vrrLastSwitches: UInt64 = 0
+        private var vrrTotalPasses: UInt64 = 0
+        private var vrrTotalSkipped: UInt64 = 0
+        private var vrrTotalSwitches: UInt64 = 0
+        private var vrrSwitchLines: UInt64 = 0
+        private var vrrSawAny = false
+        private var vrrResolveMsSum = 0.0
+        private var vrrResolveMsCount = 0
         private var fgPaceEverEnabled = false
         private var fgLastPaceEnabled: Bool?
 
@@ -762,6 +817,8 @@ enum LogAnalyzer {
                 parseGPUPerf(line)
             } else if line.range(of: "[framegen]", options: .literal) != nil {
                 parseFrameGen(line)
+            } else if line.range(of: "[vrr]", options: .literal) != nil {
+                parseVRR(line)
             } else if line.range(of: "[thermal]", options: .literal) != nil || line.range(of: "[thermal-cap]", options: .literal) != nil {
                 parseThermal(line)
             } else if line.range(of: "[footprint]", options: .literal) != nil {
@@ -1105,6 +1162,7 @@ enum LogAnalyzer {
             let facts = summary.facts
             let perf = buildPerformanceSummary()
             let fg = buildFrameGenSummary(performance: perf)
+            let vrr = buildVRRSummary()
             let thermal = ThermalSummary(
                 initialState: initialThermal,
                 peakState: peakThermal,
@@ -1156,13 +1214,14 @@ enum LogAnalyzer {
                 deviceRAMMB: deviceRAMMB,
                 performance: perf,
                 frameGen: fg,
+                vrr: vrr,
                 thermal: thermal,
                 memory: memory,
                 anomalies: anomalies,
                 stability: stability
             )
 
-            let hasSession = stability.sawSession || perf != nil || fg != nil || footprintSamples > 0
+            let hasSession = stability.sawSession || perf != nil || fg != nil || vrr != nil || footprintSamples > 0
             let grade: HealthGrade
             if !hasSession {
                 grade = .noSession
@@ -1196,6 +1255,7 @@ enum LogAnalyzer {
                 findings: findings,
                 performance: perf,
                 frameGen: fg,
+                vrr: vrr,
                 thermal: thermal,
                 memory: memory,
                 anomalies: anomalies,
@@ -1374,6 +1434,60 @@ enum LogAnalyzer {
             )
         }
 
+        private mutating func parseVRR(_ line: String) {
+            guard let r = line.range(of: "[vrr] ") else { return }
+            let body = String(line[r.upperBound...])
+            if let modeInt = LogAnalyzer.intAfter(body, marker: "mode="),
+               let rate = LogAnalyzer.intAfter(body, marker: "rate=") {
+                vrrSawAny = true
+                vrrSamples += 1
+                vrrMode = VRRSummary.Mode(rawValue: modeInt) ?? .off
+                vrrLastRatePct = rate
+                vrrMinRatePct = min(vrrMinRatePct, rate)
+
+                let passes = LogAnalyzer.uint64After(body, marker: "passes=") ?? 0
+                let skipped = LogAnalyzer.uint64After(body, marker: "skipped=") ?? 0
+                let sw = LogAnalyzer.uint64After(body, marker: "sw=") ?? 0
+                let reset = vrrSamples > 1 && (passes < vrrLastPasses || skipped < vrrLastSkipped)
+                if reset {
+                    vrrLastPasses = 0; vrrLastSkipped = 0; vrrLastSwitches = 0
+                }
+                vrrTotalPasses += passes >= vrrLastPasses ? passes - vrrLastPasses : passes
+                vrrTotalSkipped += skipped >= vrrLastSkipped ? skipped - vrrLastSkipped : skipped
+                vrrTotalSwitches += sw >= vrrLastSwitches ? sw - vrrLastSwitches : sw
+                vrrLastPasses = passes
+                vrrLastSkipped = skipped
+                vrrLastSwitches = sw
+
+                if let rMs = LogAnalyzer.doubleAfter(body, marker: "resolve_ms="), rMs >= 0 {
+                    vrrResolveMsSum += rMs
+                    vrrResolveMsCount += 1
+                }
+            } else if body.contains("auto switch "),
+                      let arrow = body.range(of: " -> "),
+                      let nextRate = LogAnalyzer.leadingInt(body[arrow.upperBound...]) {
+                vrrSawAny = true
+                vrrMode = .auto
+                vrrLastRatePct = nextRate
+                vrrMinRatePct = min(vrrMinRatePct, nextRate)
+                vrrSwitchLines += 1
+            }
+        }
+
+        private func buildVRRSummary() -> VRRSummary? {
+            guard vrrSawAny else { return nil }
+            return VRRSummary(
+                mode: vrrMode,
+                samples: max(vrrSamples, 1),
+                lastRatePct: vrrLastRatePct,
+                minRatePct: vrrMinRatePct,
+                totalPasses: vrrTotalPasses,
+                totalSkipped: vrrTotalSkipped,
+                avgResolveMs: vrrResolveMsCount > 0 ? vrrResolveMsSum / Double(vrrResolveMsCount) : nil,
+                switches: max(vrrTotalSwitches, vrrSwitchLines)
+            )
+        }
+
         private func buildStabilitySummary(facts: LogSummary.Facts) -> StabilitySummary {
             var gameCrashes: [String] = []
             var helperCrashes: [String] = []
@@ -1423,6 +1537,7 @@ enum LogAnalyzer {
         deviceRAMMB: Int?,
         performance: PerformanceSummary?,
         frameGen: FrameGenSummary?,
+        vrr: VRRSummary?,
         thermal: ThermalSummary,
         memory: MemorySummary,
         anomalies: AnomalySummary,
@@ -1668,6 +1783,23 @@ enum LogAnalyzer {
                     suggestion: nil
                 ))
             }
+        }
+
+        // 5b. Hardware VRR telemetry
+        if let vrr, vrr.totalPasses > 0 {
+            let resolveText = vrr.avgResolveMs.map { String(format: "%.2f", $0) } ?? "--"
+            out.append(Finding(
+                id: "vrr-active",
+                severity: .info,
+                title: L("Hardware VRR active"),
+                detail: LF("%@ scaled %@ 3D passes (active rate %@%%, min %@%%, avg resolve %@ ms).",
+                           vrr.mode.title,
+                           LogAnalyzer.formatCompactCount(vrr.totalPasses),
+                           "\(vrr.lastRatePct)",
+                           "\(vrr.minRatePct)",
+                           resolveText),
+                suggestion: nil
+            ))
         }
 
         // 6. Main-thread / present stalls & emulation storms
@@ -1923,6 +2055,7 @@ private struct LogAnalyzerView: View {
                 findingsSection(report)
                 if let perf = report.performance { performanceSection(perf) }
                 if let fg = report.frameGen { frameGenSection(fg) }
+                if let vrr = report.vrr { vrrSection(vrr) }
                 thermalSection(report.thermal)
                 memorySection(report.memory, deviceRAMMB: report.deviceRAMMB)
                 if hasAnomaliesToShow(report.anomalies) { anomaliesSection(report.anomalies) }
@@ -2109,6 +2242,20 @@ private struct LogAnalyzerView: View {
                 }
             } else {
                 LabeledContent("Counters", value: "gen \(fg.totalGenerated) / \(fg.totalFrames) · drop \(fg.dropped) · cut \(fg.sceneCuts)")
+            }
+        }
+    }
+
+    private func vrrSection(_ vrr: LogAnalyzer.VRRSummary) -> some View {
+        Section("Dynamic rendering rate (VRR)") {
+            LabeledContent("Mode", value: vrr.mode.title)
+            LabeledContent("Active rate", value: "\(vrr.lastRatePct)% (min \(vrr.minRatePct)%)")
+            LabeledContent("VRR passes", value: "\(LogAnalyzer.formatCompactCount(vrr.totalPasses)) · skip \(LogAnalyzer.formatCompactCount(vrr.totalSkipped))")
+            if let rMs = vrr.avgResolveMs {
+                LabeledContent("Resolve time", value: String(format: "%.2f ms", rMs))
+            }
+            if vrr.switches > 0 {
+                LabeledContent("Auto switches", value: "\(vrr.switches)")
             }
         }
     }

@@ -489,16 +489,17 @@ enum MadeiraConfig {
         }
     }
 
-    /// Build 109 safe CPU + DXMT GPU fast-path defaults seeded once into madeira.cfg.
+    /// Build 109–130 safe CPU + FEX + DXMT GPU fast-path defaults seeded once into madeira.cfg.
     /// Keeps FEX TSO enabled by default (disabling TSO deadlocked Unity/Mono
     /// worker threads in device testing) and migrates any v1 `FEX_TSOENABLED = 0`
     /// line away once while leaving later manual edits untouched.
     private static let cpuDefaultsLegacyMarkers: Set<String> = [
         "# mdeck cpu defaults v1",
         "# mdeck cpu defaults v2",
+        "# mdeck cpu defaults v3",
     ]
     private static let cpuDefaultsV1Marker = "# mdeck cpu defaults v1"
-    private static let cpuDefaultsMarker = "# mdeck cpu defaults v3"
+    private static let cpuDefaultsMarker = "# mdeck cpu defaults v4"
     private static let cpuDefaults: [(String, String)] = [
         ("env.MADEIRA_SRV_DIRECT", "2"),
         ("env.MADEIRA_CS_X64", "1"),
@@ -509,6 +510,16 @@ enum MadeiraConfig {
         ("env.DXMT_RING_OVERSIZE_REUSE", "1"),
         ("env.DXMT_ZERO_BUFFER_POW2", "1"),
         ("env.MADEIRA_REG_CACHE", "1"),
+    ]
+    /// Build 130: FEX L1 hash / dual code segments / previous-code / x64 snapshot defaults
+    /// seeded once into global madeira.cfg when the user has not explicitly set them, so
+    /// direct-launched and customized game entries keep the same FEX acceleration as Steam.
+    private static let cpuDefaultsSeedIfAbsent: [(String, String)] = [
+        ("env.MADEIRA_FEX_L1_HASH", "1"),
+        ("env.MADEIRA_FEX_DUAL_CODE_SEGMENTS", "1"),
+        ("env.MADEIRA_FEX_DUAL_OWNER_MIGRATION", "1"),
+        ("env.MADEIRA_FEX_PREVIOUS_CODE", "1"),
+        ("env.MADEIRA_CTX_CPU_AREA", "2"),
     ]
 
     @discardableResult
@@ -521,6 +532,7 @@ enum MadeiraConfig {
             let rawLines = previous.components(separatedBy: .newlines)
             guard !rawLines.contains(cpuDefaultsMarker) else { return false }
             let upgradingFromV1 = rawLines.contains(cpuDefaultsV1Marker)
+            let existingParsed = parse(previous)
             let keys = Set(cpuDefaults.map(\.0))
             var lines = rawLines.filter { line in
                 let trimmed = line.trimmingCharacters(in: .whitespaces)
@@ -535,10 +547,13 @@ enum MadeiraConfig {
             if !lines.isEmpty { lines.append("") }
             lines.append(cpuDefaultsMarker)
             for (key, value) in cpuDefaults { lines.append("\(key) = \(value)") }
+            for (key, value) in cpuDefaultsSeedIfAbsent where existingParsed[key] == nil {
+                lines.append("\(key) = \(value)")
+            }
             try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
             try (lines.joined(separator: "\n") + "\n").write(to: destination, atomically: true, encoding: .utf8)
             invalidate()
-            fputs("[cpu-defaults] installed v3: SRV_DIRECT=2 CS_X64=1 TLS_X64=1 DXMT GPU/dynkeep + REG_CACHE=1\n", stderr)
+            fputs("[cpu-defaults] installed v4: SRV_DIRECT=2 CS_X64=1 TLS_X64=1 DXMT GPU/dynkeep + REG_CACHE=1 + FEX L1/dual/prev/ctx\n", stderr)
             return true
         } catch {
             fputs("[cpu-defaults] could not update config: \(error.localizedDescription)\n", stderr)
@@ -587,11 +602,28 @@ enum MadeiraConfig {
         var value: [String: String]?
         var stamp = ""
         var exists = false
+        var steamBaseProfileURL: URL?
     }
     private static let cache = Cache()
     /// `present`, from the same cache as `all()`: no file system call per read.
     private static var presentCached: Bool { _ = all(); cache.lock.lock(); defer { cache.lock.unlock() }; return cache.exists }
     private static func invalidate() { cache.lock.lock(); cache.value = nil; cache.lock.unlock() }
+
+    /// Optional Steam client base GameProfile URL layered beneath a customized Steam
+    /// game's own settings in `applyGame(_:)`. Consumed once per launch so it never leaks.
+    static func setSteamBaseProfileURL(_ url: URL?) {
+        cache.lock.lock()
+        cache.steamBaseProfileURL = url
+        cache.lock.unlock()
+    }
+
+    private static func takeSteamBaseProfileURL() -> URL? {
+        cache.lock.lock()
+        defer { cache.lock.unlock() }
+        let url = cache.steamBaseProfileURL
+        cache.steamBaseProfileURL = nil
+        return url
+    }
 
     /// The key/value pairs of text in madeira.cfg's syntax, the last line winning.
     static func parse(_ text: String) -> [String: String] {
@@ -654,36 +686,64 @@ enum MadeiraConfig {
     /// upstream's behaviour unchanged.
     @discardableResult
     static func applyGame(_ text: String?) throws -> [String: String] {
+        let steamBaseURL = takeSteamBaseProfileURL()
         let profileURL = bcdProfileURL()
         unsetenv("MADEIRA_CFG_GAME")
         let pairs = parse(text ?? "")
         guard let u = gameURL else { return [:] }
-        if let profileURL {
-            let profileText = (try? String(contentsOf: profileURL, encoding: .utf8)) ?? ""
-            let profilePairs = parse(profileText)
-            if pairs.isEmpty || text == nil {
+
+        let effectiveSteamBaseURL: URL? = {
+            guard let s = steamBaseURL, FileManager.default.fileExists(atPath: s.path) else { return nil }
+            if let p = profileURL, s.standardizedFileURL.path == p.standardizedFileURL.path { return nil }
+            return s
+        }()
+        let steamBaseText = effectiveSteamBaseURL.flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""
+        let steamBasePairs = parse(steamBaseText)
+        let profileText = profileURL.flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""
+        let profilePairs = parse(profileText)
+
+        if steamBasePairs.isEmpty {
+            if let profileURL {
+                if pairs.isEmpty || text == nil {
+                    try? FileManager.default.removeItem(at: u)
+                    if !profilePairs.isEmpty { setenv("MADEIRA_CFG_GAME", profileURL.path, 1) }
+                    return profilePairs
+                }
+                if let text {
+                    let merged = (text.hasSuffix("\n") ? text : text + "\n")
+                        + "# madeira-bcd: the game's own file (\(profileURL.lastPathComponent)), after the lines above so it wins\n"
+                        + profileText
+                    try FileManager.default.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try (merged.hasSuffix("\n") ? merged : merged + "\n").write(to: u, atomically: true, encoding: .utf8)
+                    setenv("MADEIRA_CFG_GAME", u.path, 1)
+                    return pairs.merging(profilePairs) { $1 }
+                }
+            }
+            guard !pairs.isEmpty, let text else {
                 try? FileManager.default.removeItem(at: u)
-                if !profilePairs.isEmpty { setenv("MADEIRA_CFG_GAME", profileURL.path, 1) }
-                return profilePairs
+                return [:]
             }
-            if let text {
-                let merged = (text.hasSuffix("\n") ? text : text + "\n")
-                    + "# madeira-bcd: the game's own file (\(profileURL.lastPathComponent)), after the lines above so it wins\n"
-                    + profileText
-                try FileManager.default.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try (merged.hasSuffix("\n") ? merged : merged + "\n").write(to: u, atomically: true, encoding: .utf8)
-                setenv("MADEIRA_CFG_GAME", u.path, 1)
-                return pairs.merging(profilePairs) { $1 }
-            }
+            try FileManager.default.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try (text.hasSuffix("\n") ? text : text + "\n").write(to: u, atomically: true, encoding: .utf8)
+            setenv("MADEIRA_CFG_GAME", u.path, 1)
+            return pairs
         }
-        guard !pairs.isEmpty, let text else {
-            try? FileManager.default.removeItem(at: u)
-            return [:]
+
+        // Steam client base profile layered underneath the customized game's own
+        // picker lines and GameProfile file, so the game overrides only what it sets.
+        var sections: [String] = []
+        sections.append("# madeira-bcd: inherited Steam client base profile (\(effectiveSteamBaseURL?.lastPathComponent ?? "steam"))\n" + steamBaseText)
+        if !pairs.isEmpty, let text {
+            sections.append("# madeira-bcd: game entry lines (win over Steam base)\n" + text)
         }
+        if !profilePairs.isEmpty, let profileURL {
+            sections.append("# madeira-bcd: the game's own file (\(profileURL.lastPathComponent)), after the lines above so it wins\n" + profileText)
+        }
+        let merged = sections.map { $0.hasSuffix("\n") ? $0 : $0 + "\n" }.joined()
         try FileManager.default.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try (text.hasSuffix("\n") ? text : text + "\n").write(to: u, atomically: true, encoding: .utf8)
+        try merged.write(to: u, atomically: true, encoding: .utf8)
         setenv("MADEIRA_CFG_GAME", u.path, 1)
-        return pairs
+        return steamBasePairs.merging(pairs) { $1 }.merging(profilePairs) { $1 }
     }
 
     /// madeira-bcd: the GameProfiles.swift file MADEIRA_CFG_GAME names right now

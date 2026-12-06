@@ -1029,6 +1029,7 @@ static _Atomic unsigned g_epoch;
 static _Atomic unsigned long long g_fg_scene_cuts;
 static _Atomic int g_gpu_meter_overlay = 0;
 static _Atomic int g_gpu_meter_auto_fg = 0;
+static _Atomic int g_gpu_meter_auto_vrr = 0;
 static _Atomic int g_auto_active_submode = -1;
 
 static void syncGpuMeterEnabled(void) {
@@ -1040,7 +1041,8 @@ static void syncGpuMeterEnabled(void) {
     });
     if (!fn) return;
     int want = (atomic_load_explicit(&g_gpu_meter_overlay, memory_order_relaxed) > 0 ||
-                atomic_load_explicit(&g_gpu_meter_auto_fg, memory_order_relaxed) > 0) ? 1 : 0;
+                atomic_load_explicit(&g_gpu_meter_auto_fg, memory_order_relaxed) > 0 ||
+                atomic_load_explicit(&g_gpu_meter_auto_vrr, memory_order_relaxed) > 0) ? 1 : 0;
     fn(want);
 }
 
@@ -1062,6 +1064,11 @@ static BOOL sampleWinemetalGpuMeter(double *outBusySec, uint64_t *outCmdbufs) {
 
 void madeira_fg_set_overlay_gpu_meter(int enabled) {
     atomic_store_explicit(&g_gpu_meter_overlay, enabled ? 1 : 0, memory_order_relaxed);
+    syncGpuMeterEnabled();
+}
+
+void madeira_fg_set_vrr_gpu_meter(int enabled) {
+    atomic_store_explicit(&g_gpu_meter_auto_vrr, enabled ? 1 : 0, memory_order_relaxed);
     syncGpuMeterEnabled();
 }
 

@@ -175,6 +175,7 @@
 		A1000701 /* Winios/WiniosGL.m in Sources */ = {isa = PBXBuildFile; fileRef = A2000701 /* Winios/WiniosGL.m */; };
 		A1000708 /* Winios/MadeiraFSR1.m in Sources */ = {isa = PBXBuildFile; fileRef = A2000708 /* Winios/MadeiraFSR1.m */; };
 		A10F0101 /* Winios/MadeiraFrameGen.m in Sources */ = {isa = PBXBuildFile; fileRef = A20F0101 /* Winios/MadeiraFrameGen.m */; };
+		A10F0201 /* Winios/MadeiraVRR.m in Sources */ = {isa = PBXBuildFile; fileRef = A20F0201 /* Winios/MadeiraVRR.m */; };
 		A1008B02 /* Winios/MetalBackgroundGate.m in Sources */ = {isa = PBXBuildFile; fileRef = A2008B02 /* Winios/MetalBackgroundGate.m */; };
 		A1008B03 /* Winios/BackgroundCPUCap.c in Sources */ = {isa = PBXBuildFile; fileRef = A2008B03 /* Winios/BackgroundCPUCap.c */; };
 		A1000702 /* OpenGLES.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A2000702 /* OpenGLES.framework */; };
@@ -497,6 +498,8 @@
 		A2000709 /* Winios/MadeiraFSR1.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = Winios/MadeiraFSR1.h; sourceTree = "<group>"; };
 		A20F0101 /* Winios/MadeiraFrameGen.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = Winios/MadeiraFrameGen.m; sourceTree = "<group>"; };
 		A20F0102 /* Winios/MadeiraFrameGen.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = Winios/MadeiraFrameGen.h; sourceTree = "<group>"; };
+		A20F0201 /* Winios/MadeiraVRR.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = Winios/MadeiraVRR.m; sourceTree = "<group>"; };
+		A20F0202 /* Winios/MadeiraVRR.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = Winios/MadeiraVRR.h; sourceTree = "<group>"; };
 		A2008B02 /* Winios/MetalBackgroundGate.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = Winios/MetalBackgroundGate.m; sourceTree = "<group>"; };
 		A2008B03 /* Winios/BackgroundCPUCap.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = Winios/BackgroundCPUCap.c; sourceTree = "<group>"; };
 		A2000702 /* OpenGLES.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = OpenGLES.framework; path = System/Library/Frameworks/OpenGLES.framework; sourceTree = SDKROOT; };
@@ -882,6 +885,8 @@
 				A2000709 /* Winios/MadeiraFSR1.h */,
 				A20F0101 /* Winios/MadeiraFrameGen.m */,
 				A20F0102 /* Winios/MadeiraFrameGen.h */,
+				A20F0201 /* Winios/MadeiraVRR.m */,
+				A20F0202 /* Winios/MadeiraVRR.h */,
 				A2008B02 /* Winios/MetalBackgroundGate.m */,
 				A2008B03 /* Winios/BackgroundCPUCap.c */,
 				A2000071 /* Winios/Winios.h */,
@@ -1338,6 +1343,7 @@
 				A1000701 /* Winios/WiniosGL.m in Sources */,
 				A1000708 /* Winios/MadeiraFSR1.m in Sources */,
 				A10F0101 /* Winios/MadeiraFrameGen.m in Sources */,
+				A10F0201 /* Winios/MadeiraVRR.m in Sources */,
 				A1008B02 /* Winios/MetalBackgroundGate.m in Sources */,
 				A1008B03 /* Winios/BackgroundCPUCap.c in Sources */,
 				A1000247 /* PadOutput.m in Sources */,

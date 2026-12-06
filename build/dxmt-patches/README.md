@@ -38,3 +38,11 @@ Tests: `tests/host/check-framegen.py` and `framegen-handoff-gpu.m`.
 in the tessellation allocator. Xcode 27's private intrinsic gained a fifth
 argument; the public API preserves the same threadgroup relaxed atomic add
 and permits a clean full rebuild with the installed toolchain.
+
+`0009-metal-vrr-hooks.patch` adds weak iOS hooks in `winemetal_unix.c`
+(`madeira_vrr_prepare_render_pass`, `madeira_vrr_register_encoder`,
+`madeira_vrr_note_store_actions`, `madeira_vrr_after_end_encoding`,
+`madeira_vrr_on_commit`, `madeira_vrr_on_present`) routing eligible Metal
+render passes to `MadeiraVRR.m` for hardware `MTLRasterizationRateMap`
+full-screen uniform scaling and immediate fragment-shader resolve, with zero
+PE ABI or `airconv` changes. Checked by `tests/host/check-vrr.py`.

@@ -86,12 +86,26 @@ enum BCDLaunch {
     /// A start from upstream's library: this game's madeira-bcd options. The
     /// FPS limit is the entry's (upstream's FPS picker, which offers 40 FPS too).
     static func applyLibrary(_ entry: LibraryEntry) {
+        MadeiraConfig.setSteamBaseProfileURL(nil)
         if entry.desktop == true {
             applyExtras(avx: false, wineVCRT: false, nvidia: false, profile: nil)
             return
         }
         let path = entry.settingsWindowsPath
         let profile = GameProfile(windowsPath: path)
+        // Build 130: when a customized Steam library game runs through Steam.exe
+        // (steamUseGlobalSettings == false), layer Steam's own base GameProfile
+        // underneath the game's settings so CEF/memory/FEX base lines are kept
+        // while any key set by the game still wins.
+        var hasSteamBase = false
+        if entry.steamClientAppID != nil,
+           path.caseInsensitiveCompare(SteamClient.settingsWindowsExecutable) != .orderedSame {
+            let steamBase = GameProfile(windowsPath: SteamClient.settingsWindowsExecutable)
+            if steamBase.hasSettings, let baseURL = steamBase.url {
+                MadeiraConfig.setSteamBaseProfileURL(baseURL)
+                hasSteamBase = true
+            }
+        }
         // A chosen card replaces both NVIDIA switches.
         let card = GPUCards.card(LibraryPrefs.gpuCard(path))
         let nvidia = card == nil && LibraryPrefs.nvidia(path)
@@ -109,7 +123,7 @@ enum BCDLaunch {
                             + "wine-vcrt=\(LibraryPrefs.wineVCRT(path) ? 1 : 0) nvidia=\(nvidia ? 1 : 0) "
                             + "older-nvidia=\(olderNvidia ? 1 : 0) gpu-card=\(cardLog) "
                             + "japanese=\(LibraryPrefs.japanese(path) ? 1 : 0) "
-                            + "game-config=\(profile.hasSettings ? 1 : 0)")
+                            + "game-config=\(profile.hasSettings ? 1 : 0) steam-base=\(hasSteamBase ? 1 : 0)")
     }
 
     /// "Pause threads fully" (Game details › Compatibility): MADEIRA_REAL_SUSPEND for

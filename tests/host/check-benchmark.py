@@ -227,6 +227,7 @@ struct LibraryEntry {
     var upscaleBackend: String?
     var frameGeneration: Bool?
     var frameGenerationMode: String?
+    var vrrMode: String?
     var config: String?
     static var hostDrive: URL { URL(fileURLWithPath: "/tmp/wine/drive_c") }
 }
@@ -393,6 +394,14 @@ struct BenchmarkHostCheck {
         expect(cfg.configLines == ["env.MADEIRA_DXMT_FASTMATH = 1", "env.FEX_TSOENABLED = 0", "env.MADEIRA_D3D11_MAX_LATENCY = 3",
                                    "env.MADEIRA_PROBES = light", "env.MADEIRA_FRAME_STATS = 1"], "config lines \(cfg.configLines)")
         expect(cfg.frameGenerationModeKey == "vt_adaptive" && BenchmarkLaunchConfig().frameGenerationModeKey == nil, "framegen key")
+        expect(BenchmarkLaunchConfig().vrrModeKey == nil, "default vrr off")
+        var vrrCfg = BenchmarkLaunchConfig()
+        vrrCfg.vrr = .balanced
+        expect(vrrCfg.vrrModeKey == "balanced" && vrrCfg.label.contains("VRR 85%"), "vrr balanced config \(vrrCfg.label)")
+        vrrCfg.vrr = .performance
+        expect(vrrCfg.vrrModeKey == "performance" && vrrCfg.label.contains("VRR 75%"), "vrr perf config \(vrrCfg.label)")
+        vrrCfg.vrr = .auto
+        expect(vrrCfg.vrrModeKey == "auto" && vrrCfg.label.contains("VRR Auto"), "vrr auto config \(vrrCfg.label)")
         expect(BenchmarkLaunchConfig().configLines.contains("env.FEX_TSOENABLED = 1"), "TSO default on")
 
         // ---- G. deployment

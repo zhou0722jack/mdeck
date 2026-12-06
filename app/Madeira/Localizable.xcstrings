@@ -70127,6 +70127,539 @@
           }
         }
       }
+    },
+    "Dynamic rendering rate (VRR)": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dynamische Render-Rate (VRR)"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tasa de renderizado dinámica (VRR)"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "동적 렌더링 비율 (VRR)"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Taxa de renderização dinâmica (VRR)"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Динамическая частота рендеринга (VRR)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "动态渲染率 (VRR)"
+          }
+        }
+      }
+    },
+    "Smart Auto": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Smart Auto"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automático inteligente"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "스마트 자동"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automático inteligente"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Умный авто"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "智能自动"
+          }
+        }
+      }
+    },
+    "Balanced (85%)": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ausgewogen (85 %)"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Equilibrado (85 %)"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "균형 (85%)"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Equilibrado (85%)"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Сбалансированный (85%)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "均衡 (85%)"
+          }
+        }
+      }
+    },
+    "Performance (75%)": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Leistung (75 %)"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rendimiento (75 %)"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "성능 (75%)"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Desempenho (75%)"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Производительность (75%)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "性能 (75%)"
+          }
+        }
+      }
+    },
+    "Uses Apple Silicon hardware Variable Rasterization Rate on eligible 3D passes while keeping 2D UI crisp: scales to 85% (GPU >75%) or 75% (GPU >88%) with 1.5 s hysteresis.": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nutzt die Hardware-Variable-Rasterization-Rate von Apple Silicon für geeignete 3D-Durchgänge bei scharfer 2D-Oberfläche: skaliert auf 85 % (GPU >75 %) oder 75 % (GPU >88 %) mit 1,5 s Hysterese."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Usa la tasa de rasterización variable por hardware de Apple Silicon en pasadas 3D compatibles manteniendo la interfaz 2D nítida: escala al 85 % (GPU >75 %) o 75 % (GPU >88 %) con 1,5 s de histéresis."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "2D UI 선명도를 유지하면서 지원되는 3D 패스에 Apple Silicon 하드웨어 가변 래스터화 비율을 적용합니다: 1.5초 히스테리시스로 85%(GPU >75%) 또는 75%(GPU >88%)로 조절합니다."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Usa a taxa de rasterização variável por hardware do Apple Silicon em passagens 3D compatíveis mantendo a interface 2D nítida: escala para 85% (GPU >75%) ou 75% (GPU >88%) com histerese de 1,5 s."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Использует аппаратную переменную частоту растеризации Apple Silicon для подходящих 3D-проходов, сохраняя чёткость 2D-интерфейса: масштабирует до 85% (GPU >75%) или 75% (GPU >88%) с гистерезисом 1,5 с."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在符合条件的 3D 渲染通道上启用 Apple Silicon 硬件可变光栅化率，同时保持 2D UI 清晰：GPU >75% 时降至 85%，>88% 时降至 75%（含 1.5 秒防抖缓冲）。"
+          }
+        }
+      }
+    },
+    "Renders eligible 3D passes at 85% horizontal and vertical rasterization rate (~28% fewer fragment invocations) while keeping 2D UI at full resolution.": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rendert geeignete 3D-Durchgänge mit 85 % horizontaler und vertikaler Rasterisierungsrate (~28 % weniger Fragment-Aufrufe) und hält die 2D-Oberfläche in voller Auflösung."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Renderiza pasadas 3D compatibles al 85 % de tasa de rasterización horizontal y vertical (~28 % menos invocaciones de fragmentos) manteniendo la interfaz 2D a resolución completa."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "2D UI는 전체 해상도로 유지하면서 지원되는 3D 패스를 가로·세로 85% 래스터화 비율(프래그먼트 호출 약 28% 감소)로 렌더링합니다."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Renderiza passagens 3D compatíveis com taxa de rasterização horizontal e vertical de 85% (~28% menos invocações de fragmento), mantendo a interface 2D em resolução total."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Рендерит подходящие 3D-проходы с частотой растеризации 85% по горизонтали и вертикали (~28% меньше фрагментных вызовов), сохраняя 2D-интерфейс в полном разрешении."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "以 85% 水平与垂直光栅化率渲染符合条件的 3D 通道（约减少 28% 片段着色开销），同时保持 2D UI 原生满分辨率。"
+          }
+        }
+      }
+    },
+    "Renders eligible 3D passes at 75% horizontal and vertical rasterization rate (~44% fewer fragment invocations) for maximum GPU headroom.": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rendert geeignete 3D-Durchgänge mit 75 % horizontaler und vertikaler Rasterisierungsrate (~44 % weniger Fragment-Aufrufe) für maximalen GPU-Spielraum."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Renderiza pasadas 3D compatibles al 75 % de tasa de rasterización horizontal y vertical (~44 % menos invocaciones de fragmentos) para el máximo margen de GPU."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "최대 GPU 여유를 위해 지원되는 3D 패스를 가로·세로 75% 래스터화 비율(프래그먼트 호출 약 44% 감소)로 렌더링합니다."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Renderiza passagens 3D compatíveis com taxa de rasterização horizontal e vertical de 75% (~44% menos invocações de fragmento) para máxima folga da GPU."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Рендерит подходящие 3D-проходы с частотой растеризации 75% по горизонтали и вертикали (~44% меньше фрагментных вызовов) для максимального запаса GPU."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "以 75% 水平与垂直光栅化率渲染符合条件的 3D 通道（约减少 44% 片段着色开销），释放最大 GPU 性能余量。"
+          }
+        }
+      }
+    },
+    "Active rate": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aktive Rate"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tasa activa"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "활성 비율"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Taxa ativa"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Текущая частота"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前渲染率"
+          }
+        }
+      }
+    },
+    "VRR passes": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VRR-Durchgänge"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pasadas VRR"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VRR 패스"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Passagens VRR"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Проходы VRR"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VRR 通道数"
+          }
+        }
+      }
+    },
+    "Resolve time": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Resolve-Zeit"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tiempo de resolución"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "리졸브 시간"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tempo de resolução"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Время Resolve"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "还原耗时"
+          }
+        }
+      }
+    },
+    "Auto switches": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auto-Wechsel"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cambios automáticos"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "자동 전환"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Trocas automáticas"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Авто-переключения"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动切换次数"
+          }
+        }
+      }
+    },
+    "Hardware VRR active": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hardware-VRR aktiv"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VRR por hardware activo"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "하드웨어 VRR 활성"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VRR por hardware ativo"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Аппаратный VRR активен"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "硬件 VRR 已启用"
+          }
+        }
+      }
+    },
+    "%@ scaled %@ 3D passes (active rate %@%%, min %@%%, avg resolve %@ ms).": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ skalierte %@ 3D-Durchgänge (aktive Rate %@%%, Min. %@%%, Ø Resolve %@ ms)."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ escaló %@ pasadas 3D (tasa activa %@%%, mín. %@%%, resolución media %@ ms)."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 모드로 3D 패스 %@개를 스케일링했습니다(활성 비율 %@%%, 최소 %@%%, 평균 리졸브 %@ ms)."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ escalou %@ passagens 3D (taxa ativa %@%%, mín. %@%%, resolução média %@ ms)."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ масштабировал %@ 3D-проходов (текущая частота %@%%, мин. %@%%, средн. Resolve %@ мс)."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 已缩放 %@ 个 3D 通道（当前渲染率 %@%%，最低 %@%%，平均还原耗时 %@ ms）。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

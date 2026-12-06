@@ -10,6 +10,8 @@ import tempfile
 root = Path(__file__).resolve().parents[2]
 config_src = (root / "app/Madeira/MadeiraConfig.swift").read_text(encoding="utf-8")
 library_src = (root / "app/Madeira/Library.swift").read_text(encoding="utf-8")
+bcd_src = (root / "app/Madeira/LibraryBCD.swift").read_text(encoding="utf-8")
+content_src = (root / "app/Madeira/ContentView.swift").read_text(encoding="utf-8")
 strings_json = json.loads((root / "app/Madeira/Localizable.xcstrings").read_text(encoding="utf-8"))
 
 failures = []
@@ -33,6 +35,13 @@ check('accessibilityIdentifier("steam-home-performance-slider")' in library_src,
       "slider exposes accessibilityIdentifier")
 check('accessibilityIdentifier("steam-home-low-latency-toggle")' in library_src,
       "low-latency toggle exposes accessibilityIdentifier")
+check("MadeiraConfig.setSteamBaseProfileURL(nil)" in bcd_src
+      and "entry.steamClientAppID != nil" in bcd_src
+      and "SteamClient.settingsWindowsExecutable" in bcd_src
+      and "MadeiraConfig.setSteamBaseProfileURL(baseURL)" in bcd_src,
+      "BCDLaunch.applyLibrary layers Steam client base profile beneath customized Steam games")
+check("MadeiraConfig.setSteamBaseProfileURL(nil)\n                _ = try? MadeiraConfig.applyGame(nil)" in content_src,
+      "ContentView clears Steam base profile URL on non-library launch")
 
 required_keys = [
     "Performance mode",
@@ -168,22 +177,110 @@ expect(cpuMap1["pool"] == "1152"
        && cpuMap1["env.DXMT_RING_OVERSIZE_REUSE"] == "1"
        && cpuMap1["env.DXMT_ZERO_BUFFER_POW2"] == "1"
        && cpuMap1["env.MADEIRA_REG_CACHE"] == "1"
+       && cpuMap1["env.MADEIRA_FEX_L1_HASH"] == "1"
+       && cpuMap1["env.MADEIRA_FEX_DUAL_CODE_SEGMENTS"] == "1"
+       && cpuMap1["env.MADEIRA_FEX_DUAL_OWNER_MIGRATION"] == "1"
+       && cpuMap1["env.MADEIRA_FEX_PREVIOUS_CODE"] == "1"
+       && cpuMap1["env.MADEIRA_CTX_CPU_AREA"] == "2"
        && cpuText1.components(separatedBy: "env.MADEIRA_SRV_DIRECT").count == 2,
-       "installMdeckCpuDefaults writes Build 109 safe CPU+DXMT+reg-cache keys, drops legacy v1 FEX_TSOENABLED=0, and deduplicates SRV_DIRECT")
+       "installMdeckCpuDefaults writes Build 109–130 safe CPU+FEX+DXMT+reg-cache keys, drops legacy v1 FEX_TSOENABLED=0, and deduplicates SRV_DIRECT")
 expect(!MadeiraConfig.installMdeckCpuDefaults(at: cpuCfg), "installMdeckCpuDefaults is idempotent")
-// User opt-in after v3 marker stays untouched.
+// User opt-in after v4 marker stays untouched.
 expect(MadeiraConfig.setMany([("env.FEX_TSOENABLED", "0")], at: cpuCfg), "user can still manually opt into FEX_TSOENABLED=0")
 expect(!MadeiraConfig.installMdeckCpuDefaults(at: cpuCfg), "subsequent launch does not overwrite user edit")
 expect(MadeiraConfig.parse(try! String(contentsOf: cpuCfg, encoding: .utf8))["env.FEX_TSOENABLED"] == "0",
        "user override of FEX_TSOENABLED survives subsequent launches")
 
-// Verify v2 -> v3 upgrade preserves manual FEX_TSOENABLED=0 while seeding new Build 109 DXMT/reg-cache keys.
+// Verify v2 -> v4 upgrade preserves manual FEX_TSOENABLED=0 while seeding Build 109–130 keys.
 let v2Cfg = docs.appendingPathComponent("v2-defaults.cfg")
 try! "# mdeck cpu defaults v2\nenv.MADEIRA_SRV_DIRECT = 2\nenv.FEX_TSOENABLED = 0\n".write(to: v2Cfg, atomically: true, encoding: .utf8)
-expect(MadeiraConfig.installMdeckCpuDefaults(at: v2Cfg), "installMdeckCpuDefaults upgrades v2 to v3 once")
+expect(MadeiraConfig.installMdeckCpuDefaults(at: v2Cfg), "installMdeckCpuDefaults upgrades v2 to v4 once")
 let v2Map = MadeiraConfig.parse(try! String(contentsOf: v2Cfg, encoding: .utf8))
-expect(v2Map["env.FEX_TSOENABLED"] == "0" && v2Map["env.DXMT_DYN_KEEP"] == "256" && v2Map["env.MADEIRA_REG_CACHE"] == "1",
-       "v2 -> v3 upgrade keeps post-v2 manual FEX_TSOENABLED=0 and seeds Build 109 keys")
+expect(v2Map["env.FEX_TSOENABLED"] == "0"
+       && v2Map["env.DXMT_DYN_KEEP"] == "256"
+       && v2Map["env.MADEIRA_REG_CACHE"] == "1"
+       && v2Map["env.MADEIRA_FEX_L1_HASH"] == "1"
+       && v2Map["env.MADEIRA_FEX_DUAL_CODE_SEGMENTS"] == "1"
+       && v2Map["env.MADEIRA_FEX_DUAL_OWNER_MIGRATION"] == "1"
+       && v2Map["env.MADEIRA_FEX_PREVIOUS_CODE"] == "1"
+       && v2Map["env.MADEIRA_CTX_CPU_AREA"] == "2",
+       "v2 -> v4 upgrade keeps post-v2 manual FEX_TSOENABLED=0 and seeds Build 109–130 keys")
+
+// Verify v3 -> v4 upgrade preserves explicit user overrides for FEX/CTX keys while seeding only absent ones.
+let v3Cfg = docs.appendingPathComponent("v3-defaults.cfg")
+try! "# mdeck cpu defaults v3\nenv.MADEIRA_SRV_DIRECT = 2\nenv.MADEIRA_FEX_L1_HASH = 0\nenv.MADEIRA_CTX_CPU_AREA = 1\n".write(to: v3Cfg, atomically: true, encoding: .utf8)
+expect(MadeiraConfig.installMdeckCpuDefaults(at: v3Cfg), "installMdeckCpuDefaults upgrades v3 to v4 once")
+let v3Text = try! String(contentsOf: v3Cfg, encoding: .utf8)
+let v3Map = MadeiraConfig.parse(v3Text)
+expect(v3Text.contains("# mdeck cpu defaults v4") && !v3Text.contains("# mdeck cpu defaults v3"),
+       "v3 -> v4 replaces v3 marker with v4 marker")
+expect(v3Map["env.MADEIRA_FEX_L1_HASH"] == "0"
+       && v3Map["env.MADEIRA_CTX_CPU_AREA"] == "1"
+       && v3Map["env.MADEIRA_FEX_DUAL_CODE_SEGMENTS"] == "1"
+       && v3Map["env.MADEIRA_FEX_DUAL_OWNER_MIGRATION"] == "1"
+       && v3Map["env.MADEIRA_FEX_PREVIOUS_CODE"] == "1",
+       "v3 -> v4 preserves explicit user overrides and seeds only absent FEX keys")
+expect(!MadeiraConfig.installMdeckCpuDefaults(at: v3Cfg), "v3 -> v4 upgrade is idempotent")
+
+// Verify Build 130 Steam base profile inheritance & precedence in MadeiraConfig.applyGame(_:).
+let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+let gameConfigsDir = appSupport.appendingPathComponent("GameConfigs", isDirectory: true)
+try! FileManager.default.createDirectory(at: gameConfigsDir, withIntermediateDirectories: true)
+let steamBaseFile = gameConfigsDir.appendingPathComponent("steam-base.cfg")
+let gameOwnFile = gameConfigsDir.appendingPathComponent("custom-game.cfg")
+try! """
+pool-low = 1
+page-fit = 1
+env.MADEIRA_POOL_HEAD_RESERVE_MB = 48
+env.MADEIRA_SRW_HANG_KILL_S = 40
+env.MADEIRA_FEX_L1_HASH = 1
+""".write(to: steamBaseFile, atomically: true, encoding: .utf8)
+try! """
+env.MADEIRA_FEX_L1_HASH = 0
+env.MADEIRA_GAME_ONLY = 1
+""".write(to: gameOwnFile, atomically: true, encoding: .utf8)
+
+// Case A: Steam base + game entry lines + game's own GameProfile file -> GameProfile > entry lines > Steam base.
+setenv("MADEIRA_CFG_GAME", gameOwnFile.path, 1)
+MadeiraConfig.setSteamBaseProfileURL(steamBaseFile)
+let layeredA = try! MadeiraConfig.applyGame("metalfx-upscale = 1.5\nenv.MADEIRA_SRW_HANG_KILL_S = 60\n")
+expect(layeredA["pool-low"] == "1"
+       && layeredA["page-fit"] == "1"
+       && layeredA["env.MADEIRA_POOL_HEAD_RESERVE_MB"] == "48"
+       && layeredA["env.MADEIRA_SRW_HANG_KILL_S"] == "60"
+       && layeredA["env.MADEIRA_FEX_L1_HASH"] == "0"
+       && layeredA["env.MADEIRA_GAME_ONLY"] == "1"
+       && layeredA["metalfx-upscale"] == "1.5",
+       "applyGame layers Steam base < entry lines < game GameProfile file")
+expect(MadeiraConfig.gameValue("pool-low") == "1"
+       && MadeiraConfig.gameValue("env.MADEIRA_SRW_HANG_KILL_S") == "60"
+       && MadeiraConfig.gameValue("env.MADEIRA_FEX_L1_HASH") == "0",
+       "merged MADEIRA_CFG_GAME file reflects layered precedence on disk")
+
+// Case B: One-shot consumption prevents Steam base from leaking to the next launch.
+unsetenv("MADEIRA_CFG_GAME")
+let cleanNext = try! MadeiraConfig.applyGame(nil)
+expect(cleanNext.isEmpty && getenv("MADEIRA_CFG_GAME") == nil,
+       "Steam base profile is consumed once and does not leak to subsequent launches")
+
+// Case C: Steam base alone (customized game has only picker lines, no GameProfile file).
+unsetenv("MADEIRA_CFG_GAME")
+MadeiraConfig.setSteamBaseProfileURL(steamBaseFile)
+let layeredC = try! MadeiraConfig.applyGame("metalfx-upscale = 1.25\n")
+expect(layeredC["pool-low"] == "1"
+       && layeredC["env.MADEIRA_POOL_HEAD_RESERVE_MB"] == "48"
+       && layeredC["metalfx-upscale"] == "1.25"
+       && MadeiraConfig.gameValue("pool-low") == "1",
+       "applyGame inherits Steam base even when game has no own GameProfile file")
+
+// Case D: Same URL as MADEIRA_CFG_GAME (Steam.exe itself) takes fast path without duplicating file.
+setenv("MADEIRA_CFG_GAME", steamBaseFile.path, 1)
+MadeiraConfig.setSteamBaseProfileURL(steamBaseFile)
+let selfLaunch = try! MadeiraConfig.applyGame(nil)
+expect(selfLaunch["pool-low"] == "1"
+       && getenv("MADEIRA_CFG_GAME").map({ String(cString: $0) }) == steamBaseFile.path,
+       "applyGame leaves Steam's own GameProfile path untouched when base and profile are identical")
+unsetenv("MADEIRA_CFG_GAME")
 
 // Verify maximum slider preset writes Build 109 safe CPU+DXMT speedup keys without injecting FEX_TSOENABLED=0.
 let maxCfg = docs.appendingPathComponent("max-preset.cfg")

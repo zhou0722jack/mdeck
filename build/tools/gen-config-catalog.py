@@ -77,6 +77,13 @@ OVERLAY = {
                 "kind": "int", "default": "10",
                 "note": "Default 10 ms between pasted characters. Range 1-100 ms; use a longer interval for games "
                         "that miss fast text input. Enforced at delivery as well as queueing. Restart the session after changing it."},
+    "env.MADEIRA_VRR": {"category": "Windows, display & input", "title": "Dynamic rendering rate (VRR)",
+                "kind": "choice", "default": "",
+                "choices": [("", "Off (100%)"), ("1", "Smart Auto"), ("2", "Balanced (85%)"), ("3", "Performance (75%)")],
+                "sources": ["app/Madeira/Winios/MadeiraVRR.m"],
+                "note": "Default off. Uses Apple Silicon hardware MTLRasterizationRateMap uniform scaling on eligible 3D "
+                        "render passes while keeping 2D UI crisp. 1: Smart Auto (scales to 85% above 75% GPU or 75% above 88% GPU "
+                        "with 1.5 s hysteresis and thermal caps); 2: Balanced (85%); 3: Performance (75%). Live-switchable."},
     "env.MADEIRA_DOCK_STEAM_RUN": {"category": "Steam & Dock", "kind": "bool", "default": "1",
                 "note": "On by default: when a game in a Madeira Dock session asks Steam to start another game "
                         "(steam.exe with steam://run/<App ID>, as Black Ops II's campaign does for Zombies), "

@@ -2938,6 +2938,7 @@ struct ContentView: View {
                                  dropped.sorted().joined(separator: ", ") + " (MADEIRA_DOCK_INSTALL_LAYOUT=0 keeps them)")
                 }
             } else {
+                MadeiraConfig.setSteamBaseProfileURL(nil)
                 _ = try? MadeiraConfig.applyGame(nil)   // no library game: no game's own lines
             }
 

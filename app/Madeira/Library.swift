@@ -246,7 +246,7 @@ struct LibraryEntry: Codable, Identifiable {
         resolution = source.resolution; display = source.display; fpsMode = source.fpsMode
         metalFXUpscale = source.metalFXUpscale; upscaleBackend = source.upscaleBackend
         fsrSharpness = source.fsrSharpness; frameGeneration = source.frameGeneration
-        frameGenerationMode = source.frameGenerationMode
+        frameGenerationMode = source.frameGenerationMode; vrrMode = source.vrrMode
         autoCompanionEco = source.autoCompanionEco; processQoSRules = source.processQoSRules
         reducedX87 = source.reducedX87; fullX87 = source.fullX87
         liveLogs = source.liveLogs; performance = source.performance; touchControls = source.touchControls
@@ -397,6 +397,28 @@ struct LibraryEntry: Codable, Identifiable {
         case 4: return "vt_adaptive"
         case 3: return "vt"
         case 2: return "adaptive"
+        default: return nil
+        }
+    }
+    /// Metal hardware Variable Rasterization Rate (MADEIRA_VRR):
+    /// nil / "off" = Off (0), "auto" = Smart Auto (1),
+    /// "balanced" = Balanced 85% (2), "performance" = Performance 75% (3).
+    var vrrMode: String?
+    /// 0 = Off, 1 = Smart Auto, 2 = Balanced (85%), 3 = Performance (75%).
+    var effectiveVRRMode: Int {
+        switch vrrMode {
+        case "auto": return 1
+        case "balanced": return 2
+        case "performance": return 3
+        default: return 0
+        }
+    }
+    /// Canonical `vrrMode` string stored for a given mode index (0..3).
+    static func vrrModeKey(for mode: Int) -> String? {
+        switch mode {
+        case 1: return "auto"
+        case 2: return "balanced"
+        case 3: return "performance"
         default: return nil
         }
     }
@@ -883,6 +905,12 @@ struct LibraryEntry: Codable, Identifiable {
         case 1: setenv("MADEIRA_FRAMEGEN", "1", 1)
         default: unsetenv("MADEIRA_FRAMEGEN")
         }
+        switch effectiveVRRMode {
+        case 1: setenv("MADEIRA_VRR", "1", 1)
+        case 2: setenv("MADEIRA_VRR", "2", 1)
+        case 3: setenv("MADEIRA_VRR", "3", 1)
+        default: unsetenv("MADEIRA_VRR")
+        }
         if autoCompanionEco == true { setenv("MADEIRA_PROC_AUTO_ECO", "1", 1) } else { unsetenv("MADEIRA_PROC_AUTO_ECO") }
         if let rules = processQoSRules?.trimmingCharacters(in: .whitespacesAndNewlines), !rules.isEmpty {
             setenv("MADEIRA_PROCESS_QOS", rules, 1)
@@ -1100,6 +1128,7 @@ final class LibraryModel: ObservableObject {
     @Published var fpsMode = 1
     @Published var frameGenerationLive = false
     @Published var frameGenerationModeLive = 0
+    @Published var vrrModeLive = 0
     @Published var autoCompanionEcoLive = false
 
     func setFrameGeneration(_ on: Bool) {
@@ -1114,6 +1143,14 @@ final class LibraryModel: ObservableObject {
         activeEntry?.frameGeneration = clamped != 0 ? true : nil
         activeEntry?.frameGenerationMode = LibraryEntry.frameGenerationModeKey(for: clamped)
         ProMotionIntent.apply(mode: ProMotionIntent.supportedMode(fpsMode))
+        saveCurrentProfile()
+    }
+
+    func setVRRMode(_ mode: Int) {
+        let clamped = min(max(mode, 0), 3)
+        vrrModeLive = clamped
+        madeira_vrr_set_live_mode(Int32(clamped))
+        activeEntry?.vrrMode = LibraryEntry.vrrModeKey(for: clamped)
         saveCurrentProfile()
     }
 
@@ -1856,6 +1893,8 @@ final class LibraryModel: ObservableObject {
         frameGenerationModeLive = entry.effectiveFrameGenerationMode
         frameGenerationLive = frameGenerationModeLive != 0
         madeira_fg_set_live_enabled(Int32(frameGenerationModeLive))
+        vrrModeLive = entry.effectiveVRRMode
+        madeira_vrr_set_live_mode(Int32(vrrModeLive))
         autoCompanionEcoLive = entry.autoCompanionEco == true
         madeira_proc_qos_set_auto_companion(autoCompanionEcoLive ? 1 : -1)
         LogStore.shared.setDisplayActive(entry.liveLogs)
@@ -2086,6 +2125,7 @@ final class LibraryModel: ObservableObject {
         entry.fpsMode = fpsMode; entry.performance = performance
         entry.frameGeneration = frameGenerationModeLive != 0 ? true : nil
         entry.frameGenerationMode = LibraryEntry.frameGenerationModeKey(for: frameGenerationModeLive)
+        entry.vrrMode = LibraryEntry.vrrModeKey(for: vrrModeLive)
         entry.autoCompanionEco = autoCompanionEcoLive ? true : nil
         entry.overlayFields = overlayFields
         entry.controlOpacity = opacity; entry.controlSize = controls.sizeScale
@@ -2141,6 +2181,8 @@ final class LibraryModel: ObservableObject {
         frameGenerationLive = false
         frameGenerationModeLive = 0
         madeira_fg_reset_session()
+        vrrModeLive = 0
+        madeira_vrr_reset_session()
         autoCompanionEcoLive = false
         madeira_proc_qos_reset_session()
         quitRequestedAt = nil; forceCloseOffered = false; dockGameEnded = false; dockGameEndedAt = nil
@@ -6407,6 +6449,28 @@ struct LibraryDetail: View {
                 Text("Uncapped raw FPS with Apple Neural Engine AI interpolation up to 120 Hz, offloading GPU optical flow. Best paired with 540p or 720p render resolution and upscaling. Requires iOS 26 or later.")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            let vrrMode = entry.effectiveVRRMode
+            if madeira_vrr_is_supported() != 0 || vrrMode != 0 {
+                Picker("Dynamic rendering rate (VRR)", selection: Binding(
+                    get: { entry.effectiveVRRMode },
+                    set: { entry.vrrMode = LibraryEntry.vrrModeKey(for: $0) }
+                )) {
+                    Text("Off").tag(0)
+                    Text("Smart Auto").tag(1)
+                    Text("Balanced (85%)").tag(2)
+                    Text("Performance (75%)").tag(3)
+                }
+                if vrrMode == 1 {
+                    Text("Uses Apple Silicon hardware Variable Rasterization Rate on eligible 3D passes while keeping 2D UI crisp: scales to 85% (GPU >75%) or 75% (GPU >88%) with 1.5 s hysteresis.")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if vrrMode == 2 {
+                    Text("Renders eligible 3D passes at 85% horizontal and vertical rasterization rate (~28% fewer fragment invocations) while keeping 2D UI at full resolution.")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if vrrMode == 3 {
+                    Text("Renders eligible 3D passes at 75% horizontal and vertical rasterization rate (~44% fewer fragment invocations) for maximum GPU headroom.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
         } header: { Text("Display") } footer: {
             Text("Renders at the resolution above and scales or upscales it across Direct3D 9, 11, 12 and OpenGL (1× applies Bilinear or Nearest filter directly).")
         }
@@ -8482,6 +8546,19 @@ struct LibraryHUD: View {
                             }.pickerStyle(.menu).labelsHidden()
                         }
                     }
+                    if madeira_vrr_is_supported() != 0 || model.vrrModeLive != 0 {
+                        LabeledContent("Dynamic rendering rate (VRR)") {
+                            Picker("Dynamic rendering rate (VRR)", selection: Binding(
+                                get: { model.vrrModeLive },
+                                set: { model.setVRRMode($0) }
+                            )) {
+                                Text("Off").tag(0)
+                                Text("Smart Auto").tag(1)
+                                Text("Balanced (85%)").tag(2)
+                                Text("Performance (75%)").tag(3)
+                            }.pickerStyle(.menu).labelsHidden()
+                        }
+                    }
                     LabeledContent("Aspect & scaling") {
                         Picker("Aspect & scaling", selection: $model.displayMode) {
                             ForEach(DisplayMode.allCases, id: \.self) { mode in Label(mode.label, systemImage: mode.symbol).tag(mode) }
@@ -8742,6 +8819,7 @@ struct LibraryMetrics: View {
     @State private var gpu = -1.0
     @State private var gpuFrameMs = 0.0
     @State private var autoFgSubmode: Int32 = -1
+    @State private var vrrRatePct: Int = 100
     /// ml2021: the swap tier's figures (madeira_swap_overlay_stats): MB backed by the
     /// swap file, MB served from the donor pool, the pool's registered size, and the
     /// takes its free-RAM guard refused.
@@ -8805,6 +8883,10 @@ struct LibraryMetrics: View {
                 }
             }()
             result.append(Cell(id: "fgauto", label: "FG", value: tag, width: 44, tint: tint))
+        }
+        if model.vrrModeLive != 0, vrrRatePct > 0, vrrRatePct < 100 {
+            let tint: Color? = colours ? (vrrRatePct <= 75 ? .orange : .mint) : nil
+            result.append(Cell(id: "vrr", label: "VRR", value: "\(vrrRatePct)%", width: 46, tint: tint))
         }
         if model.overlayFields.contains("RAM") { result.append(Cell(id: "ram", label: "MB", value: "\(memory)", width: 54)) }
         if model.overlayFields.contains("Swap & donor") {
@@ -8955,9 +9037,10 @@ struct LibraryMetrics: View {
                     lastGPUBusy = busy; lastGPUBuffers = buffers
                 }
                 autoFgSubmode = model.frameGenerationModeLive == 5 ? madeira_fg_auto_active_submode() : -1
+                vrrRatePct = model.vrrModeLive != 0 ? Int(madeira_vrr_active_rate_pct()) : 100
             }
     }
-    /// ml1174: command buffers get a GPU-time handler while GPU overlay OR Smart Auto FrameGen needs it.
+    /// ml1174: command buffers get a GPU-time handler while GPU overlay, Smart Auto FrameGen, or Smart Auto VRR needs it.
     private func applyGPUMeter() {
         madeira_fg_set_overlay_gpu_meter(model.overlayFields.contains("GPU") ? 1 : 0)
         lastGPUBusy = madeira_gpu_meter_busy_seconds(); lastGPUBuffers = madeira_gpu_meter_cmdbufs(); gpu = -1
@@ -8977,6 +9060,9 @@ struct LibraryMetrics: View {
             if gpu < 0 { result.append("GPU —") }
             else if gpuFrameMs > 0 { result.append(String(format: "GPU %.0f%% (%.1f ms)", gpu, gpuFrameMs)) }
             else { result.append(String(format: "GPU %.0f%%", gpu)) }
+        }
+        if model.vrrModeLive != 0, vrrRatePct > 0, vrrRatePct < 100 {
+            result.append("VRR \(vrrRatePct)%")
         }
         if model.overlayFields.contains("RAM") { result.append("\(memory) MB") }
         // The memory games' code runs from; "FULL" once a DLL did not fit (JITPoolMeter).

@@ -869,15 +869,32 @@ struct FullStackReport: Codable, Equatable {
 struct BenchmarkLaunchConfig: Codable, Equatable {
     enum Upscale: String, Codable, CaseIterable { case off, metalfx, fsr1 }
     enum FrameGen: String, Codable, CaseIterable { case off, auto, adaptive, aiAdaptive }
+    enum VRR: String, Codable, CaseIterable { case off, auto, balanced, performance }
 
     var resolution = "1280x720"
     var upscale = Upscale.off
     var frameGen = FrameGen.off
+    var vrr = VRR.off
     var fastMath = false
     var tsoOff = false
     var maxLatency = 2
     var probes = false
     var quick = false
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        resolution = try c.decodeIfPresent(String.self, forKey: .resolution) ?? "1280x720"
+        upscale = try c.decodeIfPresent(Upscale.self, forKey: .upscale) ?? .off
+        frameGen = try c.decodeIfPresent(FrameGen.self, forKey: .frameGen) ?? .off
+        vrr = try c.decodeIfPresent(VRR.self, forKey: .vrr) ?? .off
+        fastMath = try c.decodeIfPresent(Bool.self, forKey: .fastMath) ?? false
+        tsoOff = try c.decodeIfPresent(Bool.self, forKey: .tsoOff) ?? false
+        maxLatency = try c.decodeIfPresent(Int.self, forKey: .maxLatency) ?? 2
+        probes = try c.decodeIfPresent(Bool.self, forKey: .probes) ?? false
+        quick = try c.decodeIfPresent(Bool.self, forKey: .quick) ?? false
+    }
 
     static let resolutions = ["1280x720", "960x540", "1920x1080"]
 
@@ -895,6 +912,12 @@ struct BenchmarkLaunchConfig: Codable, Equatable {
         case .auto: tags.append("Auto FG")
         case .adaptive: tags.append("GPU FG")
         case .aiAdaptive: tags.append("ANE FG")
+        case .off: break
+        }
+        switch vrr {
+        case .auto: tags.append("VRR Auto")
+        case .balanced: tags.append("VRR 85%")
+        case .performance: tags.append("VRR 75%")
         case .off: break
         }
         if fastMath { tags.append("FastMath") }
@@ -937,6 +960,15 @@ struct BenchmarkLaunchConfig: Codable, Equatable {
         case .auto: return "auto"
         case .adaptive: return "adaptive"
         case .aiAdaptive: return "vt_adaptive"
+        }
+    }
+
+    var vrrModeKey: String? {
+        switch vrr {
+        case .off: return nil
+        case .auto: return "auto"
+        case .balanced: return "balanced"
+        case .performance: return "performance"
         }
     }
 }
@@ -1287,6 +1319,7 @@ extension BenchmarkLaunchConfig {
         }
         e.frameGeneration = frameGen == .off ? nil : true
         e.frameGenerationMode = frameGenerationModeKey
+        e.vrrMode = vrrModeKey
         e.config = configLines.joined(separator: "\n")
         return e
     }
@@ -1474,6 +1507,12 @@ struct MadeiraBenchmarkSheet: View {
                     Text(L("Smart Auto 120Hz")).tag(BenchmarkLaunchConfig.FrameGen.auto)
                     Text(L("GPU adaptive 120 Hz")).tag(BenchmarkLaunchConfig.FrameGen.adaptive)
                     Text(L("AI adaptive 120 Hz (ANE)")).tag(BenchmarkLaunchConfig.FrameGen.aiAdaptive)
+                }
+                Picker(L("Dynamic rendering rate (VRR)"), selection: $model.config.vrr) {
+                    Text(L("Off")).tag(BenchmarkLaunchConfig.VRR.off)
+                    Text(L("Smart Auto")).tag(BenchmarkLaunchConfig.VRR.auto)
+                    Text(L("Balanced (85%)")).tag(BenchmarkLaunchConfig.VRR.balanced)
+                    Text(L("Performance (75%)")).tag(BenchmarkLaunchConfig.VRR.performance)
                 }
                 Picker(L("Frame latency limit"), selection: $model.config.maxLatency) {
                     Text(L("2 frames")).tag(2)

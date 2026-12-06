@@ -45,6 +45,7 @@ extern void winios_allocation_stats_configure(int enabled);
 extern void ios_steam_hotspot_configure(int enabled);
 extern void madeira_fsr_reset_session(void);
 extern void madeira_fg_reset_session(void);
+extern void madeira_vrr_reset_session(void);
 extern void madeira_proc_qos_reload_rules(void);
 extern void madeira_proc_qos_reset_session(void);
 extern void ios_steam_compile_log_configure(int enabled);
@@ -1987,6 +1988,7 @@ static void *wine_process_thread(void *arg) {
                     "MADEIRA_DINPUT_PAD",        /* ml1240: the game's "XInput and DirectInput" */
                     "MADEIRA_FEX_AVX",           /* ml1184: the game's "AVX and AVX2" */
                     "MADEIRA_FRAMEGEN",          /* ml1184: the game's "Frame generation" */
+                    "MADEIRA_VRR",               /* Build 130: the game's "Dynamic rendering rate (VRR)" */
                     "MADEIRA_PROC_AUTO_ECO",     /* per-game "Background processes on efficiency cores" */
                     "MADEIRA_PROCESS_QOS",       /* per-game per-process P/E-core QoS rules */
                     "MADEIRA_UPSCALE_BACKEND",   /* per-game "Upscaling method" (MetalFX / FSR 1.0 / MetalFX + FSR Sharp) */
@@ -2908,12 +2910,13 @@ static void *wine_process_thread(void *arg) {
          * of this app run (GTA V Enhanced runs without them). */
         unsetenv("MADEIRA_SRV_FGETPATH");
         g_madeira_srv_fgetpath = 0;
-        unsetenv("MADEIRA_FEX_AVX"); unsetenv("MADEIRA_FRAMEGEN");   /* ml1184 */
+        unsetenv("MADEIRA_FEX_AVX"); unsetenv("MADEIRA_FRAMEGEN"); unsetenv("MADEIRA_VRR");   /* ml1184 */
         unsetenv("MADEIRA_PROC_AUTO_ECO"); unsetenv("MADEIRA_PROCESS_QOS");
         unsetenv("MADEIRA_UPSCALE_BACKEND"); unsetenv("MADEIRA_FSR_SHARPNESS");
         unsetenv("MADEIRA_UPSCALE_FACTOR");
         madeira_fsr_reset_session();
         madeira_fg_reset_session();
+        madeira_vrr_reset_session();
         madeira_proc_qos_reset_session();
         unsetenv("DXMT_ENABLE_NVEXT"); unsetenv("DXMT_WSI_MONITOR_IDENTITY"); unsetenv("DXMT_WSI_MODE_TABLE");
         unsetenv("MADEIRA_GPU_VENDOR"); unsetenv("MADEIRA_GPU_DEVICE"); unsetenv("MADEIRA_GPU_NAME");
