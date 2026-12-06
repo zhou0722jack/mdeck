@@ -168,11 +168,20 @@ static inline int madeira_vrr_auto_step(
     return cur;
 }
 
+typedef struct {
+    int mode;          // MADEIRA_VRR_MODE_* (0=Off, 1=Auto, 2=Balanced 85%, 3=Performance 75%)
+    int rate_pct;      // Active rasterization rate: 100, 85, or 75
+    int sleeping;      // 1 if Smart Auto is sleeping due to 2D/idle (0 eligible passes)
+    int active_passes; // Eligible VRR render passes in last presented frame
+    int supported;     // 1 if Metal device supports MTLRasterizationRateMap
+} MadeiraVRRHUDStatus;
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 void madeira_vrr_set_live_mode(int mode);
 int madeira_vrr_active_rate_pct(void);
+void madeira_vrr_hud_status(MadeiraVRRHUDStatus *out);
 int madeira_vrr_is_supported(void);
 void madeira_vrr_reset_session(void);
 void madeira_vrr_release_memory(void);

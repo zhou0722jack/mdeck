@@ -2063,20 +2063,22 @@ extern id<CAMetalDrawable> madeira_fg_acquire_offscreen_drawable(CAMetalLayer *l
 static struct { _Atomic(uintptr_t) key; _Atomic unsigned long long ns; } g_frame_ring[MADEIRA_FRAME_RING];
 static _Atomic unsigned long long g_frame_claim, g_frame_head;
 extern void madeira_proc_qos_note_present(uint32_t width, uint32_t height) __attribute__((weak));
+extern void madeira_fsr_note_present_size(uint32_t width, uint32_t height) __attribute__((weak));
 void madeira_frame_mark(const void *layer) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("MADEIRA_FRAME_TIMES"); on = !(e && e[0] == '0'); }   /* 0: no frame-time marks; the overlay's graph and 1% cells stay empty */
     if (!layer) return;
     id l = (__bridge id)layer;
     if ([l isKindOfClass:[MadeiraWindowMetalLayer class]] && [(MadeiraWindowMetalLayer *)l madeiraWindowHidden]) return;
-    if (madeira_proc_qos_note_present) {
+    if (madeira_proc_qos_note_present || madeira_fsr_note_present_size) {
         uint32_t w = 0, h = 0;
         if ([l isKindOfClass:[CAMetalLayer class]]) {
             CGSize ds = ((CAMetalLayer *)l).drawableSize;
             w = ds.width > 0 ? (uint32_t)ds.width : 0;
             h = ds.height > 0 ? (uint32_t)ds.height : 0;
         }
-        madeira_proc_qos_note_present(w, h);
+        if (madeira_proc_qos_note_present) madeira_proc_qos_note_present(w, h);
+        if (madeira_fsr_note_present_size && w >= 64 && h >= 64) madeira_fsr_note_present_size(w, h);
     }
     if (!on) return;
     unsigned long long i = atomic_fetch_add_explicit(&g_frame_claim, 1, memory_order_relaxed);

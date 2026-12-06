@@ -1,6 +1,7 @@
 // Shared frame generation for DXMT and OpenGL. The pacing helper is pure C.
 #pragma once
 #include <math.h>
+#include <stdint.h>
 
 typedef struct {
     double ema_dt, target_dt, t_gen, t_real;
@@ -393,6 +394,45 @@ static inline int madeira_fg_auto_step(
     return cur;
 }
 
+// Build 131: Performance HUD telemetry for raw vs post-FG output FPS and active engine.
+enum {
+    MADEIRA_FG_ENGINE_OFF = 0,
+    MADEIRA_FG_ENGINE_METALFX_2X = 1,
+    MADEIRA_FG_ENGINE_OPTICAL_FLOW = 2,
+    MADEIRA_FG_ENGINE_AI_2X = 3,
+    MADEIRA_FG_ENGINE_AI_ADAPTIVE = 4,
+    MADEIRA_FG_ENGINE_BYPASS = 5,
+};
+
+typedef struct {
+    uint64_t hijacked_raw; // Game presents taken over by FrameGen (caller skipped direct present)
+    uint64_t presented;    // Drawables actually presented to CAMetalLayer by FrameGen (real + synth)
+    uint64_t generated;    // Synthesized/interpolated drawables presented by FrameGen
+    int requested_mode;    // 0=Off, 1=MFX 2x, 2=Adaptive OF, 3=AI 2x, 4=AI Adaptive, 5=Smart Auto
+    int active_engine;     // MADEIRA_FG_ENGINE_* currently executing
+    int auto_submode;      // Mode 5 submode (0=MFX, 1=OF, 2=AI, 3=Bypass), else -1
+} MadeiraFGHUDStats;
+
+typedef struct {
+    double raw_fps;
+    double output_fps;
+    double generated_fps;
+} MadeiraFGHUDRates;
+
+static inline MadeiraFGHUDRates madeira_fg_compute_hud_rates(
+    uint64_t raw_delta, uint64_t hijacked_delta,
+    uint64_t fg_presented_delta, uint64_t fg_generated_delta,
+    double dt_sec) {
+    MadeiraFGHUDRates r = {0.0, 0.0, 0.0};
+    if (!(dt_sec > 0.0001) || !isfinite(dt_sec)) return r;
+    uint64_t direct_real = raw_delta >= hijacked_delta ? (raw_delta - hijacked_delta) : 0;
+    uint64_t total_out = direct_real + fg_presented_delta;
+    r.raw_fps = (double)raw_delta / dt_sec;
+    r.output_fps = (double)total_out / dt_sec;
+    r.generated_fps = (double)fg_generated_delta / dt_sec;
+    return r;
+}
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -405,6 +445,7 @@ void madeira_fg_set_panel_hz(int panel_hz);
 void madeira_fg_set_overlay_gpu_meter(int enabled);
 void madeira_fg_set_vrr_gpu_meter(int enabled);
 int madeira_fg_auto_active_submode(void);
+void madeira_fg_hud_stats(MadeiraFGHUDStats *out);
 int madeira_fg_hook_enabled(void);
 const char *madeira_fg_msl_source(void);
 #ifdef __OBJC__

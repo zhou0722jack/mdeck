@@ -1197,7 +1197,7 @@ final class LibraryModel: ObservableObject {
     private var dockGameEndedAt: Date?
     private var quitRequestedAt: Date?
     @Published var launching = false
-    @Published var overlayFields = ["FPS", L("Frame time"), "RAM", "Battery"]
+    @Published var overlayFields = OverlayStyle.defaultFields
     private var launchPresent: UInt64 = 0
     private var launchSurface: UInt64 = 0
     private var launchStarted = Date()
@@ -1885,7 +1885,15 @@ final class LibraryModel: ObservableObject {
         launchPresent = madeira_frame_count(); launchStarted = Date(); launchSlow = false; launchLogs = entry.liveLogs
         launchSurface = winios_surface_present_count()
         MetalBackedView.presentCountAtLaunch = launchPresent; laidOutAfterFirstPresent = false
-        preparing = nil; launching = true; overlayFields = entry.overlayFields ?? ["FPS", L("Frame time"), "RAM", "Battery"]
+        preparing = nil; launching = true
+        var migratedHUD = Set(UserDefaults.standard.stringArray(forKey: OverlayStyle.hudV2MigratedKey) ?? [])
+        let hudEntryKey = entry.id.uuidString
+        let shouldMigrateHUD = entry.overlayFields != nil && !migratedHUD.contains(hudEntryKey)
+        overlayFields = OverlayStyle.resolvedFields(entry.overlayFields, migrateV2: shouldMigrateHUD)
+        if shouldMigrateHUD {
+            migratedHUD.insert(hudEntryKey)
+            UserDefaults.standard.set(Array(migratedHUD), forKey: OverlayStyle.hudV2MigratedKey)
+        }
         displayMode = entry.displayMode
         MainActor.assumeIsolated { InteractionFrameRate.shared.end() }   // a game owns the panel's rate (ProMotionIntent)
         if LibraryGridArm.enabled { NotificationCenter.default.post(name: LibraryGridArm.releaseMemory, object: nil) }
@@ -8584,7 +8592,7 @@ struct LibraryHUD: View {
                 Toggle("Performance overlay", isOn: $model.performance)
                 if model.performance {
                     ForEach(OverlayStyle.fields, id: \.self) { field in
-                        Toggle(field, isOn: Binding(get: { model.overlayFields.contains(field) }, set: { on in
+                        Toggle(OverlayStyle.displayName(field), isOn: Binding(get: { model.overlayFields.contains(field) }, set: { on in
                             model.overlayFields.removeAll { $0 == field }; if on { model.overlayFields.append(field) }
                         })).font(.subheadline)
                     }
@@ -8680,11 +8688,245 @@ enum OverlayStyle {
     static let backgroundKey = "madeiraOverlayBackground", opacityKey = "madeiraOverlayOpacity"
     static let labelsKey = "madeiraOverlayLabels", coloursKey = "madeiraOverlayColours"
     static let refreshKey = "madeiraOverlayRefresh", graphSecondsKey = "madeiraOverlayGraphSeconds"
-    /// "grid": up to five cells a row (as first made); "row": one long row; "column": one figure a line.
-    static let layouts: [(id: String, name: String)] = [("grid", "Grid"), ("row", L("One row")), ("column", "Column")]
-    static let backgrounds: [(id: String, name: String)] = [("glass", "Glass"), ("dark", "Dark"), ("clear", "None")]
-    /// The figures the overlay can show, in the order of the menu's switches.
-    static let fields = ["FPS", L("Frame time"), "1% lows", "0.1% lows", L("Frame graph"), "CPU", "GPU", "RAM", L("JIT memory"), "Swap & donor", "Battery", "Thermal"]
+    static let hudV2MigratedKey = "madeiraOverlayHudV2MigratedEntries"
+    /// "grid": two-tier cockpit HUD with pipeline header + grid; "row": one compact strip; "column": vertical stack.
+    static let layouts: [(id: String, name: String)] = [("grid", L("Grid")), ("row", L("One row")), ("column", L("Column"))]
+    static let backgrounds: [(id: String, name: String)] = [("glass", L("Glass")), ("dark", L("Dark")), ("clear", L("None"))]
+    /// Canonical field identifiers stored in LibraryEntry.overlayFields (language-independent).
+    static let fields = [
+        "FPS", "Resolution", "Frame generation", "VRR",
+        "Frame time", "1% lows", "0.1% lows", "Frame graph",
+        "CPU", "GPU", "RAM", "JIT memory", "Swap & donor", "Battery", "Thermal",
+    ]
+    /// Default figures enabled for newly launched games.
+    static let defaultFields = [
+        "FPS", "Resolution", "Frame generation", "VRR",
+        "Frame time", "RAM", "Battery",
+    ]
+    /// Build 131 HUD pipeline fields automatically added once to pre-existing saved games.
+    static let hudV2AddedFields = ["Resolution", "Frame generation", "VRR"]
+
+    static func displayName(_ field: String) -> String {
+        switch field {
+        case "FPS": return L("FPS (Raw & FG)")
+        case "Resolution": return L("Resolution & upscaling")
+        case "Frame generation": return L("Frame generation")
+        case "VRR": return L("VRR status")
+        case "Frame time": return L("Frame time")
+        case "1% lows": return L("1% lows")
+        case "0.1% lows": return L("0.1% lows")
+        case "Frame graph": return L("Frame graph")
+        case "CPU": return "CPU"
+        case "GPU": return "GPU"
+        case "RAM": return "RAM"
+        case "JIT memory": return L("JIT memory")
+        case "Swap & donor": return L("Swap & donor")
+        case "Battery": return L("Battery")
+        case "Thermal": return L("Thermal")
+        default: return L(field)
+        }
+    }
+
+    static func resolvedFields(_ saved: [String]?, migrateV2: Bool = false) -> [String] {
+        guard let saved else { return defaultFields }
+        let legacyMap: [String: String] = [
+            "帧耗时": "Frame time",
+            "帧耗时图表": "Frame graph",
+            "JIT 内存": "JIT memory",
+            L("Frame time"): "Frame time",
+            L("Frame graph"): "Frame graph",
+            L("JIT memory"): "JIT memory",
+        ]
+        var seen = Set<String>()
+        var out: [String] = []
+        for raw in saved {
+            let canonical = legacyMap[raw] ?? raw
+            if seen.insert(canonical).inserted { out.append(canonical) }
+        }
+        if migrateV2 {
+            let insertAt = out.firstIndex(of: "FPS").map { $0 + 1 } ?? 0
+            var offset = 0
+            for field in hudV2AddedFields where seen.insert(field).inserted {
+                out.insert(field, at: min(insertAt + offset, out.count))
+                offset += 1
+            }
+        }
+        return out
+    }
+}
+
+/// Pure formatting logic for the redesigned Build 131 in-game performance HUD
+/// (original -> upscaled resolution, raw -> post-FG FPS, live VRR state, active FG method).
+enum PerformanceHUDFormat {
+    enum Accent: Equatable {
+        case muted, cyan, green, mint, purple, orange
+        var color: Color {
+            switch self {
+            case .muted: return .secondary
+            case .cyan: return .cyan
+            case .green: return .green
+            case .mint: return .mint
+            case .purple: return .purple
+            case .orange: return .orange
+            }
+        }
+    }
+
+    struct ResolutionInfo: Equatable {
+        let nativeText: String
+        let outputText: String
+        let backendTag: String
+        let scaleText: String?
+        let isUpscaled: Bool
+        let hasSize: Bool
+        var badgeText: String {
+            if let scaleText { return "\(backendTag) \(scaleText)" }
+            return backendTag
+        }
+    }
+
+    struct StatusInfo: Equatable {
+        let label: String
+        let shortLabel: String
+        let accent: Accent
+        let active: Bool
+    }
+
+    struct FPSInfo: Equatable {
+        let rawText: String
+        let outputText: String
+        let showsDual: Bool
+        let isInterpolating: Bool
+    }
+
+    static func upscaleBackendName(_ code: Int) -> String {
+        switch code {
+        case 1: return "MetalFX"
+        case 2: return "FSR 1"
+        case 3: return "MFX+RCAS"
+        case 4: return "Bilinear"
+        case 5: return "Nearest"
+        case 6: return "Area"
+        case 7: return "Bicubic"
+        case 8: return "Lanczos"
+        case 9: return "NIS"
+        default: return L("Native")
+        }
+    }
+
+    static func resolution(inW: Int, inH: Int, outW: Int, outH: Int, backendCode: Int) -> ResolutionInfo {
+        guard inW > 0, inH > 0 else {
+            return ResolutionInfo(nativeText: "–", outputText: "–", backendTag: L("Native"),
+                                  scaleText: nil, isUpscaled: false, hasSize: false)
+        }
+        let ow = outW > 0 ? outW : inW
+        let oh = outH > 0 ? outH : inH
+        let upscaled = (ow != inW || oh != inH)
+        let backend = upscaleBackendName(upscaled || backendCode > 0 ? backendCode : 0)
+        var scaleText: String? = nil
+        if upscaled && inW > 0 {
+            let ratio = Double(ow) / Double(inW)
+            let rounded = (ratio * 10).rounded() / 10
+            if abs(rounded - rounded.rounded()) < 0.05 {
+                scaleText = String(format: "%.0f×", rounded)
+            } else {
+                scaleText = String(format: "%.1f×", rounded)
+            }
+        }
+        return ResolutionInfo(
+            nativeText: "\(inW)×\(inH)",
+            outputText: "\(ow)×\(oh)",
+            backendTag: backend,
+            scaleText: scaleText,
+            isUpscaled: upscaled,
+            hasSize: true
+        )
+    }
+
+    static func fps(raw: Double, output: Double, generated: Double,
+                    requestedMode: Int, activeEngine: Int) -> FPSInfo {
+        let rawClamped = max(0, raw)
+        let outClamped = max(0, output)
+        let showsDual = requestedMode != 0 || generated >= 0.5
+        let interpolating = showsDual && (generated >= 0.5 || (activeEngine >= 1 && activeEngine <= 4 && outClamped > rawClamped + 1.5))
+        return FPSInfo(
+            rawText: String(format: "%.0f", rawClamped),
+            outputText: String(format: "%.0f", showsDual ? outClamped : rawClamped),
+            showsDual: showsDual,
+            isInterpolating: interpolating
+        )
+    }
+
+    static func frameGen(requestedMode: Int, activeEngine: Int, autoSubmode: Int) -> StatusInfo {
+        switch requestedMode {
+        case 0:
+            return StatusInfo(label: L("Off"), shortLabel: L("Off"), accent: .muted, active: false)
+        case 1:
+            if activeEngine == 5 {
+                return StatusInfo(label: L("MFX 2× · Bypass"), shortLabel: L("MFX · Bypass"), accent: .muted, active: false)
+            }
+            return StatusInfo(label: "MetalFX 2×", shortLabel: "MFX 2×", accent: .cyan, active: true)
+        case 2:
+            if activeEngine == 5 {
+                return StatusInfo(label: L("OptFlow · Bypass"), shortLabel: L("OF · Bypass"), accent: .muted, active: false)
+            }
+            return StatusInfo(label: L("OptFlow 120Hz"), shortLabel: L("OptFlow"), accent: .green, active: true)
+        case 3:
+            if activeEngine == 5 {
+                return StatusInfo(label: L("AI 2× · Bypass"), shortLabel: L("AI · Bypass"), accent: .muted, active: false)
+            }
+            return StatusInfo(label: "AI 2× ANE", shortLabel: "AI 2×", accent: .purple, active: true)
+        case 4:
+            if activeEngine == 5 {
+                return StatusInfo(label: L("AI ANE · Bypass"), shortLabel: L("AI · Bypass"), accent: .muted, active: false)
+            }
+            return StatusInfo(label: "AI ANE 120Hz", shortLabel: "AI ANE", accent: .purple, active: true)
+        case 5:
+            switch autoSubmode {
+            case 0: return StatusInfo(label: "Auto · MFX 2×", shortLabel: "Auto·MFX", accent: .cyan, active: true)
+            case 1: return StatusInfo(label: L("Auto · OptFlow"), shortLabel: L("Auto·OF"), accent: .green, active: true)
+            case 2: return StatusInfo(label: "Auto · AI ANE", shortLabel: "Auto·AI", accent: .purple, active: true)
+            case 3: return StatusInfo(label: L("Auto · Bypass"), shortLabel: L("Auto·Off"), accent: .muted, active: false)
+            default:
+                if activeEngine == 1 { return StatusInfo(label: "Auto · MFX 2×", shortLabel: "Auto·MFX", accent: .cyan, active: true) }
+                if activeEngine == 2 { return StatusInfo(label: L("Auto · OptFlow"), shortLabel: L("Auto·OF"), accent: .green, active: true) }
+                if activeEngine == 4 { return StatusInfo(label: "Auto · AI ANE", shortLabel: "Auto·AI", accent: .purple, active: true) }
+                if activeEngine == 5 { return StatusInfo(label: L("Auto · Bypass"), shortLabel: L("Auto·Off"), accent: .muted, active: false) }
+                return StatusInfo(label: L("Smart Auto"), shortLabel: "Auto", accent: .cyan, active: true)
+            }
+        default:
+            return StatusInfo(label: L("Off"), shortLabel: L("Off"), accent: .muted, active: false)
+        }
+    }
+
+    static func vrr(mode: Int, ratePct: Int, sleeping: Bool, supported: Bool) -> StatusInfo {
+        if !supported && mode == 0 {
+            return StatusInfo(label: L("N/A"), shortLabel: L("N/A"), accent: .muted, active: false)
+        }
+        switch mode {
+        case 0:
+            return StatusInfo(label: L("Off"), shortLabel: L("Off"), accent: .muted, active: false)
+        case 1:
+            if sleeping {
+                return StatusInfo(label: L("Auto · Idle"), shortLabel: L("Auto·Idle"), accent: .muted, active: false)
+            }
+            if ratePct <= 75 {
+                return StatusInfo(label: L("Auto · 75%"), shortLabel: "Auto 75%", accent: .orange, active: true)
+            }
+            if ratePct <= 85 {
+                return StatusInfo(label: L("Auto · 85%"), shortLabel: "Auto 85%", accent: .mint, active: true)
+            }
+            return StatusInfo(label: L("Auto · 100%"), shortLabel: "Auto 100%", accent: .cyan, active: true)
+        case 2:
+            let pct = (ratePct > 0 && ratePct < 100) ? ratePct : 85
+            return StatusInfo(label: LF("Balanced · %d%%", pct), shortLabel: "\(pct)%", accent: .mint, active: true)
+        case 3:
+            let pct = (ratePct > 0 && ratePct < 100) ? ratePct : 75
+            return StatusInfo(label: LF("Perf · %d%%", pct), shortLabel: "\(pct)%", accent: .orange, active: true)
+        default:
+            return StatusInfo(label: L("Off"), shortLabel: L("Off"), accent: .muted, active: false)
+        }
+    }
 }
 
 /// Frame times from the present path (madeira_frame_times_us, Winios.m) and the
@@ -8800,9 +9042,15 @@ struct LibraryMetrics: View {
     @AppStorage(OverlayStyle.refreshKey) private var refresh = 1.0
     @AppStorage(OverlayStyle.graphSecondsKey) private var graphSeconds = 4.0
     @State private var lastCount: UInt64 = 0
+    @State private var lastFGHijacked: UInt64 = 0
+    @State private var lastFGPresented: UInt64 = 0
+    @State private var lastFGGenerated: UInt64 = 0
     @State private var lastTime = Date()
     @State private var tick = 0
     @State private var fps = 0.0
+    @State private var rawFps = 0.0
+    @State private var outputFps = 0.0
+    @State private var generatedFps = 0.0
     @State private var onePercent: (low: Double, high: Double)?
     @State private var pointOneLow: Double?
     /// Measured from the present path, like the graph (1000 / FPS hid the slow frames).
@@ -8818,8 +9066,19 @@ struct LibraryMetrics: View {
     @State private var lastGPUBuffers: UInt64 = 0
     @State private var gpu = -1.0
     @State private var gpuFrameMs = 0.0
+    // Build 131: Live pipeline telemetry (Raw/FG FPS, FG engine, VRR state, Native->Upscaled resolution).
+    @State private var fgRequestedMode = 0
+    @State private var fgActiveEngine = 0
     @State private var autoFgSubmode: Int32 = -1
-    @State private var vrrRatePct: Int = 100
+    @State private var vrrMode = 0
+    @State private var vrrRatePct = 100
+    @State private var vrrSleeping = false
+    @State private var vrrSupported = true
+    @State private var resInW = 0
+    @State private var resInH = 0
+    @State private var resOutW = 0
+    @State private var resOutH = 0
+    @State private var resBackend = 0
     /// ml2021: the swap tier's figures (madeira_swap_overlay_stats): MB backed by the
     /// swap file, MB served from the donor pool, the pool's registered size, and the
     /// takes its free-RAM guard refused.
@@ -8829,11 +9088,7 @@ struct LibraryMetrics: View {
     @State private var donorGuarded = 0
     /// Half-second ticks; the figures change every `refresh` seconds (0.5, 1 or 2).
     private let ticks = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
-    /// ml2021: one cell per figure. A fixed width per cell (the widest value it can show)
-    /// keeps the pill from shifting as digits change; monospaced digits keep the value
-    /// still within the cell. Label above, value below, hairlines between cells, the
-    /// system material behind: no gradients, no custom colours beyond the thermal dot
-    /// (and, with Colours on, the frame-rate figures).
+    /// Fixed-width secondary metric cell so numbers never shift horizontally as digits change.
     struct Cell: Identifiable {
         let id: String
         let label: String
@@ -8847,11 +9102,38 @@ struct LibraryMetrics: View {
         guard colours, rate > 0 else { return nil }
         return rate >= 45 ? .green : rate >= 25 ? .yellow : .red
     }
-    private var cells: [Cell] {
+    private var fpsInfo: PerformanceHUDFormat.FPSInfo {
+        let reqMode = fgRequestedMode != 0 ? fgRequestedMode : model.frameGenerationModeLive
+        return PerformanceHUDFormat.fps(
+            raw: rawFps, output: outputFps, generated: generatedFps,
+            requestedMode: reqMode, activeEngine: fgActiveEngine
+        )
+    }
+    private var fgInfo: PerformanceHUDFormat.StatusInfo {
+        let reqMode = fgRequestedMode != 0 ? fgRequestedMode : model.frameGenerationModeLive
+        return PerformanceHUDFormat.frameGen(
+            requestedMode: reqMode, activeEngine: fgActiveEngine, autoSubmode: Int(autoFgSubmode)
+        )
+    }
+    private var vrrInfo: PerformanceHUDFormat.StatusInfo {
+        let effMode = vrrMode != 0 ? vrrMode : model.vrrModeLive
+        return PerformanceHUDFormat.vrr(
+            mode: effMode, ratePct: vrrRatePct, sleeping: vrrSleeping, supported: vrrSupported
+        )
+    }
+    private var resInfo: PerformanceHUDFormat.ResolutionInfo {
+        PerformanceHUDFormat.resolution(
+            inW: resInW, inH: resInH, outW: resOutW, outH: resOutH, backendCode: resBackend
+        )
+    }
+    private var showFPS: Bool { model.overlayFields.contains("FPS") }
+    private var showRes: Bool { model.overlayFields.contains("Resolution") }
+    private var showFG: Bool { model.overlayFields.contains("Frame generation") }
+    private var showVRR: Bool { model.overlayFields.contains("VRR") }
+
+    /// Secondary telemetry cells (below the pipeline header in Grid mode, inline in Row/Column).
+    private var secondaryCells: [Cell] {
         var result: [Cell] = []
-        if model.overlayFields.contains("FPS") {
-            result.append(Cell(id: "fps", label: "FPS", value: String(format: "%.0f", fps), width: 44, tint: speed(fps)))
-        }
         if model.overlayFields.contains("Frame time") {
             result.append(Cell(id: "ms", label: "MS", value: frameMs.map { String(format: $0 >= 100 ? "%.0f" : "%.1f", $0) } ?? "–", width: 52))
         }
@@ -8872,23 +9154,10 @@ struct LibraryMetrics: View {
             result.append(Cell(id: "gpu", label: "GPU", value: gpu < 0 ? "–" : String(format: "%.0f%%", gpu), width: 50))
             result.append(Cell(id: "gpums", label: "GPU MS", value: gpu < 0 || gpuFrameMs <= 0 ? "–" : String(format: "%.1f", gpuFrameMs), width: 56))
         }
-        if model.frameGenerationModeLive == 5, autoFgSubmode >= 0 {
-            let (tag, tint): (String, Color?) = {
-                switch autoFgSubmode {
-                case 0: return ("MFX", colours ? .cyan : nil)
-                case 1: return ("OF", colours ? .green : nil)
-                case 2: return ("AI", colours ? .purple : nil)
-                case 3: return ("OFF", .secondary)
-                default: return ("AUTO", nil)
-                }
-            }()
-            result.append(Cell(id: "fgauto", label: "FG", value: tag, width: 44, tint: tint))
-        }
-        if model.vrrModeLive != 0, vrrRatePct > 0, vrrRatePct < 100 {
-            let tint: Color? = colours ? (vrrRatePct <= 75 ? .orange : .mint) : nil
-            result.append(Cell(id: "vrr", label: "VRR", value: "\(vrrRatePct)%", width: 46, tint: tint))
-        }
         if model.overlayFields.contains("RAM") { result.append(Cell(id: "ram", label: "MB", value: "\(memory)", width: 54)) }
+        if model.overlayFields.contains("JIT memory") {
+            result.append(Cell(id: "jit", label: "JIT", value: JITPoolMeter.text(JITPoolMeter.current) ?? "–", width: 62))
+        }
         if model.overlayFields.contains("Swap & donor") {
             if donorPoolMB > 0 { result.append(Cell(id: "donor", label: "DONOR", value: "\(donatedMB)", width: 54)) }
             result.append(Cell(id: "swap", label: "SWAP", value: "\(swapFileMB)", width: 54))
@@ -8897,10 +9166,10 @@ struct LibraryMetrics: View {
         if model.overlayFields.contains("Thermal") {
             let (word, dot): (String, Color) = {
                 switch thermal {
-                case .nominal: return ("Cool", .green)
-                case .fair: return ("Warm", .yellow)
-                case .serious: return ("Hot", .orange)
-                case .critical: return ("Critical", .red)
+                case .nominal: return (L("Cool"), .green)
+                case .fair: return (L("Warm"), .yellow)
+                case .serious: return (L("Hot"), .orange)
+                case .critical: return (L("Critical"), .red)
                 @unknown default: return ("–", .gray)
                 }
             }()
@@ -8911,15 +9180,21 @@ struct LibraryMetrics: View {
     private func value(_ c: Cell) -> some View {
         HStack(spacing: 4 * s) {
             if let dot = c.dot { Circle().fill(dot).frame(width: 6 * s, height: 6 * s) }
-            Text(c.value).font(.system(size: 13 * s, weight: .semibold, design: .rounded).monospacedDigit())
+            Text(c.value).font(.system(size: 12.5 * s, weight: .semibold, design: .rounded).monospacedDigit())
                 .foregroundStyle(c.tint ?? .primary)
         }
     }
     private func label(_ c: Cell) -> some View {
-        Text(c.label).font(.system(size: 9 * s, weight: .medium, design: .rounded)).tracking(0.6 * s).foregroundStyle(.secondary)
+        microLabel(c.label)
+    }
+    private func microLabel(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 8.5 * s, weight: .semibold, design: .rounded))
+            .tracking(0.5 * s)
+            .foregroundStyle(.secondary)
     }
     private func cell(_ c: Cell) -> some View {
-        VStack(spacing: 1 * s) {
+        VStack(spacing: 1.5 * s) {
             if labels { label(c) }
             value(c)
         }
@@ -8928,10 +9203,16 @@ struct LibraryMetrics: View {
     private func row(_ cells: [Cell]) -> some View {
         HStack(spacing: 0) {
             ForEach(Array(cells.enumerated()), id: \.element.id) { index, c in
-                if index > 0 { Rectangle().fill(.primary.opacity(0.12)).frame(width: 1, height: (labels ? 20 : 14) * s) }
+                if index > 0 { hairlineV(height: (labels ? 20 : 14) * s) }
                 cell(c)
             }
         }
+    }
+    private func hairlineV(height: CGFloat) -> some View {
+        Rectangle().fill(.primary.opacity(0.14)).frame(width: 0.75, height: height)
+    }
+    private var hairlineH: some View {
+        Rectangle().fill(.primary.opacity(0.12)).frame(height: 0.75)
     }
     /// The width a row of these cells takes (cells and hairlines).
     private func width(_ cells: [Cell]) -> CGFloat {
@@ -8940,75 +9221,346 @@ struct LibraryMetrics: View {
     private func graph(width: CGFloat, height: CGFloat) -> some View {
         FrameTimeGraph(width: width, height: height, scale: s, seconds: min(max(graphSeconds, 1), 10), colours: colours)
     }
+
+    // MARK: - Build 131 Redesigned Pipeline Views
+
+    @ViewBuilder private var fpsHeroBlock: some View {
+        let info = fpsInfo
+        let outTint: Color = {
+            if let speedColor = speed(info.showsDual ? outputFps : rawFps) { return speedColor }
+            if info.isInterpolating { return fgInfo.accent.color }
+            return .primary
+        }()
+        VStack(alignment: .leading, spacing: 1 * s) {
+            if labels {
+                microLabel(info.showsDual ? L("RAW → FG FPS") : "FPS")
+            }
+            if info.showsDual {
+                HStack(alignment: .firstTextBaseline, spacing: 3.5 * s) {
+                    Text(info.rawText)
+                        .font(.system(size: 13.5 * s, weight: .semibold, design: .rounded).monospacedDigit())
+                        .foregroundStyle(speed(rawFps) ?? Color.primary.opacity(0.75))
+                    Image(systemName: "arrow.right")
+                        .font(.system(size: 9 * s, weight: .bold))
+                        .foregroundStyle(info.isInterpolating ? fgInfo.accent.color.opacity(0.9) : Color.secondary)
+                    Text(info.outputText)
+                        .font(.system(size: 16 * s, weight: .bold, design: .rounded).monospacedDigit())
+                        .foregroundStyle(outTint)
+                }
+            } else {
+                Text(info.rawText)
+                    .font(.system(size: 16 * s, weight: .bold, design: .rounded).monospacedDigit())
+                    .foregroundStyle(speed(rawFps) ?? .primary)
+            }
+        }
+        .fixedSize()
+    }
+
+    private func statusBadge(title: String, info: PerformanceHUDFormat.StatusInfo, compact: Bool = false) -> some View {
+        let dotColor = info.active ? info.accent.color : Color.secondary.opacity(0.65)
+        let textColor: Color = info.active ? (colours ? info.accent.color : .primary) : .secondary
+        return VStack(alignment: .leading, spacing: 1.5 * s) {
+            if labels && !compact {
+                microLabel(title)
+            }
+            HStack(spacing: 4 * s) {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 5.5 * s, height: 5.5 * s)
+                Text(compact ? info.shortLabel : info.label)
+                    .font(.system(size: (compact ? 11 : 11.5) * s, weight: .semibold, design: .rounded).monospacedDigit())
+                    .foregroundStyle(textColor)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 6.5 * s)
+            .padding(.vertical, 2.5 * s)
+            .background(
+                RoundedRectangle(cornerRadius: 6.5 * s, style: .continuous)
+                    .fill(info.active ? info.accent.color.opacity(0.14) : Color.primary.opacity(0.07))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6.5 * s, style: .continuous)
+                    .strokeBorder(info.active ? info.accent.color.opacity(0.32) : Color.primary.opacity(0.08), lineWidth: 0.6)
+            )
+        }
+        .fixedSize()
+    }
+
+    @ViewBuilder private var resolutionStrip: some View {
+        let info = resInfo
+        HStack(spacing: 6 * s) {
+            if labels {
+                microLabel(L("RES"))
+            }
+            HStack(spacing: 3.5 * s) {
+                Text(info.nativeText)
+                    .font(.system(size: 11.5 * s, weight: .medium, design: .rounded).monospacedDigit())
+                    .foregroundStyle(info.isUpscaled ? Color.secondary : Color.primary.opacity(0.85))
+                Image(systemName: "arrow.right")
+                    .font(.system(size: 8.5 * s, weight: .bold))
+                    .foregroundStyle(info.isUpscaled ? Color.cyan : Color.secondary.opacity(0.75))
+                Text(info.outputText)
+                    .font(.system(size: 12 * s, weight: .bold, design: .rounded).monospacedDigit())
+                    .foregroundStyle(.primary)
+            }
+            Spacer(minLength: 4 * s)
+            Text(info.badgeText)
+                .font(.system(size: 9.5 * s, weight: .bold, design: .rounded).monospacedDigit())
+                .foregroundStyle(info.isUpscaled ? Color.cyan : .secondary)
+                .padding(.horizontal, 5.5 * s)
+                .padding(.vertical, 1.5 * s)
+                .background(
+                    Capsule().fill(info.isUpscaled ? Color.cyan.opacity(0.16) : Color.primary.opacity(0.08))
+                )
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
     @ViewBuilder private var content: some View {
-        let all = cells
+        let all = secondaryCells
         let showGraph = model.overlayFields.contains("Frame graph")
+        let hasTopHeader = showFPS || showFG || showVRR
         switch layout {
         case "row":
-            HStack(spacing: 0) {
-                row(all)
+            HStack(spacing: 8 * s) {
+                if showFPS { fpsHeroBlock }
+                if showFG {
+                    if showFPS { hairlineV(height: (labels ? 22 : 16) * s) }
+                    statusBadge(title: L("FG"), info: fgInfo, compact: true)
+                }
+                if showVRR {
+                    if showFPS || showFG { hairlineV(height: (labels ? 22 : 16) * s) }
+                    statusBadge(title: "VRR", info: vrrInfo, compact: true)
+                }
+                if showRes {
+                    if hasTopHeader { hairlineV(height: (labels ? 22 : 16) * s) }
+                    HStack(spacing: 4 * s) {
+                        Text("\(resInfo.nativeText)→\(resInfo.outputText)")
+                            .font(.system(size: 11.5 * s, weight: .semibold, design: .rounded).monospacedDigit())
+                            .foregroundStyle(.primary)
+                        Text(resInfo.badgeText)
+                            .font(.system(size: 9.5 * s, weight: .bold, design: .rounded))
+                            .foregroundStyle(resInfo.isUpscaled ? Color.cyan : .secondary)
+                    }
+                    .fixedSize()
+                }
+                if !all.isEmpty {
+                    if hasTopHeader || showRes { hairlineV(height: (labels ? 22 : 16) * s) }
+                    row(all)
+                }
                 if showGraph {
-                    if !all.isEmpty { Rectangle().fill(.primary.opacity(0.12)).frame(width: 1, height: (labels ? 20 : 14) * s).padding(.trailing, 4 * s) }
+                    if hasTopHeader || showRes || !all.isEmpty {
+                        hairlineV(height: (labels ? 22 : 16) * s)
+                    }
                     graph(width: 120 * s, height: (labels ? 26 : 18) * s)
                 }
             }
+            .padding(.horizontal, 2 * s)
         case "column":
-            VStack(alignment: .leading, spacing: 3 * s) {
+            let colW: CGFloat = (showRes || showFG || showVRR || fpsInfo.showsDual) ? 196 * s : 124 * s
+            VStack(alignment: .leading, spacing: 4 * s) {
+                if showFPS {
+                    HStack(spacing: 6 * s) {
+                        if labels { microLabel(fpsInfo.showsDual ? L("RAW → FG FPS") : "FPS") }
+                        Spacer(minLength: 0)
+                        if fpsInfo.showsDual {
+                            HStack(alignment: .firstTextBaseline, spacing: 3 * s) {
+                                Text(fpsInfo.rawText)
+                                    .font(.system(size: 12.5 * s, weight: .semibold, design: .rounded).monospacedDigit())
+                                    .foregroundStyle(speed(rawFps) ?? Color.primary.opacity(0.75))
+                                Image(systemName: "arrow.right")
+                                    .font(.system(size: 8.5 * s, weight: .bold))
+                                    .foregroundStyle(fpsInfo.isInterpolating ? fgInfo.accent.color : Color.secondary)
+                                Text(fpsInfo.outputText)
+                                    .font(.system(size: 14 * s, weight: .bold, design: .rounded).monospacedDigit())
+                                    .foregroundStyle(speed(outputFps) ?? (fpsInfo.isInterpolating ? fgInfo.accent.color : .primary))
+                            }
+                        } else {
+                            Text(fpsInfo.rawText)
+                                .font(.system(size: 14 * s, weight: .bold, design: .rounded).monospacedDigit())
+                                .foregroundStyle(speed(rawFps) ?? .primary)
+                        }
+                    }
+                    .frame(width: colW)
+                }
+                if showFG {
+                    HStack(spacing: 6 * s) {
+                        if labels { microLabel(L("FG METHOD")) }
+                        Spacer(minLength: 0)
+                        statusBadge(title: L("FG"), info: fgInfo, compact: true)
+                    }
+                    .frame(width: colW)
+                }
+                if showVRR {
+                    HStack(spacing: 6 * s) {
+                        if labels { microLabel("VRR") }
+                        Spacer(minLength: 0)
+                        statusBadge(title: "VRR", info: vrrInfo, compact: true)
+                    }
+                    .frame(width: colW)
+                }
+                if showRes {
+                    HStack(spacing: 6 * s) {
+                        if labels { microLabel(L("NATIVE RES")) }
+                        Spacer(minLength: 0)
+                        Text(resInfo.nativeText)
+                            .font(.system(size: 12 * s, weight: .medium, design: .rounded).monospacedDigit())
+                            .foregroundStyle(.primary.opacity(0.85))
+                    }
+                    .frame(width: colW)
+                    HStack(spacing: 6 * s) {
+                        if labels { microLabel(L("UPSCALED")) }
+                        Spacer(minLength: 0)
+                        HStack(spacing: 4 * s) {
+                            Text(resInfo.outputText)
+                                .font(.system(size: 12 * s, weight: .bold, design: .rounded).monospacedDigit())
+                                .foregroundStyle(.primary)
+                            Text(resInfo.badgeText)
+                                .font(.system(size: 9.5 * s, weight: .bold, design: .rounded))
+                                .foregroundStyle(resInfo.isUpscaled ? Color.cyan : .secondary)
+                        }
+                    }
+                    .frame(width: colW)
+                }
+                if (hasTopHeader || showRes) && !all.isEmpty {
+                    hairlineH.frame(width: colW)
+                }
                 ForEach(all) { c in
                     HStack(spacing: 8 * s) {
                         if labels { label(c) }
                         Spacer(minLength: 0)
                         value(c)
                     }
-                    .frame(width: 112 * s)
+                    .frame(width: colW)
                 }
-                if showGraph { graph(width: 112 * s, height: 34 * s) }
+                if showGraph { graph(width: colW, height: 34 * s) }
             }
-            .padding(.horizontal, 2 * s)
+            .padding(.horizontal, 3 * s)
         default:
-            // Up to five cells on a row; more wrap onto a second row so the pill stays under the
-            // viewport's width instead of truncating.
+            // Two-tier cockpit HUD: Pipeline Header (Dual FPS + FG Engine + VRR) +
+            // Resolution strip + balanced secondary metric grid (up to five cells per row).
             let split = all.count > 5 ? (all.count + 1) / 2 : all.count
             let first = Array(all.prefix(split)), second = Array(all.suffix(from: split))
-            VStack(spacing: 6 * s) {
-                if !first.isEmpty { row(first) }
-                if !second.isEmpty { row(second) }
-                if showGraph { graph(width: max(width(first), width(second), 150 * s), height: 34 * s) }
+            let minGridWidth = max(width(first), width(second), (hasTopHeader || showRes) ? 236 * s : 150 * s)
+            VStack(alignment: .leading, spacing: 6 * s) {
+                if hasTopHeader {
+                    HStack(alignment: .center, spacing: 8 * s) {
+                        if showFPS { fpsHeroBlock }
+                        if showFPS && (showFG || showVRR) {
+                            Spacer(minLength: 4 * s)
+                        }
+                        if showFG { statusBadge(title: L("FG METHOD"), info: fgInfo) }
+                        if showVRR { statusBadge(title: "VRR", info: vrrInfo) }
+                    }
+                    .frame(minWidth: minGridWidth, alignment: .leading)
+                }
+                if showRes {
+                    if hasTopHeader { hairlineH }
+                    resolutionStrip
+                        .frame(minWidth: minGridWidth)
+                }
+                if !all.isEmpty {
+                    if hasTopHeader || showRes { hairlineH }
+                    VStack(spacing: 5 * s) {
+                        if !first.isEmpty { row(first) }
+                        if !second.isEmpty { row(second) }
+                    }
+                    .frame(minWidth: minGridWidth)
+                }
+                if showGraph {
+                    graph(width: minGridWidth, height: 34 * s)
+                }
             }
+            .padding(.horizontal, 2 * s)
         }
     }
     @ViewBuilder private func backdrop<V: View>(_ v: V) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 12 * s, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 14 * s, style: .continuous)
         switch background {
         case "dark":
-            v.background(Color.black.opacity(0.55), in: shape)
-                .overlay(shape.strokeBorder(.white.opacity(0.12), lineWidth: 0.5))
+            v.background(Color.black.opacity(0.62), in: shape)
+                .overlay(shape.strokeBorder(.white.opacity(0.14), lineWidth: 0.6))
                 .environment(\.colorScheme, .dark)
         case "clear":
             v.shadow(color: .black.opacity(0.9), radius: 1.5).environment(\.colorScheme, .dark)
         default:
             v.background(.ultraThinMaterial, in: shape)
-                .overlay(shape.strokeBorder(.primary.opacity(0.1), lineWidth: 0.5))
-                .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
+                .overlay(shape.strokeBorder(.primary.opacity(0.12), lineWidth: 0.6))
+                .shadow(color: .black.opacity(0.22), radius: 8, y: 3)
         }
     }
+    private func samplePipelineSnapshot() {
+        var fg = MadeiraFGHUDStats()
+        madeira_fg_hud_stats(&fg)
+        fgRequestedMode = Int(fg.requested_mode)
+        fgActiveEngine = Int(fg.active_engine)
+        autoFgSubmode = fg.requested_mode == 5 ? fg.auto_submode : -1
+        var vrr = MadeiraVRRHUDStatus()
+        madeira_vrr_hud_status(&vrr)
+        vrrMode = Int(vrr.mode)
+        vrrRatePct = model.vrrModeLive != 0 ? Int(madeira_vrr_active_rate_pct()) : Int(vrr.rate_pct)
+        vrrSleeping = vrr.sleeping != 0
+        vrrSupported = vrr.supported != 0
+        var iw: UInt32 = 0, ih: UInt32 = 0, ow: UInt32 = 0, oh: UInt32 = 0
+        var backend: Int32 = 0
+        _ = madeira_fsr_hud_resolution(&iw, &ih, &ow, &oh, &backend)
+        resInW = Int(iw); resInH = Int(ih); resOutW = Int(ow); resOutH = Int(oh); resBackend = Int(backend)
+    }
     var body: some View {
-        backdrop(content.padding(.horizontal, 6 * s).padding(.vertical, 6 * s))
+        backdrop(content.padding(.horizontal, 8 * s).padding(.vertical, 7 * s))
         .opacity(min(max(opacity, 0.2), 1))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(parts.joined(separator: ", "))
             .onAppear {
-                lastCount = madeira_shown_frame_count(); lastTime = Date(); UIDevice.current.isBatteryMonitoringEnabled = true
+                lastCount = madeira_shown_frame_count()
+                var fg = MadeiraFGHUDStats()
+                madeira_fg_hud_stats(&fg)
+                lastFGHijacked = fg.hijacked_raw
+                lastFGPresented = fg.presented
+                lastFGGenerated = fg.generated
+                lastTime = Date()
+                UIDevice.current.isBatteryMonitoringEnabled = true
                 applyGPUMeter()
+                samplePipelineSnapshot()
             }
             .onDisappear { UIDevice.current.isBatteryMonitoringEnabled = false; madeira_fg_set_overlay_gpu_meter(0) }
             .onChange(of: model.overlayFields) { _, _ in applyGPUMeter() }
+            .onChange(of: model.frameGenerationModeLive) { _, _ in samplePipelineSnapshot() }
+            .onChange(of: model.vrrModeLive) { _, _ in samplePipelineSnapshot() }
             .onReceive(ticks) { now in
                 tick += 1
                 guard tick % max(1, Int((refresh / 0.5).rounded())) == 0 else { return }
-                let count = madeira_shown_frame_count(); let dt = now.timeIntervalSince(lastTime)
+                let count = madeira_shown_frame_count(); let dt = max(0.001, now.timeIntervalSince(lastTime))
                 let frames = count >= lastCount ? count - lastCount : 0
-                fps = Double(frames) / max(0.001, dt); lastCount = count; lastTime = now
+                var fg = MadeiraFGHUDStats()
+                madeira_fg_hud_stats(&fg)
+                let hijDelta = fg.hijacked_raw >= lastFGHijacked ? fg.hijacked_raw - lastFGHijacked : 0
+                let presDelta = fg.presented >= lastFGPresented ? fg.presented - lastFGPresented : 0
+                let genDelta = fg.generated >= lastFGGenerated ? fg.generated - lastFGGenerated : 0
+                let directReal = frames >= hijDelta ? (frames - hijDelta) : 0
+                let totalOut = directReal + presDelta
+                rawFps = Double(frames) / dt
+                outputFps = Double(totalOut) / dt
+                generatedFps = Double(genDelta) / dt
+                fps = (fg.requested_mode != 0 || genDelta > 0) ? outputFps : rawFps
+                lastCount = count
+                lastFGHijacked = fg.hijacked_raw
+                lastFGPresented = fg.presented
+                lastFGGenerated = fg.generated
+                lastTime = now
+                fgRequestedMode = Int(fg.requested_mode)
+                fgActiveEngine = Int(fg.active_engine)
+                autoFgSubmode = fg.requested_mode == 5 ? fg.auto_submode : -1
+                var vrr = MadeiraVRRHUDStatus()
+                madeira_vrr_hud_status(&vrr)
+                vrrMode = Int(vrr.mode)
+                vrrRatePct = model.vrrModeLive != 0 ? Int(madeira_vrr_active_rate_pct()) : Int(vrr.rate_pct)
+                vrrSleeping = vrr.sleeping != 0
+                vrrSupported = vrr.supported != 0
+                var iw: UInt32 = 0, ih: UInt32 = 0, ow: UInt32 = 0, oh: UInt32 = 0
+                var backend: Int32 = 0
+                _ = madeira_fsr_hud_resolution(&iw, &ih, &ow, &oh, &backend)
+                resInW = Int(iw); resInH = Int(ih); resOutW = Int(ow); resOutH = Int(oh); resBackend = Int(backend)
                 // Over the last ten seconds, so a stall stays in the figure for a while.
                 if model.overlayFields.contains("1% lows") { onePercent = FrameTimes.onePercent(FrameTimes.read(windowMs: 10_000).intervals) }
                 // 0.1% needs more frames: thirty seconds (the ring holds 2048).
@@ -9036,8 +9588,6 @@ struct LibraryMetrics: View {
                     gpuFrameMs = frames > 0 ? used * 1000 / Double(frames) : 0
                     lastGPUBusy = busy; lastGPUBuffers = buffers
                 }
-                autoFgSubmode = model.frameGenerationModeLive == 5 ? madeira_fg_auto_active_submode() : -1
-                vrrRatePct = model.vrrModeLive != 0 ? Int(madeira_vrr_active_rate_pct()) : 100
             }
     }
     /// ml1174: command buffers get a GPU-time handler while GPU overlay, Smart Auto FrameGen, or Smart Auto VRR needs it.
@@ -9047,7 +9597,18 @@ struct LibraryMetrics: View {
     }
     private var parts: [String] {
         var result: [String] = []
-        if model.overlayFields.contains("FPS") { result.append(String(format: "%.0f FPS", fps)) }
+        if showFPS {
+            if fpsInfo.showsDual {
+                result.append("\(fpsInfo.rawText) to \(fpsInfo.outputText) FPS")
+            } else {
+                result.append("\(fpsInfo.rawText) FPS")
+            }
+        }
+        if showFG { result.append("FG \(fgInfo.label)") }
+        if showVRR { result.append("VRR \(vrrInfo.label)") }
+        if showRes {
+            result.append("Resolution \(resInfo.nativeText) to \(resInfo.outputText) \(resInfo.badgeText)")
+        }
         if model.overlayFields.contains("Frame time") { result.append(frameMs.map { String(format: "%.1f ms", $0) } ?? "— ms") }
         if model.overlayFields.contains("1% lows") {
             result.append(onePercent.map { String(format: "1%% low %.0f, 1%% high %.0f FPS", $0.low, $0.high) } ?? "1% lows —")
@@ -9060,9 +9621,6 @@ struct LibraryMetrics: View {
             if gpu < 0 { result.append("GPU —") }
             else if gpuFrameMs > 0 { result.append(String(format: "GPU %.0f%% (%.1f ms)", gpu, gpuFrameMs)) }
             else { result.append(String(format: "GPU %.0f%%", gpu)) }
-        }
-        if model.vrrModeLive != 0, vrrRatePct > 0, vrrRatePct < 100 {
-            result.append("VRR \(vrrRatePct)%")
         }
         if model.overlayFields.contains("RAM") { result.append("\(memory) MB") }
         // The memory games' code runs from; "FULL" once a DLL did not fit (JITPoolMeter).

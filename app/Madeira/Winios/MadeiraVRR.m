@@ -192,6 +192,8 @@ static pthread_mutex_t g_vrr_mu = PTHREAD_MUTEX_INITIALIZER;
 static MadeiraVRRContext *g_vrr = NULL;
 static _Atomic int g_vrr_live_mode = -1; // -1 = defer to MADEIRA_VRR env var
 static _Atomic int g_vrr_active_rate_pct = 100;
+static _Atomic int g_vrr_hud_sleeping = 0;
+static _Atomic int g_vrr_hud_passes = 0;
 static _Atomic int g_vrr_active_encoders = 0;
 static _Atomic int g_vrr_thermal_state = 0;
 static _Atomic int g_vrr_supported_cache = -1; // -1 unknown, 0 no, 1 yes
@@ -694,11 +696,14 @@ static void vrrReleasePassSlotsLocked(MadeiraVRRContext *ctx, MadeiraVRRActivePa
 
 static void vrrStepFrameLocked(MadeiraVRRContext *ctx, double now) {
     int mode = vrrCurrentMode();
-    int hadEligible = (ctx->frameEligiblePasses > 0) ? 1 : 0;
+    uint64_t passesThisFrame = ctx->frameEligiblePasses;
+    int hadEligible = (passesThisFrame > 0) ? 1 : 0;
     ctx->frameEligiblePasses = 0;
+    atomic_store_explicit(&g_vrr_hud_passes, (int)(passesThisFrame > 9999 ? 9999 : passesThisFrame), memory_order_relaxed);
 
     if (mode == MADEIRA_VRR_MODE_OFF) {
         vrrSyncMeterLocked(ctx, mode);
+        atomic_store_explicit(&g_vrr_hud_sleeping, 0, memory_order_relaxed);
         atomic_store_explicit(&g_vrr_active_rate_pct, 100, memory_order_relaxed);
         return;
     }
@@ -706,13 +711,16 @@ static void vrrStepFrameLocked(MadeiraVRRContext *ctx, double now) {
     int activeRate = 100;
     if (mode == MADEIRA_VRR_MODE_BALANCED) {
         vrrSyncMeterLocked(ctx, mode);
+        atomic_store_explicit(&g_vrr_hud_sleeping, 0, memory_order_relaxed);
         activeRate = 85;
     } else if (mode == MADEIRA_VRR_MODE_PERFORMANCE) {
         vrrSyncMeterLocked(ctx, mode);
+        atomic_store_explicit(&g_vrr_hud_sleeping, 0, memory_order_relaxed);
         activeRate = 75;
     } else { // MADEIRA_VRR_MODE_AUTO
         if (ctx->autoState.sleeping && !hadEligible) {
             vrrSyncMeterLocked(ctx, mode);
+            atomic_store_explicit(&g_vrr_hud_sleeping, 1, memory_order_relaxed);
             atomic_store_explicit(&g_vrr_active_rate_pct, 100, memory_order_relaxed);
             return;
         }
@@ -753,6 +761,7 @@ static void vrrStepFrameLocked(MadeiraVRRContext *ctx, double now) {
                     vrrThermalName(thermal));
         }
         vrrSyncMeterLocked(ctx, mode);
+        atomic_store_explicit(&g_vrr_hud_sleeping, ctx->autoState.sleeping ? 1 : 0, memory_order_relaxed);
     }
 
     atomic_store_explicit(&g_vrr_active_rate_pct, activeRate, memory_order_relaxed);
@@ -783,6 +792,19 @@ int madeira_vrr_active_rate_pct(void) {
     return atomic_load_explicit(&g_vrr_active_rate_pct, memory_order_relaxed);
 }
 
+void madeira_vrr_hud_status(MadeiraVRRHUDStatus *out) {
+    if (!out) return;
+    int mode = vrrCurrentMode();
+    out->mode = mode;
+    out->rate_pct = (mode == MADEIRA_VRR_MODE_OFF)
+        ? 100 : atomic_load_explicit(&g_vrr_active_rate_pct, memory_order_relaxed);
+    out->sleeping = (mode == MADEIRA_VRR_MODE_AUTO)
+        ? atomic_load_explicit(&g_vrr_hud_sleeping, memory_order_relaxed) : 0;
+    out->active_passes = (mode == MADEIRA_VRR_MODE_OFF)
+        ? 0 : atomic_load_explicit(&g_vrr_hud_passes, memory_order_relaxed);
+    out->supported = madeira_vrr_is_supported();
+}
+
 void madeira_vrr_set_live_mode(int mode) {
     vrrEnsureObservers();
     int clamped = mode < 0 ? -1 : (mode > 3 ? 3 : mode);
@@ -792,13 +814,18 @@ void madeira_vrr_set_live_mode(int mode) {
     MadeiraVRRContext *ctx = vrrContextLocked();
     if (eff == MADEIRA_VRR_MODE_OFF) {
         atomic_store_explicit(&g_vrr_active_rate_pct, 100, memory_order_relaxed);
+        atomic_store_explicit(&g_vrr_hud_sleeping, 0, memory_order_relaxed);
+        atomic_store_explicit(&g_vrr_hud_passes, 0, memory_order_relaxed);
     } else if (eff == MADEIRA_VRR_MODE_BALANCED) {
         atomic_store_explicit(&g_vrr_active_rate_pct, 85, memory_order_relaxed);
+        atomic_store_explicit(&g_vrr_hud_sleeping, 0, memory_order_relaxed);
     } else if (eff == MADEIRA_VRR_MODE_PERFORMANCE) {
         atomic_store_explicit(&g_vrr_active_rate_pct, 75, memory_order_relaxed);
+        atomic_store_explicit(&g_vrr_hud_sleeping, 0, memory_order_relaxed);
     } else {
         ctx->autoState.sleeping = 0;
         ctx->autoState.idle_frames = 0;
+        atomic_store_explicit(&g_vrr_hud_sleeping, 0, memory_order_relaxed);
         int cur = ctx->autoState.initialized ? ctx->autoState.rate_pct : 100;
         atomic_store_explicit(&g_vrr_active_rate_pct, cur, memory_order_relaxed);
     }
@@ -826,6 +853,8 @@ void madeira_vrr_release_memory(void) {
 void madeira_vrr_reset_session(void) {
     atomic_store_explicit(&g_vrr_live_mode, -1, memory_order_relaxed);
     atomic_store_explicit(&g_vrr_active_rate_pct, 100, memory_order_relaxed);
+    atomic_store_explicit(&g_vrr_hud_sleeping, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_vrr_hud_passes, 0, memory_order_relaxed);
     pthread_mutex_lock(&g_vrr_mu);
     if (g_vrr) {
         [g_vrr->activePasses removeAllObjects];

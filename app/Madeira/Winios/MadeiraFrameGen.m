@@ -1031,6 +1031,10 @@ static _Atomic int g_gpu_meter_overlay = 0;
 static _Atomic int g_gpu_meter_auto_fg = 0;
 static _Atomic int g_gpu_meter_auto_vrr = 0;
 static _Atomic int g_auto_active_submode = -1;
+static _Atomic uint64_t g_hud_fg_hijacked = 0;
+static _Atomic uint64_t g_hud_fg_presented = 0;
+static _Atomic uint64_t g_hud_fg_generated = 0;
+static _Atomic int g_hud_fg_engine = MADEIRA_FG_ENGINE_OFF;
 
 static void syncGpuMeterEnabled(void) {
     typedef void (*EnableFn)(int);
@@ -1075,6 +1079,19 @@ void madeira_fg_set_vrr_gpu_meter(int enabled) {
 int madeira_fg_auto_active_submode(void) {
     if (madeira_fg_hook_enabled() != 5) return -1;
     return atomic_load_explicit(&g_auto_active_submode, memory_order_relaxed);
+}
+
+void madeira_fg_hud_stats(MadeiraFGHUDStats *out) {
+    if (!out) return;
+    int req = madeira_fg_hook_enabled();
+    out->hijacked_raw = atomic_load_explicit(&g_hud_fg_hijacked, memory_order_relaxed);
+    out->presented = atomic_load_explicit(&g_hud_fg_presented, memory_order_relaxed);
+    out->generated = atomic_load_explicit(&g_hud_fg_generated, memory_order_relaxed);
+    out->requested_mode = req;
+    out->active_engine = req <= 0 ? MADEIRA_FG_ENGINE_OFF
+        : atomic_load_explicit(&g_hud_fg_engine, memory_order_relaxed);
+    out->auto_submode = (req == 5)
+        ? atomic_load_explicit(&g_auto_active_submode, memory_order_relaxed) : -1;
 }
 
 static void releaseAdaptiveReservation(MadeiraFGState *state, int slot, unsigned epoch, uint64_t seq) {
@@ -1175,6 +1192,7 @@ void madeira_fg_release_memory(void) {
     atomic_store(&g_pending_reset_history, 0);
     atomic_store_explicit(&g_gpu_meter_auto_fg, 0, memory_order_relaxed);
     atomic_store_explicit(&g_auto_active_submode, -1, memory_order_relaxed);
+    atomic_store_explicit(&g_hud_fg_engine, MADEIRA_FG_ENGINE_OFF, memory_order_relaxed);
     pthread_mutex_unlock(&g_fg_mu);
     syncGpuMeterEnabled();
     clearOffscreenPool(YES);
@@ -1250,6 +1268,10 @@ void madeira_fg_reset_session(void) {
     atomic_store(&g_offscreen_acquired, 0);
     atomic_store_explicit(&g_gpu_meter_auto_fg, 0, memory_order_relaxed);
     atomic_store_explicit(&g_auto_active_submode, -1, memory_order_relaxed);
+    atomic_store_explicit(&g_hud_fg_hijacked, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_hud_fg_presented, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_hud_fg_generated, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_hud_fg_engine, MADEIRA_FG_ENGINE_OFF, memory_order_relaxed);
     pthread_mutex_unlock(&g_fg_mu);
     syncGpuMeterEnabled();
     clearOffscreenPool(YES);
@@ -1270,6 +1292,7 @@ void madeira_fg_set_live_enabled(int enabled) {
     atomic_store(&g_pending_reset_history, 0);
     atomic_store_explicit(&g_gpu_meter_auto_fg, (modeVal == 5) ? 1 : 0, memory_order_relaxed);
     if (modeVal != 5) atomic_store_explicit(&g_auto_active_submode, -1, memory_order_relaxed);
+    if (modeVal <= 0) atomic_store_explicit(&g_hud_fg_engine, MADEIRA_FG_ENGINE_OFF, memory_order_relaxed);
     NSArray<CAMetalLayer *> *layers = g_layers.allObjects;
     pthread_mutex_unlock(&g_fg_mu);
     syncGpuMeterEnabled();
@@ -2135,7 +2158,11 @@ static void renderAdaptiveTickVT(MadeiraFGState *state, double sampleNow) {
     }];
     [dispCb presentDrawable:dispDrawable];
     [dispCb commit];
-    if (useMid) atomic_fetch_add_explicit(&state->vtMidShown, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_hud_fg_presented, 1, memory_order_relaxed);
+    if (useMid) {
+        atomic_fetch_add_explicit(&state->vtMidShown, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_hud_fg_generated, 1, memory_order_relaxed);
+    }
     pthread_mutex_lock(&state->adaptMu);
     state->adaptLastPresentedSeq = curSeq;
     state->adaptLastPresentedTs = now;
@@ -2303,7 +2330,11 @@ static void renderAdaptiveTickMfx(MadeiraFGState *state, double sampleNow) {
     }];
     [dispCb presentDrawable:dispDrawable];
     [dispCb commit];
-    if (useMid) atomic_fetch_add_explicit(&state->mfxMidShown, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_hud_fg_presented, 1, memory_order_relaxed);
+    if (useMid) {
+        atomic_fetch_add_explicit(&state->mfxMidShown, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_hud_fg_generated, 1, memory_order_relaxed);
+    }
     pthread_mutex_lock(&state->adaptMu);
     state->adaptLastPresentedSeq = curSeq;
     state->adaptLastPresentedTs = now;
@@ -2530,6 +2561,8 @@ static void renderAdaptiveTick(MadeiraFGState *state, double sampleNow) {
     }];
     [dispCb presentDrawable:dispDrawable];
     [dispCb commit];
+    atomic_fetch_add_explicit(&g_hud_fg_presented, 1, memory_order_relaxed);
+    if (!direct) atomic_fetch_add_explicit(&g_hud_fg_generated, 1, memory_order_relaxed);
     pthread_mutex_lock(&state->adaptMu);
     state->adaptLastPresentedSeq = curSeq;
     state->adaptLastPresentedTs = now;
@@ -2815,6 +2848,15 @@ static int presentAdaptiveLocked(MadeiraFGState *s, id<MTLCommandBuffer> cb, id<
     BOOL useVT = isVTAdapt || (isAuto && autoSub == MADEIRA_FG_AUTO_AI);
     BOOL useMfx = isAuto && (autoSub == MADEIRA_FG_AUTO_METALFX);
     BOOL useBypass = s->adaptHighFpsBypass != 0;
+    {
+        int hudEng = MADEIRA_FG_ENGINE_OPTICAL_FLOW;
+        if (useBypass) hudEng = MADEIRA_FG_ENGINE_BYPASS;
+        else if (useVT) {
+            hudEng = (atomic_load_explicit(&s->vtState, memory_order_acquire) == FGVTStateReady)
+                ? MADEIRA_FG_ENGINE_AI_ADAPTIVE : MADEIRA_FG_ENGINE_BYPASS;
+        } else if (useMfx) hudEng = MADEIRA_FG_ENGINE_METALFX_2X;
+        atomic_store_explicit(&g_hud_fg_engine, hudEng, memory_order_relaxed);
+    }
     // Pick the oldest completely free slot: never overwrite a slot currently
     // being written by an in-flight CB, read by DisplayLink, pinned as the
     // active interpolation pair, or holding the previous two written frames.
@@ -3239,6 +3281,7 @@ static int presentVT2xLocked(MadeiraFGState *s, id<MTLCommandBuffer> cb, id<CAMe
         int vtSt = atomic_load_explicit(&s->vtState, memory_order_acquire);
         if (vtSt != FGVTStateReady) {
             // While ANE model warms up (or if init failed), pass real frames straight through.
+            atomic_store_explicit(&g_hud_fg_engine, MADEIRA_FG_ENGINE_BYPASS, memory_order_relaxed);
             s->lastGen = now;
             s->lastInput = 0; s->ema = 0; s->havePrev = 0; s->lastReal = 0; s->estGpuEnd = 0;
             return 0;
@@ -3250,6 +3293,7 @@ static int presentVT2xLocked(MadeiraFGState *s, id<MTLCommandBuffer> cb, id<CAMe
         MadeiraFGPacing pacing = madeira_fg_pacing_v2(gap, prevExtraWait, s->ema, now, s->lastReal, mode, panel);
         s->ema = pacing.ema_dt;
         if (pacing.bypass == 2 || (!decoupled && s->waitStreak >= 3)) {
+            atomic_store_explicit(&g_hud_fg_engine, MADEIRA_FG_ENGINE_BYPASS, memory_order_relaxed);
             atomic_fetch_add(&s->realToken, 2);
             s->slow++; s->havePrev = 0; s->ema = 0; s->lastReal = 0; s->waitStreak = 0; s->estGpuEnd = 0;
             return 0;
@@ -3308,6 +3352,7 @@ static int presentVT2xLocked(MadeiraFGState *s, id<MTLCommandBuffer> cb, id<CAMe
         s->index = ni;
         s->histIndex = hni;
         if (!canGen) {
+            if (pacing.bypass) atomic_store_explicit(&g_hud_fg_engine, MADEIRA_FG_ENGINE_BYPASS, memory_order_relaxed);
             [cb addCompletedHandler:^(__unused id<MTLCommandBuffer> finished) {
                 atomic_fetch_sub_explicit(&completedState->vtSlotUse[hni], 1, memory_order_acq_rel);
             }];
@@ -3474,9 +3519,12 @@ static int presentVT2xLocked(MadeiraFGState *s, id<MTLCommandBuffer> cb, id<CAMe
             s->lastGen = now;
             s->waitStreak = 0;
             s->generated++;
+            atomic_store_explicit(&g_hud_fg_engine, MADEIRA_FG_ENGINE_AI_2X, memory_order_relaxed);
             if (dt.t_gen <= now + 0.001) [vtCb presentDrawable:drawable];
             else [vtCb presentDrawable:drawable atTime:dt.t_gen];
             [vtCb commit];
+            atomic_fetch_add_explicit(&g_hud_fg_presented, 1, memory_order_relaxed);
+            atomic_fetch_add_explicit(&g_hud_fg_generated, 1, memory_order_relaxed);
 
             uint64_t token = atomic_fetch_add(&s->realToken, 1) + 1;
             atomic_fetch_add_explicit(&s->vtSlotUse[hni], 1, memory_order_acq_rel);
@@ -3547,6 +3595,7 @@ static int presentVT2xLocked(MadeiraFGState *s, id<MTLCommandBuffer> cb, id<CAMe
                     else [realCb presentDrawable:realDrawable atTime:tReal];
                     [realCb commit];
                     atomic_fetch_add(&state->realPresented, 1);
+                    atomic_fetch_add_explicit(&g_hud_fg_presented, 1, memory_order_relaxed);
                 }});
             }];
             if (s->generated == 1 || s->frames % 600 == 0) {
@@ -3572,6 +3621,9 @@ static int presentVT2xLocked(MadeiraFGState *s, id<MTLCommandBuffer> cb, id<CAMe
         [vtCb commit];
         if (pacing.t_real <= now + 0.001) [cb presentDrawable:drawable];
         else [cb presentDrawable:drawable atTime:pacing.t_real];
+        atomic_store_explicit(&g_hud_fg_engine, MADEIRA_FG_ENGINE_AI_2X, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_hud_fg_presented, 2, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_hud_fg_generated, 1, memory_order_relaxed);
         s->lastReal = pacing.t_real;
         s->lastGen = now;
         s->generated++;
@@ -3672,6 +3724,7 @@ static int presentLocked(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable,
         MadeiraFGPacing pacing = madeira_fg_pacing_v2(gap, prevExtraWait, s->ema, now, s->lastReal, mode, panel);
         s->ema = pacing.ema_dt;
         if (pacing.bypass == 2 || (!decoupled && s->waitStreak >= 3)) {
+            atomic_store_explicit(&g_hud_fg_engine, MADEIRA_FG_ENGINE_BYPASS, memory_order_relaxed);
             atomic_fetch_add(&s->realToken, 2);
             s->slow++; s->havePrev = 0; s->resetHud = 1; s->ema = 0; s->lastReal = 0; s->waitStreak = 0; s->estGpuEnd = 0; return 0;
         }
@@ -3728,6 +3781,7 @@ static int presentLocked(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable,
         s->index = ni;
         s->histIndex = hni;
         if (!s->havePrev || pacing.bypass) {
+            if (pacing.bypass) atomic_store_explicit(&g_hud_fg_engine, MADEIRA_FG_ENGINE_BYPASS, memory_order_relaxed);
             atomic_fetch_add(&s->realToken, 2);
             [e endEncoding]; s->havePrev = 1; s->resetHud = 1; s->lastReal = 0; s->estGpuEnd = 0;
             if (pacing.bypass == 1) s->fast++;
@@ -3802,8 +3856,11 @@ static int presentLocked(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable,
             s->lastGen = now;
             s->waitStreak = 0;
             s->generated++;
+            atomic_store_explicit(&g_hud_fg_engine, MADEIRA_FG_ENGINE_METALFX_2X, memory_order_relaxed);
             if (dt.t_gen <= now + 0.001) [cb presentDrawable:drawable];
             else [cb presentDrawable:drawable atTime:dt.t_gen];
+            atomic_fetch_add_explicit(&g_hud_fg_presented, 1, memory_order_relaxed);
+            atomic_fetch_add_explicit(&g_hud_fg_generated, 1, memory_order_relaxed);
             uint64_t token = atomic_fetch_add(&s->realToken, 1) + 1;
             MadeiraFGState *state = s;
             CAMetalLayer *capturedLayer = layer;
@@ -3857,6 +3914,7 @@ static int presentLocked(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable,
                     else [realCb presentDrawable:realDrawable atTime:tReal];
                     [realCb commit];
                     atomic_fetch_add(&state->realPresented, 1);
+                    atomic_fetch_add_explicit(&g_hud_fg_presented, 1, memory_order_relaxed);
                 }});
             }];
             if (s->generated == 1 || s->frames % 600 == 0) {
@@ -3896,6 +3954,9 @@ static int presentLocked(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable,
         else [cb presentDrawable:extra atTime:pacing.t_gen];
         if (extraWait > 0.002 || pacing.t_real <= now + 0.001) [cb presentDrawable:drawable];
         else [cb presentDrawable:drawable atTime:pacing.t_real];
+        atomic_store_explicit(&g_hud_fg_engine, MADEIRA_FG_ENGINE_METALFX_2X, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_hud_fg_presented, 2, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_hud_fg_generated, 1, memory_order_relaxed);
         s->lastReal = (extraWait > 0.002) ? now : pacing.t_real; s->lastGen = now; s->generated++;
         if (s->generated == 1 || s->frames % 600 == 0)
             fprintf(stderr, "[framegen] %llu generated / %llu frames (bypass fast=%llu slow=%llu cap=%llu scenecut=%llu nodraw=%llu), dt=%.1f ms target=%.1f ms wait=%.1f ms panel=%dHz mode=%d\n",
@@ -3926,13 +3987,19 @@ static int finishDeferredFallback(id<MTLCommandBuffer> cb, id<CAMetalDrawable> d
             int encoded = madeira_fsr_encode_to_output(cb.device, cb, def->srcTex, real.texture,
                 def->inW, def->inH, dstW, dstH, def->flipY, def->waitFence, &fallbackScaler);
             pthread_mutex_unlock(&g_fallback_mu);
-            if (encoded && offscreen) [cb presentDrawable:real];
+            if (encoded && offscreen) {
+                [cb presentDrawable:real];
+                atomic_fetch_add_explicit(&g_hud_fg_presented, 1, memory_order_relaxed);
+            }
         }
         return offscreen ? 1 : 0;
     }
     if (offscreen) {
         id<CAMetalDrawable> real = materializeOffscreenToReal(cb, offscreen);
-        if (real) [cb presentDrawable:real];
+        if (real) {
+            [cb presentDrawable:real];
+            atomic_fetch_add_explicit(&g_hud_fg_presented, 1, memory_order_relaxed);
+        }
         return 1;
     }
     return 0;
@@ -3955,6 +4022,7 @@ int madeira_fg_hook_present(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawabl
     MadeiraFGState *released = nil;
     MadeiraFGState *replaced = nil;
     if (!madeira_fg_hook_enabled()) {
+        atomic_store_explicit(&g_hud_fg_engine, MADEIRA_FG_ENGINE_OFF, memory_order_relaxed);
         if (g_fg) {
             released = g_fg;
             g_fg = nil;
@@ -3962,6 +4030,7 @@ int madeira_fg_hook_present(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawabl
             atomic_store(&g_pending_reset_history, 0);
         }
     } else if (mode == 2) {
+        atomic_store_explicit(&g_hud_fg_engine, MADEIRA_FG_ENGINE_BYPASS, memory_order_relaxed);
         if (g_fg && CACurrentMediaTime() - g_fg->lastGen > 10.0) {
             released = g_fg;
             g_fg = nil;
@@ -4000,5 +4069,7 @@ int madeira_fg_hook_present(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawabl
     // Adaptive couldn't consume it (e.g. concurrent live toggle / mode change).
     if (!result)
         result = finishDeferredFallback(cb, drawable, offscreen, hasDeferred ? &def : NULL);
+    if (result)
+        atomic_fetch_add_explicit(&g_hud_fg_hijacked, 1, memory_order_relaxed);
     return result;
 }

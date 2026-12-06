@@ -17,9 +17,11 @@
 #import <MetalFX/MetalFX.h>
 #import <os/lock.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define FSR_LOG(fmt, ...) do { fprintf(stderr, "[fsr1] " fmt "\n", ##__VA_ARGS__); } while (0)
 
@@ -1619,9 +1621,92 @@ static BOOL layer_is_hidden(CAMetalLayer *layer) {
     return NO;
 }
 
+static _Atomic uint32_t g_hud_up_in_w = 0;
+static _Atomic uint32_t g_hud_up_in_h = 0;
+static _Atomic uint32_t g_hud_up_out_w = 0;
+static _Atomic uint32_t g_hud_up_out_h = 0;
+static _Atomic int g_hud_up_backend = 0;
+static _Atomic uint64_t g_hud_up_ns = 0;
+static _Atomic uint32_t g_hud_present_w = 0;
+static _Atomic uint32_t g_hud_present_h = 0;
+static _Atomic uint64_t g_hud_present_ns = 0;
+
+static inline int hud_backend_code(MadeiraUpscaleBackend b) {
+    switch (b) {
+    case MadeiraUpscaleBackendMetalFX: return 1;
+    case MadeiraUpscaleBackendFSR1: return 2;
+    case MadeiraUpscaleBackendMetalFXRCAS: return 3;
+    case MadeiraUpscaleBackendBilinear: return 4;
+    case MadeiraUpscaleBackendNearest: return 5;
+    case MadeiraUpscaleBackendArea: return 6;
+    case MadeiraUpscaleBackendBicubic: return 7;
+    case MadeiraUpscaleBackendLanczos: return 8;
+    case MadeiraUpscaleBackendNIS: return 9;
+    }
+    return 1;
+}
+
+static inline void note_hud_upscale(NSUInteger inW, NSUInteger inH,
+                                    NSUInteger outW, NSUInteger outH,
+                                    MadeiraUpscaleBackend backend) {
+    if (inW < 64 || inH < 64 || outW < 64 || outH < 64) return;
+    atomic_store_explicit(&g_hud_up_in_w, (uint32_t)inW, memory_order_relaxed);
+    atomic_store_explicit(&g_hud_up_in_h, (uint32_t)inH, memory_order_relaxed);
+    atomic_store_explicit(&g_hud_up_out_w, (uint32_t)outW, memory_order_relaxed);
+    atomic_store_explicit(&g_hud_up_out_h, (uint32_t)outH, memory_order_relaxed);
+    atomic_store_explicit(&g_hud_up_backend, hud_backend_code(backend), memory_order_relaxed);
+    atomic_store_explicit(&g_hud_up_ns, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), memory_order_release);
+}
+
+void madeira_fsr_note_present_size(uint32_t width, uint32_t height) {
+    if (width < 64 || height < 64) return;
+    atomic_store_explicit(&g_hud_present_w, width, memory_order_relaxed);
+    atomic_store_explicit(&g_hud_present_h, height, memory_order_relaxed);
+    atomic_store_explicit(&g_hud_present_ns, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), memory_order_release);
+}
+
+int madeira_fsr_hud_resolution(uint32_t *in_w, uint32_t *in_h,
+                               uint32_t *out_w, uint32_t *out_h,
+                               int *out_backend) {
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t upNs = atomic_load_explicit(&g_hud_up_ns, memory_order_acquire);
+    if (upNs > 0 && now >= upNs && (now - upNs) <= 2000000000ULL) {
+        uint32_t iw = atomic_load_explicit(&g_hud_up_in_w, memory_order_relaxed);
+        uint32_t ih = atomic_load_explicit(&g_hud_up_in_h, memory_order_relaxed);
+        uint32_t ow = atomic_load_explicit(&g_hud_up_out_w, memory_order_relaxed);
+        uint32_t oh = atomic_load_explicit(&g_hud_up_out_h, memory_order_relaxed);
+        int backend = atomic_load_explicit(&g_hud_up_backend, memory_order_relaxed);
+        if (iw > 0 && ih > 0 && ow > 0 && oh > 0) {
+            if (in_w) *in_w = iw;
+            if (in_h) *in_h = ih;
+            if (out_w) *out_w = ow;
+            if (out_h) *out_h = oh;
+            if (out_backend) *out_backend = backend;
+            return (ow != iw || oh != ih || backend != 0) ? 1 : 0;
+        }
+    }
+    uint32_t pw = atomic_load_explicit(&g_hud_present_w, memory_order_relaxed);
+    uint32_t ph = atomic_load_explicit(&g_hud_present_h, memory_order_relaxed);
+    if (in_w) *in_w = pw;
+    if (in_h) *in_h = ph;
+    if (out_w) *out_w = pw;
+    if (out_h) *out_h = ph;
+    if (out_backend) *out_backend = 0;
+    return 0;
+}
+
 // ---- Public hook functions -------------------------------------------------
 
 void madeira_fsr_reset_session(void) {
+    atomic_store_explicit(&g_hud_up_in_w, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_hud_up_in_h, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_hud_up_out_w, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_hud_up_out_h, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_hud_up_backend, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_hud_up_ns, 0, memory_order_release);
+    atomic_store_explicit(&g_hud_present_w, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_hud_present_h, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_hud_present_ns, 0, memory_order_release);
     os_unfair_lock_lock(&g_fsr_lock);
     memset(g_native_sizes, 0, sizeof(g_native_sizes));
     g_native_size_cursor = 0;
@@ -1695,6 +1780,12 @@ int madeira_fsr_encode_spatial_scale(id<MTLCommandBuffer> cb,
                                      id<MTLTexture> output,
                                      id<MTLFence> fence) {
     note_cb_scaled(cb);
+    if (color && output) {
+        MadeiraUpscaleBackend hudBackend = [scaler isKindOfClass:[MadeiraFSR1Scaler class]]
+            ? ((MadeiraFSR1Scaler *)scaler).backend
+            : current_backend_for_device(cb.device);
+        note_hud_upscale(color.width, color.height, output.width, output.height, hudBackend);
+    }
     // Defer single-sample SDR 8-bit backbuffers (including *_sRGB) so FrameGen runs at
     // guest resolution. HDR/PQ/MSAA stay upfront so DXMT's present shader preserves tone mapping/resolve.
     if (cb && color && output && should_defer_upscale() &&
@@ -1876,6 +1967,8 @@ id<CAMetalDrawable> madeira_fsr_unwrap_and_encode(id<MTLCommandBuffer> cb, id dr
 
     if (should_defer_upscale() &&
         (realTex.width > srcTex.width || realTex.height > srcTex.height)) {
+        note_hud_upscale(st.guestW, st.guestH, realTex.width, realTex.height,
+                         current_backend_for_device(cb.device));
         madeira_fsr_defer_for_cb(cb, srcTex, nil, st.guestW, st.guestH,
                                 realTex.width, realTex.height, 0);
         return finish_unwrap_drawable(cb, realDrawable);
@@ -1893,6 +1986,7 @@ id<CAMetalDrawable> madeira_fsr_unwrap_and_encode(id<MTLCommandBuffer> cb, id dr
                 (unsigned long)realTex.width, (unsigned long)realTex.height,
                 backend_name(scaler.backend));
     }
+    note_hud_upscale(st.guestW, st.guestH, realTex.width, realTex.height, scaler.backend);
     [scaler encodeToCommandBuffer:cb colorTexture:srcTex outputTexture:realTex fence:nil flipY:NO];
     return finish_unwrap_drawable(cb, realDrawable);
 }
@@ -1926,6 +2020,7 @@ int madeira_fsr_encode_to_output(id<MTLDevice> device, id<MTLCommandBuffer> cb,
         if (io_scaler_cache) *io_scaler_cache = scaler;
     }
 
+    note_hud_upscale(inW, inH, outW, outH, scaler.backend);
     [scaler encodeToCommandBuffer:cb colorTexture:srcTex outputTexture:dstTex fence:fence flipY:(flipY != 0)];
     return 1;
 }

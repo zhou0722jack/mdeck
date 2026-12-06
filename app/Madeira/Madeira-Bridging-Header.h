@@ -114,10 +114,30 @@ void madeira_fg_reset_session(void);
 void madeira_fg_set_panel_hz(int panel_hz);
 void madeira_fg_set_overlay_gpu_meter(int enabled);
 int madeira_fg_auto_active_submode(void);
+typedef struct {
+    uint64_t hijacked_raw;
+    uint64_t presented;
+    uint64_t generated;
+    int requested_mode;
+    int active_engine;
+    int auto_submode;
+} MadeiraFGHUDStats;
+void madeira_fg_hud_stats(MadeiraFGHUDStats *out);
 void madeira_vrr_set_live_mode(int mode);
 int madeira_vrr_active_rate_pct(void);
+typedef struct {
+    int mode;
+    int rate_pct;
+    int sleeping;
+    int active_passes;
+    int supported;
+} MadeiraVRRHUDStatus;
+void madeira_vrr_hud_status(MadeiraVRRHUDStatus *out);
 int madeira_vrr_is_supported(void);
 void madeira_vrr_reset_session(void);
+int madeira_fsr_hud_resolution(uint32_t *in_w, uint32_t *in_h,
+                               uint32_t *out_w, uint32_t *out_h,
+                               int *out_backend);
 // 1 when DXMT's own madeira_set_display_max_fps (and with it the 30 FPS cap,
 // vsync mode 3) is linked; valid after the first madeira_set_display_max_fps call.
 int madeira_dxmt_has_display_pacing(void);

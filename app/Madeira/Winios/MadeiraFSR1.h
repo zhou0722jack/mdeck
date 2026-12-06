@@ -7,6 +7,8 @@
 #ifndef MADEIRA_FSR1_H
 #define MADEIRA_FSR1_H
 
+#include <stdint.h>
+
 #ifdef __OBJC__
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -37,6 +39,16 @@ int madeira_fsr_explicit_filter_mode(void);
 int madeira_fsr_is_upscaling_active(void);
 int madeira_fsr_deferred_upscale_enabled(void);
 int madeira_fsr_is_pixel_art_backend(void);
+
+/// Build 131: Performance HUD live resolution & upscaler telemetry.
+/// Called by Winios.m's madeira_frame_mark for visible presented layers.
+void madeira_fsr_note_present_size(uint32_t width, uint32_t height);
+/// Returns 1 when spatial upscaling ran within the last 2 seconds, else 0.
+/// Backend codes: 0=Native, 1=MetalFX, 2=FSR1, 3=MetalFX+RCAS, 4=Bilinear,
+/// 5=Nearest, 6=Area, 7=Bicubic, 8=Lanczos, 9=NIS.
+int madeira_fsr_hud_resolution(uint32_t *in_w, uint32_t *in_h,
+                               uint32_t *out_w, uint32_t *out_h,
+                               int *out_backend);
 
 #ifdef __OBJC__
 
