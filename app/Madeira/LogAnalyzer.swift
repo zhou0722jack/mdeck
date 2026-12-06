@@ -173,13 +173,14 @@ enum LogAnalyzer {
             case metalfx2x
             case vt2x
             case vtAdaptive
+            case auto
 
             var isAdaptive: Bool {
-                self == .adaptive || self == .vtAdaptive
+                self == .adaptive || self == .vtAdaptive || self == .auto
             }
 
             var isVT: Bool {
-                self == .vt2x || self == .vtAdaptive
+                self == .vt2x || self == .vtAdaptive || self == .auto
             }
 
             var title: String {
@@ -189,6 +190,7 @@ enum LogAnalyzer {
                 case .metalfx2x: return L("MetalFX 2x")
                 case .vt2x: return L("AI 2× (ANE)")
                 case .vtAdaptive: return L("AI Adaptive 120Hz (ANE)")
+                case .auto: return L("Smart Auto 120Hz")
                 }
             }
         }
@@ -850,8 +852,11 @@ enum LogAnalyzer {
             guard isAdaptive || is2x else { return }
 
             let vtKind = LogAnalyzer.intAfter(body, marker: "vt=") ?? 0
+            let isAuto = body.contains("auto=1")
             fgSamples += 1
-            if isAdaptive {
+            if isAuto {
+                fgMode = .auto
+            } else if isAdaptive {
                 fgMode = vtKind == 2 ? .vtAdaptive : .adaptive
             } else {
                 fgMode = vtKind == 1 ? .vt2x : .metalfx2x
@@ -1314,7 +1319,7 @@ enum LogAnalyzer {
             guard fgSamples > 0 else { return nil }
             let mult: Double?
             switch fgMode {
-            case .adaptive, .vtAdaptive:
+            case .adaptive, .vtAdaptive, .auto:
                 if fgActiveRealDeltaSum > 0 {
                     mult = Double(fgActiveShownDeltaSum) / Double(fgActiveRealDeltaSum)
                 } else if fgTotalReal > 0 && fgTotalShown > 0 {

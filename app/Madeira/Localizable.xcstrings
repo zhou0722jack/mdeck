@@ -68905,6 +68905,58 @@
         }
       }
     },
+    "Smart Auto 120Hz": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Smart Auto 120 Hz"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auto inteligente 120 Hz"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "스마트 자동 120Hz"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auto inteligente 120 Hz"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Умный авто 120 Гц"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "智能自动 120Hz"
+          }
+        }
+      }
+    },
+    "Automatically switches by raw FPS and GPU load: ≤60 Hz MetalFX 2×, 60–100 Hz Optical Flow (GPU ≤80%) or AI ANE (GPU >80%), >110 Hz off, with ±5 FPS hysteresis.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按原始帧率与 GPU 负载自动无缝切换：≤60 Hz 用 MetalFX 2×，60–100 Hz 按 GPU ≤80% 用光流法、>80% 用 AI (ANE)，>110 Hz 关闭插帧，并带 ±5 FPS 防抖缓冲。"
+          }
+        }
+      }
+    },
     "AI Adaptive 120Hz (ANE)": {
       "extractionState": "manual",
       "localizations": {

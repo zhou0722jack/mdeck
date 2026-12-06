@@ -580,22 +580,26 @@ static void modeParsingAndNV12Check(void) {
         {"2", 2}, {"adaptive", 2},
         {"3", 3}, {"vt", 3}, {"ai", 3},
         {"4", 4}, {"vt_adaptive", 4}, {"ai_adaptive", 4},
+        {"5", 5}, {"auto", 5},
     };
     for (size_t i = 0; i < sizeof(envCases) / sizeof(envCases[0]); i++) {
         setenv("MADEIRA_FRAMEGEN", envCases[i].val, 1);
         assert(madeira_fg_hook_enabled() == envCases[i].mode);
     }
-    for (int m = 0; m <= 4; m++) {
+    for (int m = 0; m <= 5; m++) {
         madeira_fg_set_live_enabled(m);
         assert(madeira_fg_hook_enabled() == m);
     }
+    madeira_fg_set_overlay_gpu_meter(1);
+    madeira_fg_set_overlay_gpu_meter(0);
+    assert(madeira_fg_auto_active_submode() == -1);
     madeira_fg_set_live_enabled(-1);
-    assert(madeira_fg_hook_enabled() == 4);
+    assert(madeira_fg_hook_enabled() == 5);
     unsetenv("MADEIRA_FRAMEGEN");
     assert(madeira_fg_hook_enabled() == 0);
     int vtSup = madeira_fg_is_vt_supported();
     if (@available(macOS 26.0, *)) assert(vtSup == 1);
-    printf("mode parsing (0..4, vt/ai/vt_adaptive/ai_adaptive) + madeira_fg_is_vt_supported()=%d PASS\n", vtSup);
+    printf("mode parsing (0..5, vt/ai/vt_adaptive/ai_adaptive/auto) + madeira_fg_is_vt_supported()=%d PASS\n", vtSup);
 
     // 2. Real Metal GPU BT.709 BGRA -> NV12 -> BGRA color accuracy (<= 2/255 error)
     //    across neutral grays, primaries/secondaries, and smooth gradients for both

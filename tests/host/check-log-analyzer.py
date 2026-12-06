@@ -279,7 +279,16 @@ struct LogAnalyzerHostCheck {
         expect(!helperReport.findings.contains(where: { $0.id == "thermal-ok" }), "boot-only thermal must not claim thermal-ok")
         expect(helperReport.grade == .healthy, "helper-only crash without other errors stays healthy, got \(helperReport.grade)")
 
-        print("PASS: all 8 LogAnalyzer streaming & diagnostic test suites passed")
+        // Case 9: Smart Auto 120Hz (Build 129 Mode 5)
+        let autoLines = [
+            "[12:00:00.000] [INFO] [build] v0.2.0 (129)",
+            "[framegen] 400 real / 401 frames (shown=790 clamp=1 drop=0 offscreen=400 scenecut=0 nodraw=0), dt=12.5 ms lag=16.0 ms wait=0.0 ms gpu=5.4 ms step=8 panel=120Hz adaptive=1 auto=1 sub=ai gpu_pct=86 sw=3 mfx_mid=120 in=1280x720 out=1920x1080 deferred_up=1 zerocopy=0 hi_bypass=0 dskip=0 dgpu=0.5 ms pskip=0 hz=120 thermal=nominal pace=0 vt_in=150 vt_mid=148 vt_fail=0 vt_ms=1.1",
+        ]
+        let autoReport = LogAnalyzer.analyze(lines: autoLines)
+        expect(autoReport.frameGen?.mode == .auto, "auto=1 should parse as .auto, got \(String(describing: autoReport.frameGen?.mode))")
+        expect(autoReport.frameGen?.mode.isAdaptive == true && autoReport.frameGen?.mode.isVT == true, "auto mode flags")
+
+        print("PASS: all 9 LogAnalyzer streaming & diagnostic test suites passed")
     }
 }
 """

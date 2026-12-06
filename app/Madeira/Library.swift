@@ -375,22 +375,25 @@ struct LibraryEntry: Codable, Identifiable {
     /// nil / "metalfx" = MetalFX 2x (MADEIRA_FRAMEGEN=1),
     /// "adaptive" = Adaptive 120Hz optical-flow presenter (MADEIRA_FRAMEGEN=2),
     /// "vt" = AI 2x (ANE, VTLowLatencyFrameInterpolation, MADEIRA_FRAMEGEN=3),
-    /// "vt_adaptive" = AI Adaptive 120Hz (ANE, MADEIRA_FRAMEGEN=4).
+    /// "vt_adaptive" = AI Adaptive 120Hz (ANE, MADEIRA_FRAMEGEN=4),
+    /// "auto" = Smart Auto 120Hz (FPS + GPU load switching, MADEIRA_FRAMEGEN=5).
     var frameGenerationMode: String?
-    /// 0 = off, 1 = MetalFX 2x, 2 = Adaptive 120Hz, 3 = AI 2x (ANE), 4 = AI Adaptive 120Hz (ANE).
+    /// 0 = off, 1 = MetalFX 2x, 2 = Adaptive 120Hz, 3 = AI 2x (ANE), 4 = AI Adaptive 120Hz (ANE), 5 = Smart Auto 120Hz.
     var effectiveFrameGenerationMode: Int {
         guard frameGeneration == true else { return 0 }
         switch frameGenerationMode {
+        case "auto": return 5
         case "vt_adaptive": return 4
         case "vt": return 3
         case "adaptive": return 2
         default: return 1
         }
     }
-    /// Canonical `frameGenerationMode` string stored for a given mode index (0..4).
+    /// Canonical `frameGenerationMode` string stored for a given mode index (0..5).
     /// Mode 0 (off) and mode 1 (MetalFX 2x default) store nil so existing profiles stay compact.
     static func frameGenerationModeKey(for mode: Int) -> String? {
         switch mode {
+        case 5: return "auto"
         case 4: return "vt_adaptive"
         case 3: return "vt"
         case 2: return "adaptive"
@@ -873,6 +876,7 @@ struct LibraryEntry: Codable, Identifiable {
         // Set or unset, so a previous session's choice never stays.
         if avx == true { setenv("MADEIRA_FEX_AVX", "1", 1) } else { unsetenv("MADEIRA_FEX_AVX") }
         switch effectiveFrameGenerationMode {
+        case 5: setenv("MADEIRA_FRAMEGEN", "5", 1)
         case 4: setenv("MADEIRA_FRAMEGEN", "4", 1)
         case 3: setenv("MADEIRA_FRAMEGEN", "3", 1)
         case 2: setenv("MADEIRA_FRAMEGEN", "2", 1)
@@ -1103,7 +1107,7 @@ final class LibraryModel: ObservableObject {
     }
 
     func setFrameGenerationMode(_ mode: Int) {
-        let clamped = min(max(mode, 0), 4)
+        let clamped = min(max(mode, 0), 5)
         frameGenerationModeLive = clamped
         frameGenerationLive = clamped != 0
         madeira_fg_set_live_enabled(Int32(clamped))
@@ -6379,6 +6383,7 @@ struct LibraryDetail: View {
                 }
             )) {
                 Text("Off").tag(0)
+                Text("Smart Auto 120Hz").tag(5)
                 Text("MetalFX 2×").tag(1)
                 Text("Adaptive 120Hz").tag(2)
                 if showVTFrameGen {
@@ -6386,7 +6391,10 @@ struct LibraryDetail: View {
                     Text("AI Adaptive 120Hz (ANE)").tag(4)
                 }
             }
-            if fgMode == 1 {
+            if fgMode == 5 {
+                Text("Automatically switches by raw FPS and GPU load: ≤60 Hz MetalFX 2×, 60–100 Hz Optical Flow (GPU ≤80%) or AI ANE (GPU >80%), >110 Hz off, with ±5 FPS hysteresis.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if fgMode == 1 {
                 Text("Adds a frame between real ones. Use a 30, 40 or 60 FPS limit for 60, 80 or 120 FPS output. Adds latency; bypasses when the display cannot double the rate.")
                     .font(.caption).foregroundStyle(.secondary)
             } else if fgMode == 2 {
@@ -8464,6 +8472,7 @@ struct LibraryHUD: View {
                                 set: { model.setFrameGenerationMode($0) }
                             )) {
                                 Text("Off").tag(0)
+                                Text("Smart Auto 120Hz").tag(5)
                                 Text("MetalFX 2×").tag(1)
                                 Text("Adaptive 120Hz").tag(2)
                                 if showVTFrameGen {
@@ -8732,6 +8741,7 @@ struct LibraryMetrics: View {
     @State private var lastGPUBuffers: UInt64 = 0
     @State private var gpu = -1.0
     @State private var gpuFrameMs = 0.0
+    @State private var autoFgSubmode: Int32 = -1
     /// ml2021: the swap tier's figures (madeira_swap_overlay_stats): MB backed by the
     /// swap file, MB served from the donor pool, the pool's registered size, and the
     /// takes its free-RAM guard refused.
@@ -8783,6 +8793,18 @@ struct LibraryMetrics: View {
         if model.overlayFields.contains("GPU") {
             result.append(Cell(id: "gpu", label: "GPU", value: gpu < 0 ? "–" : String(format: "%.0f%%", gpu), width: 50))
             result.append(Cell(id: "gpums", label: "GPU MS", value: gpu < 0 || gpuFrameMs <= 0 ? "–" : String(format: "%.1f", gpuFrameMs), width: 56))
+        }
+        if model.frameGenerationModeLive == 5, autoFgSubmode >= 0 {
+            let (tag, tint): (String, Color?) = {
+                switch autoFgSubmode {
+                case 0: return ("MFX", colours ? .cyan : nil)
+                case 1: return ("OF", colours ? .green : nil)
+                case 2: return ("AI", colours ? .purple : nil)
+                case 3: return ("OFF", .secondary)
+                default: return ("AUTO", nil)
+                }
+            }()
+            result.append(Cell(id: "fgauto", label: "FG", value: tag, width: 44, tint: tint))
         }
         if model.overlayFields.contains("RAM") { result.append(Cell(id: "ram", label: "MB", value: "\(memory)", width: 54)) }
         if model.overlayFields.contains("Swap & donor") {
@@ -8897,7 +8919,7 @@ struct LibraryMetrics: View {
                 lastCount = madeira_shown_frame_count(); lastTime = Date(); UIDevice.current.isBatteryMonitoringEnabled = true
                 applyGPUMeter()
             }
-            .onDisappear { UIDevice.current.isBatteryMonitoringEnabled = false; madeira_gpu_meter_enable(0) }
+            .onDisappear { UIDevice.current.isBatteryMonitoringEnabled = false; madeira_fg_set_overlay_gpu_meter(0) }
             .onChange(of: model.overlayFields) { _, _ in applyGPUMeter() }
             .onReceive(ticks) { now in
                 tick += 1
@@ -8932,11 +8954,12 @@ struct LibraryMetrics: View {
                     gpuFrameMs = frames > 0 ? used * 1000 / Double(frames) : 0
                     lastGPUBusy = busy; lastGPUBuffers = buffers
                 }
+                autoFgSubmode = model.frameGenerationModeLive == 5 ? madeira_fg_auto_active_submode() : -1
             }
     }
-    /// ml1174: command buffers get a GPU-time handler only while GPU is shown.
+    /// ml1174: command buffers get a GPU-time handler while GPU overlay OR Smart Auto FrameGen needs it.
     private func applyGPUMeter() {
-        madeira_gpu_meter_enable(model.overlayFields.contains("GPU") ? 1 : 0)
+        madeira_fg_set_overlay_gpu_meter(model.overlayFields.contains("GPU") ? 1 : 0)
         lastGPUBusy = madeira_gpu_meter_busy_seconds(); lastGPUBuffers = madeira_gpu_meter_cmdbufs(); gpu = -1
     }
     private var parts: [String] {

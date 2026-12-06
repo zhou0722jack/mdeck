@@ -112,6 +112,8 @@ void madeira_fg_set_live_enabled(int enabled);
 int madeira_fg_hook_enabled(void);
 void madeira_fg_reset_session(void);
 void madeira_fg_set_panel_hz(int panel_hz);
+void madeira_fg_set_overlay_gpu_meter(int enabled);
+int madeira_fg_auto_active_submode(void);
 // 1 when DXMT's own madeira_set_display_max_fps (and with it the 30 FPS cap,
 // vsync mode 3) is linked; valid after the first madeira_set_display_max_fps call.
 int madeira_dxmt_has_display_pacing(void);

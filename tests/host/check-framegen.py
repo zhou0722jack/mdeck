@@ -21,10 +21,11 @@ def run(*args, **kwargs):
 def main():
     header = HEADER.read_text()
     source = SOURCE.read_text()
-    for token in ("madeira_fg_pacing_v2(", "madeira_fg_pacing(", "madeira_fg_decoupled_times(", "madeira_fg_adaptive_sample(", "madeira_fg_adaptive_high_fps_bypass(", "madeira_fg_adaptive_pace_mode(", "madeira_fg_adaptive_pace_active(", "madeira_fg_adaptive_skip_synth(", "madeira_fg_adaptive_refresh(", "void madeira_fg_release_memory(void);", "int madeira_fg_is_vt_supported(void);"):
+    for token in ("madeira_fg_pacing_v2(", "madeira_fg_pacing(", "madeira_fg_decoupled_times(", "madeira_fg_adaptive_sample(", "madeira_fg_adaptive_high_fps_bypass(", "madeira_fg_adaptive_pace_mode(", "madeira_fg_adaptive_pace_active(", "madeira_fg_adaptive_skip_synth(", "madeira_fg_adaptive_refresh(", "madeira_fg_auto_step(", "madeira_fg_auto_submode_name(", "void madeira_fg_release_memory(void);", "int madeira_fg_is_vt_supported(void);", "void madeira_fg_set_overlay_gpu_meter(int enabled);", "int madeira_fg_auto_active_submode(void);"):
         assert token in header, f"missing {token} in MadeiraFrameGen.h"
     bridging = (ROOT / "app/Madeira/Madeira-Bridging-Header.h").read_text()
-    assert "int madeira_fg_is_vt_supported(void);" in bridging, "missing madeira_fg_is_vt_supported in Bridging-Header"
+    for token in ("int madeira_fg_is_vt_supported(void);", "void madeira_fg_set_overlay_gpu_meter(int enabled);", "int madeira_fg_auto_active_submode(void);"):
+        assert token in bridging, f"missing {token} in Bridging-Header"
     for token in (
         "#if TARGET_OS_IOS",
         "#import <UIKit/UIKit.h>",
@@ -81,6 +82,14 @@ def main():
         "_Atomic uint64_t vtMidShown, vtAsyncBusy",
         "uint64_t prevSeq = (prevSlot >= 0) ? s->slotSeq[prevSlot] : 0;",
         "BOOL pixelArtTwoPass = needUpscale && madeira_fsr_is_pixel_art_backend && madeira_fsr_is_pixel_art_backend();",
+        # Build 129: Smart Auto 120Hz (Mode 5) unified seamless hot-switching.
+        "static inline BOOL isAutoMode(int m) { return m == 5; }",
+        "void madeira_fg_set_overlay_gpu_meter(int enabled)",
+        "int madeira_fg_auto_active_submode(void)",
+        "static void renderAdaptiveTickMfx(",
+        "madeira_fg_auto_step(&s->autoState,",
+        "[framegen] auto switch %s -> %s (fps=%.1f gpu=%.0f%%)",
+        "auto=1 sub=%s gpu_pct=%.0f sw=%llu mfx_mid=%llu",
     ):
         assert token in source, f"missing {token} in MadeiraFrameGen.m"
     # The 120 Hz DisplayLink must never encode ANE work into its command buffer again.
@@ -163,6 +172,58 @@ int main(void) {
         assert(madeira_fg_adaptive_pace_active(MADEIRA_FG_PACE_OFF, th) == 0);
         assert(madeira_fg_adaptive_pace_active(MADEIRA_FG_PACE_ON, th) == 1);
         assert(madeira_fg_adaptive_pace_active(MADEIRA_FG_PACE_THERMAL, th) == (th >= 2));
+    }
+    // Build 129: Smart Auto 120Hz (Mode 5) FPS + GPU hysteresis & dwell confirmation.
+    {
+        MadeiraFGAutoState st = {0};
+        // Cold start <= 60 Hz -> MetalFX 2x
+        assert(madeira_fg_auto_step(&st, 58.0, 50.0, 10.0, 1, 1, 1.0) == MADEIRA_FG_AUTO_METALFX);
+        // +/-5 FPS jitter around 60 Hz (55..65 Hz) MUST NOT switch out of MetalFX
+        for (int i = 0; i < 30; i++) {
+            double f = (i & 1) ? 65.0 : 55.0;
+            assert(madeira_fg_auto_step(&st, f, 40.0, 10.2 + i * 0.2, 1, 1, 1.0) == MADEIRA_FG_AUTO_METALFX);
+        }
+        // Short 0.5s spike > 65 Hz cancels cleanly when dropping back to 62 Hz
+        assert(madeira_fg_auto_step(&st, 72.0, 40.0, 20.0, 1, 1, 1.0) == MADEIRA_FG_AUTO_METALFX);
+        assert(madeira_fg_auto_step(&st, 72.0, 40.0, 20.5, 1, 1, 1.0) == MADEIRA_FG_AUTO_METALFX);
+        assert(madeira_fg_auto_step(&st, 62.0, 40.0, 20.7, 1, 1, 1.0) == MADEIRA_FG_AUTO_METALFX && st.pending_since == 0.0);
+        // Sustained > 65 Hz with GPU <= 80% for 1.0s -> Optical Flow
+        assert(madeira_fg_auto_step(&st, 72.0, 60.0, 30.0, 1, 1, 1.0) == MADEIRA_FG_AUTO_METALFX);
+        assert(madeira_fg_auto_step(&st, 72.0, 60.0, 30.99, 1, 1, 1.0) == MADEIRA_FG_AUTO_METALFX);
+        assert(madeira_fg_auto_step(&st, 72.0, 60.0, 31.01, 1, 1, 1.0) == MADEIRA_FG_AUTO_OPTICAL_FLOW);
+        // In Optical Flow: 55..110 Hz and GPU <= 85% stays Optical Flow
+        for (int i = 0; i < 20; i++) {
+            assert(madeira_fg_auto_step(&st, (i & 1) ? 55.0 : 110.0, 85.0, 32.0 + i * 0.2, 1, 1, 1.0) == MADEIRA_FG_AUTO_OPTICAL_FLOW);
+        }
+        // Sustained GPU > 85% -> AI (ANE)
+        assert(madeira_fg_auto_step(&st, 75.0, 86.0, 40.0, 1, 1, 1.0) == MADEIRA_FG_AUTO_OPTICAL_FLOW);
+        assert(madeira_fg_auto_step(&st, 75.0, 86.0, 41.01, 1, 1, 1.0) == MADEIRA_FG_AUTO_AI);
+        // Anti-ping-pong: GPU drops to 75..85% after freeing GPU flow -> STAYS AI
+        for (int i = 0; i < 20; i++) {
+            assert(madeira_fg_auto_step(&st, 75.0, 75.0 + (i % 10), 42.0 + i * 0.2, 1, 1, 1.0) == MADEIRA_FG_AUTO_AI);
+        }
+        // GPU drops < 75% sustained -> back to Optical Flow
+        assert(madeira_fg_auto_step(&st, 75.0, 74.0, 50.0, 1, 1, 1.0) == MADEIRA_FG_AUTO_AI);
+        assert(madeira_fg_auto_step(&st, 75.0, 74.0, 51.01, 1, 1, 1.0) == MADEIRA_FG_AUTO_OPTICAL_FLOW);
+        // Sustained > 110 Hz -> Bypass (Off)
+        assert(madeira_fg_auto_step(&st, 111.0, 50.0, 60.0, 1, 1, 1.0) == MADEIRA_FG_AUTO_OPTICAL_FLOW);
+        assert(madeira_fg_auto_step(&st, 111.0, 50.0, 61.01, 1, 1, 1.0) == MADEIRA_FG_AUTO_BYPASS);
+        // In Bypass: 100.5..115 Hz stays Bypass (100..110 Hz deadband)
+        for (int i = 0; i < 20; i++) {
+            assert(madeira_fg_auto_step(&st, (i & 1) ? 100.5 : 115.0, 90.0, 62.0 + i * 0.2, 1, 1, 1.0) == MADEIRA_FG_AUTO_BYPASS);
+        }
+        // Drops <= 100 Hz with GPU > 80% -> directly enters AI
+        assert(madeira_fg_auto_step(&st, 95.0, 88.0, 70.0, 1, 1, 1.0) == MADEIRA_FG_AUTO_BYPASS);
+        assert(madeira_fg_auto_step(&st, 95.0, 88.0, 71.01, 1, 1, 1.0) == MADEIRA_FG_AUTO_AI);
+        // Drops < 55 Hz -> back to MetalFX 2x even if GPU > 80% (exact user rule)
+        assert(madeira_fg_auto_step(&st, 54.0, 92.0, 80.0, 1, 1, 1.0) == MADEIRA_FG_AUTO_AI);
+        assert(madeira_fg_auto_step(&st, 54.0, 92.0, 81.01, 1, 1, 1.0) == MADEIRA_FG_AUTO_METALFX);
+        // Capability fallback: no MetalFX -> Optical Flow; no AI -> Optical Flow
+        MadeiraFGAutoState noCap = {0};
+        assert(madeira_fg_auto_step(&noCap, 50.0, 90.0, 1.0, 0, 0, 1.0) == MADEIRA_FG_AUTO_OPTICAL_FLOW);
+        assert(madeira_fg_auto_step(&noCap, 80.0, 95.0, 3.0, 0, 0, 1.0) == MADEIRA_FG_AUTO_OPTICAL_FLOW);
+        assert(madeira_fg_auto_step(&noCap, 115.0, 50.0, 4.0, 0, 0, 1.0) == MADEIRA_FG_AUTO_OPTICAL_FLOW);
+        assert(madeira_fg_auto_step(&noCap, 115.0, 50.0, 5.01, 0, 0, 1.0) == MADEIRA_FG_AUTO_BYPASS);
     }
     return 0;
 }

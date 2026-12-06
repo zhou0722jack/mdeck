@@ -262,20 +262,21 @@ static void testModeParsingAndSupport(void) {
         {"2", 2}, {"adaptive", 2}, {"ADAPTIVE", 2},
         {"3", 3}, {"vt", 3}, {"VT", 3}, {"ai", 3}, {"AI", 3},
         {"4", 4}, {"vt_adaptive", 4}, {"VT_ADAPTIVE", 4}, {"ai_adaptive", 4}, {"AI_ADAPTIVE", 4},
+        {"5", 5}, {"auto", 5}, {"AUTO", 5},
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         setenv("MADEIRA_FRAMEGEN", cases[i].val, 1);
         int got = madeira_fg_hook_enabled();
         assert(got == cases[i].expected);
     }
-    // Live override preserves modes 0..4, clamps >4 to 4, and <0 falls back to env.
+    // Live override preserves modes 0..5, clamps >5 to 5, and <0 falls back to env.
     setenv("MADEIRA_FRAMEGEN", "vt_adaptive", 1);
-    for (int m = 0; m <= 4; m++) {
+    for (int m = 0; m <= 5; m++) {
         madeira_fg_set_live_enabled(m);
         assert(madeira_fg_hook_enabled() == m);
     }
     madeira_fg_set_live_enabled(99);
-    assert(madeira_fg_hook_enabled() == 4);
+    assert(madeira_fg_hook_enabled() == 5);
     madeira_fg_set_live_enabled(-1);
     assert(madeira_fg_hook_enabled() == 4);
     unsetenv("MADEIRA_FRAMEGEN");
@@ -285,7 +286,7 @@ static void testModeParsingAndSupport(void) {
     if (@available(macOS 26.0, *)) {
         assert(vtSup == 1);
     }
-    printf("mode parsing (0..4, vt/ai/vt_adaptive/ai_adaptive, live override) + madeira_fg_is_vt_supported()=%d PASS\n", vtSup);
+    printf("mode parsing (0..5, vt/ai/vt_adaptive/ai_adaptive/auto, live override) + madeira_fg_is_vt_supported()=%d PASS\n", vtSup);
 }
 
 static void testBT709RoundTripColorAccuracy(void) {
@@ -1541,6 +1542,112 @@ static void testReleaseMemoryAndDeallocLifecycle(void) {
     madeira_fg_release_memory();
 }
 
+static void testMode5SmartAutoEndToEnd(void) {
+    // End-to-end Mode 5 (Smart Auto 120Hz) hot-switching across all 4 engines
+    // (MetalFX 2x -> GPU Optical Flow -> ANE AI -> Bypass) inside a SINGLE MadeiraFGState
+    // with zero teardown, real MetalFX + optical flow + ANE execution, and clean dealloc.
+    __weak MadeiraFGState *weakState = nil;
+    @autoreleasepool {
+        madeira_fg_reset_session();
+        madeira_fg_set_live_enabled(5);
+        const NSUInteger W = 512, H = 320;
+        VTTestLayer *layer = makeLayer(MTLPixelFormatBGRA8Unorm, W, H);
+        id<MTLTexture> st = sharedTex(MTLPixelFormatBGRA8Unorm, W, H);
+        fillPattern(st, 0, 0, NO, NO);
+
+        // Frame 1 initializes Mode 5 unified state + warms ANE asynchronously.
+        VTTestCommandBuffer *cb0 = makeCB();
+        VTTestDrawable *d0 = (id)[layer madeiraRealNextDrawable];
+        fillPattern(d0.texture, 0, 0, NO, NO);
+        assert(madeira_fg_hook_present((id)cb0, (id)d0, 0, 120) == 0);
+        commitAndDrainCB(cb0, 2.0);
+        MadeiraFGState *s = g_fg;
+        weakState = s;
+        assert(s && s->fgMode == 5);
+        assert(waitForVTReady(s, 15.0) == FGVTStateReady);
+        BOOL hasMfx = NO;
+        if (@available(macOS 26.0, *)) hasMfx = (s->interpolator != nil && s->adaptMfxOut[0] != nil);
+        assert(hasMfx);
+
+        // Helper to push 3 frames with simulated raw FPS & GPU load and render DisplayLink midpoint tick.
+        void (^drivePhase)(double targetFps, double targetGpuPct, int expectedSub, int frameBase) =
+            ^(double targetFps, double targetGpuPct, int expectedSub, int frameBase) {
+            double dt = 1.0 / targetFps;
+            // Drive state machine past 1.0s dwell without wall-clock sleeping 1s per phase.
+            s->ema = dt;
+            s->autoGpuPctEma = targetGpuPct;
+            s->autoGpuPollTs = CACurrentMediaTime() + 60.0; // freeze synthetic GPU % for deterministic test
+            double tNow = CACurrentMediaTime();
+            madeira_fg_auto_step(&s->autoState, targetFps, targetGpuPct, tNow - 1.5, 1, 1, 1.0);
+            for (int f = 0; f < 3; f++) {
+                usleep(8000);
+                fillPattern(st, 6.0f * (frameBase + f), -3.0f * (frameBase + f), NO, NO);
+                VTTestCommandBuffer *cb = makeCB();
+                MadeiraFGOffscreenDrawable *off = (id)madeira_fg_acquire_offscreen_drawable(layer);
+                assert(off);
+                { id<MTLBlitCommandEncoder> bl = [cb.metal blitCommandEncoder]; [bl copyFromTexture:st toTexture:off.texture]; [bl endEncoding]; }
+                s->ema = dt;
+                s->lastInput = CACurrentMediaTime() - dt;
+                s->autoGpuPctEma = targetGpuPct;
+                assert(madeira_fg_hook_present((id)cb, (id)off, 0, 120) == 1);
+                commitAndDrainCB(cb, 2.0);
+                if (s->flowQueue) drainMTLQueue(s->flowQueue, 2.0, "flowQueue");
+                assert(waitAsyncIdle(s, 5.0));
+                assert(s == g_fg); // ZERO state teardown across switches!
+                assert(madeira_fg_auto_active_submode() == expectedSub);
+            }
+            // Trigger DisplayLink render at the exact t=0.5 midpoint of the latest ready pair.
+            pthread_mutex_lock(&s->adaptMu);
+            int cur = s->adaptLastWritten;
+            int prev = s->slotPrev[cur];
+            assert(s->slotKind[cur] == expectedSub);
+            if (expectedSub == MADEIRA_FG_AUTO_METALFX) assert(s->slotMfxReady[cur] == 1);
+            if (expectedSub == MADEIRA_FG_AUTO_AI) assert(s->slotMidReady[cur] == 1);
+            double midSample = (prev >= 0 && s->slotTs[cur] > s->slotTs[prev])
+                ? (0.5 * (s->slotTs[prev] + s->slotTs[cur]) + 0.015)
+                : (s->slotTs[cur] + 0.015);
+            s->adaptLag = 0.015;
+            s->adaptDispTime = 0.0;
+            s->adaptLastPresentedMidSeq = 0;
+            s->adaptLastPresentedRealSeq = 0;
+            pthread_mutex_unlock(&s->adaptMu);
+            renderAdaptiveTick(s, midSample);
+            drainStateQueues(s, 3.0);
+        };
+
+        // Phase A: 50 FPS -> MetalFX 2x
+        drivePhase(50.0, 40.0, MADEIRA_FG_AUTO_METALFX, 0);
+        assert(atomic_load(&s->mfxMidShown) >= 1);
+
+        // Phase B: 75 FPS, GPU 50% -> GPU Optical Flow
+        drivePhase(75.0, 50.0, MADEIRA_FG_AUTO_OPTICAL_FLOW, 10);
+        uint64_t shownAfterOF = atomic_load(&s->realPresented);
+        assert(shownAfterOF >= 2);
+
+        // Phase C: 75 FPS, GPU 90% -> ANE AI
+        drivePhase(75.0, 90.0, MADEIRA_FG_AUTO_AI, 20);
+        assert(atomic_load(&s->vtMidShown) >= 1);
+
+        // Phase D: 120 FPS -> Bypass (Off)
+        uint64_t fastBefore = s->fast;
+        drivePhase(120.0, 30.0, MADEIRA_FG_AUTO_BYPASS, 30);
+        assert(s->fast > fastBefore);
+        assert(s->autoSwitches >= 3);
+        assert(s == g_fg);
+
+        madeira_fg_release_memory();
+        assert(g_fg == nil);
+        assert(madeira_fg_auto_active_submode() == -1);
+        drainStateQueues(s, 3.0);
+        s = nil;
+    }
+    dispatch_sync(vtInitQueue(), ^{});
+    dispatch_sync(vtAsyncQueue(), ^{});
+    for (int k = 0; k < 200 && weakState != nil; k++) usleep(5000);
+    assert(weakState == nil);
+    printf("Mode 5 Smart Auto 120Hz end-to-end (MFX -> OF -> AI -> Bypass, 0 teardowns, clean dealloc) PASS\n");
+}
+
 int main(void) { @autoreleasepool {
     setbuf(stdout, NULL);
     testDevice = MTLCreateSystemDefaultDevice();
@@ -1563,6 +1670,7 @@ int main(void) { @autoreleasepool {
         testMode4EndToEnd(MTLPixelFormatBGRA8Unorm);
         testMode4EndToEnd(MTLPixelFormatBGRA8Unorm_sRGB);
         testMode4DeferredUpscaleOnePass();
+        testMode5SmartAutoEndToEnd();
         testWorkingSizeFallbacks();
         testReleaseMemoryAndDeallocLifecycle();
     } else {

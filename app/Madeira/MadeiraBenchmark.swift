@@ -868,7 +868,7 @@ struct FullStackReport: Codable, Equatable {
 
 struct BenchmarkLaunchConfig: Codable, Equatable {
     enum Upscale: String, Codable, CaseIterable { case off, metalfx, fsr1 }
-    enum FrameGen: String, Codable, CaseIterable { case off, adaptive, aiAdaptive }
+    enum FrameGen: String, Codable, CaseIterable { case off, auto, adaptive, aiAdaptive }
 
     var resolution = "1280x720"
     var upscale = Upscale.off
@@ -892,6 +892,7 @@ struct BenchmarkLaunchConfig: Codable, Equatable {
         case .off: break
         }
         switch frameGen {
+        case .auto: tags.append("Auto FG")
         case .adaptive: tags.append("GPU FG")
         case .aiAdaptive: tags.append("ANE FG")
         case .off: break
@@ -933,6 +934,7 @@ struct BenchmarkLaunchConfig: Codable, Equatable {
     var frameGenerationModeKey: String? {
         switch frameGen {
         case .off: return nil
+        case .auto: return "auto"
         case .adaptive: return "adaptive"
         case .aiAdaptive: return "vt_adaptive"
         }
@@ -1469,6 +1471,7 @@ struct MadeiraBenchmarkSheet: View {
                 }
                 Picker(L("Frame generation"), selection: $model.config.frameGen) {
                     Text(L("Off")).tag(BenchmarkLaunchConfig.FrameGen.off)
+                    Text(L("Smart Auto 120Hz")).tag(BenchmarkLaunchConfig.FrameGen.auto)
                     Text(L("GPU adaptive 120 Hz")).tag(BenchmarkLaunchConfig.FrameGen.adaptive)
                     Text(L("AI adaptive 120 Hz (ANE)")).tag(BenchmarkLaunchConfig.FrameGen.aiAdaptive)
                 }

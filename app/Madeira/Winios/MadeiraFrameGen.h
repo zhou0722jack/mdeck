@@ -279,6 +279,120 @@ static inline MadeiraFGAdaptiveSample madeira_fg_adaptive_sample(
     return out;
 }
 
+// Build 129: Smart Auto Frame Generation (Mode 5, MADEIRA_FRAMEGEN=5 / "auto").
+// Automatically picks the interpolation engine from raw FPS and GPU load:
+//   raw FPS <= 60 Hz                 -> MetalFX 2x midpoint (MTLFXFrameInterpolator)
+//   60 < raw FPS <= 100 Hz, GPU <=80 -> GPU Optical Flow Adaptive 120 Hz
+//   60 < raw FPS <= 100 Hz, GPU > 80 -> AI Adaptive 120 Hz (ANE)
+//   raw FPS > 110 Hz                 -> Bypass (no interpolation)
+// Hysteresis: +/-5 FPS around 60 Hz (exit >65, enter <55), 100..110 Hz deadband
+// for bypass (enter >110, exit <=100), +/-5% GPU load around 80% (enter AI >85%,
+// exit AI <75%), plus dwell confirmation to prevent short-spike flapping.
+enum {
+    MADEIRA_FG_AUTO_METALFX = 0,
+    MADEIRA_FG_AUTO_OPTICAL_FLOW = 1,
+    MADEIRA_FG_AUTO_AI = 2,
+    MADEIRA_FG_AUTO_BYPASS = 3,
+};
+
+typedef struct {
+    int submode;         // active MADEIRA_FG_AUTO_*
+    int initialized;     // 0 until first valid FPS sample
+    int pending_submode; // candidate submode awaiting dwell confirmation
+    double pending_since;// timestamp when candidate streak began
+} MadeiraFGAutoState;
+
+static inline const char *madeira_fg_auto_submode_name(int submode) {
+    switch (submode) {
+    case MADEIRA_FG_AUTO_METALFX: return "mfx";
+    case MADEIRA_FG_AUTO_OPTICAL_FLOW: return "of";
+    case MADEIRA_FG_AUTO_AI: return "ai";
+    case MADEIRA_FG_AUTO_BYPASS: return "off";
+    default: return "unknown";
+    }
+}
+
+static inline int madeira_fg_auto_step(
+    MadeiraFGAutoState *st, double raw_fps, double gpu_pct, double now,
+    int has_metalfx, int has_ai, double dwell_sec) {
+    if (!st) return MADEIRA_FG_AUTO_OPTICAL_FLOW;
+    if (!(raw_fps > 1.0) || !isfinite(raw_fps)) {
+        return st->initialized ? st->submode : MADEIRA_FG_AUTO_OPTICAL_FLOW;
+    }
+    int gpu_valid = (gpu_pct >= 0.0 && isfinite(gpu_pct));
+    int mid_mode = (gpu_valid && gpu_pct > 80.0 && has_ai)
+        ? MADEIRA_FG_AUTO_AI : MADEIRA_FG_AUTO_OPTICAL_FLOW;
+    int low_mode = has_metalfx ? MADEIRA_FG_AUTO_METALFX : MADEIRA_FG_AUTO_OPTICAL_FLOW;
+
+    if (!st->initialized) {
+        int init_mode;
+        if (raw_fps > 110.0) init_mode = MADEIRA_FG_AUTO_BYPASS;
+        else if (raw_fps <= 60.0) init_mode = low_mode;
+        else init_mode = mid_mode;
+        st->submode = init_mode;
+        st->initialized = 1;
+        st->pending_submode = init_mode;
+        st->pending_since = 0.0;
+        return init_mode;
+    }
+
+    int cur = st->submode;
+    // Capability fallback takes effect immediately (e.g. ANE session unavailable).
+    if (cur == MADEIRA_FG_AUTO_METALFX && !has_metalfx) {
+        st->submode = MADEIRA_FG_AUTO_OPTICAL_FLOW;
+        st->pending_submode = st->submode;
+        st->pending_since = 0.0;
+        return st->submode;
+    }
+    if (cur == MADEIRA_FG_AUTO_AI && !has_ai) {
+        st->submode = MADEIRA_FG_AUTO_OPTICAL_FLOW;
+        st->pending_submode = st->submode;
+        st->pending_since = 0.0;
+        return st->submode;
+    }
+
+    int want = cur;
+    if (cur == MADEIRA_FG_AUTO_METALFX) {
+        if (raw_fps > 110.0) want = MADEIRA_FG_AUTO_BYPASS;
+        else if (raw_fps > 65.0) want = mid_mode;
+    } else if (cur == MADEIRA_FG_AUTO_OPTICAL_FLOW) {
+        if (raw_fps > 110.0) want = MADEIRA_FG_AUTO_BYPASS;
+        else if (raw_fps < 55.0) want = low_mode;
+        else if (gpu_valid && gpu_pct > 85.0 && has_ai) want = MADEIRA_FG_AUTO_AI;
+    } else if (cur == MADEIRA_FG_AUTO_AI) {
+        if (raw_fps > 110.0) want = MADEIRA_FG_AUTO_BYPASS;
+        else if (raw_fps < 55.0) want = low_mode;
+        else if (gpu_valid && gpu_pct < 75.0) want = MADEIRA_FG_AUTO_OPTICAL_FLOW;
+    } else { // MADEIRA_FG_AUTO_BYPASS
+        if (raw_fps < 55.0) want = low_mode;
+        else if (raw_fps <= 100.0) want = mid_mode;
+    }
+
+    if (want == cur) {
+        st->pending_submode = cur;
+        st->pending_since = 0.0;
+        return cur;
+    }
+    if (dwell_sec <= 0.0) {
+        st->submode = want;
+        st->pending_submode = want;
+        st->pending_since = 0.0;
+        return want;
+    }
+    if (want != st->pending_submode || st->pending_since <= 0.0 || now < st->pending_since) {
+        st->pending_submode = want;
+        st->pending_since = now;
+        return cur;
+    }
+    if (now - st->pending_since >= dwell_sec) {
+        st->submode = want;
+        st->pending_submode = want;
+        st->pending_since = 0.0;
+        return want;
+    }
+    return cur;
+}
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -288,6 +402,8 @@ int madeira_fg_is_supported(void);
 int madeira_fg_is_vt_supported(void);
 void madeira_fg_set_live_enabled(int enabled);
 void madeira_fg_set_panel_hz(int panel_hz);
+void madeira_fg_set_overlay_gpu_meter(int enabled);
+int madeira_fg_auto_active_submode(void);
 int madeira_fg_hook_enabled(void);
 const char *madeira_fg_msl_source(void);
 #ifdef __OBJC__
