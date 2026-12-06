@@ -107,6 +107,7 @@ int madeira_get_vsync_locked(void);
 // no-op fallback, so the app links and runs against main's DXMT too.
 void madeira_set_display_max_fps(int panel_hz, int intent_hz);
 int madeira_fg_is_supported(void);
+int madeira_fg_is_vt_supported(void);
 void madeira_fg_set_live_enabled(int enabled);
 int madeira_fg_hook_enabled(void);
 void madeira_fg_reset_session(void);

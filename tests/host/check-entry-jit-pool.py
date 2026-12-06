@@ -233,8 +233,9 @@ methods = ''.join(function(swift, signature) for signature in [
     '    static func requestedPoolMB(',
     '    static func bindEntryProbe(',
     '    private static func logPreparedPool(',
+    '    static var ready: Bool {',
     '    static func allocatePool(',
-    '    static func detachDebugger(',
+    '    @discardableResult\n    static func detachDebugger(',
 ])
 swift_prefix = r'''
 import Foundation
@@ -257,11 +258,15 @@ enum MadeiraConfig {
     static func gameValue(_ key:String)->String? { game[key] }
     static func get(_ key:String)->String? { global[key] }
 }
+struct SigningStatus { static var current = SigningStatus(); var debugged = true }
 var debuggerAttached=true
 var detachCalls=0
 func isDebuggerAttached()->Bool { debuggerAttached }
 func jit26_detach() { precondition(debuggerAttached);detachCalls+=1 }
 enum StikJITHelper {
+    private static let attachCheck = true
+    private(set) static var poolTaken = false
+    static var flaggedWithoutDebugger: Bool { SigningStatus.current.debugged && !ready }
     static var poolFailure:String?,exeWindowAutoMB=0
     static var poolHole:(off:Int,end:Int)?,poolHole2:(off:Int,end:Int)?,poolLow:(rx:Int,size:Int)?
     static let noDebuggerMessage="no debugger"
@@ -277,10 +282,12 @@ swift_suffix = r'''
         poolHole=(off:628*1024*1024,end:638*1024*1024)
         probeBBase=0x148000000+638*1024*1024
         poolLow=(rx:0x130000000,size:76*1024*1024)
+        poolTaken=true
         return (UnsafeMutableRawPointer(bitPattern:0x148000000)!,UnsafeMutableRawPointer(bitPattern:0x7000000000)!,896*1024*1024)
     }
     static func reset() {
-        preparedPool=nil;preparedRequest=0;preparedValues=[:];preparedWindowMB=128;terminalPoolFailure=nil;allocationValues=nil;probeBBase=nil;entryProbeBound=false;bindings=0
+        preparedPool=nil;preparedRequest=0;preparedValues=[:];preparedWindowMB=128;terminalPoolFailure=nil;allocationValues=nil;probeBBase=nil;entryProbeBound=false;detachSent=false;bindings=0
+        poolTaken=false;SigningStatus.current.debugged=true;detachCalls=0
         poolFailure=nil;exeWindowAutoMB=0;poolHole=nil;poolHole2=nil;poolLow=nil;calls=0;fail=false
         MadeiraConfig.global=["pool-low":"1"];MadeiraConfig.game=[:];debuggerAttached=true;LogStore.shared.lines=[]
     }
@@ -310,12 +317,19 @@ swift_suffix = r'''
         print("PASS: ABC probe windows stay inside existing A/B/C, leave the first-page trampoline alone and share the correct RW distance; contiguous B is still identified")
         precondition(LogStore.shared.lines.contains { $0.contains("A+B span=917504KB usable=907264KB; C=77824KB; total usable=985088KB") })
         debuggerAttached=false
+        precondition(StikJITHelper.ready && !StikJITHelper.flaggedWithoutDebugger)
         let reused=StikJITHelper.allocatePool(poolSize:512*mb)
         precondition(reused?.rx==pool?.rx && reused?.rw==pool?.rw && StikJITHelper.calls==1)
-        StikJITHelper.detachDebugger()
+        precondition(!StikJITHelper.detachDebugger())
         precondition(detachCalls==0)
-        debuggerAttached=true;StikJITHelper.detachDebugger()
+        debuggerAttached=true
+        precondition(StikJITHelper.detachDebugger())
         precondition(detachCalls==1)
+        // A second detachDebugger() at launch must be a safe no-op even if P_TRACED hasn't cleared yet.
+        precondition(!StikJITHelper.detachDebugger())
+        precondition(detachCalls==1)
+        debuggerAttached=false
+        precondition(StikJITHelper.ready && !StikJITHelper.flaggedWithoutDebugger)
         precondition(StikJITHelper.poolLow?.size==76*mb)
         precondition(LogStore.shared.lines.contains { $0.contains("changes apply after reopening") })
         StikJITHelper.exeWindowAutoMB=480

@@ -285,6 +285,7 @@ extern "C" {
 void madeira_fg_reset_session(void);
 void madeira_fg_release_memory(void);
 int madeira_fg_is_supported(void);
+int madeira_fg_is_vt_supported(void);
 void madeira_fg_set_live_enabled(int enabled);
 void madeira_fg_set_panel_hz(int panel_hz);
 int madeira_fg_hook_enabled(void);

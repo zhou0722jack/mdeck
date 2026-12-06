@@ -137,6 +137,7 @@ enum StikJITHelper {
     private static var allocationValues: [String: String]?
     private static var probeBBase: vm_address_t?
     private static var entryProbeBound = false
+    private static var detachSent = false
 
     private static func configurationValue(_ key: String) -> String? {
         if let allocationValues { return allocationValues[key] }
@@ -1969,18 +1970,24 @@ enum StikJITHelper {
     }
 
     /// The prepared pool survives debugger departure. Never send a detach BRK
-    /// when an entry helper has already left while the user stayed on Home.
-    static func detachDebugger() {
-        guard isDebuggerAttached() else {
+    /// once entry preparation (or an earlier call) has already detached, or when
+    /// an external helper has already left while the user stayed on Home.
+    @discardableResult
+    static func detachDebugger() -> Bool {
+        allocationLock.lock()
+        defer { allocationLock.unlock() }
+        guard !detachSent, isDebuggerAttached() else {
             setenv("MADEIRA_DETACHED", "1", 1)
             LogStore.shared.log("[jit-entry-pool] debugger already detached; keeping the prepared pool without a detach request")
-            return
+            return false
         }
         LogStore.shared.log("Detaching debugger...")
+        detachSent = true
         jit26_detach()
         // task #34: signal in-process waiters (share-probe poller). CS_DEBUGGED
         // is sticky post-detach, so an env flag is the reliable signal.
         setenv("MADEIRA_DETACHED", "1", 1)
         LogStore.shared.log("Debugger detached.", level: .success)
+        return true
     }
 }

@@ -569,6 +569,159 @@ static void adaptiveSynthCheck(int w, int h, float dx, float dy) {
     }
     free(got);
 }
+static void modeParsingAndNV12Check(void) {
+    // 1. Mode parsing (MADEIRA_FRAMEGEN env + live override 0..4) and VT support query.
+    madeira_fg_reset_session();
+    unsetenv("MADEIRA_FRAMEGEN");
+    assert(madeira_fg_hook_enabled() == 0);
+    struct { const char *val; int mode; } envCases[] = {
+        {"0", 0}, {"off", 0}, {"false", 0},
+        {"1", 1}, {"metalfx", 1},
+        {"2", 2}, {"adaptive", 2},
+        {"3", 3}, {"vt", 3}, {"ai", 3},
+        {"4", 4}, {"vt_adaptive", 4}, {"ai_adaptive", 4},
+    };
+    for (size_t i = 0; i < sizeof(envCases) / sizeof(envCases[0]); i++) {
+        setenv("MADEIRA_FRAMEGEN", envCases[i].val, 1);
+        assert(madeira_fg_hook_enabled() == envCases[i].mode);
+    }
+    for (int m = 0; m <= 4; m++) {
+        madeira_fg_set_live_enabled(m);
+        assert(madeira_fg_hook_enabled() == m);
+    }
+    madeira_fg_set_live_enabled(-1);
+    assert(madeira_fg_hook_enabled() == 4);
+    unsetenv("MADEIRA_FRAMEGEN");
+    assert(madeira_fg_hook_enabled() == 0);
+    int vtSup = madeira_fg_is_vt_supported();
+    if (@available(macOS 26.0, *)) assert(vtSup == 1);
+    printf("mode parsing (0..4, vt/ai/vt_adaptive/ai_adaptive) + madeira_fg_is_vt_supported()=%d PASS\n", vtSup);
+
+    // 2. Real Metal GPU BT.709 BGRA -> NV12 -> BGRA color accuracy (<= 2/255 error)
+    //    across neutral grays, primaries/secondaries, and smooth gradients for both
+    //    BGRA8Unorm and BGRA8Unorm_sRGB render targets.
+    const int w = 512, h = 256;
+    id<MTLTexture> src = tex(MTLPixelFormatBGRA8Unorm, w, h);
+    id<MTLTexture> yTex = tex(MTLPixelFormatR8Unorm, w, h);
+    id<MTLTexture> uvTex = tex(MTLPixelFormatRG8Unorm, w / 2, h / 2);
+    id<MTLTexture> realCur = tex(MTLPixelFormatBGRA8Unorm, w, h);
+    uint8_t *srcPx = calloc((size_t)w * h * 4, 1);
+    uint8_t *cutPx = calloc((size_t)w * h * 4, 1);
+    uint8_t *gotPx = calloc((size_t)w * h * 4, 1);
+    assert(srcPx && cutPx && gotPx);
+    // Rows 0..15: all 256 neutral grays (2x16 strips)
+    for (int y = 0; y < 16; y++) for (int g = 0; g < 256; g++) for (int dx = 0; dx < 2; dx++) {
+        size_t i = ((size_t)y * w + (size_t)(g * 2 + dx)) * 4;
+        srcPx[i] = srcPx[i+1] = srcPx[i+2] = (uint8_t)g; srcPx[i+3] = 255;
+    }
+    // Rows 16..111: 16x16 swatches (black, white, primaries, secondaries, midtones)
+    const uint8_t sw[16][3] = {
+        {0,0,0},{255,255,255},{0,0,255},{0,255,0},{255,0,0},{0,255,255},{255,255,0},{255,0,255},
+        {128,128,128},{64,128,192},{192,64,128},{128,192,64},{32,96,224},{224,96,32},{16,16,16},{235,235,235}
+    };
+    for (int y = 16; y < 112; y++) for (int x = 0; x < w; x++) {
+        int s = (x / 16) % 16;
+        size_t i = ((size_t)y * w + (size_t)x) * 4;
+        srcPx[i] = sw[s][0]; srcPx[i+1] = sw[s][1]; srcPx[i+2] = sw[s][2]; srcPx[i+3] = 255;
+    }
+    // Rows 112..255: smooth 2x2-aligned gradients (no wrap discontinuity)
+    for (int y = 112; y < h; y++) for (int x = 0; x < w; x++) {
+        int gx = x & ~1, gy = (y - 112) & ~1;
+        size_t i = ((size_t)y * w + (size_t)x) * 4;
+        srcPx[i] = (uint8_t)((gx * 255) / (w - 2));
+        srcPx[i+1] = (uint8_t)((gy * 255) / (h - 112 - 2));
+        srcPx[i+2] = (uint8_t)((gx * 127) / (w - 2) + (gy * 128) / (h - 112 - 2));
+        srcPx[i+3] = 255;
+    }
+    for (int i = 0; i < w * h; i++) {
+        cutPx[i*4] = 52; cutPx[i*4+1] = 128; cutPx[i*4+2] = 204; cutPx[i*4+3] = 255;
+    }
+    [src replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:srcPx bytesPerRow:(NSUInteger)w * 4];
+    [realCur replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:cutPx bytesPerRow:(NSUInteger)w * 4];
+
+    NSError *err = nil;
+    id<MTLComputePipelineState> cp = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"fg_bgra_to_nv12"] error:&err];
+    assert(cp && !err);
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    [ce setComputePipelineState:cp];
+    [ce setTexture:src atIndex:0]; [ce setTexture:yTex atIndex:1]; [ce setTexture:uvTex atIndex:2];
+    [ce dispatchThreads:MTLSizeMake(uvTex.width, uvTex.height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [ce endEncoding];
+    finishGPU(cb);
+
+    Stats stNoCut = {0, 0, 0, 0}, stCut = {1, 0.5f, 1, 0};
+    id<MTLBuffer> bufNoCut = [dev newBufferWithBytes:&stNoCut length:sizeof(stNoCut) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bufCut = [dev newBufferWithBytes:&stCut length:sizeof(stCut) options:MTLResourceStorageModeShared];
+
+    MTLPixelFormat fmts[2] = { MTLPixelFormatBGRA8Unorm, MTLPixelFormatBGRA8Unorm_sRGB };
+    for (int fi = 0; fi < 2; fi++) {
+        MTLPixelFormat fmt = fmts[fi];
+        BOOL isSrgb = (fmt == MTLPixelFormatBGRA8Unorm_sRGB);
+        MTLFunctionConstantValues *fc = [MTLFunctionConstantValues new];
+        [fc setConstantValue:&isSrgb type:MTLDataTypeBool atIndex:0];
+        id<MTLFunction> frag = [lib newFunctionWithName:@"fg_nv12_present_frag" constantValues:fc error:&err];
+        assert(frag && !err);
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = [lib newFunctionWithName:@"fg_present_vert"];
+        pd.fragmentFunction = frag;
+        pd.colorAttachments[0].pixelFormat = fmt;
+        id<MTLRenderPipelineState> rpState = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+        assert(rpState && !err);
+        id<MTLTexture> outTex = tex(fmt, w, h);
+
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = outTex;
+        rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        cb = [queue commandBuffer];
+        id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+        [re setRenderPipelineState:rpState];
+        [re setFragmentTexture:yTex atIndex:0]; [re setFragmentTexture:uvTex atIndex:1]; [re setFragmentTexture:realCur atIndex:2];
+        [re setFragmentBuffer:bufNoCut offset:0 atIndex:0];
+        [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [re endEncoding];
+        finishGPU(cb);
+        [outTex getBytes:gotPx bytesPerRow:(NSUInteger)w * 4 fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+        int maxGray = 0, maxSwatch = 0, maxGrad = 0;
+        for (int y = 2; y < 14; y++) for (int x = 0; x < w; x++) for (int c = 0; c < 3; c++) {
+            int e = abs((int)gotPx[((size_t)y * w + (size_t)x) * 4 + c] - (int)srcPx[((size_t)y * w + (size_t)x) * 4 + c]);
+            if (e > maxGray) maxGray = e;
+        }
+        for (int y = 18; y < 110; y++) for (int t = 0; t < w / 16; t++) for (int dx = 2; dx < 14; dx++) for (int c = 0; c < 3; c++) {
+            int x = t * 16 + dx;
+            int e = abs((int)gotPx[((size_t)y * w + (size_t)x) * 4 + c] - (int)srcPx[((size_t)y * w + (size_t)x) * 4 + c]);
+            if (e > maxSwatch) maxSwatch = e;
+        }
+        for (int y = 116; y < h - 4; y++) for (int x = 4; x < w - 4; x++) {
+            size_t i = ((size_t)y * w + (size_t)x) * 4;
+            for (int c = 0; c < 3; c++) {
+                int e = abs((int)gotPx[i + c] - (int)srcPx[i + c]);
+                if (e > maxGrad) maxGrad = e;
+            }
+        }
+        printf("BT.709 NV12 shader round-trip fmt=%lu maxErr(gray=%d, swatch=%d, grad=%d)/255\n",
+               (unsigned long)fmt, maxGray, maxSwatch, maxGrad);
+        assert(maxGray <= 2 && maxSwatch <= 2 && maxGrad <= 2);
+
+        cb = [queue commandBuffer];
+        re = [cb renderCommandEncoderWithDescriptor:rp];
+        [re setRenderPipelineState:rpState];
+        [re setFragmentTexture:yTex atIndex:0]; [re setFragmentTexture:uvTex atIndex:1]; [re setFragmentTexture:realCur atIndex:2];
+        [re setFragmentBuffer:bufCut offset:0 atIndex:0];
+        [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [re endEncoding];
+        finishGPU(cb);
+        [outTex getBytes:gotPx bytesPerRow:(NSUInteger)w * 4 fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+        int maxCutErr = 0;
+        for (int i = 0; i < w * h * 4; i++) {
+            int e = abs((int)gotPx[i] - (int)cutPx[i]);
+            if (e > maxCutErr) maxCutErr = e;
+        }
+        assert(maxCutErr <= 1);
+    }
+    free(srcPx); free(cutPx); free(gotPx);
+}
 int main(void) { @autoreleasepool {
     setbuf(stdout,NULL);
     dev=MTLCreateSystemDefaultDevice(); assert(dev); queue=[dev newCommandQueue];
@@ -576,7 +729,7 @@ int main(void) { @autoreleasepool {
     NSError *err=nil; lib=[dev newLibraryWithSource:@(madeira_fg_msl_source()) options:opts error:&err];
     if(!lib) { NSLog(@"%@",err); return 1; } pipelines=[NSMutableDictionary dictionary];
     printf("GPU: %s\n",dev.name.UTF8String);
-    pacing(); motion(14.5,-9.25,NO,NO); motion(56,0,NO,NO); motion(14.5,-9.25,YES,NO); motion(0,0,NO,YES);
+    pacing(); modeParsingAndNV12Check(); motion(14.5,-9.25,NO,NO); motion(56,0,NO,NO); motion(14.5,-9.25,YES,NO); motion(0,0,NO,YES);
     motionRes(1920,1080,28.5,-17.25,NO,NO,YES);
     motionRes(1920,1080,28.5,-17.25,YES,NO,YES);
     motionRes(1920,1080,0,0,NO,YES,YES);

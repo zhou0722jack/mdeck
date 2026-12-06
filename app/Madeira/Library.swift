@@ -373,12 +373,29 @@ struct LibraryEntry: Codable, Identifiable {
     var frameGeneration: Bool?
     /// Frame generation mode when `frameGeneration == true`:
     /// nil / "metalfx" = MetalFX 2x (MADEIRA_FRAMEGEN=1),
-    /// "adaptive" = Adaptive 120Hz optical-flow presenter (MADEIRA_FRAMEGEN=2).
+    /// "adaptive" = Adaptive 120Hz optical-flow presenter (MADEIRA_FRAMEGEN=2),
+    /// "vt" = AI 2x (ANE, VTLowLatencyFrameInterpolation, MADEIRA_FRAMEGEN=3),
+    /// "vt_adaptive" = AI Adaptive 120Hz (ANE, MADEIRA_FRAMEGEN=4).
     var frameGenerationMode: String?
-    /// 0 = off, 1 = MetalFX 2x, 2 = Adaptive 120Hz.
+    /// 0 = off, 1 = MetalFX 2x, 2 = Adaptive 120Hz, 3 = AI 2x (ANE), 4 = AI Adaptive 120Hz (ANE).
     var effectiveFrameGenerationMode: Int {
         guard frameGeneration == true else { return 0 }
-        return frameGenerationMode == "adaptive" ? 2 : 1
+        switch frameGenerationMode {
+        case "vt_adaptive": return 4
+        case "vt": return 3
+        case "adaptive": return 2
+        default: return 1
+        }
+    }
+    /// Canonical `frameGenerationMode` string stored for a given mode index (0..4).
+    /// Mode 0 (off) and mode 1 (MetalFX 2x default) store nil so existing profiles stay compact.
+    static func frameGenerationModeKey(for mode: Int) -> String? {
+        switch mode {
+        case 4: return "vt_adaptive"
+        case 3: return "vt"
+        case 2: return "adaptive"
+        default: return nil
+        }
     }
     /// Keep the active rendering game on performance (P) cores and move companion /
     /// background Windows processes (Steam, CEF, services) to efficiency (E) cores
@@ -856,6 +873,8 @@ struct LibraryEntry: Codable, Identifiable {
         // Set or unset, so a previous session's choice never stays.
         if avx == true { setenv("MADEIRA_FEX_AVX", "1", 1) } else { unsetenv("MADEIRA_FEX_AVX") }
         switch effectiveFrameGenerationMode {
+        case 4: setenv("MADEIRA_FRAMEGEN", "4", 1)
+        case 3: setenv("MADEIRA_FRAMEGEN", "3", 1)
         case 2: setenv("MADEIRA_FRAMEGEN", "2", 1)
         case 1: setenv("MADEIRA_FRAMEGEN", "1", 1)
         default: unsetenv("MADEIRA_FRAMEGEN")
@@ -1084,12 +1103,12 @@ final class LibraryModel: ObservableObject {
     }
 
     func setFrameGenerationMode(_ mode: Int) {
-        let clamped = mode >= 2 ? 2 : (mode == 1 ? 1 : 0)
+        let clamped = min(max(mode, 0), 4)
         frameGenerationModeLive = clamped
         frameGenerationLive = clamped != 0
         madeira_fg_set_live_enabled(Int32(clamped))
         activeEntry?.frameGeneration = clamped != 0 ? true : nil
-        activeEntry?.frameGenerationMode = clamped == 2 ? "adaptive" : nil
+        activeEntry?.frameGenerationMode = LibraryEntry.frameGenerationModeKey(for: clamped)
         ProMotionIntent.apply(mode: ProMotionIntent.supportedMode(fpsMode))
         saveCurrentProfile()
     }
@@ -2062,7 +2081,7 @@ final class LibraryModel: ObservableObject {
         entry.touchControls = controls.visible
         entry.fpsMode = fpsMode; entry.performance = performance
         entry.frameGeneration = frameGenerationModeLive != 0 ? true : nil
-        entry.frameGenerationMode = frameGenerationModeLive == 2 ? "adaptive" : nil
+        entry.frameGenerationMode = LibraryEntry.frameGenerationModeKey(for: frameGenerationModeLive)
         entry.autoCompanionEco = autoCompanionEcoLive ? true : nil
         entry.overlayFields = overlayFields
         entry.controlOpacity = opacity; entry.controlSize = controls.sizeScale
@@ -6327,22 +6346,34 @@ struct LibraryDetail: View {
                     }
                 }
             }
+            let fgMode = entry.effectiveFrameGenerationMode
+            let showVTFrameGen = madeira_fg_is_vt_supported() != 0 || fgMode == 3 || fgMode == 4
             Picker("Frame generation", selection: Binding(
                 get: { entry.effectiveFrameGenerationMode },
                 set: { mode in
                     entry.frameGeneration = mode != 0 ? true : nil
-                    entry.frameGenerationMode = mode == 2 ? "adaptive" : nil
+                    entry.frameGenerationMode = LibraryEntry.frameGenerationModeKey(for: mode)
                 }
             )) {
                 Text("Off").tag(0)
                 Text("MetalFX 2×").tag(1)
                 Text("Adaptive 120Hz").tag(2)
+                if showVTFrameGen {
+                    Text("AI 2× (ANE)").tag(3)
+                    Text("AI Adaptive 120Hz (ANE)").tag(4)
+                }
             }
-            if entry.effectiveFrameGenerationMode == 1 {
+            if fgMode == 1 {
                 Text("Adds a frame between real ones. Use a 30, 40 or 60 FPS limit for 60, 80 or 120 FPS output. Adds latency; bypasses when the display cannot double the rate.")
                     .font(.caption).foregroundStyle(.secondary)
-            } else if entry.effectiveFrameGenerationMode == 2 {
+            } else if fgMode == 2 {
                 Text("Uncapped raw FPS with a dedicated 120 Hz optical-flow presenter. Keeps high native FPS (e.g. 70–95 FPS) and fills smoothly up to 120 Hz.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if fgMode == 3 {
+                Text("Apple Neural Engine AI 2× interpolation offloads frame generation from the GPU. Best paired with 540p or 720p render resolution and upscaling. Requires iOS 26 or later.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if fgMode == 4 {
+                Text("Uncapped raw FPS with Apple Neural Engine AI interpolation up to 120 Hz, offloading GPU optical flow. Best paired with 540p or 720p render resolution and upscaling. Requires iOS 26 or later.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         } header: { Text("Display") } footer: {
@@ -8401,6 +8432,9 @@ struct LibraryHUD: View {
                 // MADEIRA_SESSION_TOOLS=0 hides it.
                 if sessionTools {
                     if madeira_fg_is_supported() != 0 {
+                        let showVTFrameGen = madeira_fg_is_vt_supported() != 0
+                            || model.frameGenerationModeLive == 3
+                            || model.frameGenerationModeLive == 4
                         LabeledContent("Frame generation") {
                             Picker("Frame generation", selection: Binding(
                                 get: { model.frameGenerationModeLive },
@@ -8409,6 +8443,10 @@ struct LibraryHUD: View {
                                 Text("Off").tag(0)
                                 Text("MetalFX 2×").tag(1)
                                 Text("Adaptive 120Hz").tag(2)
+                                if showVTFrameGen {
+                                    Text("AI 2× (ANE)").tag(3)
+                                    Text("AI Adaptive 120Hz (ANE)").tag(4)
+                                }
                             }.pickerStyle(.menu).labelsHidden()
                         }
                     }

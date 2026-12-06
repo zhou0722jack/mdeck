@@ -2,12 +2,15 @@
 // Copyright 2026 Madeira contributors
 // Madeira Converter Exception: see LICENSE-EXCEPTION.md
 
+import Darwin
 import Foundation
 import zlib
+#if canImport(UniformTypeIdentifiers)
+import UniformTypeIdentifiers
+#endif
 #if canImport(UIKit)
 import SwiftUI
 import UIKit
-import UniformTypeIdentifiers
 #endif
 
 /// Streams a user-selected `.zip` archive into `drive_c/Imported/`, lets the
@@ -25,6 +28,7 @@ enum DesktopZipImport {
         case unsafeName(String)
         case outsideDrive
         case targetMissing
+        case insufficientSpace(needed: UInt64, available: UInt64)
         case ioFailed(String)
 
         var errorDescription: String? {
@@ -43,10 +47,20 @@ enum DesktopZipImport {
                 return L("The selected item is outside Wine's C: drive.")
             case .targetMissing:
                 return L("The selected file or folder no longer exists.")
+            case .insufficientSpace(let needed, let available):
+                return LF(
+                    "File operation failed (%@).",
+                    "not enough free space: \(DesktopZipImport.formatBytes(needed)) needed, \(DesktopZipImport.formatBytes(available)) available"
+                )
             case .ioFailed(let detail):
                 return LF("File operation failed (%@).", detail)
             }
         }
+    }
+
+    struct CleanupReport: Equatable, Sendable {
+        let removedItems: Int
+        let reclaimedBytes: UInt64
     }
 
     struct ZipEntry: Equatable, Sendable {
@@ -77,6 +91,15 @@ enum DesktopZipImport {
         var id: String { url.path }
     }
 
+    struct ZipArchiveItem: Identifiable, Equatable, Sendable {
+        let url: URL
+        let name: String
+        let sizeBytes: UInt64
+        let modifiedAt: Date
+
+        var id: String { url.path }
+    }
+
     struct ShortcutResult: Identifiable, Equatable, Sendable {
         var id: String { shortcutURL.path }
         let shortcutURL: URL
@@ -90,6 +113,250 @@ enum DesktopZipImport {
 
     static let importFolderName = "Imported"
     static let executableExtensions: Set<String> = ["exe", "com", "bat", "cmd"]
+    static let streamBufferSize = 2 << 20              // 2 MB reusable read/write buffers (4 MB flat RAM)
+    static let diskSpaceSafetyMargin: UInt64 = 256 << 20 // 256 MB headroom required before extraction
+    static let defaultProgressInterval: TimeInterval = 0.15
+
+    private final class ActiveStagingRegistry: @unchecked Sendable {
+        private let lock = NSLock()
+        private var paths = Set<String>()
+
+        func insert(_ path: String) {
+            lock.lock()
+            paths.insert(path)
+            lock.unlock()
+        }
+
+        func remove(_ path: String) {
+            lock.lock()
+            paths.remove(path)
+            lock.unlock()
+        }
+
+        func snapshot() -> Set<String> {
+            lock.lock()
+            let copy = paths
+            lock.unlock()
+            return copy
+        }
+    }
+
+    private static let activeStaging = ActiveStagingRegistry()
+
+    #if canImport(UniformTypeIdentifiers)
+    /// Content types accepted by the iOS document picker for ZIP import.
+    ///
+    /// `UTType.zip` (`public.zip-archive`) alone grays out `.zip` files on iOS
+    /// whenever Files / Downloads / WeChat / cloud File Providers / external
+    /// drives report `com.pkware.zip-archive` (a supertype of `.zip`, so it does
+    /// not conform to `.zip`), `public.archive`, `public.data`, or dynamic `dyn.*`
+    /// UTIs. Including `.archive` and `.data` keeps every `.zip` selectable while
+    /// leaving folders browsable (folders conform to `.item`/`.directory`, not
+    /// `.data`), and `entries(in:)` validates the ZIP structure with a clear error
+    /// if a non-ZIP file is picked.
+    static var allowedPickerContentTypes: [UTType] {
+        var seen = Set<String>()
+        let candidates: [UTType?] = [
+            .zip,
+            UTType("com.pkware.zip-archive"),
+            UTType(filenameExtension: "zip"),
+            .archive,
+            .data,
+        ]
+        return candidates.compactMap { $0 }.filter { seen.insert($0.identifier).inserted }
+    }
+    #endif
+
+    /// Lists `.zip` archives directly inside `folder` (non-recursive, skipping hidden files
+    /// and directories) sorted newest first, then largest first, then by name.
+    static func listZipArchives(in folder: URL) -> [ZipArchiveItem] {
+        let fm = FileManager.default
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
+        guard let urls = try? fm.contentsOfDirectory(
+            at: folder,
+            includingPropertiesForKeys: Array(keys),
+            options: [.skipsHiddenFiles]
+        ) else { return [] }
+        var out: [ZipArchiveItem] = []
+        for url in urls {
+            guard url.pathExtension.lowercased() == "zip" else { continue }
+            guard let rv = try? url.resourceValues(forKeys: keys) else { continue }
+            if rv.isDirectory == true || rv.isSymbolicLink == true { continue }
+            let size = UInt64(max(0, rv.fileSize ?? 0))
+            let modified = rv.contentModificationDate ?? .distantPast
+            out.append(ZipArchiveItem(url: url, name: url.lastPathComponent, sizeBytes: size, modifiedAt: modified))
+        }
+        return out.sorted { a, b in
+            if a.modifiedAt != b.modifiedAt { return a.modifiedAt > b.modifiedAt }
+            if a.sizeBytes != b.sizeBytes { return a.sizeBytes > b.sizeBytes }
+            return a.name.localizedStandardCompare(b.name) == .orderedAscending
+        }
+    }
+
+    /// Lists visible subdirectories directly inside `folder` (skipping hidden folders and `wineprefix`),
+    /// so a user who granted folder access can drill into nested folders without copying archives.
+    static func listSubdirectories(in folder: URL) -> [URL] {
+        let fm = FileManager.default
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
+        guard let urls = try? fm.contentsOfDirectory(
+            at: folder,
+            includingPropertiesForKeys: Array(keys),
+            options: [.skipsHiddenFiles]
+        ) else { return [] }
+        return urls.filter { url in
+            guard let rv = try? url.resourceValues(forKeys: keys) else { return false }
+            return rv.isDirectory == true && rv.isSymbolicLink != true
+        }.sorted {
+            $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
+        }
+    }
+
+    /// Scans `Documents` ("On My iPad → mdeck") and `Documents/Inbox` for `.zip` archives
+    /// that can be stream-extracted directly in place with zero extra copy.
+    static func listMdeckDocumentsZips(documentsDirectory: URL? = nil) -> [ZipArchiveItem] {
+        guard let docs = documentsDirectory ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
+            return []
+        }
+        var seen = Set<String>()
+        var all: [ZipArchiveItem] = []
+        let candidates = [docs, docs.appendingPathComponent("Inbox", isDirectory: true)]
+        for dir in candidates {
+            for item in listZipArchives(in: dir) {
+                let key = item.url.standardizedFileURL.path
+                if seen.insert(key).inserted {
+                    all.append(item)
+                }
+            }
+        }
+        return all.sorted { a, b in
+            if a.modifiedAt != b.modifiedAt { return a.modifiedAt > b.modifiedAt }
+            if a.sizeBytes != b.sizeBytes { return a.sizeBytes > b.sizeBytes }
+            return a.name.localizedStandardCompare(b.name) == .orderedAscending
+        }
+    }
+
+    /// Removes a picker-created temporary copy only when it resides inside this
+    /// app's temporary directory (used for `asCopy: true` single-file picks;
+    /// NEVER deletes user archives in `Documents` or a security-scoped folder).
+    static func removeTemporaryPickedFileIfNeeded(_ url: URL) {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .resolvingSymlinksInPath().standardizedFileURL.path
+        let pickedPath = url.resolvingSymlinksInPath().standardizedFileURL.path
+        let prefix = tempRoot.hasSuffix("/") ? tempRoot : tempRoot + "/"
+        if pickedPath.hasPrefix(prefix) {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    /// Computes approximate on-disk size of a file or directory without following symlinks.
+    private static func itemDiskUsage(at url: URL) -> UInt64 {
+        let fm = FileManager.default
+        let keys: Set<URLResourceKey> = [.isSymbolicLinkKey, .isDirectoryKey, .totalFileAllocatedSizeKey, .fileSizeKey]
+        guard let rv = try? url.resourceValues(forKeys: keys) else { return 0 }
+        if rv.isSymbolicLink == true { return 0 }
+        if rv.isDirectory != true {
+            return UInt64(max(0, rv.totalFileAllocatedSize ?? rv.fileSize ?? 0))
+        }
+        guard let enumerator = fm.enumerator(
+            at: url,
+            includingPropertiesForKeys: Array(keys),
+            options: []
+        ) else { return 0 }
+        var total: UInt64 = 0
+        for case let child as URL in enumerator {
+            guard let crv = try? child.resourceValues(forKeys: keys) else { continue }
+            if crv.isSymbolicLink == true {
+                enumerator.skipDescendants()
+                continue
+            }
+            if crv.isDirectory != true {
+                total &+= UInt64(max(0, crv.totalFileAllocatedSize ?? crv.fileSize ?? 0))
+            }
+        }
+        return total
+    }
+
+    /// Reclaims orphaned hidden staging directories (`drive_c/Imported/.*.unpacking-*`)
+    /// left behind by a force-close or crash mid-extract, plus leftover `*-Inbox`
+    /// temporary copies inside `temporaryDirectory`. Skips any currently active staging
+    /// directory and never follows symlinks outside `temporaryDirectory`.
+    @discardableResult
+    static func cleanupOrphanedArtifacts(
+        in drive: URL,
+        temporaryDirectory: URL = FileManager.default.temporaryDirectory
+    ) -> CleanupReport {
+        let fm = FileManager.default
+        let active = activeStaging.snapshot()
+        var removedItems = 0
+        var reclaimedBytes: UInt64 = 0
+
+        // 1. Orphaned hidden staging directories under drive_c/Imported/
+        let importRoot = drive.appendingPathComponent(importFolderName, isDirectory: true)
+        if let children = try? fm.contentsOfDirectory(
+            at: importRoot,
+            includingPropertiesForKeys: [.isSymbolicLinkKey],
+            options: [] // Do NOT skip hidden files: staging folders start with "."
+        ) {
+            for item in children {
+                let name = item.lastPathComponent
+                guard name.hasPrefix("."), name.contains(".unpacking-") else { continue }
+                let normalized = item.resolvingSymlinksInPath().standardizedFileURL.path
+                if active.contains(normalized) { continue }
+                let bytes = itemDiskUsage(at: item)
+                if (try? fm.removeItem(at: item)) != nil {
+                    removedItems += 1
+                    reclaimedBytes &+= bytes
+                }
+            }
+        }
+
+        // 2. Leftover *-Inbox folders/files strictly inside temporaryDirectory
+        if active.isEmpty {
+            let resolvedTemp = temporaryDirectory.resolvingSymlinksInPath().standardizedFileURL
+            let tempPrefix = resolvedTemp.path.hasSuffix("/") ? resolvedTemp.path : resolvedTemp.path + "/"
+            if let tmpItems = try? fm.contentsOfDirectory(
+                at: resolvedTemp,
+                includingPropertiesForKeys: [.isSymbolicLinkKey],
+                options: []
+            ) {
+                for item in tmpItems {
+                    let name = item.lastPathComponent
+                    guard name.hasSuffix("-Inbox") else { continue }
+                    if (try? item.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true { continue }
+                    let resolvedPath = item.resolvingSymlinksInPath().standardizedFileURL.path
+                    guard resolvedPath.hasPrefix(tempPrefix) else { continue }
+                    let bytes = itemDiskUsage(at: item)
+                    if (try? fm.removeItem(at: item)) != nil {
+                        removedItems += 1
+                        reclaimedBytes &+= bytes
+                    }
+                }
+            }
+        }
+
+        return CleanupReport(removedItems: removedItems, reclaimedBytes: reclaimedBytes)
+    }
+
+    /// Returns available space on the destination volume (preferring iOS/APFS
+    /// `volumeAvailableCapacityForImportantUsageKey`, falling back to `statvfs`).
+    static func availableDiskSpace(at directory: URL) -> UInt64? {
+        if let rv = try? directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
+           let important = rv.volumeAvailableCapacityForImportantUsage,
+           important >= 0 {
+            return UInt64(important)
+        }
+        if let rv = try? directory.resourceValues(forKeys: [.volumeAvailableCapacityKey]),
+           let cap = rv.volumeAvailableCapacity,
+           cap >= 0 {
+            return UInt64(cap)
+        }
+        var st = statvfs()
+        if statvfs(directory.path, &st) == 0 {
+            let (bytes, overflow) = UInt64(st.f_bavail).multipliedReportingOverflow(by: UInt64(st.f_frsize))
+            return overflow ? UInt64.max : bytes
+        }
+        return nil
+    }
 
     private static let ignoredExecutables: [String] = [
         "unins", "uninstall", "crashhandler", "unitycrashhandler",
@@ -160,13 +427,124 @@ enum DesktopZipImport {
         return candidate
     }
 
-    // MARK: - ZIP Central Directory & Streaming Extraction
+    // MARK: - POSIX I/O & ZIP64 Central Directory / Streaming Extraction
 
-    private static func readExact(_ handle: FileHandle, at offset: UInt64, count: Int) throws -> Data {
-        try handle.seek(toOffset: offset)
-        let data = try handle.read(upToCount: count) ?? Data()
-        guard data.count == count else { throw ImportError.damaged("short-read") }
+    private static func openForReading(_ archive: URL) throws -> (fd: Int32, length: UInt64) {
+        let fd = archive.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { return -1 }
+            while true {
+                let res = Darwin.open(path, O_RDONLY)
+                if res >= 0 { return res }
+                if errno == EINTR { continue }
+                return -1
+            }
+        }
+        if fd < 0 {
+            let err = errno
+            if err == EISDIR { throw ImportError.notZip }
+            throw ImportError.ioFailed(String(cString: strerror(err)))
+        }
+        var st = stat()
+        guard fstat(fd, &st) == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            throw ImportError.ioFailed(String(cString: strerror(err)))
+        }
+        if (st.st_mode & S_IFMT) == S_IFDIR {
+            Darwin.close(fd)
+            throw ImportError.notZip
+        }
+        let length = UInt64(max(0, st.st_size))
+        if length >= (32 << 20) {
+            _ = fcntl(fd, F_NOCACHE, 1)
+        }
+        return (fd, length)
+    }
+
+    private static func openForWriting(_ target: URL, expectedSize: UInt64) throws -> Int32 {
+        let fd = target.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { return -1 }
+            while true {
+                let res = Darwin.open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o644)
+                if res >= 0 { return res }
+                if errno == EINTR { continue }
+                return -1
+            }
+        }
+        if fd < 0 {
+            let err = errno
+            if err == ENOSPC {
+                throw ImportError.insufficientSpace(needed: expectedSize, available: 0)
+            }
+            throw ImportError.ioFailed("create \(target.lastPathComponent): \(String(cString: strerror(err)))")
+        }
+        if expectedSize >= (8 << 20) {
+            _ = fcntl(fd, F_NOCACHE, 1)
+        }
+        return fd
+    }
+
+    private static func preadExact(fd: Int32, at offset: UInt64, into buf: UnsafeMutableRawPointer, count: Int) throws {
+        guard count >= 0 else { throw ImportError.damaged("short-read") }
+        if count == 0 { return }
+        guard offset <= UInt64(Int64.max),
+              offset <= UInt64(Int64.max) - UInt64(count) else {
+            throw ImportError.damaged("offset-overflow")
+        }
+        var done = 0
+        while done < count {
+            let n = Darwin.pread(fd, buf.advanced(by: done), count - done, off_t(offset + UInt64(done)))
+            if n > 0 {
+                done += n
+            } else if n == 0 {
+                throw ImportError.damaged("short-read")
+            } else if errno == EINTR {
+                continue
+            } else {
+                throw ImportError.ioFailed(String(cString: strerror(errno)))
+            }
+        }
+    }
+
+    private static func preadExactData(fd: Int32, at offset: UInt64, count: Int) throws -> Data {
+        guard count >= 0 else { throw ImportError.damaged("short-read") }
+        if count == 0 { return Data() }
+        var data = Data(count: count)
+        try data.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { throw ImportError.damaged("short-read") }
+            try preadExact(fd: fd, at: offset, into: base, count: count)
+        }
         return data
+    }
+
+    private static func writeAll(fd: Int32, from buf: UnsafeRawPointer, count: Int, neededHint: UInt64) throws {
+        var done = 0
+        while done < count {
+            let n = Darwin.write(fd, buf.advanced(by: done), count - done)
+            if n > 0 {
+                done += n
+            } else if n < 0 && errno == EINTR {
+                continue
+            } else {
+                let err = errno
+                if err == ENOSPC {
+                    throw ImportError.insufficientSpace(needed: neededHint, available: 0)
+                }
+                throw ImportError.ioFailed(String(cString: strerror(err)))
+            }
+        }
+    }
+
+    private static func u16(_ base: UnsafePointer<UInt8>, _ p: Int) -> UInt64 {
+        UInt64(base[p]) | UInt64(base[p + 1]) << 8
+    }
+
+    private static func u32(_ base: UnsafePointer<UInt8>, _ p: Int) -> UInt64 {
+        u16(base, p) | u16(base, p + 2) << 16
+    }
+
+    private static func u64(_ base: UnsafePointer<UInt8>, _ p: Int) -> UInt64 {
+        u32(base, p) | u32(base, p + 4) << 32
     }
 
     private static func u16(_ d: Data, _ p: Int) -> UInt64 {
@@ -182,181 +560,347 @@ enum DesktopZipImport {
     }
 
     static func entries(in archive: URL) throws -> [ZipEntry] {
-        let handle = try FileHandle(forReadingFrom: archive)
-        defer { try? handle.close() }
-        let length = try handle.seekToEnd()
+        let (fd, length) = try openForReading(archive)
+        defer { Darwin.close(fd) }
+        return try entries(from: fd, length: length)
+    }
+
+    private static func entries(from fd: Int32, length: UInt64) throws -> [ZipEntry] {
         guard length >= 22 else { throw ImportError.notZip }
 
+        // Read ONLY the EOCD tail (<= 65,557 bytes) — never scan a 30 GB archive.
         let tailSize = Int(min(length, 65_557))
-        let tail = try readExact(handle, at: length - UInt64(tailSize), count: tailSize)
-        guard let eocd = stride(from: tailSize - 22, through: 0, by: -1)
+        let tail = try preadExactData(fd: fd, at: length - UInt64(tailSize), count: tailSize)
+        let exactEocd = stride(from: tailSize - 22, through: 0, by: -1).first { pos in
+            u32(tail, pos) == 0x0605_4b50 && pos + 22 + Int(u16(tail, pos + 20)) == tailSize
+        }
+        guard let eocd = exactEocd ?? stride(from: tailSize - 22, through: 0, by: -1)
             .first(where: { u32(tail, $0) == 0x0605_4b50 }) else {
             throw ImportError.notZip
         }
-        guard u16(tail, eocd + 4) == 0, u16(tail, eocd + 6) == 0 else {
+        let eocdDisk = u16(tail, eocd + 4)
+        let eocdCDDisk = u16(tail, eocd + 6)
+        guard (eocdDisk == 0 || eocdDisk == 0xffff), (eocdCDDisk == 0 || eocdCDDisk == 0xffff) else {
             throw ImportError.unsupported("split archive")
         }
 
+        let diskCount16 = u16(tail, eocd + 8)
         var count = u16(tail, eocd + 10)
         var dirSize = u32(tail, eocd + 12)
         var dirOffset = u32(tail, eocd + 16)
         let eocdOffset = length - UInt64(tailSize) + UInt64(eocd)
-        if count == 0xffff || dirSize == 0xffff_ffff || dirOffset == 0xffff_ffff, eocdOffset >= 20 {
-            let locator = try readExact(handle, at: eocdOffset - 20, count: 20)
+        let needZip64 = eocdDisk == 0xffff || eocdCDDisk == 0xffff ||
+            diskCount16 == 0xffff || count == 0xffff ||
+            dirSize == 0xffff_ffff || dirOffset == 0xffff_ffff
+        if needZip64 {
+            guard eocdOffset >= 20 else { throw ImportError.damaged("zip64-locator") }
+            let locator = try preadExactData(fd: fd, at: eocdOffset - 20, count: 20)
             guard u32(locator, 0) == 0x0706_4b50 else { throw ImportError.damaged("zip64-locator") }
-            let record = try readExact(handle, at: u64(locator, 8), count: 56)
+            guard u32(locator, 4) == 0, u32(locator, 16) <= 1 else {
+                throw ImportError.unsupported("split archive")
+            }
+            let z64Offset = u64(locator, 8)
+            guard z64Offset <= length, length - z64Offset >= 56 else {
+                throw ImportError.damaged("zip64-end")
+            }
+            let record = try preadExactData(fd: fd, at: z64Offset, count: 56)
             guard u32(record, 0) == 0x0606_4b50 else { throw ImportError.damaged("zip64-end") }
+            guard u32(record, 16) == 0, u32(record, 20) == 0 else {
+                throw ImportError.unsupported("split archive")
+            }
             count = u64(record, 32)
             dirSize = u64(record, 40)
             dirOffset = u64(record, 48)
         }
-        guard count <= 500_000, dirSize <= 256 << 20, dirOffset + dirSize <= length else {
+        guard count <= 500_000, dirSize <= 256 << 20,
+              dirOffset <= length, dirSize <= length - dirOffset else {
             throw ImportError.damaged("directory")
         }
 
-        let directory = try readExact(handle, at: dirOffset, count: Int(dirSize))
-        var cursor = 0
+        let directory = try preadExactData(fd: fd, at: dirOffset, count: Int(dirSize))
         var out: [ZipEntry] = []
+        out.reserveCapacity(Int(min(count, 65_536)))
         var seenFiles = Set<String>()
         var seenDirs = Set<String>()
 
-        for _ in 0..<count {
-            guard cursor + 46 <= directory.count, u32(directory, cursor) == 0x0201_4b50 else {
-                throw ImportError.damaged("entry")
+        try directory.withUnsafeBytes { rawBuf in
+            guard let basePtr = rawBuf.bindMemory(to: UInt8.self).baseAddress else {
+                if count > 0 { throw ImportError.damaged("entry") }
+                return
             }
-            let madeBy = u16(directory, cursor + 4) >> 8
-            let flags = u16(directory, cursor + 8)
-            let method = Int(u16(directory, cursor + 10))
-            let crc = UInt32(u32(directory, cursor + 16))
-            var compressed = u32(directory, cursor + 20)
-            var size = u32(directory, cursor + 24)
-            let nameLength = Int(u16(directory, cursor + 28))
-            let extraLength = Int(u16(directory, cursor + 30))
-            let commentLength = Int(u16(directory, cursor + 32))
-            let external = u32(directory, cursor + 38)
-            var localOffset = u32(directory, cursor + 42)
-            let next = cursor + 46 + nameLength + extraLength + commentLength
-            guard next <= directory.count else { throw ImportError.damaged("entry") }
+            let totalLen = rawBuf.count
+            var cursor = 0
 
-            let nameData = directory.subdata(
-                in: directory.startIndex + cursor + 46 ..< directory.startIndex + cursor + 46 + nameLength
-            )
-            let rawName = decodeEntryName(nameData, utf8Flag: (flags & 0x800) != 0)
-
-            var extra = cursor + 46 + nameLength
-            let extraEnd = extra + extraLength
-            while extra + 4 <= extraEnd {
-                let id = u16(directory, extra)
-                let len = Int(u16(directory, extra + 2))
-                guard extra + 4 + len <= extraEnd else { break }
-                if id == 0x0001 {
-                    var p = extra + 4
-                    if size == 0xffff_ffff, p + 8 <= extra + 4 + len { size = u64(directory, p); p += 8 }
-                    if compressed == 0xffff_ffff, p + 8 <= extra + 4 + len { compressed = u64(directory, p); p += 8 }
-                    if localOffset == 0xffff_ffff, p + 8 <= extra + 4 + len { localOffset = u64(directory, p); p += 8 }
+            for _ in 0..<count {
+                try Task.checkCancellation()
+                guard cursor + 46 <= totalLen, u32(basePtr, cursor) == 0x0201_4b50 else {
+                    throw ImportError.damaged("entry")
                 }
-                extra += 4 + len
-            }
-            cursor = next
+                let madeBy = u16(basePtr, cursor + 4) >> 8
+                let flags = u16(basePtr, cursor + 8)
+                let method = Int(u16(basePtr, cursor + 10))
+                let crc = UInt32(u32(basePtr, cursor + 16))
+                var compressed = u32(basePtr, cursor + 20)
+                var size = u32(basePtr, cursor + 24)
+                let nameLength = Int(u16(basePtr, cursor + 28))
+                let extraLength = Int(u16(basePtr, cursor + 30))
+                let commentLength = Int(u16(basePtr, cursor + 32))
+                var diskStart = u16(basePtr, cursor + 34)
+                let external = u32(basePtr, cursor + 38)
+                var localOffset = u32(basePtr, cursor + 42)
+                let next = cursor + 46 + nameLength + extraLength + commentLength
+                guard next <= totalLen else { throw ImportError.damaged("entry") }
 
-            let isDirectory = rawName.hasSuffix("/") || rawName.hasSuffix("\\")
-            guard let safeName = safeRelativeName(rawName) else {
-                // Ignore bare "/" root directory markers
-                if isDirectory && rawName.trimmingCharacters(in: CharacterSet(charactersIn: "/\\")).isEmpty { continue }
-                throw ImportError.unsafeName(rawName)
-            }
-            if isMetadataJunk(safeName) { continue }
-            guard (flags & 1) == 0 else { throw ImportError.unsupported("encrypted files") }
-            if madeBy == 3 && ((external >> 16) & 0xf000) == 0xa000 {
-                throw ImportError.unsafeName(safeName)
-            }
+                let namePtr = UnsafeBufferPointer(start: basePtr.advanced(by: cursor + 46), count: nameLength)
+                let rawName: String
+                if let utf8 = String(bytes: namePtr, encoding: .utf8) {
+                    rawName = utf8
+                } else {
+                    rawName = decodeEntryName(Data(namePtr), utf8Flag: (flags & 0x800) != 0)
+                }
 
-            let lowered = safeName.lowercased()
-            if isDirectory {
-                if !seenDirs.insert(lowered).inserted { continue }
-            } else {
-                guard seenFiles.insert(lowered).inserted else {
+                // APPNOTE 4.5.3: ZIP64 extra field (0x0001) contains ONLY fields whose
+                // 32-bit/16-bit header values are 0xFFFFFFFF / 0xFFFF, in strict order:
+                // uncompressed size (8), compressed size (8), local header offset (8), disk start (4).
+                let needUncomp64 = (size == 0xffff_ffff)
+                let needComp64 = (compressed == 0xffff_ffff)
+                let needOffset64 = (localOffset == 0xffff_ffff)
+                let needDisk64 = (diskStart == 0xffff)
+                var resolvedUncomp = !needUncomp64
+                var resolvedComp = !needComp64
+                var resolvedOffset = !needOffset64
+                var resolvedDisk = !needDisk64
+
+                var extra = cursor + 46 + nameLength
+                let extraEnd = extra + extraLength
+                while extra + 4 <= extraEnd {
+                    let id = u16(basePtr, extra)
+                    let len = Int(u16(basePtr, extra + 2))
+                    let fieldEnd = extra + 4 + len
+                    guard fieldEnd <= extraEnd else { break }
+                    if id == 0x0001 {
+                        var p = extra + 4
+                        if needUncomp64, p + 8 <= fieldEnd { size = u64(basePtr, p); p += 8; resolvedUncomp = true }
+                        if needComp64, p + 8 <= fieldEnd { compressed = u64(basePtr, p); p += 8; resolvedComp = true }
+                        if needOffset64, p + 8 <= fieldEnd { localOffset = u64(basePtr, p); p += 8; resolvedOffset = true }
+                        if needDisk64, p + 4 <= fieldEnd { diskStart = u32(basePtr, p); p += 4; resolvedDisk = true }
+                    }
+                    extra = fieldEnd
+                }
+                guard resolvedUncomp && resolvedComp && resolvedOffset && resolvedDisk else {
+                    throw ImportError.damaged("zip64-extra")
+                }
+                guard diskStart == 0 else {
+                    throw ImportError.unsupported("split archive")
+                }
+                cursor = next
+
+                let isDirectory = rawName.hasSuffix("/") || rawName.hasSuffix("\\")
+                guard let safeName = safeRelativeName(rawName) else {
+                    // Ignore bare "/" root directory markers
+                    if isDirectory && rawName.trimmingCharacters(in: CharacterSet(charactersIn: "/\\")).isEmpty { continue }
+                    throw ImportError.unsafeName(rawName)
+                }
+                if isMetadataJunk(safeName) { continue }
+                guard (flags & 1) == 0 else { throw ImportError.unsupported("encrypted files") }
+                if madeBy == 3 && ((external >> 16) & 0xf000) == 0xa000 {
                     throw ImportError.unsafeName(safeName)
                 }
-                guard method == 0 || method == 8 else {
-                    throw ImportError.unsupported("compression method \(method)")
+
+                let lowered = safeName.lowercased()
+                if isDirectory {
+                    if !seenDirs.insert(lowered).inserted { continue }
+                } else {
+                    guard seenFiles.insert(lowered).inserted else {
+                        throw ImportError.unsafeName(safeName)
+                    }
+                    guard method == 0 || method == 8 else {
+                        throw ImportError.unsupported("compression method \(method)")
+                    }
                 }
+                out.append(ZipEntry(
+                    name: safeName,
+                    directory: isDirectory,
+                    method: method,
+                    crc: crc,
+                    compressed: compressed,
+                    size: size,
+                    localOffset: localOffset
+                ))
             }
-            out.append(ZipEntry(
-                name: safeName,
-                directory: isDirectory,
-                method: method,
-                crc: crc,
-                compressed: compressed,
-                size: size,
-                localOffset: localOffset
-            ))
         }
         return out
     }
 
-    /// Streams `archive` into `drive/Imported/<folder>` with atomic staging and single-root unwrap.
+    /// Coordinates reading `archive` in-place (`.withoutChanges`, no 30 GB copy)
+    /// and streams it into `drive/Imported/<folder>`.
+    static func coordinatedUnpack(
+        _ archive: URL,
+        into drive: URL,
+        preferredFolderName: String? = nil,
+        minProgressInterval: TimeInterval = defaultProgressInterval,
+        availableSpaceOverride: UInt64? = nil,
+        progress: (UInt64, UInt64) -> Void = { _, _ in }
+    ) throws -> UnpackResult {
+        var coordError: NSError?
+        var result: Result<UnpackResult, Error>?
+        let coordinator = NSFileCoordinator()
+        let fallbackName = preferredFolderName ?? archive.deletingPathExtension().lastPathComponent
+        coordinator.coordinate(readingItemAt: archive, options: .withoutChanges, error: &coordError) { coordinatedURL in
+            result = Result {
+                try unpack(
+                    coordinatedURL,
+                    into: drive,
+                    preferredFolderName: fallbackName,
+                    minProgressInterval: minProgressInterval,
+                    availableSpaceOverride: availableSpaceOverride,
+                    progress: progress
+                )
+            }
+        }
+        if let coordError { throw coordError }
+        guard let result else { throw ImportError.ioFailed("file coordination") }
+        return try result.get()
+    }
+
+    /// Streams `archive` into `drive/Imported/<folder>` with POSIX fixed-buffer I/O,
+    /// disk-space preflight, wall-clock throttled progress, atomic staging, and single-root unwrap.
     static func unpack(
         _ archive: URL,
         into drive: URL,
         preferredFolderName: String? = nil,
+        minProgressInterval: TimeInterval = defaultProgressInterval,
+        availableSpaceOverride: UInt64? = nil,
         progress: (UInt64, UInt64) -> Void = { _, _ in }
     ) throws -> UnpackResult {
-        let list = try entries(in: archive)
+        let (inFd, archiveLength) = try openForReading(archive)
+        defer { Darwin.close(inFd) }
+
+        let list = try entries(from: inFd, length: archiveLength)
         guard !list.isEmpty else { throw ImportError.emptyArchive }
 
-        let totalBytes = list.reduce(UInt64(0)) { $0 + ($1.directory ? 0 : $1.size) }
+        var totalBytes: UInt64 = 0
+        for entry in list where !entry.directory {
+            let (nextTotal, overflow) = totalBytes.addingReportingOverflow(entry.size)
+            guard !overflow else { throw ImportError.damaged("size-overflow") }
+            totalBytes = nextTotal
+        }
+
         let fm = FileManager.default
         let importRoot = drive.appendingPathComponent(importFolderName, isDirectory: true)
         try fm.createDirectory(at: importRoot, withIntermediateDirectories: true)
 
+        // Reclaim any orphaned hidden staging folders before checking free space so
+        // retrying after a previous crash/kill recovers wasted gigabytes first.
+        _ = cleanupOrphanedArtifacts(in: drive)
+
+        let (requiredBytes, reqOverflow) = totalBytes.addingReportingOverflow(diskSpaceSafetyMargin)
+        let neededBytes = reqOverflow ? UInt64.max : requiredBytes
+        if let avail = availableSpaceOverride ?? availableDiskSpace(at: importRoot),
+           avail < neededBytes {
+            throw ImportError.insufficientSpace(needed: neededBytes, available: avail)
+        }
+
         let rawStem = preferredFolderName ?? archive.deletingPathExtension().lastPathComponent
         let cleanStem = sanitizeName(rawStem, fallback: "Imported")
         let staging = importRoot.appendingPathComponent(".\(cleanStem).unpacking-\(UUID().uuidString)", isDirectory: true)
+        let stagingCanonical = staging.resolvingSymlinksInPath().standardizedFileURL.path
+        activeStaging.insert(stagingCanonical)
+        defer { activeStaging.remove(stagingCanonical) }
         try fm.createDirectory(at: staging, withIntermediateDirectories: true)
 
-        let handle = try FileHandle(forReadingFrom: archive)
-        defer { try? handle.close() }
+        // Allocate reusable 2 MB input/output buffers once — flat ~4 MB RAM across 30 GB / 50k+ files.
+        let bufSize = streamBufferSize
+        let inBuf = UnsafeMutableRawPointer.allocate(byteCount: bufSize, alignment: 4096)
+        let outBuf = UnsafeMutableRawPointer.allocate(byteCount: bufSize, alignment: 4096)
+        let localHdrBuf = UnsafeMutableRawPointer.allocate(byteCount: 30, alignment: 8)
+        defer {
+            inBuf.deallocate()
+            outBuf.deallocate()
+            localHdrBuf.deallocate()
+        }
+
+        var zstream = z_stream()
+        var zstreamInitialized = false
+        defer {
+            if zstreamInitialized { inflateEnd(&zstream) }
+        }
+
+        let intervalNs: UInt64 = minProgressInterval > 0 ? UInt64(minProgressInterval * 1_000_000_000.0) : 0
+        var lastProgressNs: UInt64 = 0
+        func emitProgress(_ done: UInt64, force: Bool = false) {
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            if force || lastProgressNs == 0 || (nowNs &- lastProgressNs) >= intervalNs {
+                lastProgressNs = nowNs
+                progress(done, totalBytes)
+            }
+        }
+        if totalBytes > 0 {
+            emitProgress(0)
+        }
 
         var writtenTotal: UInt64 = 0
         var fileCount = 0
         var folderSet = Set<String>()
+        var createdDirs = Set<String>([staging.path])
 
         do {
             for entry in list {
                 try Task.checkCancellation()
-                let target = staging.appendingPathComponent(entry.name, isDirectory: entry.directory)
-                if entry.directory {
-                    try fm.createDirectory(at: target, withIntermediateDirectories: true)
-                    folderSet.insert(entry.name.lowercased())
-                    continue
-                }
-                let parent = target.deletingLastPathComponent()
-                try fm.createDirectory(at: parent, withIntermediateDirectories: true)
-                if parent.path != staging.path {
-                    folderSet.insert(parent.path.lowercased())
-                }
+                try autoreleasepool {
+                    let target = staging.appendingPathComponent(entry.name, isDirectory: entry.directory)
+                    if entry.directory {
+                        if createdDirs.insert(target.path).inserted {
+                            try fm.createDirectory(at: target, withIntermediateDirectories: true)
+                        }
+                        folderSet.insert(entry.name.lowercased())
+                        return
+                    }
+                    let parent = target.deletingLastPathComponent()
+                    if createdDirs.insert(parent.path).inserted {
+                        try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+                    }
+                    if parent.path != staging.path {
+                        folderSet.insert(parent.path.lowercased())
+                    }
 
-                let localHeader = try readExact(handle, at: entry.localOffset, count: 30)
-                guard u32(localHeader, 0) == 0x0403_4b50 else {
-                    throw ImportError.damaged("local-header")
-                }
-                let dataStart = entry.localOffset + 30 + u16(localHeader, 26) + u16(localHeader, 28)
-                guard fm.createFile(atPath: target.path, contents: nil) else {
-                    throw ImportError.ioFailed("create \(entry.name)")
-                }
-                let output = try FileHandle(forWritingTo: target)
-                defer { try? output.close() }
-                try handle.seek(toOffset: dataStart)
+                    guard entry.localOffset <= archiveLength, archiveLength - entry.localOffset >= 30 else {
+                        throw ImportError.damaged("local-header")
+                    }
+                    try preadExact(fd: inFd, at: entry.localOffset, into: localHdrBuf, count: 30)
+                    let hdrBytes = localHdrBuf.assumingMemoryBound(to: UInt8.self)
+                    guard u32(hdrBytes, 0) == 0x0403_4b50 else {
+                        throw ImportError.damaged("local-header")
+                    }
+                    let hdrLen = 30 + u16(hdrBytes, 26) + u16(hdrBytes, 28)
+                    let (dataStart, ovStart) = entry.localOffset.addingReportingOverflow(hdrLen)
+                    guard !ovStart, dataStart <= archiveLength, entry.compressed <= archiveLength - dataStart else {
+                        throw ImportError.damaged("local-header")
+                    }
 
-                let crc = try copyEntry(entry, from: handle, to: output) { entryDone in
-                    progress(writtenTotal + entryDone, totalBytes)
+                    let outFd = try openForWriting(target, expectedSize: entry.size)
+                    defer { Darwin.close(outFd) }
+
+                    let crc = try copyEntry(
+                        entry,
+                        inFd: inFd,
+                        dataStart: dataStart,
+                        outFd: outFd,
+                        inBuf: inBuf,
+                        outBuf: outBuf,
+                        bufferSize: bufSize,
+                        zstream: &zstream,
+                        zstreamInitialized: &zstreamInitialized
+                    ) { entryDone in
+                        emitProgress(writtenTotal + entryDone)
+                    }
+                    guard crc == entry.crc else { throw ImportError.damaged("crc") }
+                    writtenTotal += entry.size
+                    fileCount += 1
+                    emitProgress(writtenTotal)
                 }
-                guard crc == entry.crc else { throw ImportError.damaged("crc") }
-                writtenTotal += entry.size
-                fileCount += 1
-                progress(writtenTotal, totalBytes)
             }
+            emitProgress(writtenTotal, force: true)
 
             // If archive wrapped everything inside a single top-level directory, unwrap it
             // cleanly so `MyGame.zip -> MyGame/Game.exe` lands at `C:\Imported\MyGame\Game.exe`.
@@ -393,74 +937,87 @@ enum DesktopZipImport {
 
     private static func copyEntry(
         _ entry: ZipEntry,
-        from input: FileHandle,
-        to output: FileHandle,
+        inFd: Int32,
+        dataStart: UInt64,
+        outFd: Int32,
+        inBuf: UnsafeMutableRawPointer,
+        outBuf: UnsafeMutableRawPointer,
+        bufferSize: Int,
+        zstream: UnsafeMutablePointer<z_stream>,
+        zstreamInitialized: inout Bool,
         progress: (UInt64) -> Void
     ) throws -> UInt32 {
-        let chunkSize = 1 << 20
         var crc = crc32(0, nil, 0)
         var left = entry.compressed
+        var readOffset = dataStart
         var written: UInt64 = 0
+        let inBytes = inBuf.assumingMemoryBound(to: Bytef.self)
+        let outBytes = outBuf.assumingMemoryBound(to: Bytef.self)
 
         if entry.method == 0 {
             guard entry.compressed == entry.size else { throw ImportError.damaged("stored-size") }
             while left > 0 {
                 try Task.checkCancellation()
-                let data = try input.read(upToCount: Int(min(UInt64(chunkSize), left))) ?? Data()
-                guard !data.isEmpty else { throw ImportError.damaged("short-read") }
-                crc = data.withUnsafeBytes {
-                    crc32(crc, $0.bindMemory(to: Bytef.self).baseAddress, uInt($0.count))
-                }
-                try output.write(contentsOf: data)
-                left -= UInt64(data.count)
-                written += UInt64(data.count)
+                let n = Int(min(UInt64(bufferSize), left))
+                try preadExact(fd: inFd, at: readOffset, into: inBuf, count: n)
+                crc = crc32(crc, inBytes, uInt(n))
+                try writeAll(fd: outFd, from: inBuf, count: n, neededHint: entry.size - written)
+                readOffset += UInt64(n)
+                left -= UInt64(n)
+                written += UInt64(n)
                 progress(written)
             }
             return UInt32(crc)
         }
 
-        var stream = z_stream()
-        guard inflateInit2_(&stream, -15, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK else {
-            throw ImportError.damaged("inflate-init")
+        if !zstreamInitialized {
+            zstream.pointee = z_stream()
+            guard inflateInit2_(zstream, -15, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK else {
+                throw ImportError.damaged("inflate-init")
+            }
+            zstreamInitialized = true
+        } else {
+            guard inflateReset(zstream) == Z_OK else {
+                inflateEnd(zstream)
+                zstreamInitialized = false
+                throw ImportError.damaged("inflate-reset")
+            }
         }
-        defer { inflateEnd(&stream) }
 
-        var outBuf = [UInt8](repeating: 0, count: chunkSize)
         var finished = false
         while !finished {
             try Task.checkCancellation()
-            let packed = left > 0 ? (try input.read(upToCount: Int(min(UInt64(chunkSize), left))) ?? Data()) : Data()
-            if left > 0 && packed.isEmpty { throw ImportError.damaged("short-read") }
-            left -= UInt64(packed.count)
-            let before = written
-            try packed.withUnsafeBytes { (src: UnsafeRawBufferPointer) in
-                stream.next_in = UnsafeMutablePointer(mutating: src.bindMemory(to: Bytef.self).baseAddress)
-                stream.avail_in = uInt(src.count)
-                repeat {
-                    let status: Int32 = outBuf.withUnsafeMutableBytes { dst in
-                        stream.next_out = dst.bindMemory(to: Bytef.self).baseAddress
-                        stream.avail_out = uInt(chunkSize)
-                        return inflate(&stream, Z_NO_FLUSH)
-                    }
-                    guard status == Z_OK || status == Z_STREAM_END || (status == Z_BUF_ERROR && stream.avail_in == 0) else {
-                        throw ImportError.damaged("inflate")
-                    }
-                    let produced = chunkSize - Int(stream.avail_out)
-                    if produced > 0 {
-                        let piece = Data(outBuf[0..<produced])
-                        crc = piece.withUnsafeBytes {
-                            crc32(crc, $0.bindMemory(to: Bytef.self).baseAddress, uInt($0.count))
-                        }
-                        try output.write(contentsOf: piece)
-                        written += UInt64(produced)
-                        guard written <= entry.size else { throw ImportError.damaged("size") }
-                    }
-                    if status == Z_STREAM_END { finished = true; break }
-                    if status == Z_BUF_ERROR { break }
-                } while stream.avail_out == 0 || stream.avail_in > 0
+            let inCount = left > 0 ? Int(min(UInt64(bufferSize), left)) : 0
+            if inCount > 0 {
+                try preadExact(fd: inFd, at: readOffset, into: inBuf, count: inCount)
+                readOffset += UInt64(inCount)
+                left -= UInt64(inCount)
             }
-            progress(written)
-            if !finished && packed.isEmpty && written == before {
+            let before = written
+            zstream.pointee.next_in = inCount > 0 ? inBytes : nil
+            zstream.pointee.avail_in = uInt(inCount)
+            repeat {
+                try Task.checkCancellation()
+                zstream.pointee.next_out = outBytes
+                zstream.pointee.avail_out = uInt(bufferSize)
+                let status = inflate(zstream, Z_NO_FLUSH)
+                guard status == Z_OK || status == Z_STREAM_END || (status == Z_BUF_ERROR && zstream.pointee.avail_in == 0) else {
+                    throw ImportError.damaged("inflate")
+                }
+                let produced = bufferSize - Int(zstream.pointee.avail_out)
+                if produced > 0 {
+                    crc = crc32(crc, outBytes, uInt(produced))
+                    try writeAll(fd: outFd, from: outBuf, count: produced, neededHint: entry.size - written)
+                    let (nextWritten, ov) = written.addingReportingOverflow(UInt64(produced))
+                    guard !ov, nextWritten <= entry.size else { throw ImportError.damaged("size") }
+                    written = nextWritten
+                    progress(written)
+                }
+                if status == Z_STREAM_END { finished = true; break }
+                if status == Z_BUF_ERROR { break }
+            } while zstream.pointee.avail_out == 0 || zstream.pointee.avail_in > 0
+
+            if !finished && inCount == 0 && written == before {
                 throw ImportError.damaged("truncated")
             }
         }
@@ -647,14 +1204,167 @@ private struct PendingShortcutSelection: Identifiable {
     let isExecutable: Bool
 }
 
+private enum DesktopZipModal: Identifiable {
+    case filePicker
+    case folderPicker
+    case shortcut(PendingShortcutSelection)
+
+    var id: String {
+        switch self {
+        case .filePicker: return "filePicker"
+        case .folderPicker: return "folderPicker"
+        case .shortcut(let selection): return "shortcut-\(selection.id.uuidString)"
+        }
+    }
+}
+
+/// Native `UIDocumentPickerViewController` wrapper for picking a single `.zip` archive.
+///
+/// Uses `asCopy: true` so `.zip` files remain tappable across every iPadOS File Provider
+/// (where `asCopy: false` grays out archives in Downloads / third-party providers).
+/// The temporary copy in `tmp/` is deleted automatically after extraction or cancellation.
+/// For large multi-GB archives (e.g. 30 GB), use `DesktopZipFolderPicker` or place the
+/// archive in the `mdeck` Documents folder for zero-copy streaming.
+private struct DesktopZipDocumentPicker: UIViewControllerRepresentable {
+    var onPick: (URL) -> Void
+    var onCancel: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPick: onPick, onCancel: onCancel)
+    }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(
+            forOpeningContentTypes: DesktopZipImport.allowedPickerContentTypes,
+            asCopy: true
+        )
+        picker.allowsMultipleSelection = false
+        picker.shouldShowFileExtensions = true
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {
+        context.coordinator.onPick = onPick
+        context.coordinator.onCancel = onCancel
+    }
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        var onPick: (URL) -> Void
+        var onCancel: () -> Void
+
+        init(onPick: @escaping (URL) -> Void, onCancel: @escaping () -> Void) {
+            self.onPick = onPick
+            self.onCancel = onCancel
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            guard let url = urls.first else {
+                onCancel()
+                return
+            }
+            onPick(url)
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            onCancel()
+        }
+    }
+}
+
+/// Native folder picker (`[.folder]`) for zero-copy streaming of large (e.g. 30 GB) `.zip`
+/// archives. Folders always grant in-place security-scoped access on iOS without copying
+/// files into `tmp/`.
+private struct DesktopZipFolderPicker: UIViewControllerRepresentable {
+    var onPick: (URL) -> Void
+    var onCancel: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPick: onPick, onCancel: onCancel)
+    }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder])
+        picker.allowsMultipleSelection = false
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {
+        context.coordinator.onPick = onPick
+        context.coordinator.onCancel = onCancel
+    }
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        var onPick: (URL) -> Void
+        var onCancel: () -> Void
+
+        init(onPick: @escaping (URL) -> Void, onCancel: @escaping () -> Void) {
+            self.onPick = onPick
+            self.onCancel = onCancel
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            guard let url = urls.first else {
+                onCancel()
+                return
+            }
+            onPick(url)
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            onCancel()
+        }
+    }
+}
+
+private final class DesktopZipProgressCoalescer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var latestDone: UInt64 = 0
+    private var latestTotal: UInt64 = 0
+    private var scheduled = false
+    private let deliver: @MainActor (UInt64, UInt64) -> Void
+
+    init(deliver: @escaping @MainActor (UInt64, UInt64) -> Void) {
+        self.deliver = deliver
+    }
+
+    func push(done: UInt64, total: UInt64) {
+        lock.lock()
+        latestDone = done
+        latestTotal = total
+        if scheduled {
+            lock.unlock()
+            return
+        }
+        scheduled = true
+        lock.unlock()
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let d = self.latestDone
+            let t = self.latestTotal
+            self.scheduled = false
+            self.lock.unlock()
+            MainActor.assumeIsolated {
+                self.deliver(d, t)
+            }
+        }
+    }
+}
+
 struct DesktopZipImporterSheet: View {
     var onAddToLibrary: ((URL) -> Void)?
     var onOpenDesktop: (() -> Void)?
 
     @Environment(\.dismiss) private var dismiss
-    @State private var showFilePicker = false
+    @State private var activeModal: DesktopZipModal?
     @State private var unpackTask: Task<Void, Never>?
+    @State private var browseTask: Task<Void, Never>?
+    @State private var unpackGeneration = 0
+    @State private var savedIdleTimerDisabled: Bool?
     @State private var unpacking = false
+    @State private var loadingFolder = false
     @State private var unpackArchiveName = ""
     @State private var unpackDoneBytes: UInt64 = 0
     @State private var unpackTotalBytes: UInt64 = 0
@@ -666,8 +1376,16 @@ struct DesktopZipImporterSheet: View {
     @State private var currentItems: [DesktopZipImport.BrowseItem] = []
     @State private var suggestedExecutables: [URL] = []
     @State private var existingImports: [URL] = []
+    @State private var mdeckFolderZips: [DesktopZipImport.ZipArchiveItem] = []
 
-    @State private var pendingSelection: PendingShortcutSelection?
+    @State private var pickedFolderRoot: URL?
+    @State private var pickedFolderAccessed = false
+    @State private var pickedFolderCurrent: URL?
+    @State private var pickedFolderZips: [DesktopZipImport.ZipArchiveItem] = []
+    @State private var pickedFolderSubdirs: [URL] = []
+    @State private var loadingPickedFolder = false
+    @State private var pickedFolderScanTask: Task<Void, Never>?
+
     @State private var shortcutNameInput = ""
     @State private var alsoAddToLibrary = false
     @State private var createdShortcuts: [DesktopZipImport.ShortcutResult] = []
@@ -682,6 +1400,12 @@ struct DesktopZipImporterSheet: View {
                     unpackingSection
                 } else if let root = rootFolder, let current = currentFolder {
                     browsingHeaderSection(root: root, current: current)
+                    if let errorMessage {
+                        Section {
+                            Text(errorMessage)
+                                .foregroundStyle(.red)
+                        }
+                    }
                     if !createdShortcuts.isEmpty {
                         createdShortcutsSection
                     }
@@ -691,17 +1415,23 @@ struct DesktopZipImporterSheet: View {
                     directoryItemsSection(root: root, current: current)
                 } else {
                     importEntrySection
+                    if let errorMessage {
+                        Section {
+                            Text(errorMessage)
+                                .foregroundStyle(.red)
+                        }
+                    }
+                    if let folderRoot = pickedFolderRoot, let folderCur = pickedFolderCurrent {
+                        pickedFolderSection(root: folderRoot, current: folderCur)
+                    }
+                    if !mdeckFolderZips.isEmpty {
+                        mdeckFolderZipsSection
+                    }
                     if !createdShortcuts.isEmpty {
                         createdShortcutsSection
                     }
                     if !existingImports.isEmpty {
                         existingImportsSection
-                    }
-                }
-                if let errorMessage {
-                    Section {
-                        Text(errorMessage)
-                            .foregroundStyle(.red)
                     }
                 }
             }
@@ -726,26 +1456,56 @@ struct DesktopZipImporterSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") {
                         unpackTask?.cancel()
+                        browseTask?.cancel()
+                        pickedFolderScanTask?.cancel()
+                        releasePickedFolderAccess()
+                        restoreIdleTimer()
                         dismiss()
                     }
                 }
             }
-            .fileImporter(
-                isPresented: $showFilePicker,
-                allowedContentTypes: [.zip],
-                allowsMultipleSelection: false
-            ) { result in
-                handlePickedFile(result)
-            }
-            .sheet(item: $pendingSelection) { selection in
+        }
+        .sheet(item: $activeModal) { modal in
+            switch modal {
+            case .filePicker:
+                DesktopZipDocumentPicker(
+                    onPick: { url in
+                        activeModal = nil
+                        startUnpack(url, removeTempCopy: true, scopeFolder: nil)
+                    },
+                    onCancel: {
+                        activeModal = nil
+                    }
+                )
+                .ignoresSafeArea()
+            case .folderPicker:
+                DesktopZipFolderPicker(
+                    onPick: { folderURL in
+                        activeModal = nil
+                        selectSourceFolder(folderURL)
+                    },
+                    onCancel: {
+                        activeModal = nil
+                    }
+                )
+                .ignoresSafeArea()
+            case .shortcut(let selection):
                 shortcutConfirmSheet(selection)
             }
-            .onAppear {
-                refreshExistingImports()
+        }
+        .onAppear {
+            if !unpacking {
+                runOrphanCleanupInBackground()
             }
-            .onDisappear {
-                unpackTask?.cancel()
-            }
+            refreshExistingImports()
+            refreshMdeckFolderZips()
+        }
+        .onDisappear {
+            unpackTask?.cancel()
+            browseTask?.cancel()
+            pickedFolderScanTask?.cancel()
+            releasePickedFolderAccess()
+            restoreIdleTimer()
         }
     }
 
@@ -755,13 +1515,120 @@ struct DesktopZipImporterSheet: View {
         Section {
             Button {
                 errorMessage = nil
-                showFilePicker = true
+                activeModal = .folderPicker
             } label: {
-                Label("Choose ZIP file", systemImage: "doc.zipper")
+                Label("Choose folder with ZIP (zero-copy)", systemImage: "folder.badge.plus")
                     .font(.headline)
             }
+
+            Button {
+                errorMessage = nil
+                activeModal = .filePicker
+            } label: {
+                Label("Choose ZIP file", systemImage: "doc.zipper")
+            }
         } footer: {
-            Text("Unpacks the selected .zip into C:\\Imported, then lets you pick any folder or file inside to place a shortcut on the Windows desktop.")
+            Text("For large ZIP archives (e.g. 10–30 GB), choose the folder containing the ZIP or move the .zip into On My iPad → mdeck for zero-copy extraction. Single-file selection creates a temporary copy and works best for smaller archives.")
+        }
+    }
+
+    private func pickedFolderSection(root: URL, current: URL) -> some View {
+        Section {
+            HStack(spacing: 10) {
+                Image(systemName: "folder.fill")
+                    .foregroundStyle(.blue)
+                Text(current.lastPathComponent)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                Spacer()
+                if current.standardizedFileURL != root.standardizedFileURL {
+                    Button("Parent folder") {
+                        scanPickedFolder(current.deletingLastPathComponent())
+                    }
+                    .font(.caption)
+                }
+                Button("Close") {
+                    releasePickedFolderAccess()
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+
+            if loadingPickedFolder {
+                ProgressView()
+            } else if pickedFolderZips.isEmpty && pickedFolderSubdirs.isEmpty {
+                Text("No .zip files found in this folder.")
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(pickedFolderZips) { item in
+                    Button {
+                        startUnpack(item.url, removeTempCopy: false, scopeFolder: root)
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "doc.zipper")
+                                .foregroundStyle(.tint)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(item.name)
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Text(DesktopZipImport.formatBytes(item.sizeBytes))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Text("Unpack")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tint)
+                        }
+                    }
+                }
+                ForEach(pickedFolderSubdirs, id: \.path) { subdir in
+                    Button {
+                        scanPickedFolder(subdir)
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "folder.fill")
+                                .foregroundStyle(.blue)
+                            Text(subdir.lastPathComponent)
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                }
+            }
+        } header: {
+            Text("ZIP files in selected folder (zero-copy)")
+        }
+    }
+
+    private var mdeckFolderZipsSection: some View {
+        Section("ZIP files in mdeck folder (zero-copy)") {
+            ForEach(mdeckFolderZips) { item in
+                Button {
+                    startUnpack(item.url, removeTempCopy: false, scopeFolder: nil)
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "doc.zipper")
+                            .foregroundStyle(.tint)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.name)
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Text(DesktopZipImport.formatBytes(item.sizeBytes))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Text("Unpack")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.tint)
+                    }
+                }
+            }
         }
     }
 
@@ -789,6 +1656,7 @@ struct DesktopZipImporterSheet: View {
             Button(role: .destructive) {
                 unpackTask?.cancel()
                 unpacking = false
+                restoreIdleTimer()
             } label: {
                 Text("Cancel")
             }
@@ -830,7 +1698,11 @@ struct DesktopZipImporterSheet: View {
 
             Button {
                 errorMessage = nil
-                showFilePicker = true
+                rootFolder = nil
+                currentFolder = nil
+                unpackResult = nil
+                refreshExistingImports()
+                refreshMdeckFolderZips()
             } label: {
                 Label("Import another ZIP", systemImage: "doc.zipper")
             }
@@ -865,7 +1737,9 @@ struct DesktopZipImporterSheet: View {
 
     private func directoryItemsSection(root: URL, current: URL) -> some View {
         Section("Folders & files") {
-            if currentItems.isEmpty {
+            if loadingFolder {
+                ProgressView()
+            } else if currentItems.isEmpty {
                 Text("This folder is empty.")
                     .foregroundStyle(.secondary)
             } else {
@@ -1035,7 +1909,7 @@ struct DesktopZipImporterSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { pendingSelection = nil }
+                    Button("Cancel") { activeModal = nil }
                 }
             }
         }
@@ -1044,27 +1918,150 @@ struct DesktopZipImporterSheet: View {
 
     // MARK: - Actions
 
+    private func acquireIdleTimer() {
+        if savedIdleTimerDisabled == nil {
+            savedIdleTimerDisabled = UIApplication.shared.isIdleTimerDisabled
+        }
+        UIApplication.shared.isIdleTimerDisabled = true
+    }
+
+    private func restoreIdleTimer() {
+        if let saved = savedIdleTimerDisabled {
+            UIApplication.shared.isIdleTimerDisabled = saved
+            savedIdleTimerDisabled = nil
+        }
+    }
+
+    private func runOrphanCleanupInBackground() {
+        let drive = driveURL
+        Task.detached(priority: .utility) {
+            let report = DesktopZipImport.cleanupOrphanedArtifacts(in: drive)
+            if report.removedItems > 0 || report.reclaimedBytes > 0 {
+                LogStore.shared.log(
+                    "[zip-import] reclaimed \(DesktopZipImport.formatBytes(report.reclaimedBytes)) of orphaned staging/temp files (\(report.removedItems) items)"
+                )
+            }
+        }
+    }
+
+    private func refreshMdeckFolderZips() {
+        Task {
+            let zips = await Task.detached(priority: .userInitiated) {
+                DesktopZipImport.listMdeckDocumentsZips()
+            }.value
+            mdeckFolderZips = zips
+        }
+    }
+
+    private func selectSourceFolder(_ folderURL: URL) {
+        releasePickedFolderAccess()
+        errorMessage = nil
+        pickedFolderAccessed = folderURL.startAccessingSecurityScopedResource()
+        pickedFolderRoot = folderURL
+        scanPickedFolder(folderURL)
+    }
+
+    private func scanPickedFolder(_ folderURL: URL) {
+        pickedFolderScanTask?.cancel()
+        pickedFolderCurrent = folderURL
+        pickedFolderZips = []
+        pickedFolderSubdirs = []
+        loadingPickedFolder = true
+        let rootForScope = pickedFolderRoot
+        pickedFolderScanTask = Task {
+            let worker = Task.detached(priority: .userInitiated) {
+                let accessed = rootForScope?.startAccessingSecurityScopedResource() ?? false
+                defer { if accessed { rootForScope?.stopAccessingSecurityScopedResource() } }
+                let zips = DesktopZipImport.listZipArchives(in: folderURL)
+                let dirs = DesktopZipImport.listSubdirectories(in: folderURL)
+                return (zips, dirs)
+            }
+            let (zips, dirs) = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+            guard !Task.isCancelled, pickedFolderCurrent == folderURL else { return }
+            pickedFolderZips = zips
+            pickedFolderSubdirs = dirs
+            loadingPickedFolder = false
+        }
+    }
+
+    private func releasePickedFolderAccess() {
+        pickedFolderScanTask?.cancel()
+        if pickedFolderAccessed, let root = pickedFolderRoot {
+            root.stopAccessingSecurityScopedResource()
+        }
+        pickedFolderAccessed = false
+        pickedFolderRoot = nil
+        pickedFolderCurrent = nil
+        pickedFolderZips = []
+        pickedFolderSubdirs = []
+        loadingPickedFolder = false
+    }
+
     private func refreshExistingImports() {
-        existingImports = DesktopZipImport.importedFolders(in: driveURL)
+        let drive = driveURL
+        Task {
+            let folders = await Task.detached(priority: .userInitiated) {
+                DesktopZipImport.importedFolders(in: drive)
+            }.value
+            existingImports = folders
+        }
     }
 
     private func browseExisting(_ folder: URL) {
+        browseTask?.cancel()
         errorMessage = nil
         unpackResult = nil
         rootFolder = folder
-        suggestedExecutables = DesktopZipImport.findSuggestedExecutables(in: folder)
-        openFolder(folder)
+        currentFolder = folder
+        currentItems = []
+        suggestedExecutables = []
+        loadingFolder = true
+        browseTask = Task {
+            let worker = Task.detached(priority: .userInitiated) {
+                let items = DesktopZipImport.listDirectory(folder)
+                let exes = DesktopZipImport.findSuggestedExecutables(in: folder)
+                return (items, exes)
+            }
+            let (items, exes) = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+            guard !Task.isCancelled, currentFolder == folder else { return }
+            currentItems = items
+            suggestedExecutables = exes
+            loadingFolder = false
+        }
     }
 
     private func openFolder(_ folder: URL) {
+        browseTask?.cancel()
         currentFolder = folder
-        currentItems = DesktopZipImport.listDirectory(folder)
+        currentItems = []
+        loadingFolder = true
+        browseTask = Task {
+            let worker = Task.detached(priority: .userInitiated) {
+                DesktopZipImport.listDirectory(folder)
+            }
+            let items = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+            guard !Task.isCancelled, currentFolder == folder else { return }
+            currentItems = items
+            loadingFolder = false
+        }
     }
 
     private func selectForShortcut(url: URL, isDirectory: Bool, isExecutable: Bool) {
         shortcutNameInput = DesktopZipImport.defaultShortcutName(for: url, isDirectory: isDirectory)
         alsoAddToLibrary = false
-        pendingSelection = PendingShortcutSelection(url: url, isDirectory: isDirectory, isExecutable: isExecutable)
+        activeModal = .shortcut(PendingShortcutSelection(url: url, isDirectory: isDirectory, isExecutable: isExecutable))
     }
 
     private func confirmShortcut(_ selection: PendingShortcutSelection) {
@@ -1079,62 +2076,73 @@ struct DesktopZipImporterSheet: View {
             if alsoAddToLibrary && selection.isExecutable {
                 onAddToLibrary?(selection.url)
             }
-            pendingSelection = nil
+            activeModal = nil
             errorMessage = nil
         } catch {
-            pendingSelection = nil
+            activeModal = nil
             errorMessage = error.localizedDescription
         }
     }
 
-    private func handlePickedFile(_ result: Result<[URL], Error>) {
-        switch result {
-        case .failure(let error):
-            errorMessage = error.localizedDescription
-        case .success(let urls):
-            guard let url = urls.first else { return }
-            startUnpack(url)
-        }
-    }
-
-    private func startUnpack(_ sourceURL: URL) {
+    private func startUnpack(_ sourceURL: URL, removeTempCopy: Bool, scopeFolder: URL?) {
         unpackTask?.cancel()
+        unpackGeneration += 1
+        let myGen = unpackGeneration
         errorMessage = nil
         unpacking = true
         unpackArchiveName = sourceURL.lastPathComponent
         unpackDoneBytes = 0
         unpackTotalBytes = 0
+        acquireIdleTimer()
 
         let drive = driveURL
+        let coalescer = DesktopZipProgressCoalescer { done, total in
+            guard unpackGeneration == myGen, unpacking else { return }
+            unpackDoneBytes = done
+            unpackTotalBytes = total
+        }
         unpackTask = Task {
+            defer {
+                if unpackGeneration == myGen {
+                    restoreIdleTimer()
+                }
+            }
             do {
-                let unpacked = try await Task.detached(priority: .userInitiated) { () throws -> DesktopZipImport.UnpackResult in
-                    let accessed = sourceURL.startAccessingSecurityScopedResource()
-                    defer { if accessed { sourceURL.stopAccessingSecurityScopedResource() } }
-                    var lastReport = Date.distantPast
-                    return try DesktopZipImport.unpack(sourceURL, into: drive) { done, total in
-                        let now = Date()
-                        if done >= total || now.timeIntervalSince(lastReport) >= 0.08 {
-                            lastReport = now
-                            Task { @MainActor in
-                                unpackDoneBytes = done
-                                unpackTotalBytes = total
-                            }
+                let worker = Task.detached(priority: .userInitiated) { () throws -> DesktopZipImport.UnpackResult in
+                    let folderAccessed = scopeFolder?.startAccessingSecurityScopedResource() ?? false
+                    let fileAccessed = sourceURL.startAccessingSecurityScopedResource()
+                    defer {
+                        if fileAccessed { sourceURL.stopAccessingSecurityScopedResource() }
+                        if folderAccessed { scopeFolder?.stopAccessingSecurityScopedResource() }
+                        if removeTempCopy {
+                            DesktopZipImport.removeTemporaryPickedFileIfNeeded(sourceURL)
                         }
                     }
-                }.value
+                    return try DesktopZipImport.coordinatedUnpack(sourceURL, into: drive) { done, total in
+                        coalescer.push(done: done, total: total)
+                    }
+                }
+                let unpacked = try await withTaskCancellationHandler {
+                    try await worker.value
+                } onCancel: {
+                    worker.cancel()
+                }
+                guard unpackGeneration == myGen else { return }
                 unpacking = false
                 unpackResult = unpacked
                 rootFolder = unpacked.rootFolder
                 suggestedExecutables = unpacked.suggestedExecutables
                 openFolder(unpacked.rootFolder)
                 refreshExistingImports()
+                refreshMdeckFolderZips()
                 LogStore.shared.log("[zip-import] unpacked \(sourceURL.lastPathComponent) -> \(unpacked.rootFolder.lastPathComponent) (\(unpacked.fileCount) files, \(unpacked.totalBytes) bytes)")
             } catch is CancellationError {
-                unpacking = false
+                if unpackGeneration == myGen { unpacking = false }
             } catch {
-                unpacking = false
-                errorMessage = error.localizedDescription
+                if unpackGeneration == myGen {
+                    unpacking = false
+                    errorMessage = error.localizedDescription
+                }
             }
         }
     }

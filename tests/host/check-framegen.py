@@ -21,13 +21,23 @@ def run(*args, **kwargs):
 def main():
     header = HEADER.read_text()
     source = SOURCE.read_text()
-    for token in ("madeira_fg_pacing_v2(", "madeira_fg_pacing(", "madeira_fg_decoupled_times(", "madeira_fg_adaptive_sample(", "madeira_fg_adaptive_high_fps_bypass(", "madeira_fg_adaptive_pace_mode(", "madeira_fg_adaptive_pace_active(", "madeira_fg_adaptive_skip_synth(", "madeira_fg_adaptive_refresh(", "void madeira_fg_release_memory(void);"):
+    for token in ("madeira_fg_pacing_v2(", "madeira_fg_pacing(", "madeira_fg_decoupled_times(", "madeira_fg_adaptive_sample(", "madeira_fg_adaptive_high_fps_bypass(", "madeira_fg_adaptive_pace_mode(", "madeira_fg_adaptive_pace_active(", "madeira_fg_adaptive_skip_synth(", "madeira_fg_adaptive_refresh(", "void madeira_fg_release_memory(void);", "int madeira_fg_is_vt_supported(void);"):
         assert token in header, f"missing {token} in MadeiraFrameGen.h"
+    bridging = (ROOT / "app/Madeira/Madeira-Bridging-Header.h").read_text()
+    assert "int madeira_fg_is_vt_supported(void);" in bridging, "missing madeira_fg_is_vt_supported in Bridging-Header"
     for token in (
         "#if TARGET_OS_IOS",
         "#import <UIKit/UIKit.h>",
         "UIApplicationDidReceiveMemoryWarningNotification",
         "void madeira_fg_release_memory(void)",
+        "int madeira_fg_is_vt_supported(void)",
+        "VTLowLatencyFrameInterpolationConfiguration",
+        "VTFrameProcessor",
+        "MadeiraFGDisplayLinkDriver",
+        "MadeiraFGDisplayThread",
+        "vt=1 vt_ms=",
+        "vt=2 vt_ms=",
+        "disp_hz=",
         "[framegen] released GPU textures (memory pressure / idle)",
         "lastExtraWait",
         "waitStreak",
@@ -50,14 +60,48 @@ def main():
         ".disableSharpen = needUpscale ? 1 : 0",
         "NSProcessInfoThermalStateDidChangeNotification",
         "thermal=%s pace=%d",
+        # Build 126: ANE working-size cap, 1-pass AI present, async Mode 4 midpoint.
+        "static BOOL vtComputeWorkingSize(",
+        "kVTCapDim = 960, kVTCapPixels = 960 * 540",
+        "kVTOutputSlotsMax = kAdaptiveSlots",
+        "initWithFrameWidth:(NSInteger)s->vtWidth",
+        "numberOfInterpolatedFrames:1]",
+        "VT ANE session ready (%lux%lu mode=%d load=%.1f ms vt_res=%lux%lu)",
+        "pace=%d vt_res=%lux%lu vt_mid=%llu/%llu",
+        "mode=%d decoupled=1 vt_res=%lux%lu",
+        "\"madeira.framegen.vtasync\"",
+        "static void vtLaunchAsyncMidpoint(",
+        "[proc processWithParameters:vtParams",
+        "completionHandler:^(",
+        "static void renderAdaptiveTickVT(",
+        "slotMidReady[kAdaptiveSlots]",
+        "slotMidSeq[kAdaptiveSlots]",
+        "adaptLastPresentedMidSeq",
+        "atomic_bool vtAsyncInFlight",
+        "_Atomic uint64_t vtMidShown, vtAsyncBusy",
+        "uint64_t prevSeq = (prevSlot >= 0) ? s->slotSeq[prevSlot] : 0;",
+        "BOOL pixelArtTwoPass = needUpscale && madeira_fsr_is_pixel_art_backend && madeira_fsr_is_pixel_art_backend();",
     ):
         assert token in source, f"missing {token} in MadeiraFrameGen.m"
+    # The 120 Hz DisplayLink must never encode ANE work into its command buffer again.
+    for banned in ("processWithCommandBuffer:dispCb", "numberOfInterpolatedFrames:numInterp", "(fgMode == 4) ? 2 : 1"):
+        assert banned not in source, f"stale {banned} in MadeiraFrameGen.m"
+    # Mode 2 keeps its 1-pass synth; Mode 3 and Mode 4 AI frames now share the same rule.
+    assert source.count("BOOL pixelArtTwoPass = needUpscale && madeira_fsr_is_pixel_art_backend && madeira_fsr_is_pixel_art_backend();") == 3
+    # Lock separation: vtBeginUse (vtMu) is only reached after adaptMu is released.
+    ready_cb = source.split("if (launchAsyncVT) {", 1)
+    assert len(ready_cb) == 2 and "pthread_mutex_unlock(&state->adaptMu);\n        if (launchAsyncVT) {" in source
+    # No new environment variables (ConfigCatalog.generated.swift must not drift).
+    assert set(re.findall(r'getenv\("(\w+)"\)', source)) == {
+        "MADEIRA_FRAMEGEN", "MADEIRA_FRAMEGEN_ADAPTIVE_PACE"}, re.findall(r'getenv\("(\w+)"\)', source)
+    assert source.count("getenv(") == 4
     block = source.split("// === MADEIRA_FRAMEGEN_MSL_BEGIN ===")[1].split("// === MADEIRA_FRAMEGEN_MSL_END ===")[0]
     msl = "".join(ast.literal_eval(line.strip().removesuffix(";"))
                   for line in block.splitlines() if line.lstrip().startswith('"'))
     names = re.findall(r"(?:kernel|vertex|fragment)\s+\w+\s+(fg_\w+)\(", msl)
-    assert len(names) == 12, names
-    for expected in ("fg_luma_down", "fg_hud_dilate", "fg_motion_upsample", "fg_adaptive_synth"):
+    assert len(names) == 14, names
+    for expected in ("fg_luma_down", "fg_hud_dilate", "fg_motion_upsample", "fg_adaptive_synth",
+                     "fg_bgra_to_nv12", "fg_nv12_present_frag"):
         assert expected in names, names
     assert "y+=2" in msl and "base+float2(x,y)" in msl
     assert "any(robust!=base) && best>0.035" in msl
@@ -66,6 +110,11 @@ def main():
     assert "float2 cands[2]={v0,vBwd}" in adaptive and "offs[4]" not in adaptive
     assert "texture2d<half,access::sample> prevCol" in adaptive
     assert "for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) { float2 v=robust+" in msl
+    nv12 = msl.split("kernel void fg_bgra_to_nv12", 1)[1].split("constant bool kDstSrgb", 1)[0]
+    assert "texture2d<float,access::sample> src" in nv12 and "access::read> src" not in nv12
+    assert "src.sample(sLin,(float2(p)+0.5)*invY)" in nv12
+    present = msl.split("fragment float4 fg_nv12_present_frag", 1)[1]
+    assert "realCur.sample(sLin,in.uv)" in present and "sNear" not in present
     # Both source files must remain independently linkable with weak hooks.
     for hook in ("take_deferred", "has_deferred", "is_upscaling_active", "encode_to_output", "copy_flip_y", "is_pixel_art_backend"):
         assert re.search(r"extern int madeira_fsr_" + hook + r"\([^;]+__attribute__\(\(weak\)\)", source)
@@ -129,6 +178,7 @@ int main(void) {
         run("xcrun", "-sdk", "macosx", "clang", "-fobjc-arc", "-Wall", "-Wextra", "-Werror",
             SOURCE, ROOT / "tests/host/framegen-gpu.m", "-framework", "Foundation", "-framework", "Metal",
             "-framework", "MetalFX", "-framework", "QuartzCore",
+            "-framework", "VideoToolbox", "-framework", "CoreVideo",
             # Darwin requires -U for weak imports absent from every linked image.
             # Keep an exact allow-list; ordinary undefined symbols remain errors.
             *[f"-Wl,-U,_madeira_fsr_{hook}" for hook in
@@ -138,8 +188,15 @@ int main(void) {
         run("xcrun", "-sdk", "macosx", "clang", "-fobjc-arc", "-Wall", "-Wextra", "-Werror",
             ROOT / "tests/host/framegen-handoff-gpu.m", ROOT / "app/Madeira/Winios/MadeiraFSR1.m",
             "-framework", "Foundation", "-framework", "Metal", "-framework", "MetalFX",
-            "-framework", "QuartzCore", "-o", tmp / "handoff-gpu")
+            "-framework", "QuartzCore", "-framework", "VideoToolbox", "-framework", "CoreVideo",
+            "-o", tmp / "handoff-gpu")
         run(tmp / "handoff-gpu")
+        run("xcrun", "-sdk", "macosx", "clang", "-fobjc-arc", "-Wall", "-Wextra", "-Werror",
+            ROOT / "tests/host/framegen-vt-gpu.m", ROOT / "app/Madeira/Winios/MadeiraFSR1.m",
+            "-framework", "Foundation", "-framework", "Metal", "-framework", "MetalFX",
+            "-framework", "QuartzCore", "-framework", "VideoToolbox", "-framework", "CoreVideo",
+            "-o", tmp / "vt-gpu")
+        run(tmp / "vt-gpu")
         sandbox = tmp / "dxmt"
         sandbox.mkdir()
         archive = subprocess.check_output(["git", "-C", str(ROOT / "dxmt"), "archive", "HEAD"])
@@ -159,7 +216,7 @@ int main(void) {
             assert "_madeira_fg_hook_" + hook in symbols
         assert "_madeira_fg_should_skip_deferred_present_pass" in symbols
     assert not subprocess.check_output(["git", "-C", str(ROOT / "dxmt"), "status", "--porcelain"], text=True)
-    print("PASS: exact 12 production shaders, iOS ARC, native Metal GPU, high-FPS hysteresis, pacer, patch stack, archive hooks")
+    print("PASS: exact 14 production shaders, iOS ARC, native Metal GPU + ANE VT (Modes 3 & 4 + BT.709 sRGB/non-sRGB, 960x540 ANE cap, 1-pass AI present, async Mode 4 midpoint), high-FPS hysteresis, pacer, patch stack, archive hooks")
 
 
 if __name__ == "__main__":

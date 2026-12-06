@@ -22,6 +22,11 @@ assert app_entry.index('AppEntryJIT.shared.requestAtAppEntry()') < app_entry.ind
 assert 'self.services.preparePool' in core and 'if case .success = result' in core
 assert '!enableInFlight, !probing, !releasing, pendingLaunch != nil' in core
 assert 'configuration: values' in swift and 'GameProfile(windowsPath: SteamClient.settingsWindowsExecutable).values' in swift
+adapter = swift[swift.index('// MARK: - Production adapter'):swift.index('struct AppEntryJITStatus: View')]
+assert adapter.index('StikJITHelper.allocatePool(') < adapter.index('StikJITHelper.bindEntryProbe()') < adapter.index('StikJITHelper.detachDebugger()')
+assert '[jit-entry-pool] detached debugger after A/B/C pool preparation' in adapter
+assert 'entitlementBadge("JIT", granted: debuggerAttached)' in content
+assert 'debuggerAttached = StikJITHelper.ready' in content
 assert project.count('/* AppEntryJIT.swift in Sources */') == 2
 assert project.count('/* AppEntryJITProbe.c in Sources */') == 2
 
@@ -216,6 +221,37 @@ extension AppEntryJIT.Services { static var live: Self { fatalError("live servic
         fake.completed(-3);fake.released()
         precondition(starts==beforeExecutionFailure && failures==failuresBeforeExecution+1 && model.state == .failed)
         print("PASS: an A/B/C execution failure during a queued launch is restored/sealed but refuses Wine startup")
+
+        // Entry-time proactive detach: debugger leaves during preparePool while ready/poolTaken remain true;
+        // probing still executes and passes post-detach and launch handoff never re-attaches.
+        var debuggerLive = false
+        var entryDetaches = 0
+        fake = Fake(); fake.automaticPool = false
+        var detachedServices = fake.services()
+        detachedServices.preparePool = { completion in
+            fake.prepares += 1
+            if debuggerLive { debuggerLive = false; entryDetaches += 1 }
+            fake.ready = true   // CS_DEBUGGED (sticky) && poolTaken
+            fake.attached = true // canProbe == poolTaken
+            completion(.success(()))
+        }
+        model = AppEntryJIT(services: detachedServices)
+        model.sceneChanged(active: true, allowed: true)
+        precondition(fake.enableCalls == 1)
+        debuggerLive = true
+        fake.enabled()
+        precondition(!debuggerLive && entryDetaches == 1 && fake.probes == 1 && fake.enableCalls == 1)
+        fake.completed(42)
+        precondition(model.state == .monitoring && model.successfulProbes == 1 && model.probeIsHealthy(at: .now))
+        fake.tick?()
+        precondition(fake.probes == 2 && fake.enableCalls == 1)
+        fake.completed(42)
+        let beforeDetachedLaunch = starts
+        precondition(model.deferLaunchUntilProbeFinishes({ starts += 1 }, failed: { _ in failures += 1 }))
+        precondition(fake.releases == 1)
+        fake.released()
+        precondition(starts == beforeDetachedLaunch + 1 && fake.enableCalls == 1 && entryDetaches == 1)
+        print("PASS: proactive entry detach keeps ready/poolTaken true, passes post-detach A/B/C probes and hands off to launch without re-attaching")
     }
 }
 '''

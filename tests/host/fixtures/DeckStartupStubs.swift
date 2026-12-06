@@ -124,6 +124,7 @@ enum StikJITHelper {
     static func requestedPoolMB(in values: [String: String]) -> Int { 896 }
     static func allocatePool(poolSize: Int, configuration: [String: String]) -> Int? { 1 }
     static func bindEntryProbe() -> Int64 { 0 }
+    @discardableResult static func detachDebugger() -> Bool { true }
 }
 enum MadeiraConfig { static func all() -> [String: String] { [:] } }
 struct GameProfile { let windowsPath: String; var values: [String: String] { [:] } }

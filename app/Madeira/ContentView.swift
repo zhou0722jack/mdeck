@@ -1308,7 +1308,7 @@ struct ContentView: View {
     /// Play without JIT: the start that waits for Enable JIT (jitReadyForLaunch).
     @State private var launchAfterJIT: (() -> Void)?
     @State private var entitlements: EntitlementStatus?
-    @State private var debuggerAttached = isDebuggerAttached()
+    @State private var debuggerAttached = StikJITHelper.ready
     @ObservedObject private var input = InputSettings.shared
     @State private var pointerPanel = false
     @State private var desktopSizeTick = 0   // ml1157: bumps after a Resolution pick
@@ -1707,7 +1707,7 @@ struct ContentView: View {
         .padding(.top, 4)
         .padding(.bottom, 8)
         .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { _ in
-            debuggerAttached = isDebuggerAttached()
+            debuggerAttached = StikJITHelper.ready
         }
     }
 

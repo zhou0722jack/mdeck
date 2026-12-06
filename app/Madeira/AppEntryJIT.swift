@@ -267,7 +267,19 @@ extension AppEntryJIT.Services {
                              reason = StikJITHelper.poolFailure ?? L("The JIT memory pool could not be prepared. Close and reopen mdeck, then enable JIT again.")
                          } else if binding != 0 {
                              reason = LF("The A/B/C JIT probe failed (%@). Check the log before retrying JIT.", String(binding))
-                         } else { reason = nil }
+                         } else {
+                             // Proactively detach as soon as the A/B/C pool is mapped and bound:
+                             // CS_DEBUGGED is sticky and neither the periodic probe nor Wine/FEX
+                             // needs a live debugger afterwards, so detaching here prevents
+                             // background StikDebug timeouts/disconnects from killing mdeck on Home.
+                             let dt0 = CFAbsoluteTimeGetCurrent()
+                             let detached = StikJITHelper.detachDebugger()
+                             let dms = (CFAbsoluteTimeGetCurrent() - dt0) * 1000.0
+                             if detached {
+                                 LogStore.shared.log(String(format: "[jit-entry-pool] detached debugger after A/B/C pool preparation (took %.0f ms)", dms))
+                             }
+                             reason = nil
+                         }
                          DispatchQueue.main.async {
                              if let reason {
                                  completion(.failure(NSError(domain: "MadeiraEntryJIT", code: -6,

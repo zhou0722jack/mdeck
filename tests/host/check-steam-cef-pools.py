@@ -160,6 +160,7 @@ enum StikJITHelper {
     static func requestedPoolMB(in values:[String:String])->Int { 1 }
     static func allocatePool(poolSize:Int,configuration:[String:String])->OpaquePointer? { nil }
     static func bindEntryProbe()->Int64 { 0 }
+    @discardableResult static func detachDebugger()->Bool { true }
 }
 func wine_process_is_running()->Int32 { 0 }
 func wineserver_is_running()->Int32 { 0 }

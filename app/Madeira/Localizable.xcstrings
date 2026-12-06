@@ -68863,6 +68863,271 @@
           }
         }
       }
+    },
+    "AI 2× (ANE)": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "KI 2× (ANE)"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "IA 2× (ANE)"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AI 2× (ANE)"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "IA 2× (ANE)"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ИИ 2× (ANE)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AI 2× (ANE)"
+          }
+        }
+      }
+    },
+    "AI Adaptive 120Hz (ANE)": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "KI Adaptiv 120 Hz (ANE)"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "IA Adaptativo 120 Hz (ANE)"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AI 가변 120Hz (ANE)"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "IA Adaptativo 120 Hz (ANE)"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ИИ Адаптивные 120 Гц (ANE)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AI 自适应 120Hz (ANE)"
+          }
+        }
+      }
+    },
+    "Apple Neural Engine AI 2× interpolation offloads frame generation from the GPU. Best paired with 540p or 720p render resolution and upscaling. Requires iOS 26 or later.": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "KI-2×-Interpolation über die Apple Neural Engine entlastet die GPU bei der Bildgenerierung. Am besten kombiniert mit 540p- oder 720p-Renderauflösung und Upscaling. Erfordert iOS 26 oder neuer."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La interpolación 2× por IA en el Apple Neural Engine descarga a la GPU de la generación de fotogramas. Ideal junto con una resolución de renderizado de 540p o 720p y reescalado. Requiere iOS 26 o posterior."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple Neural Engine 기반 AI 2× 보간으로 프레임 생성 작업을 GPU에서 오프로드합니다. 540p 또는 720p 렌더링 해상도와 업스케일링을 함께 사용하면 가장 좋습니다. iOS 26 이상이 필요합니다."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A interpolação 2× por IA no Apple Neural Engine alivia a GPU da geração de quadros. Funciona melhor com resolução de renderização de 540p ou 720p e upscaling. Requer iOS 26 ou posterior."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ИИ-интерполяция 2× на Apple Neural Engine разгружает GPU от генерации кадров. Лучше всего работает с разрешением рендеринга 540p или 720p и масштабированием. Требуется iOS 26 или новее."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "由 Apple 神经网络引擎执行 AI 2× 插帧，减轻 GPU 负担。建议搭配 540p 或 720p 渲染分辨率与超分辨率使用。需要 iOS 26 及以上系统。"
+          }
+        }
+      }
+    },
+    "Uncapped raw FPS with Apple Neural Engine AI interpolation up to 120 Hz, offloading GPU optical flow. Best paired with 540p or 720p render resolution and upscaling. Requires iOS 26 or later.": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unbegrenzte native FPS mit KI-Interpolation über die Apple Neural Engine bis 120 Hz, wodurch der Optical Flow von der GPU ausgelagert wird. Am besten kombiniert mit 540p- oder 720p-Renderauflösung und Upscaling. Erfordert iOS 26 oder neuer."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "FPS nativos sin límite con interpolación por IA en el Apple Neural Engine hasta 120 Hz, descargando el flujo óptico de la GPU. Ideal junto con una resolución de renderizado de 540p o 720p y reescalado. Requiere iOS 26 o posterior."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "원본 프레임 제한 없이 Apple Neural Engine AI 보간으로 최대 120Hz까지 채우며 GPU 옵티컬 플로우 부담을 줄입니다. 540p 또는 720p 렌더링 해상도와 업스케일링을 함께 사용하면 가장 좋습니다. iOS 26 이상이 필요합니다."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "FPS nativos sem limite com interpolação por IA no Apple Neural Engine até 120 Hz, aliviando o fluxo óptico da GPU. Funciona melhor com resolução de renderização de 540p ou 720p e upscaling. Requer iOS 26 ou posterior."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Неограниченный исходный FPS с ИИ-интерполяцией на Apple Neural Engine до 120 Гц, разгружающей GPU от расчёта оптического потока. Лучше всего работает с разрешением рендеринга 540p или 720p и масштабированием. Требуется iOS 26 или новее."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不限制原始帧率，由 Apple 神经网络引擎执行 AI 自适应插帧至 120 Hz，省去 GPU 光流开销。建议搭配 540p 或 720p 渲染分辨率与超分辨率使用。需要 iOS 26 及以上系统。"
+          }
+        }
+      }
+    },
+    "ANE AI synth": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ANE-KI-Synthese"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Síntesis IA (ANE)"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ANE AI 합성"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Síntese IA (ANE)"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ИИ-синтез ANE"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ANE AI 插帧耗时"
+          }
+        }
+      }
+    },
+    "Choose folder with ZIP (zero-copy)": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "从文件夹选择 ZIP（零拷贝）"
+          }
+        }
+      }
+    },
+    "For large ZIP archives (e.g. 10–30 GB), choose the folder containing the ZIP or move the .zip into On My iPad → mdeck for zero-copy extraction. Single-file selection creates a temporary copy and works best for smaller archives.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "大压缩包（如 10–30 GB）请使用「从文件夹选择 ZIP（零拷贝）」，或直接将 .zip 移入「我的 iPad → mdeck」目录零拷贝解压；单文件选择会生成临时副本，适合中小压缩包。"
+          }
+        }
+      }
+    },
+    "ZIP files in selected folder (zero-copy)": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "所选文件夹中的 ZIP（零拷贝）"
+          }
+        }
+      }
+    },
+    "ZIP files in mdeck folder (zero-copy)": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "mdeck 文件夹中的 ZIP（零拷贝）"
+          }
+        }
+      }
+    },
+    "No .zip files found in this folder.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此文件夹中未找到 .zip 文件。"
+          }
+        }
+      }
+    },
+    "Unpack": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "解压"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

@@ -171,12 +171,24 @@ enum LogAnalyzer {
             case off
             case adaptive
             case metalfx2x
+            case vt2x
+            case vtAdaptive
+
+            var isAdaptive: Bool {
+                self == .adaptive || self == .vtAdaptive
+            }
+
+            var isVT: Bool {
+                self == .vt2x || self == .vtAdaptive
+            }
 
             var title: String {
                 switch self {
                 case .off: return L("Off")
                 case .adaptive: return L("Adaptive (120 Hz)")
                 case .metalfx2x: return L("MetalFX 2x")
+                case .vt2x: return L("AI 2× (ANE)")
+                case .vtAdaptive: return L("AI Adaptive 120Hz (ANE)")
                 }
             }
         }
@@ -198,6 +210,9 @@ enum LogAnalyzer {
         let maxWaitMs: Double
         let avgGPUMs: Double?
         let avgDisplayGPUMs: Double?
+        let avgVTMs: Double?
+        let vtLoadMs: Double?
+        let avgDispHz: Double?
         let clamped: UInt64
         let dropped: UInt64
         let sceneCuts: UInt64
@@ -402,10 +417,12 @@ enum LogAnalyzer {
                 var timing: [String] = []
                 if let lag = fg.avgLagMs { timing.append(String(format: "avg lag %.1f ms", lag)) }
                 timing.append(String(format: "max wait %.1f ms", fg.maxWaitMs))
+                if let vt = fg.avgVTMs { timing.append(String(format: "vt %.1f ms", vt)) }
                 if let dgpu = fg.avgDisplayGPUMs { timing.append(String(format: "dgpu %.1f ms", dgpu)) }
                 if let gpu = fg.avgGPUMs { timing.append(String(format: "gpu %.1f ms", gpu)) }
+                if let dh = fg.avgDispHz { timing.append(String(format: "disp %.1f Hz", dh)) }
                 lines.append(timing.joined(separator: " | "))
-                if fg.mode == .adaptive {
+                if fg.mode.isAdaptive {
                     lines.append("Counters: real=\(fg.totalReal) shown=\(fg.totalShown) hi_bypass=\(fg.hiBypass) clamp=\(fg.clamped) drop=\(fg.dropped) dskip=\(fg.dispSkipped) pskip=\(fg.paceSkipped)")
                 } else {
                     lines.append("Counters: generated=\(fg.totalGenerated) frames=\(fg.totalFrames) drop=\(fg.dropped) scenecut=\(fg.sceneCuts) nodraw=\(fg.noDraw)")
@@ -599,6 +616,11 @@ enum LogAnalyzer {
         private var fgGPUCount = 0
         private var fgDispGPUSum = 0.0
         private var fgDispGPUCount = 0
+        private var fgVTMsSum = 0.0
+        private var fgVTMsCount = 0
+        private var fgVTLoadMs: Double?
+        private var fgDispHzSum = 0.0
+        private var fgDispHzCount = 0
         private var fgPaceEverEnabled = false
         private var fgLastPaceEnabled: Bool?
 
@@ -818,12 +840,22 @@ enum LogAnalyzer {
         private mutating func parseFrameGen(_ line: String) {
             guard let r = line.range(of: "[framegen] ") else { return }
             let body = String(line[r.upperBound...])
-            let isAdaptive = body.contains("adaptive=1") || body.contains(" real / ")
-            let isMetalFX2x = !isAdaptive && body.contains(" generated / ")
-            guard isAdaptive || isMetalFX2x else { return }
+            if let loadMs = LogAnalyzer.doubleAfter(body, marker: "vt_load_ms="), loadMs > 0 {
+                fgVTLoadMs = loadMs
+            }
+            let hasRealStats = body.contains(" real / ")
+            let hasGenStats = body.contains(" generated / ")
+            let isAdaptive = hasRealStats || (body.contains("adaptive=1") && body.contains(" / "))
+            let is2x = !isAdaptive && hasGenStats
+            guard isAdaptive || is2x else { return }
 
+            let vtKind = LogAnalyzer.intAfter(body, marker: "vt=") ?? 0
             fgSamples += 1
-            fgMode = isAdaptive ? .adaptive : .metalfx2x
+            if isAdaptive {
+                fgMode = vtKind == 2 ? .vtAdaptive : .adaptive
+            } else {
+                fgMode = vtKind == 1 ? .vt2x : .metalfx2x
+            }
 
             let firstCounter = LogAnalyzer.leadingUInt64(body[...]) ?? 0
             let frames = LogAnalyzer.uint64After(body, marker: " / ") ?? 0
@@ -845,7 +877,7 @@ enum LogAnalyzer {
 
             let dFrames = frames >= fgLastFrames ? frames - fgLastFrames : frames
             let dReal = isAdaptive ? (firstCounter >= fgLastReal ? firstCounter - fgLastReal : firstCounter) : 0
-            let dGen = isMetalFX2x ? (firstCounter >= fgLastGenerated ? firstCounter - fgLastGenerated : firstCounter) : 0
+            let dGen = is2x ? (firstCounter >= fgLastGenerated ? firstCounter - fgLastGenerated : firstCounter) : 0
             let dShown = shown >= fgLastShown ? shown - fgLastShown : shown
             let dClamp = clamp >= fgLastClamped ? clamp - fgLastClamped : clamp
             let dDrop = drop >= fgLastDropped ? drop - fgLastDropped : drop
@@ -899,6 +931,14 @@ enum LogAnalyzer {
             if let dgpu = LogAnalyzer.doubleAfter(body, marker: "dgpu="), dgpu > 0 {
                 fgDispGPUSum += dgpu
                 fgDispGPUCount += 1
+            }
+            if let vtMs = LogAnalyzer.doubleAfter(body, marker: "vt_ms="), vtMs > 0 {
+                fgVTMsSum += vtMs
+                fgVTMsCount += 1
+            }
+            if let dispHz = LogAnalyzer.doubleAfter(body, marker: "disp_hz="), dispHz > 0 {
+                fgDispHzSum += dispHz
+                fgDispHzCount += 1
             }
             if let th = LogAnalyzer.tokenAfter(body, marker: "thermal=", delimiters: [" ", ","]) {
                 let level = ThermalLevel.parse(th)
@@ -1274,7 +1314,7 @@ enum LogAnalyzer {
             guard fgSamples > 0 else { return nil }
             let mult: Double?
             switch fgMode {
-            case .adaptive:
+            case .adaptive, .vtAdaptive:
                 if fgActiveRealDeltaSum > 0 {
                     mult = Double(fgActiveShownDeltaSum) / Double(fgActiveRealDeltaSum)
                 } else if fgTotalReal > 0 && fgTotalShown > 0 {
@@ -1282,7 +1322,7 @@ enum LogAnalyzer {
                 } else {
                     mult = nil
                 }
-            case .metalfx2x:
+            case .metalfx2x, .vt2x:
                 mult = fgTotalFrames > 0 ? Double(fgTotalFrames + fgTotalGenerated) / Double(fgTotalFrames) : nil
             case .off:
                 mult = nil
@@ -1314,6 +1354,9 @@ enum LogAnalyzer {
                 maxWaitMs: fgMaxWait,
                 avgGPUMs: fgGPUCount > 0 ? fgGPUSum / Double(fgGPUCount) : nil,
                 avgDisplayGPUMs: fgDispGPUCount > 0 ? fgDispGPUSum / Double(fgDispGPUCount) : nil,
+                avgVTMs: fgVTMsCount > 0 ? fgVTMsSum / Double(fgVTMsCount) : nil,
+                vtLoadMs: fgVTLoadMs,
+                avgDispHz: fgDispHzCount > 0 ? fgDispHzSum / Double(fgDispHzCount) : nil,
                 clamped: fgTotalClamped,
                 dropped: fgTotalDropped,
                 sceneCuts: fgTotalSceneCuts,
@@ -1598,7 +1641,7 @@ enum LogAnalyzer {
 
         // 5. FrameGen status
         if let fg = frameGen {
-            let heavyClamp = fg.mode == .adaptive && fg.totalReal >= 200 && fg.clamped * 4 > fg.totalReal
+            let heavyClamp = fg.mode.isAdaptive && fg.totalReal >= 200 && fg.clamped * 4 > fg.totalReal
             if fg.maxWaitMs >= 5.0 || fg.dropped > 0 || heavyClamp {
                 out.append(Finding(
                     id: "framegen-pressure",
@@ -2047,10 +2090,13 @@ private struct LogAnalyzerView: View {
                 LabeledContent("Latency", value: String(format: "%.1f ms%@", lag, maxL))
             }
             LabeledContent("Drawable wait", value: String(format: "max %.1f ms", fg.maxWaitMs))
+            if let vt = fg.avgVTMs {
+                LabeledContent("ANE AI synth", value: String(format: "%.1f ms", vt))
+            }
             if let dgpu = fg.avgDisplayGPUMs {
                 LabeledContent("Display synth GPU", value: String(format: "%.1f ms", dgpu))
             }
-            if fg.mode == .adaptive {
+            if fg.mode.isAdaptive {
                 LabeledContent("Counters", value: "real \(fg.totalReal) · shown \(fg.totalShown) · bypass \(fg.hiBypass)")
                 LabeledContent("Pacing", value: "clamp \(fg.clamped) · drop \(fg.dropped) · dskip \(fg.dispSkipped) · pskip \(fg.paceSkipped)")
                 if let pace = fg.lastPaceEnabled {
