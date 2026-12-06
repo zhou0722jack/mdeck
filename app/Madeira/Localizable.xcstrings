@@ -69069,32 +69069,22 @@
         }
       }
     },
-    "Choose folder with ZIP (zero-copy)": {
+    "Read ZIPs in mdeck folder": {
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "从文件夹选择 ZIP（零拷贝）"
+            "value": "读取 mdeck 文件夹中的 ZIP"
           }
         }
       }
     },
-    "For large ZIP archives (e.g. 10–30 GB), choose the folder containing the ZIP or move the .zip into On My iPad → mdeck for zero-copy extraction. Single-file selection creates a temporary copy and works best for smaller archives.": {
+    "For large ZIP archives (e.g. 10–30 GB), move the .zip into On My iPad → mdeck and tap Read ZIPs in mdeck folder for zero-copy extraction. Single-file selection creates a temporary copy and works best for smaller archives.": {
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "大压缩包（如 10–30 GB）请使用「从文件夹选择 ZIP（零拷贝）」，或直接将 .zip 移入「我的 iPad → mdeck」目录零拷贝解压；单文件选择会生成临时副本，适合中小压缩包。"
-          }
-        }
-      }
-    },
-    "ZIP files in selected folder (zero-copy)": {
-      "localizations": {
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "所选文件夹中的 ZIP（零拷贝）"
+            "value": "大体积 ZIP（如 10–30 GB）请先移入「我的 iPad → mdeck」文件夹，再点击「读取 mdeck 文件夹中的 ZIP」进行零拷贝解压；选择单个文件会先生成临时副本，适合中小压缩包。"
           }
         }
       }
@@ -69109,12 +69099,12 @@
         }
       }
     },
-    "No .zip files found in this folder.": {
+    "No .zip files found in On My iPad → mdeck.": {
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "此文件夹中未找到 .zip 文件。"
+            "value": "「我的 iPad → mdeck」文件夹中未找到 .zip 文件。"
           }
         }
       }
@@ -69125,6 +69115,963 @@
           "stringUnit": {
             "state": "translated",
             "value": "解压"
+          }
+        }
+      }
+    },
+    "Metal: 4,000 same-state draws": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Metal：4,000 次相同状态 Draw"
+          }
+        }
+      }
+    },
+    "Metal: 3,000 state-churn draws": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Metal：3,000 次状态切换 Draw"
+          }
+        }
+      }
+    },
+    "Metal: FP32 ray-march ALU": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Metal：FP32 光线步进 ALU"
+          }
+        }
+      }
+    },
+    "Metal: FP16 ray-march ALU": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Metal：FP16 光线步进 ALU"
+          }
+        }
+      }
+    },
+    "Metal: texture bandwidth": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Metal：纹理带宽"
+          }
+        }
+      }
+    },
+    "ANE frame interpolation %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ANE 插帧推理 %@"
+          }
+        }
+      }
+    },
+    "Finished": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已完成"
+          }
+        }
+      }
+    },
+    "4,000 same-state draws (CPU)": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "4,000 次相同状态 Draw（CPU）"
+          }
+        }
+      }
+    },
+    "3,000 state-churn draws (CPU)": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "3,000 次状态切换 Draw（CPU）"
+          }
+        }
+      }
+    },
+    "Ray-march ALU (GPU)": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "光线步进 ALU（GPU）"
+          }
+        }
+      }
+    },
+    "Texture bandwidth": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "纹理带宽"
+          }
+        }
+      }
+    },
+    "Bottleneck: CPU (FEX translation + D3D11 submission)": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "瓶颈：CPU（FEX 翻译 + D3D11 提交）"
+          }
+        }
+      }
+    },
+    "Bottleneck: GPU (shading / fill rate)": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "瓶颈：GPU（着色 / 填充率）"
+          }
+        }
+      }
+    },
+    "Bottleneck: balanced between CPU and GPU": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "瓶颈：CPU 与 GPU 基本均衡"
+          }
+        }
+      }
+    },
+    "Run the full-stack benchmark to diagnose the bottleneck.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "运行全栈基准测试后即可诊断瓶颈。"
+          }
+        }
+      }
+    },
+    "Bottleneck: unknown (the 3D scene stage did not finish)": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "瓶颈：未知（3D 场景阶段未完成）"
+          }
+        }
+      }
+    },
+    "CPU submit %.0f%% of the frame": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CPU 提交占帧时间 %.0f%%"
+          }
+        }
+      }
+    },
+    "Lower draw-call heavy settings first (view distance, shadows, crowds): every draw pays the FEX + DXMT translation.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "优先降低 Draw Call 密集的画质选项（视距、阴影、人群密度）：每次 Draw 都要付出 FEX + DXMT 翻译开销。"
+          }
+        }
+      }
+    },
+    "Try FEX TSO=0 for this game (switch it back if it becomes unstable).": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可为该游戏尝试 FEX TSO=0（若出现不稳定请改回）。"
+          }
+        }
+      }
+    },
+    "A 3-frame latency limit lets the CPU run further ahead.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将帧延迟上限设为 3 帧，可让 CPU 提前更多帧排队。"
+          }
+        }
+      }
+    },
+    "Lower the resolution or turn on MetalFX 1.5× upscaling.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "降低分辨率，或开启 MetalFX 1.5× 超分。"
+          }
+        }
+      }
+    },
+    "Turn on DXMT FastMath for cheaper shader math.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "开启 DXMT FastMath，降低着色器数学运算开销。"
+          }
+        }
+      }
+    },
+    "Frame generation (GPU or AI adaptive 120 Hz) gives the most headroom.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "开启帧生成（GPU 或 AI 自适应 120 Hz）收益最大。"
+          }
+        }
+      }
+    },
+    "DXMT draw-call translation is %.1f× native (+%.1f ms per 4,000 draws).": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "DXMT Draw Call 翻译为原生的 %.1f×（每 4,000 次 Draw 额外 +%.1f ms）。"
+          }
+        }
+      }
+    },
+    "Re-binding identical state costs %.0f%% of a real state change: dedup in winemetal_unix.c could save up to %.1f ms per frame.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重复绑定相同状态的开销达到真实状态切换的 %.0f%%：在 winemetal_unix.c 中去重最多可节省约 %.1f ms/帧。"
+          }
+        }
+      }
+    },
+    "FP16 shaders run %.0f%% faster on this GPU: a half-precision DXMT shader path has real potential.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本机 GPU 上 FP16 着色器快 %.0f%%：DXMT 半精度着色器路径有实际优化潜力。"
+          }
+        }
+      }
+    },
+    "ANE needs %.1f ms per 720p interpolation: use AI frame generation at 960×540.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ANE 每次 720p 插帧需 %.1f ms：AI 帧生成建议使用 960×540。"
+          }
+        }
+      }
+    },
+    "ANE interpolation takes %.1f ms: AI adaptive 120 Hz frame generation is viable.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ANE 插帧耗时 %.1f ms：可以开启 AI 自适应 120 Hz 帧生成。"
+          }
+        }
+      }
+    },
+    "Full-stack run \"%@\" added to the history.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全栈跑分「%@」已加入历史记录。"
+          }
+        }
+      }
+    },
+    "Metal is not available on this device.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此设备不支持 Metal。"
+          }
+        }
+      }
+    },
+    "Native benchmark cancelled.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原生基准测试已取消。"
+          }
+        }
+      }
+    },
+    "Native benchmark failed: %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原生基准测试失败：%@"
+          }
+        }
+      }
+    },
+    "MDeckBench.exe could not be prepared: %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法部署 MDeckBench.exe：%@"
+          }
+        }
+      }
+    },
+    "Performance benchmark": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "性能基准测试"
+          }
+        }
+      }
+    },
+    "CPU, GPU, DXMT & ANE stress test": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CPU、GPU、DXMT 与 ANE 压力测试"
+          }
+        }
+      }
+    },
+    "Clear benchmark history?": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清空基准测试历史记录？"
+          }
+        }
+      }
+    },
+    "Clear": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清空"
+          }
+        }
+      }
+    },
+    "Full-stack benchmark (Windows x64 MDeckBench.exe)": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全栈基准测试（Windows x64 MDeckBench.exe）"
+          }
+        }
+      }
+    },
+    "Runs 6 stages through FEX → Wine → DXMT → Metal: CPU, 4,000 / 3,000 draw calls, GPU ALU, bandwidth and a 3D scene. About 30 s; the report opens here when you come back.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "经 FEX → Wine → DXMT → Metal 全链路运行 6 个阶段：CPU、4,000 / 3,000 次 Draw Call、GPU ALU、带宽与 3D 场景。约 30 秒；返回本页后自动读取报告。"
+          }
+        }
+      }
+    },
+    "GPU adaptive 120 Hz": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "GPU 自适应 120 Hz"
+          }
+        }
+      }
+    },
+    "AI adaptive 120 Hz (ANE)": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AI 自适应 120 Hz（ANE）"
+          }
+        }
+      }
+    },
+    "Frame latency limit": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "帧延迟上限"
+          }
+        }
+      }
+    },
+    "2 frames": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "2 帧"
+          }
+        }
+      }
+    },
+    "3 frames": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "3 帧"
+          }
+        }
+      }
+    },
+    "DXMT FastMath": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "DXMT FastMath"
+          }
+        }
+      }
+    },
+    "FEX TSO=0 (experimental)": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "FEX TSO=0（实验性）"
+          }
+        }
+      }
+    },
+    "Performance probes": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "性能探针"
+          }
+        }
+      }
+    },
+    "Quick mode (--quick)": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "快速模式（--quick）"
+          }
+        }
+      }
+    },
+    "Run full-stack benchmark (MDeckBench.exe)": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "运行全栈基准测试 (MDeckBench.exe)"
+          }
+        }
+      }
+    },
+    "Native hardware benchmark (Metal + ANE)": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原生硬件基准测试（Metal + ANE）"
+          }
+        }
+      }
+    },
+    "Measures this device directly, without FEX, Wine or DXMT: Metal draw calls, FP32 vs FP16 shading, texture bandwidth and ANE frame interpolation at 960×540 and 1280×720.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不经过 FEX、Wine 或 DXMT，直接测试本机硬件：Metal Draw Call、FP32 与 FP16 着色、纹理带宽，以及 960×540 和 1280×720 的 ANE 插帧推理。"
+          }
+        }
+      }
+    },
+    "Run native hardware test (Metal + ANE)": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "运行原生硬件测试 (Metal + ANE)"
+          }
+        }
+      }
+    },
+    "Native vs full-stack & bottleneck diagnosis": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原生 vs 全栈对比与瓶颈诊断"
+          }
+        }
+      }
+    },
+    "Run both benchmarks to compare native Metal with the translated stack.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "两项测试都运行后，即可对比原生 Metal 与翻译链路的差距。"
+          }
+        }
+      }
+    },
+    "%.0f%% of native": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原生的 %.0f%%"
+          }
+        }
+      }
+    },
+    "%.1f× native": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原生的 %.1f×"
+          }
+        }
+      }
+    },
+    "Native": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原生"
+          }
+        }
+      }
+    },
+    "FEX + DXMT": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "FEX + DXMT"
+          }
+        }
+      }
+    },
+    "Translation overhead: %+.2f ms": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "翻译开销：%+.2f ms"
+          }
+        }
+      }
+    },
+    "3D scene frame split": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "3D 场景帧时间拆分"
+          }
+        }
+      }
+    },
+    "CPU submit %.0f%% · GPU / wait %.0f%%": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CPU 提交 %.0f%% · GPU / 等待 %.0f%%"
+          }
+        }
+      }
+    },
+    "1%% low %.1f FPS · P95 %.2f ms": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1%% Low %.1f FPS · P95 %.2f ms"
+          }
+        }
+      }
+    },
+    "Draw cost: %.2f µs same-state vs %.2f µs state-churn (%.0f%%)": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每次 Draw 开销：相同状态 %.2f µs vs 状态切换 %.2f µs（%.0f%%）"
+          }
+        }
+      }
+    },
+    "Suggestions": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "调优建议"
+          }
+        }
+      }
+    },
+    "FEX CPU & memory ordering": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "FEX CPU 算力与内存序"
+          }
+        }
+      }
+    },
+    "4,000 same-state draws": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "4,000 次相同状态 Draw"
+          }
+        }
+      }
+    },
+    "3,000 state-churn draws": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "3,000 次状态切换 Draw"
+          }
+        }
+      }
+    },
+    "GPU ALU heavy": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "GPU 重度 ALU"
+          }
+        }
+      }
+    },
+    "GPU texture bandwidth": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "GPU 纹理带宽"
+          }
+        }
+      }
+    },
+    "3D scene (2,000 draws)": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "3D 场景（2,000 次 Draw）"
+          }
+        }
+      }
+    },
+    "Latest full-stack report": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最新全栈报告"
+          }
+        }
+      }
+    },
+    "The run was interrupted; some stages are missing.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "测试被中断，部分阶段缺失。"
+          }
+        }
+      }
+    },
+    "Failed: %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "失败：%@"
+          }
+        }
+      }
+    },
+    "RMW %.2f ns · chase %.0f ns · stream %.1f GB/s · prep 4k %.2f ms · %.0f threads ×%.2f": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "读改写 %.2f ns · 指针追踪 %.0f ns · 流式 %.1f GB/s · 4k 物体准备 %.2f ms · %.0f 线程 ×%.2f"
+          }
+        }
+      }
+    },
+    "%.1f FPS · 1%% low %.1f · P95 %.2f ms · %.2f ms · submit %.2f ms": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%.1f FPS · 1%% Low %.1f · P95 %.2f ms · %.2f ms · 提交 %.2f ms"
+          }
+        }
+      }
+    },
+    "Native hardware report": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原生硬件报告"
+          }
+        }
+      }
+    },
+    "Draws: 4,000 same-state %.2f ms CPU / %.2f ms GPU · 3,000 churn %.2f ms CPU / %.2f ms GPU": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Draw：4,000 次相同状态 CPU %.2f ms / GPU %.2f ms · 3,000 次状态切换 CPU %.2f ms / GPU %.2f ms"
+          }
+        }
+      }
+    },
+    "ALU 1280×720: FP32 %.2f ms · FP16 %.2f ms · FP16 speed-up %.2f×": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ALU 1280×720：FP32 %.2f ms · FP16 %.2f ms · FP16 提速 %.2f×"
+          }
+        }
+      }
+    },
+    "Bandwidth: %.2f ms · %.1f GB/s": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "带宽：%.2f ms · %.1f GB/s"
+          }
+        }
+      }
+    },
+    "ANE %@: load %.0f ms · avg %.2f ms · P95 %.2f ms": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ANE %@：模型加载 %.0f ms · 平均 %.2f ms · P95 %.2f ms"
+          }
+        }
+      }
+    },
+    "ANE %@: unavailable (%@)": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ANE %@：不可用（%@）"
+          }
+        }
+      }
+    },
+    "A/B history": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A/B 历史记录"
+          }
+        }
+      }
+    },
+    "Full-stack runs appear here (the last 10 are kept).": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全栈跑分会显示在这里（保留最近 10 次）。"
+          }
+        }
+      }
+    },
+    "Compare latest two": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "对比最近两次"
+          }
+        }
+      }
+    },
+    "Clear history": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清空历史"
+          }
+        }
+      }
+    },
+    "3D %.1f FPS": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "3D %.1f FPS"
+          }
+        }
+      }
+    },
+    "A: %@  →  B: %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A：%@  →  B：%@"
           }
         }
       }

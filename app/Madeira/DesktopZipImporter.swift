@@ -94,6 +94,7 @@ enum DesktopZipImport {
     struct ZipArchiveItem: Identifiable, Equatable, Sendable {
         let url: URL
         let name: String
+        let relativeFolder: String
         let sizeBytes: UInt64
         let modifiedAt: Date
 
@@ -169,7 +170,7 @@ enum DesktopZipImport {
 
     /// Lists `.zip` archives directly inside `folder` (non-recursive, skipping hidden files
     /// and directories) sorted newest first, then largest first, then by name.
-    static func listZipArchives(in folder: URL) -> [ZipArchiveItem] {
+    static func listZipArchives(in folder: URL, relativeFolder: String = "") -> [ZipArchiveItem] {
         let fm = FileManager.default
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
         guard let urls = try? fm.contentsOfDirectory(
@@ -184,7 +185,13 @@ enum DesktopZipImport {
             if rv.isDirectory == true || rv.isSymbolicLink == true { continue }
             let size = UInt64(max(0, rv.fileSize ?? 0))
             let modified = rv.contentModificationDate ?? .distantPast
-            out.append(ZipArchiveItem(url: url, name: url.lastPathComponent, sizeBytes: size, modifiedAt: modified))
+            out.append(ZipArchiveItem(
+                url: url,
+                name: url.lastPathComponent,
+                relativeFolder: relativeFolder,
+                sizeBytes: size,
+                modifiedAt: modified
+            ))
         }
         return out.sorted { a, b in
             if a.modifiedAt != b.modifiedAt { return a.modifiedAt > b.modifiedAt }
@@ -193,41 +200,59 @@ enum DesktopZipImport {
         }
     }
 
-    /// Lists visible subdirectories directly inside `folder` (skipping hidden folders and `wineprefix`),
-    /// so a user who granted folder access can drill into nested folders without copying archives.
-    static func listSubdirectories(in folder: URL) -> [URL] {
-        let fm = FileManager.default
-        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
-        guard let urls = try? fm.contentsOfDirectory(
-            at: folder,
-            includingPropertiesForKeys: Array(keys),
-            options: [.skipsHiddenFiles]
-        ) else { return [] }
-        return urls.filter { url in
-            guard let rv = try? url.resourceValues(forKeys: keys) else { return false }
-            return rv.isDirectory == true && rv.isSymbolicLink != true
-        }.sorted {
-            $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
-        }
-    }
+    private static let ignoredMdeckSubdirectories: Set<String> = [
+        "drive_c", "dosdevices", "logs", "cache", "shaders", "tmp", "wineprefix", "prefix",
+    ]
 
-    /// Scans `Documents` ("On My iPad → mdeck") and `Documents/Inbox` for `.zip` archives
-    /// that can be stream-extracted directly in place with zero extra copy.
+    /// Scans `Documents` ("On My iPad → mdeck"), `Documents/Inbox`, and visible user subfolders
+    /// inside `Documents` (up to depth 2, skipping Wine prefix internals like `drive_c`) for `.zip`
+    /// archives that can be stream-extracted directly in place with zero extra copy.
     static func listMdeckDocumentsZips(documentsDirectory: URL? = nil) -> [ZipArchiveItem] {
         guard let docs = documentsDirectory ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
             return []
         }
+        let fm = FileManager.default
+        let dirKeys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
         var seen = Set<String>()
         var all: [ZipArchiveItem] = []
-        let candidates = [docs, docs.appendingPathComponent("Inbox", isDirectory: true)]
-        for dir in candidates {
-            for item in listZipArchives(in: dir) {
+
+        func collect(from dir: URL, rel: String) {
+            for item in listZipArchives(in: dir, relativeFolder: rel) {
                 let key = item.url.standardizedFileURL.path
                 if seen.insert(key).inserted {
                     all.append(item)
                 }
             }
         }
+
+        collect(from: docs, rel: "")
+        collect(from: docs.appendingPathComponent("Inbox", isDirectory: true), rel: "Inbox")
+
+        if let topLevel = try? fm.contentsOfDirectory(
+            at: docs,
+            includingPropertiesForKeys: Array(dirKeys),
+            options: [.skipsHiddenFiles]
+        ) {
+            for child in topLevel {
+                let name = child.lastPathComponent
+                if name == "Inbox" || ignoredMdeckSubdirectories.contains(name.lowercased()) { continue }
+                guard let rv = try? child.resourceValues(forKeys: dirKeys),
+                      rv.isDirectory == true, rv.isSymbolicLink != true else { continue }
+                collect(from: child, rel: name)
+                if let level2 = try? fm.contentsOfDirectory(
+                    at: child,
+                    includingPropertiesForKeys: Array(dirKeys),
+                    options: [.skipsHiddenFiles]
+                ) {
+                    for sub in level2 {
+                        guard let srv = try? sub.resourceValues(forKeys: dirKeys),
+                              srv.isDirectory == true, srv.isSymbolicLink != true else { continue }
+                        collect(from: sub, rel: "\(name)/\(sub.lastPathComponent)")
+                    }
+                }
+            }
+        }
+
         return all.sorted { a, b in
             if a.modifiedAt != b.modifiedAt { return a.modifiedAt > b.modifiedAt }
             if a.sizeBytes != b.sizeBytes { return a.sizeBytes > b.sizeBytes }
@@ -238,8 +263,11 @@ enum DesktopZipImport {
     /// Removes a picker-created temporary copy only when it resides inside this
     /// app's temporary directory (used for `asCopy: true` single-file picks;
     /// NEVER deletes user archives in `Documents` or a security-scoped folder).
-    static func removeTemporaryPickedFileIfNeeded(_ url: URL) {
-        let tempRoot = FileManager.default.temporaryDirectory
+    static func removeTemporaryPickedFileIfNeeded(
+        _ url: URL,
+        temporaryDirectory: URL = FileManager.default.temporaryDirectory
+    ) {
+        let tempRoot = temporaryDirectory
             .resolvingSymlinksInPath().standardizedFileURL.path
         let pickedPath = url.resolvingSymlinksInPath().standardizedFileURL.path
         let prefix = tempRoot.hasSuffix("/") ? tempRoot : tempRoot + "/"
@@ -292,6 +320,7 @@ enum DesktopZipImport {
 
         // 1. Orphaned hidden staging directories under drive_c/Imported/
         let importRoot = drive.appendingPathComponent(importFolderName, isDirectory: true)
+        let importRootCanonical = importRoot.resolvingSymlinksInPath().standardizedFileURL.path
         if let children = try? fm.contentsOfDirectory(
             at: importRoot,
             includingPropertiesForKeys: [.isSymbolicLinkKey],
@@ -300,7 +329,7 @@ enum DesktopZipImport {
             for item in children {
                 let name = item.lastPathComponent
                 guard name.hasPrefix("."), name.contains(".unpacking-") else { continue }
-                let normalized = item.resolvingSymlinksInPath().standardizedFileURL.path
+                let normalized = (importRootCanonical as NSString).appendingPathComponent(name)
                 if active.contains(normalized) { continue }
                 let bytes = itemDiskUsage(at: item)
                 if (try? fm.removeItem(at: item)) != nil {
@@ -803,8 +832,11 @@ enum DesktopZipImport {
 
         let rawStem = preferredFolderName ?? archive.deletingPathExtension().lastPathComponent
         let cleanStem = sanitizeName(rawStem, fallback: "Imported")
-        let staging = importRoot.appendingPathComponent(".\(cleanStem).unpacking-\(UUID().uuidString)", isDirectory: true)
-        let stagingCanonical = staging.resolvingSymlinksInPath().standardizedFileURL.path
+        try fm.createDirectory(at: importRoot, withIntermediateDirectories: true)
+        let stagingName = ".\(cleanStem).unpacking-\(UUID().uuidString)"
+        let staging = importRoot.appendingPathComponent(stagingName, isDirectory: true)
+        let importRootCanonical = importRoot.resolvingSymlinksInPath().standardizedFileURL.path
+        let stagingCanonical = (importRootCanonical as NSString).appendingPathComponent(stagingName)
         activeStaging.insert(stagingCanonical)
         defer { activeStaging.remove(stagingCanonical) }
         try fm.createDirectory(at: staging, withIntermediateDirectories: true)
@@ -1206,13 +1238,11 @@ private struct PendingShortcutSelection: Identifiable {
 
 private enum DesktopZipModal: Identifiable {
     case filePicker
-    case folderPicker
     case shortcut(PendingShortcutSelection)
 
     var id: String {
         switch self {
         case .filePicker: return "filePicker"
-        case .folderPicker: return "folderPicker"
         case .shortcut(let selection): return "shortcut-\(selection.id.uuidString)"
         }
     }
@@ -1223,8 +1253,8 @@ private enum DesktopZipModal: Identifiable {
 /// Uses `asCopy: true` so `.zip` files remain tappable across every iPadOS File Provider
 /// (where `asCopy: false` grays out archives in Downloads / third-party providers).
 /// The temporary copy in `tmp/` is deleted automatically after extraction or cancellation.
-/// For large multi-GB archives (e.g. 30 GB), use `DesktopZipFolderPicker` or place the
-/// archive in the `mdeck` Documents folder for zero-copy streaming.
+/// For large multi-GB archives (e.g. 30 GB), place the archive in the `mdeck` Documents
+/// folder and unpack it directly for zero-copy streaming.
 private struct DesktopZipDocumentPicker: UIViewControllerRepresentable {
     var onPick: (URL) -> Void
     var onCancel: () -> Void
@@ -1240,52 +1270,6 @@ private struct DesktopZipDocumentPicker: UIViewControllerRepresentable {
         )
         picker.allowsMultipleSelection = false
         picker.shouldShowFileExtensions = true
-        picker.delegate = context.coordinator
-        return picker
-    }
-
-    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {
-        context.coordinator.onPick = onPick
-        context.coordinator.onCancel = onCancel
-    }
-
-    final class Coordinator: NSObject, UIDocumentPickerDelegate {
-        var onPick: (URL) -> Void
-        var onCancel: () -> Void
-
-        init(onPick: @escaping (URL) -> Void, onCancel: @escaping () -> Void) {
-            self.onPick = onPick
-            self.onCancel = onCancel
-        }
-
-        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-            guard let url = urls.first else {
-                onCancel()
-                return
-            }
-            onPick(url)
-        }
-
-        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
-            onCancel()
-        }
-    }
-}
-
-/// Native folder picker (`[.folder]`) for zero-copy streaming of large (e.g. 30 GB) `.zip`
-/// archives. Folders always grant in-place security-scoped access on iOS without copying
-/// files into `tmp/`.
-private struct DesktopZipFolderPicker: UIViewControllerRepresentable {
-    var onPick: (URL) -> Void
-    var onCancel: () -> Void
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(onPick: onPick, onCancel: onCancel)
-    }
-
-    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder])
-        picker.allowsMultipleSelection = false
         picker.delegate = context.coordinator
         return picker
     }
@@ -1377,14 +1361,9 @@ struct DesktopZipImporterSheet: View {
     @State private var suggestedExecutables: [URL] = []
     @State private var existingImports: [URL] = []
     @State private var mdeckFolderZips: [DesktopZipImport.ZipArchiveItem] = []
-
-    @State private var pickedFolderRoot: URL?
-    @State private var pickedFolderAccessed = false
-    @State private var pickedFolderCurrent: URL?
-    @State private var pickedFolderZips: [DesktopZipImport.ZipArchiveItem] = []
-    @State private var pickedFolderSubdirs: [URL] = []
-    @State private var loadingPickedFolder = false
-    @State private var pickedFolderScanTask: Task<Void, Never>?
+    @State private var loadingMdeckZips = false
+    @State private var didRequestMdeckScan = false
+    @State private var mdeckScanTask: Task<Void, Never>?
 
     @State private var shortcutNameInput = ""
     @State private var alsoAddToLibrary = false
@@ -1421,10 +1400,7 @@ struct DesktopZipImporterSheet: View {
                                 .foregroundStyle(.red)
                         }
                     }
-                    if let folderRoot = pickedFolderRoot, let folderCur = pickedFolderCurrent {
-                        pickedFolderSection(root: folderRoot, current: folderCur)
-                    }
-                    if !mdeckFolderZips.isEmpty {
+                    if !mdeckFolderZips.isEmpty || loadingMdeckZips || didRequestMdeckScan {
                         mdeckFolderZipsSection
                     }
                     if !createdShortcuts.isEmpty {
@@ -1457,8 +1433,7 @@ struct DesktopZipImporterSheet: View {
                     Button("Done") {
                         unpackTask?.cancel()
                         browseTask?.cancel()
-                        pickedFolderScanTask?.cancel()
-                        releasePickedFolderAccess()
+                        mdeckScanTask?.cancel()
                         restoreIdleTimer()
                         dismiss()
                     }
@@ -1471,18 +1446,7 @@ struct DesktopZipImporterSheet: View {
                 DesktopZipDocumentPicker(
                     onPick: { url in
                         activeModal = nil
-                        startUnpack(url, removeTempCopy: true, scopeFolder: nil)
-                    },
-                    onCancel: {
-                        activeModal = nil
-                    }
-                )
-                .ignoresSafeArea()
-            case .folderPicker:
-                DesktopZipFolderPicker(
-                    onPick: { folderURL in
-                        activeModal = nil
-                        selectSourceFolder(folderURL)
+                        startUnpack(url, removeTempCopy: true)
                     },
                     onCancel: {
                         activeModal = nil
@@ -1498,13 +1462,12 @@ struct DesktopZipImporterSheet: View {
                 runOrphanCleanupInBackground()
             }
             refreshExistingImports()
-            refreshMdeckFolderZips()
+            refreshMdeckFolderZips(userInitiated: false)
         }
         .onDisappear {
             unpackTask?.cancel()
             browseTask?.cancel()
-            pickedFolderScanTask?.cancel()
-            releasePickedFolderAccess()
+            mdeckScanTask?.cancel()
             restoreIdleTimer()
         }
     }
@@ -1515,10 +1478,16 @@ struct DesktopZipImporterSheet: View {
         Section {
             Button {
                 errorMessage = nil
-                activeModal = .folderPicker
+                refreshMdeckFolderZips(userInitiated: true)
             } label: {
-                Label("Choose folder with ZIP (zero-copy)", systemImage: "folder.badge.plus")
-                    .font(.headline)
+                HStack {
+                    Label("Read ZIPs in mdeck folder", systemImage: "folder.fill")
+                        .font(.headline)
+                    Spacer()
+                    if loadingMdeckZips {
+                        ProgressView()
+                    }
+                }
             }
 
             Button {
@@ -1528,41 +1497,21 @@ struct DesktopZipImporterSheet: View {
                 Label("Choose ZIP file", systemImage: "doc.zipper")
             }
         } footer: {
-            Text("For large ZIP archives (e.g. 10–30 GB), choose the folder containing the ZIP or move the .zip into On My iPad → mdeck for zero-copy extraction. Single-file selection creates a temporary copy and works best for smaller archives.")
+            Text("For large ZIP archives (e.g. 10–30 GB), move the .zip into On My iPad → mdeck and tap Read ZIPs in mdeck folder for zero-copy extraction. Single-file selection creates a temporary copy and works best for smaller archives.")
         }
     }
 
-    private func pickedFolderSection(root: URL, current: URL) -> some View {
-        Section {
-            HStack(spacing: 10) {
-                Image(systemName: "folder.fill")
-                    .foregroundStyle(.blue)
-                Text(current.lastPathComponent)
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
-                Spacer()
-                if current.standardizedFileURL != root.standardizedFileURL {
-                    Button("Parent folder") {
-                        scanPickedFolder(current.deletingLastPathComponent())
-                    }
-                    .font(.caption)
-                }
-                Button("Close") {
-                    releasePickedFolderAccess()
-                }
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            }
-
-            if loadingPickedFolder {
+    private var mdeckFolderZipsSection: some View {
+        Section("ZIP files in mdeck folder (zero-copy)") {
+            if loadingMdeckZips && mdeckFolderZips.isEmpty {
                 ProgressView()
-            } else if pickedFolderZips.isEmpty && pickedFolderSubdirs.isEmpty {
-                Text("No .zip files found in this folder.")
+            } else if mdeckFolderZips.isEmpty {
+                Text("No .zip files found in On My iPad → mdeck.")
                     .foregroundStyle(.secondary)
             } else {
-                ForEach(pickedFolderZips) { item in
+                ForEach(mdeckFolderZips) { item in
                     Button {
-                        startUnpack(item.url, removeTempCopy: false, scopeFolder: root)
+                        startUnpack(item.url, removeTempCopy: false)
                     } label: {
                         HStack(spacing: 10) {
                             Image(systemName: "doc.zipper")
@@ -1571,61 +1520,18 @@ struct DesktopZipImporterSheet: View {
                                 Text(item.name)
                                     .foregroundStyle(.primary)
                                     .lineLimit(1)
-                                Text(DesktopZipImport.formatBytes(item.sizeBytes))
+                                Text(item.relativeFolder.isEmpty
+                                     ? DesktopZipImport.formatBytes(item.sizeBytes)
+                                     : "\(item.relativeFolder) · \(DesktopZipImport.formatBytes(item.sizeBytes))")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
+                                    .lineLimit(1)
                             }
                             Spacer()
                             Text("Unpack")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.tint)
                         }
-                    }
-                }
-                ForEach(pickedFolderSubdirs, id: \.path) { subdir in
-                    Button {
-                        scanPickedFolder(subdir)
-                    } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: "folder.fill")
-                                .foregroundStyle(.blue)
-                            Text(subdir.lastPathComponent)
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.caption)
-                                .foregroundStyle(.tertiary)
-                        }
-                    }
-                }
-            }
-        } header: {
-            Text("ZIP files in selected folder (zero-copy)")
-        }
-    }
-
-    private var mdeckFolderZipsSection: some View {
-        Section("ZIP files in mdeck folder (zero-copy)") {
-            ForEach(mdeckFolderZips) { item in
-                Button {
-                    startUnpack(item.url, removeTempCopy: false, scopeFolder: nil)
-                } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: "doc.zipper")
-                            .foregroundStyle(.tint)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(item.name)
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                            Text(DesktopZipImport.formatBytes(item.sizeBytes))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Text("Unpack")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.tint)
                     }
                 }
             }
@@ -1702,7 +1608,7 @@ struct DesktopZipImporterSheet: View {
                 currentFolder = nil
                 unpackResult = nil
                 refreshExistingImports()
-                refreshMdeckFolderZips()
+                refreshMdeckFolderZips(userInitiated: false)
             } label: {
                 Label("Import another ZIP", systemImage: "doc.zipper")
             }
@@ -1944,61 +1850,25 @@ struct DesktopZipImporterSheet: View {
         }
     }
 
-    private func refreshMdeckFolderZips() {
-        Task {
-            let zips = await Task.detached(priority: .userInitiated) {
-                DesktopZipImport.listMdeckDocumentsZips()
-            }.value
-            mdeckFolderZips = zips
+    private func refreshMdeckFolderZips(userInitiated: Bool) {
+        mdeckScanTask?.cancel()
+        if userInitiated {
+            didRequestMdeckScan = true
         }
-    }
-
-    private func selectSourceFolder(_ folderURL: URL) {
-        releasePickedFolderAccess()
-        errorMessage = nil
-        pickedFolderAccessed = folderURL.startAccessingSecurityScopedResource()
-        pickedFolderRoot = folderURL
-        scanPickedFolder(folderURL)
-    }
-
-    private func scanPickedFolder(_ folderURL: URL) {
-        pickedFolderScanTask?.cancel()
-        pickedFolderCurrent = folderURL
-        pickedFolderZips = []
-        pickedFolderSubdirs = []
-        loadingPickedFolder = true
-        let rootForScope = pickedFolderRoot
-        pickedFolderScanTask = Task {
+        loadingMdeckZips = true
+        mdeckScanTask = Task {
             let worker = Task.detached(priority: .userInitiated) {
-                let accessed = rootForScope?.startAccessingSecurityScopedResource() ?? false
-                defer { if accessed { rootForScope?.stopAccessingSecurityScopedResource() } }
-                let zips = DesktopZipImport.listZipArchives(in: folderURL)
-                let dirs = DesktopZipImport.listSubdirectories(in: folderURL)
-                return (zips, dirs)
+                DesktopZipImport.listMdeckDocumentsZips()
             }
-            let (zips, dirs) = await withTaskCancellationHandler {
+            let zips = await withTaskCancellationHandler {
                 await worker.value
             } onCancel: {
                 worker.cancel()
             }
-            guard !Task.isCancelled, pickedFolderCurrent == folderURL else { return }
-            pickedFolderZips = zips
-            pickedFolderSubdirs = dirs
-            loadingPickedFolder = false
+            guard !Task.isCancelled else { return }
+            mdeckFolderZips = zips
+            loadingMdeckZips = false
         }
-    }
-
-    private func releasePickedFolderAccess() {
-        pickedFolderScanTask?.cancel()
-        if pickedFolderAccessed, let root = pickedFolderRoot {
-            root.stopAccessingSecurityScopedResource()
-        }
-        pickedFolderAccessed = false
-        pickedFolderRoot = nil
-        pickedFolderCurrent = nil
-        pickedFolderZips = []
-        pickedFolderSubdirs = []
-        loadingPickedFolder = false
     }
 
     private func refreshExistingImports() {
@@ -2084,7 +1954,7 @@ struct DesktopZipImporterSheet: View {
         }
     }
 
-    private func startUnpack(_ sourceURL: URL, removeTempCopy: Bool, scopeFolder: URL?) {
+    private func startUnpack(_ sourceURL: URL, removeTempCopy: Bool) {
         unpackTask?.cancel()
         unpackGeneration += 1
         let myGen = unpackGeneration
@@ -2109,11 +1979,9 @@ struct DesktopZipImporterSheet: View {
             }
             do {
                 let worker = Task.detached(priority: .userInitiated) { () throws -> DesktopZipImport.UnpackResult in
-                    let folderAccessed = scopeFolder?.startAccessingSecurityScopedResource() ?? false
                     let fileAccessed = sourceURL.startAccessingSecurityScopedResource()
                     defer {
                         if fileAccessed { sourceURL.stopAccessingSecurityScopedResource() }
-                        if folderAccessed { scopeFolder?.stopAccessingSecurityScopedResource() }
                         if removeTempCopy {
                             DesktopZipImport.removeTemporaryPickedFileIfNeeded(sourceURL)
                         }
@@ -2134,7 +2002,7 @@ struct DesktopZipImporterSheet: View {
                 suggestedExecutables = unpacked.suggestedExecutables
                 openFolder(unpacked.rootFolder)
                 refreshExistingImports()
-                refreshMdeckFolderZips()
+                refreshMdeckFolderZips(userInitiated: false)
                 LogStore.shared.log("[zip-import] unpacked \(sourceURL.lastPathComponent) -> \(unpacked.rootFolder.lastPathComponent) (\(unpacked.fileCount) files, \(unpacked.totalBytes) bytes)")
             } catch is CancellationError {
                 if unpackGeneration == myGen { unpacking = false }

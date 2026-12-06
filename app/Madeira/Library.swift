@@ -3622,6 +3622,10 @@ struct LibraryView: View {
     }
     @State private var browser = false
     @State private var zipImporter = false
+    /// Build 128: Desktop tools › Performance benchmark (MadeiraBenchmark.swift); the
+    /// MDeckBench.exe entry it hands back starts once the sheet has closed.
+    @State private var benchmarkSheet = false
+    @State private var pendingBenchmarkLaunch: LibraryEntry?
     @State private var selected: LibraryEntry?
     @State private var steamClientPresented = false
     @State private var pendingSteamClientLaunch: LibraryEntry?
@@ -3710,6 +3714,17 @@ struct LibraryView: View {
                     }
                 )
             }
+            .sheet(isPresented: $benchmarkSheet, onDismiss: {
+                if let entry = pendingBenchmarkLaunch {
+                    pendingBenchmarkLaunch = nil
+                    play(entry)
+                }
+            }) {
+                MadeiraBenchmarkSheet { entry in
+                    pendingBenchmarkLaunch = entry
+                    benchmarkSheet = false
+                }
+            }
             .sheet(item: $settingsSheet, onDismiss: { settingsRefresh += 1 }) { sheet in
                 switch sheet {
                 case .allSettings: AllSettingsView()
@@ -3768,7 +3783,7 @@ struct LibraryView: View {
         }
         .onReceive(controller.commands) { command in
             guard !DeckSteamLaunchPreparation.shared.presented else { return }
-            guard selected == nil, !browser, !zipImporter, !deckComponentSetup, deckSettingsPage == nil,
+            guard selected == nil, !browser, !zipImporter, !benchmarkSheet, !deckComponentSetup, deckSettingsPage == nil,
                   !deckWorkshop, !deckSteamAccount, !steamClientPresented, settingsSheet == nil else { return }
             if command == "tab" {
                 let routes = DeckDestination.dockCases
@@ -4080,6 +4095,13 @@ struct LibraryView: View {
                     .background(DeckAppearance.shared.palette().surface, in: Capsule())
             }
             .buttonStyle(.plain)
+            Button { benchmarkSheet = true } label: {
+                Label(L("Performance benchmark"), systemImage: "gauge.with.dots.needle.67percent")
+                    .font(.subheadline.weight(.medium)).padding(.horizontal, 14).frame(minHeight: 44)
+                    .background(DeckAppearance.shared.palette().surface, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(model.current != nil || model.launching)
             // ml2021: Valve's client in Big Picture, beside the Desktop, once Steam is installed in the prefix;
             // only in builds with MADEIRA_BIG_PICTURE_UI (LibraryEntry.bigPictureShown).
 #if MADEIRA_BIG_PICTURE_UI
@@ -4603,6 +4625,7 @@ private extension LibraryView {
                     Text(L("Desktop tools")).font(.caption.weight(.semibold)).foregroundStyle(palette.muted).textCase(.uppercase)
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 14)], spacing: 14) {
                         deckToolTile(title: L("Import ZIP"), desc: L("Unpack ZIP & pin to Desktop"), symbol: "doc.zipper") { zipImporter = true }
+                        deckToolTile(title: L("Performance benchmark"), desc: L("CPU, GPU, DXMT & ANE stress test"), symbol: "gauge.with.dots.needle.67percent") { benchmarkSheet = true }
                         deckToolTile(title: L("Add executable"), desc: L("Manage local Windows executables"), symbol: "plus.app") { browser = true }
                         deckToolTile(title: L("Apps"), desc: L("Browse and configure files"), symbol: "square.grid.2x2") { navigateDeck(to: .apps) }
                         deckToolTile(title: L("External drives"), desc: L("Configure external drives"), symbol: "externaldrive") { deckSettingsPage = DeckSettingsRoute(page: .drives) }

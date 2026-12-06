@@ -40,9 +40,9 @@ assert lib.count("zipImporter = true") >= 2, "Expected Desktop UI entry points i
 src = (APP / "DesktopZipImporter.swift").read_text(encoding="utf-8")
 assert ".fileImporter(" not in src, "DesktopZipImporterSheet must use UIDocumentPickerViewController instead of .fileImporter inside a sheet"
 assert "UIDocumentPickerViewController(" in src and "allowedPickerContentTypes" in src and "asCopy: true" in src, "Expected single-file UIDocumentPickerViewController with allowedPickerContentTypes and asCopy: true"
-assert "UIDocumentPickerViewController(forOpeningContentTypes: [.folder])" in src, "Expected zero-copy folder picker using [.folder]"
-assert "listMdeckDocumentsZips(" in src and "listZipArchives(in:" in src, "Expected zero-copy mdeck Documents and picked-folder ZIP scanners"
-assert "startAccessingSecurityScopedResource()" in src and "stopAccessingSecurityScopedResource()" in src, "Expected security-scoped resource lifecycle for zero-copy folder reads"
+assert "DesktopZipFolderPicker" not in src and "forOpeningContentTypes: [.folder]" not in src, "External folder picker must be removed in favor of reading mdeck folder ZIPs directly"
+assert '"Read ZIPs in mdeck folder"' in src and "listMdeckDocumentsZips(" in src and "listZipArchives(in:" in src, "Expected zero-copy mdeck Documents ZIP reader UI and scanner"
+assert "startAccessingSecurityScopedResource()" in src and "stopAccessingSecurityScopedResource()" in src, "Expected security-scoped resource lifecycle for zero-copy reads"
 assert "options: .withoutChanges" in src, "Expected NSFileCoordinator .withoutChanges option for in-place 30 GB reads"
 assert "isIdleTimerDisabled" in src, "Expected screen wake-lock guard during long extractions"
 assert "cleanupOrphanedArtifacts(" in src, "Expected automatic orphaned staging/Inbox cleanup"
@@ -53,7 +53,7 @@ info_plist = (APP / "Info.plist").read_text(encoding="utf-8")
 assert "public.zip-archive" in info_plist and "com.pkware.zip-archive" in info_plist, "Info.plist missing ZIP Viewer CFBundleDocumentTypes"
 if sys.platform == "darwin":
     subprocess.run(["plutil", "-lint", str(APP / "Info.plist")], check=True)
-print("PASS: project.pbxproj, 3-entry Desktop ZIP UI wiring, Info.plist ZIP type, wake lock, and orphan cleanup checks")
+print("PASS: project.pbxproj, mdeck-folder Desktop ZIP UI wiring, Info.plist ZIP type, wake lock, and orphan cleanup checks")
 
 # 2. Localization check (require zh-Hans on all keys, validate format specifiers across all translated locales)
 catalog = json.loads(XCSTRINGS.read_text(encoding="utf-8"))["strings"]
@@ -356,14 +356,16 @@ struct ZipImportHostCheck {
         expect(coordRes.rootFolder.lastPathComponent == "CoordinatedPack",
                "coordinatedUnpack preserves archive stem: \(coordRes.rootFolder.lastPathComponent)")
 
-        // Temporary copy cleanup only removes files under FileManager.default.temporaryDirectory
-        let tempPicked = fm.temporaryDirectory.appendingPathComponent("madeira-zip-picker-test-\(UUID().uuidString).zip")
+        // Temporary copy cleanup only removes files under the configured temporaryDirectory (hermetic to $TMPDIR)
+        let isolatedTmp = dir.appendingPathComponent("isolated-tmp", isDirectory: true)
+        try! fm.createDirectory(at: isolatedTmp, withIntermediateDirectories: true)
+        let tempPicked = isolatedTmp.appendingPathComponent("madeira-zip-picker-test-\(UUID().uuidString).zip")
         try! Data("tmp".utf8).write(to: tempPicked)
-        DesktopZipImport.removeTemporaryPickedFileIfNeeded(tempPicked)
+        DesktopZipImport.removeTemporaryPickedFileIfNeeded(tempPicked, temporaryDirectory: isolatedTmp)
         expect(!fm.fileExists(atPath: tempPicked.path), "temporary picker copy removed after unpack")
         let nonTempFile = drive.appendingPathComponent("keep-me.txt")
         try! Data("keep".utf8).write(to: nonTempFile)
-        DesktopZipImport.removeTemporaryPickedFileIfNeeded(nonTempFile)
+        DesktopZipImport.removeTemporaryPickedFileIfNeeded(nonTempFile, temporaryDirectory: isolatedTmp)
         expect(fm.fileExists(atPath: nonTempFile.path), "non-temporary user file must never be removed")
 
         // 11. ZIP64 >4 GiB sparse archive parsing & extraction + truncated ZIP64 extra rejection
@@ -520,36 +522,46 @@ struct ZipImportHostCheck {
         }
         expect(activeCleanupRan && activeRes.fileCount == 202, "active staging survived concurrent cleanup")
 
-        // 16. Zero-copy mdeck Documents & picked-folder ZIP scanners + strict user-ZIP non-deletion guard
+        // 16. Zero-copy mdeck Documents ZIP scanner (root, Inbox, user subfolders; skips Wine drive_c/hidden) + strict non-deletion guard
         let fakeDocs = dir.appendingPathComponent("fake-docs", isDirectory: true)
         let fakeInbox = fakeDocs.appendingPathComponent("Inbox", isDirectory: true)
         let fakeSub = fakeDocs.appendingPathComponent("Games", isDirectory: true)
+        let fakeSubNested = fakeSub.appendingPathComponent("RPG", isDirectory: true)
+        let fakeDriveC = fakeDocs.appendingPathComponent("drive_c/Imported", isDirectory: true)
         try! fm.createDirectory(at: fakeInbox, withIntermediateDirectories: true)
-        try! fm.createDirectory(at: fakeSub, withIntermediateDirectories: true)
+        try! fm.createDirectory(at: fakeSubNested, withIntermediateDirectories: true)
+        try! fm.createDirectory(at: fakeDriveC, withIntermediateDirectories: true)
         let docZip1 = fakeDocs.appendingPathComponent("BigGame.zip")
         let inboxZip = fakeInbox.appendingPathComponent("SharedPack.ZIP")
+        let subZip = fakeSub.appendingPathComponent("SubGame.zip")
+        let nestedZip = fakeSubNested.appendingPathComponent("DeepGame.zip")
+        let driveCZip = fakeDriveC.appendingPathComponent("IgnoreWineInternal.zip")
         let hiddenZip = fakeDocs.appendingPathComponent(".hidden.zip")
         let nonZip = fakeDocs.appendingPathComponent("readme.txt")
         let zipNamedDir = fakeDocs.appendingPathComponent("Folder.zip", isDirectory: true)
         try! fm.copyItem(at: looseZip, to: docZip1)
         try! fm.copyItem(at: looseZip, to: inboxZip)
+        try! fm.copyItem(at: looseZip, to: subZip)
+        try! fm.copyItem(at: looseZip, to: nestedZip)
+        try! fm.copyItem(at: looseZip, to: driveCZip)
         try! fm.copyItem(at: looseZip, to: hiddenZip)
         try! Data("txt".utf8).write(to: nonZip)
         try! fm.createDirectory(at: zipNamedDir, withIntermediateDirectories: true)
 
         let docsZips = DesktopZipImport.listMdeckDocumentsZips(documentsDirectory: fakeDocs)
-        expect(Set(docsZips.map(\.name)) == Set(["BigGame.zip", "SharedPack.ZIP"]),
-               "listMdeckDocumentsZips must find Documents + Inbox .zip only, got \(docsZips.map(\.name))")
-        let subdirs = DesktopZipImport.listSubdirectories(in: fakeDocs)
-        expect(Set(subdirs.map(\.lastPathComponent)) == Set(["Folder.zip", "Games", "Inbox"]),
-               "listSubdirectories lists visible folders only, got \(subdirs.map(\.lastPathComponent))")
-        // Verify removeTemporaryPickedFileIfNeeded NEVER deletes user archives in Documents or picked folders
-        DesktopZipImport.removeTemporaryPickedFileIfNeeded(docZip1)
-        DesktopZipImport.removeTemporaryPickedFileIfNeeded(inboxZip)
-        expect(fm.fileExists(atPath: docZip1.path) && fm.fileExists(atPath: inboxZip.path),
+        expect(Set(docsZips.map(\.name)) == Set(["BigGame.zip", "SharedPack.ZIP", "SubGame.zip", "DeepGame.zip"]),
+               "listMdeckDocumentsZips must find Documents + Inbox + user subfolders while skipping drive_c/hidden, got \(docsZips.map(\.name))")
+        let byName = Dictionary(uniqueKeysWithValues: docsZips.map { ($0.name, $0.relativeFolder) })
+        expect(byName["BigGame.zip"] == "" && byName["SharedPack.ZIP"] == "Inbox" && byName["SubGame.zip"] == "Games" && byName["DeepGame.zip"] == "Games/RPG",
+               "unexpected relativeFolder mapping: \(byName)")
+        // Verify removeTemporaryPickedFileIfNeeded NEVER deletes user archives in Documents
+        DesktopZipImport.removeTemporaryPickedFileIfNeeded(docZip1, temporaryDirectory: isolatedTmp)
+        DesktopZipImport.removeTemporaryPickedFileIfNeeded(inboxZip, temporaryDirectory: isolatedTmp)
+        DesktopZipImport.removeTemporaryPickedFileIfNeeded(subZip, temporaryDirectory: isolatedTmp)
+        expect(fm.fileExists(atPath: docZip1.path) && fm.fileExists(atPath: inboxZip.path) && fm.fileExists(atPath: subZip.path),
                "user .zip files outside temporaryDirectory must never be deleted")
 
-        print("PASS: all 16 DesktopZipImport 3-entry, ZIP64 >4GiB, throttling, cancel, disk-preflight, orphan-cleanup, encoding, .lnk and security suites passed")
+        print("PASS: all 16 DesktopZipImport mdeck-folder, ZIP64 >4GiB, throttling, cancel, disk-preflight, orphan-cleanup, encoding, .lnk and security suites passed")
     }
 }
 """

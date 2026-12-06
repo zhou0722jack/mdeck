@@ -20,6 +20,8 @@
 		A1000978 /* LogSummary.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000978 /* LogSummary.swift */; };
 		A1106A010000000000000101 /* LogAnalyzer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1106A010000000000000201 /* LogAnalyzer.swift */; };
 		A1106A020000000000000101 /* DesktopZipImporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1106A020000000000000201 /* DesktopZipImporter.swift */; };
+		A1128B010000000000000101 /* MadeiraBenchmark.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1128B010000000000000201 /* MadeiraBenchmark.swift */; };
+		A1128B020000000000000101 /* MDeckBench.exe in Resources */ = {isa = PBXBuildFile; fileRef = A1128B020000000000000201 /* MDeckBench.exe */; };
 		A1000530 /* Onboarding.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000530 /* Onboarding.swift */; };
 		A1000540 /* ConfigCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000540 /* ConfigCatalog.swift */; };
 		A1000541 /* ConfigCatalog.generated.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000541 /* ConfigCatalog.generated.swift */; };
@@ -323,6 +325,8 @@
 		A2000978 /* LogSummary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "LogSummary.swift"; sourceTree = "<group>"; };
 		A1106A010000000000000201 /* LogAnalyzer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LogAnalyzer.swift; sourceTree = "<group>"; };
 		A1106A020000000000000201 /* DesktopZipImporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopZipImporter.swift; sourceTree = "<group>"; };
+		A1128B010000000000000201 /* MadeiraBenchmark.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MadeiraBenchmark.swift; sourceTree = "<group>"; };
+		A1128B020000000000000201 /* MDeckBench.exe */ = {isa = PBXFileReference; lastKnownFileType = file; path = MDeckBench.exe; sourceTree = "<group>"; };
 		A2000530 /* Onboarding.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Onboarding.swift"; sourceTree = "<group>"; };
 		A2000540 /* ConfigCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ConfigCatalog.swift"; sourceTree = "<group>"; };
 		A2000541 /* ConfigCatalog.generated.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ConfigCatalog.generated.swift"; sourceTree = "<group>"; };
@@ -670,6 +674,8 @@
 				A2000978 /* LogSummary.swift */,
 				A1106A010000000000000201 /* LogAnalyzer.swift */,
 				A1106A020000000000000201 /* DesktopZipImporter.swift */,
+				A1128B010000000000000201 /* MadeiraBenchmark.swift */,
+				A1128B020000000000000201 /* MDeckBench.exe */,
 				A2000530 /* Onboarding.swift */,
 				A2000540 /* ConfigCatalog.swift */,
 				AD8600020000000000000001 /* AddressSpaceScan.swift */,
@@ -1098,6 +1104,7 @@
 				B1000004 /* madeira-jit.js in Resources */,
 				9F580A013E294829B675A102 /* BundledInstallers in Resources */,
 				B100CA02 /* Give-to-Claude-with-log-and-cfg.txt in Resources */,
+				A1128B020000000000000101 /* MDeckBench.exe in Resources */,
 				B1000051 /* Madeira JIT.shortcut in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -1172,6 +1179,7 @@
 				A1000978 /* LogSummary.swift in Sources */,
 				A1106A010000000000000101 /* LogAnalyzer.swift in Sources */,
 				A1106A020000000000000101 /* DesktopZipImporter.swift in Sources */,
+				A1128B010000000000000101 /* MadeiraBenchmark.swift in Sources */,
 				A1000530 /* Onboarding.swift in Sources */,
 				A1000540 /* ConfigCatalog.swift in Sources */,
 				AD8600010000000000000001 /* AddressSpaceScan.swift in Sources */,

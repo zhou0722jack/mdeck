@@ -2922,6 +2922,11 @@ static void *wine_process_thread(void *arg) {
         unsetenv("MADEIRA_SRV_IDLE_US"); unsetenv("MADEIRA_SRV_LOG_ALL");
         g_madeira_srv_eco_follow = 0; g_madeira_srv_direct = 0;
         g_madeira_srv_idle_us = 0; g_madeira_srv_log_all = 0;
+        /* Build 128: per-game / benchmark A/B overrides must not leak into a later session;
+         * the next launch re-applies madeira.cfg's values (or leaves engine defaults). */
+        unsetenv("MADEIRA_DXMT_FASTMATH"); unsetenv("FEX_TSOENABLED");
+        unsetenv("MADEIRA_D3D11_MAX_LATENCY");
+        unsetenv("MADEIRA_PROBES"); unsetenv("MADEIRA_FRAME_STATS");
 
         // Stop wineserver to prevent CPU spin (iOS kills for excessive CPU)
         dprintf(STDERR_FILENO, "[WineProc] stopping wineserver...\n");
