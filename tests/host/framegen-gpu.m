@@ -569,6 +569,113 @@ static void adaptiveSynthCheck(int w, int h, float dx, float dy) {
     }
     free(got);
 }
+static void adaptiveSynthUpscaleCheck(int inW, int inH, int outW, int outH, float dx, float dy, BOOL withHud) {
+    int lumaStep = (inW > 1200 || inH > 1200) ? 8 : 4;
+    id<MTLTexture> levels[2][3], history[2], masks[2];
+    for (int i = 0; i < 2; i++) {
+        for (int l = 0; l < 3; l++) {
+            int s = lumaStep << l;
+            levels[i][l] = tex(MTLPixelFormatR16Float, (inW + s - 1) / s, (inH + s - 1) / s);
+        }
+        masks[i] = tex(MTLPixelFormatR8Unorm, (inW + lumaStep - 1) / lumaStep, (inH + lumaStep - 1) / lumaStep);
+    }
+    id<MTLTexture> hudDilated = tex(MTLPixelFormatR8Unorm, (int)masks[0].width, (int)masks[0].height);
+    id<MTLTexture> coarse = tex(MTLPixelFormatRG16Float, (int)levels[0][2].width, (int)levels[0][2].height);
+    id<MTLTexture> fwd = tex(MTLPixelFormatRG16Float, (int)levels[0][1].width, (int)levels[0][1].height);
+    id<MTLTexture> bwd = tex(MTLPixelFormatRG16Float, (int)levels[0][1].width, (int)levels[0][1].height);
+    id<MTLTexture> raw = tex(MTLPixelFormatRG16Float, (int)levels[0][0].width, (int)levels[0][0].height);
+    id<MTLTexture> clean = tex(MTLPixelFormatRG16Float, (int)levels[0][0].width, (int)levels[0][0].height);
+    id<MTLTexture> outTex = tex(MTLPixelFormatBGRA8Unorm, outW, outH);
+    id<MTLBuffer> buffer = [dev newBufferWithLength:sizeof(Stats) options:MTLResourceStorageModeShared];
+    Params cfg = {5, 2, (float)lumaStep, 1, .14f, .60f, 1, lumaStep};
+    int frames = withHud ? 6 : 2;
+    double flowMs = 0;
+    for (int frame = 0; frame < frames; frame++) {
+        int ni = frame % 2, pi = 1 - ni;
+        history[ni] = imageSize(inW, inH, dx * frame, dy * frame, withHud, NO, YES);
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+        execute(e, @"fg_luma_down", @[history[ni], levels[ni][0]], &cfg, buffer);
+        for (int l = 1; l < 3; l++) execute(e, @"fg_downsample_2x", @[levels[ni][l-1], levels[ni][l]], &cfg, buffer);
+        if (frame > 0) {
+            execute(e, @"fg_scene_reduce", @[levels[ni][2], levels[pi][2]], &cfg, buffer);
+            execute(e, @"fg_flow_coarse", @[levels[ni][2], levels[pi][2], coarse], &cfg, buffer);
+            cfg.coarseScale = 2; execute(e, @"fg_flow_refine_8", @[levels[ni][1], levels[pi][1], coarse, fwd], &cfg, buffer);
+            cfg.coarseScale = -2; execute(e, @"fg_flow_refine_8", @[levels[pi][1], levels[ni][1], coarse, bwd], &cfg, buffer);
+            execute(e, @"fg_flow_refine_4_subpx", @[levels[ni][0], levels[pi][0], fwd, raw], &cfg, buffer);
+            cfg.resetHud = (frame == 1);
+            execute(e, @"fg_hud_and_filter", @[raw, bwd, levels[ni][0], levels[pi][0], masks[pi], masks[ni], clean], &cfg, buffer);
+            execute(e, @"fg_hud_dilate", @[masks[ni], hudDilated], &cfg, buffer);
+        }
+        [e endEncoding]; finishGPU(cb);
+        if (cb.GPUEndTime > cb.GPUStartTime) flowMs = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+    }
+    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+    pd.vertexFunction = [lib newFunctionWithName:@"fg_present_vert"];
+    pd.fragmentFunction = [lib newFunctionWithName:@"fg_adaptive_synth"];
+    pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    NSError *err = nil;
+    id<MTLRenderPipelineState> ps = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+    assert(ps);
+
+    int prevIdx = (frames - 2) % 2, curIdx = (frames - 1) % 2;
+    float baseFrame = (float)(frames - 2);
+    const float ts[] = {0.25f, 0.50f, 0.75f};
+    uint8_t *got = calloc((size_t)outW * outH * 4, 1);
+    for (int ti = 0; ti < 3; ti++) {
+        float tv = ts[ti];
+        AdaptiveUniforms u = {tv, (float)lumaStep, (float)(lumaStep * 2), 1.0f, lumaStep, 1, 0, 0};
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = outTex;
+        rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+        [re setRenderPipelineState:ps];
+        [re setFragmentTexture:history[prevIdx] atIndex:0];
+        [re setFragmentTexture:history[curIdx] atIndex:1];
+        [re setFragmentTexture:clean atIndex:2];
+        [re setFragmentTexture:bwd atIndex:3];
+        [re setFragmentTexture:hudDilated atIndex:4];
+        [re setFragmentBuffer:buffer offset:0 atIndex:0];
+        [re setFragmentBytes:&u length:sizeof(u) atIndex:1];
+        [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [re endEncoding];
+        finishGPU(cb);
+        double synthMs = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+        [outTex getBytes:got bytesPerRow:(NSUInteger)outW * 4 fromRegion:MTLRegionMake2D(0, 0, outW, outH) mipmapLevel:0];
+        double errMid = 0, errPrev = 0, errCur = 0, hudErr = 0;
+        int n = 0, nh = 0;
+        for (int y = 90; y < outH - 90; y++) for (int x = 90; x < outW - 90; x++) {
+            float sx = ((float)x + 0.5f) * (float)inW / (float)outW - 0.5f;
+            float sy = ((float)y + 0.5f) * (float)inH / (float)outH - 0.5f;
+            float gv = got[((size_t)y * outW + x) * 4] / 255.0f;
+            int ix = (int)lroundf(sx), iy = (int)lroundf(sy);
+            if (withHud && abs(ix - inW / 2) <= 2 && abs(iy - inH / 2) <= 2) {
+                hudErr += fabs(gv - 0.99f); nh++;
+            } else if (!withHud || abs(ix - inW / 2) > 64 || abs(iy - inH / 2) > 64) {
+                errMid  += fabs(gv - pattern(sx + dx * (baseFrame + tv), sy + dy * (baseFrame + tv)));
+                errPrev += fabs(gv - pattern(sx + dx * baseFrame, sy + dy * baseFrame));
+                errCur  += fabs(gv - pattern(sx + dx * (baseFrame + 1.0f), sy + dy * (baseFrame + 1.0f)));
+                n++;
+            }
+        }
+        errMid /= n; errPrev /= n; errCur /= n;
+        if (withHud) {
+            hudErr /= nh;
+            printf("[adaptive upscale+HUD %dx%d->%dx%d t=%.2f flow=%.3fms synth=%.3fms] hudErr=%.4f bgMae=%.4f\n",
+                   inW, inH, outW, outH, tv, flowMs, synthMs, hudErr, errMid);
+            assert(synthMs > 0 && synthMs < 1000);
+            assert(hudErr < 0.02);
+        } else {
+            printf("[adaptive upscale %dx%d->%dx%d t=%.2f flow=%.3fms synth=%.3fms] mae(t)=%.4f vs prev=%.4f cur=%.4f\n",
+                   inW, inH, outW, outH, tv, flowMs, synthMs, errMid, errPrev, errCur);
+            assert(synthMs > 0 && synthMs < 1000);
+            assert(errMid < 0.035 && errMid < errPrev * 0.5 && errMid < errCur * 0.5);
+        }
+    }
+    free(got);
+}
 static void modeParsingAndNV12Check(void) {
     // 1. Mode parsing (MADEIRA_FRAMEGEN env + live override 0..4) and VT support query.
     madeira_fg_reset_session();
@@ -744,5 +851,7 @@ int main(void) { @autoreleasepool {
     halfResMotionCheck(1160,800,18.0,-10.0);
     adaptiveSynthCheck(1160,800,16.0f,-10.0f);
     adaptiveSynthCheck(1428,984,22.0f,-14.0f);
+    adaptiveSynthUpscaleCheck(1280,720,1920,1080,20.0f,-12.0f,NO);
+    adaptiveSynthUpscaleCheck(1280,720,1920,1080,28.5f,-17.25f,YES);
     return 0;
 } }

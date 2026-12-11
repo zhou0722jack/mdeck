@@ -34,87 +34,180 @@ static const char g_fg_msl[] =
 "struct FGSceneStats { float sceneCut, mad, changedFrac, pad; };\n"
 "struct FGParams { int radius; float coarseScale, mvScale, hudStrength; float sceneMad, sceneFrac; uint resetHud; int lumaStep; };\n"
 "constexpr sampler linearPixel(coord::pixel, address::clamp_to_edge, filter::linear);\n"
-"half lum(texture2d<half, access::sample> t, float2 p) { return t.sample(linearPixel,p+0.5).r; }\n"
-"float sad(texture2d<half, access::sample> a, texture2d<half, access::sample> b, float2 p, float2 v) {\n"
-"  half e=0; for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) e+=abs(lum(a,p+float2(x,y))-lum(b,p+v+float2(x,y))); return float(e)*(1.0/9.0);\n"
+"static inline void load3x3(texture2d<half, access::sample> t, float2 p, thread half (&cp)[9]) {\n"
+"  float2 q=p+0.5;\n"
+"  cp[0]=t.sample(linearPixel,q+float2(-1,-1)).r; cp[1]=t.sample(linearPixel,q+float2(0,-1)).r; cp[2]=t.sample(linearPixel,q+float2(1,-1)).r;\n"
+"  cp[3]=t.sample(linearPixel,q+float2(-1, 0)).r; cp[4]=t.sample(linearPixel,q).r;              cp[5]=t.sample(linearPixel,q+float2(1, 0)).r;\n"
+"  cp[6]=t.sample(linearPixel,q+float2(-1, 1)).r; cp[7]=t.sample(linearPixel,q+float2(0, 1)).r; cp[8]=t.sample(linearPixel,q+float2(1, 1)).r;\n"
 "}\n"
-"kernel void fg_luma_down(texture2d<float,access::sample> src [[texture(0)]], texture2d<half,access::write> dst [[texture(1)]], constant FGParams &cfg [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {\n"
+"static inline float sad3(thread const half (&cp)[9], texture2d<half, access::sample> b, float2 p, float2 v) {\n"
+"  float2 q=p+v+0.5;\n"
+"  half e=0;\n"
+"  e+=abs(cp[0]-b.sample(linearPixel,q+float2(-1,-1)).r); e+=abs(cp[1]-b.sample(linearPixel,q+float2(0,-1)).r); e+=abs(cp[2]-b.sample(linearPixel,q+float2(1,-1)).r);\n"
+"  e+=abs(cp[3]-b.sample(linearPixel,q+float2(-1, 0)).r); e+=abs(cp[4]-b.sample(linearPixel,q).r);              e+=abs(cp[5]-b.sample(linearPixel,q+float2(1, 0)).r);\n"
+"  e+=abs(cp[6]-b.sample(linearPixel,q+float2(-1, 1)).r); e+=abs(cp[7]-b.sample(linearPixel,q+float2(0, 1)).r); e+=abs(cp[8]-b.sample(linearPixel,q+float2(1, 1)).r);\n"
+"  return float(e)*(1.0/9.0);\n"
+"}\n"
+"static inline void sort3(thread half2 &a, thread half2 &b, thread half2 &c) {\n"
+"  half2 mn=min(a,b), mx=max(a,b); a=min(mn,c); c=max(mn,c); b=min(mx,c); c=max(mx,c);\n"
+"}\n"
+"// Exact 19-comparator median of 9 elements (half the ALU of 9-pass odd-even sort).\n"
+"static inline half2 median9(thread half2 (&v)[9]) {\n"
+"  sort3(v[0],v[1],v[2]); sort3(v[3],v[4],v[5]); sort3(v[6],v[7],v[8]);\n"
+"  half2 lo=max(max(v[0],v[3]),v[6]), hi=min(min(v[2],v[5]),v[8]);\n"
+"  sort3(v[1],v[4],v[7]); half2 md=v[4]; sort3(lo,md,hi); return md;\n"
+"}\n"
+"// 5x5 SAD search using a 3-row sliding 7-wide prev window (49 fetches vs 225).\n"
+"static inline void search5x5(thread const half (&cp)[9], texture2d<half, access::sample> prev, float2 fp, float2 base, thread float &best, thread float2 &mv, thread int2 &bestB, thread half *sads) {\n"
+"  float2 org=fp+base+0.5; half r0[7], r1[7], r2[7];\n"
+"  for(int i=0;i<7;i++) { r0[i]=prev.sample(linearPixel,org+float2(i-3,-3)).r; r1[i]=prev.sample(linearPixel,org+float2(i-3,-2)).r; }\n"
+"  for(int y=-2;y<=2;y++) {\n"
+"    for(int i=0;i<7;i++) r2[i]=prev.sample(linearPixel,org+float2(i-3,y+1)).r;\n"
+"    for(int x=-2;x<=2;x++) {\n"
+"      int k=x+2;\n"
+"      half s=0;\n"
+"      s+=abs(cp[0]-r0[k]); s+=abs(cp[1]-r0[k+1]); s+=abs(cp[2]-r0[k+2]);\n"
+"      s+=abs(cp[3]-r1[k]); s+=abs(cp[4]-r1[k+1]); s+=abs(cp[5]-r1[k+2]);\n"
+"      s+=abs(cp[6]-r2[k]); s+=abs(cp[7]-r2[k+1]); s+=abs(cp[8]-r2[k+2]);\n"
+"      if(sads) sads[(y+2)*5+k]=s;\n"
+"      float2 v=base+float2(x,y);\n"
+"      float e=float(s)*(1.0/9.0)+0.0005*length(v);\n"
+"      if(e<best) { best=e; mv=v; bestB=int2(x,y); }\n"
+"    }\n"
+"    for(int i=0;i<7;i++) { r0[i]=r1[i]; r1[i]=r2[i]; }\n"
+"  }\n"
+"}\n"
+"kernel void fg_luma_down(texture2d<half,access::sample> src [[texture(0)]], texture2d<half,access::write> dst [[texture(1)]], constant FGParams &cfg [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {\n"
 "  if(any(p>=uint2(dst.get_width(),dst.get_height()))) return;\n"
 "  float3 c=0;\n"
-"  if(cfg.lumaStep>=8) { float2 q=float2(p)*8.0; for(int y=0;y<4;y++) for(int x=0;x<4;x++) c+=src.sample(linearPixel,q+float2(1+2*x,1+2*y)).rgb; c*=(1.0/16.0); }\n"
-"  else { float2 q=float2(p)*4.0; for(int y=0;y<2;y++) for(int x=0;x<2;x++) c+=src.sample(linearPixel,q+float2(1+2*x,1+2*y)).rgb; c*=0.25; }\n"
+"  if(cfg.lumaStep>=8) { float2 q=float2(p)*8.0; for(int y=0;y<4;y++) for(int x=0;x<4;x++) c+=float3(src.sample(linearPixel,q+float2(1+2*x,1+2*y)).rgb); c*=(1.0/16.0); }\n"
+"  else { float2 q=float2(p)*4.0; for(int y=0;y<2;y++) for(int x=0;x<2;x++) c+=float3(src.sample(linearPixel,q+float2(1+2*x,1+2*y)).rgb); c*=0.25; }\n"
 "  dst.write(half4(half(dot(c,float3(0.2126,0.7152,0.0722)))),p);\n"
 "}\n"
 "kernel void fg_downsample_2x(texture2d<half,access::sample> src [[texture(0)]], texture2d<half,access::write> dst [[texture(1)]], uint2 p [[thread_position_in_grid]]) {\n"
 "  if(any(p>=uint2(dst.get_width(),dst.get_height()))) return;\n"
-"  half v=0; for(int y=0;y<2;y++) for(int x=0;x<2;x++) v+=src.sample(linearPixel,float2(p)*2+float2(x,y)+0.5).r; dst.write(half4(v*half(0.25)),p);\n"
+"  float2 q=float2(p)*2.0+0.5;\n"
+"  half v=src.sample(linearPixel,q).r+src.sample(linearPixel,q+float2(1,0)).r+src.sample(linearPixel,q+float2(0,1)).r+src.sample(linearPixel,q+float2(1,1)).r;\n"
+"  dst.write(half4(v*half(0.25)),p);\n"
 "}\n"
 "kernel void fg_scene_reduce(texture2d<half,access::read> cur [[texture(0)]], texture2d<half,access::read> prev [[texture(1)]], device FGSceneStats *stats [[buffer(0)]], constant FGParams &cfg [[buffer(1)]], uint tid [[thread_index_in_threadgroup]]) {\n"
-"  threadgroup float diffs[256]; threadgroup uint changed[256]; float d=0; uint c=0; uint n=cur.get_width()*cur.get_height();\n"
-"  for(uint i=tid;i<n;i+=256) { uint2 p=uint2(i%cur.get_width(),i/cur.get_width()); half v=abs(cur.read(p).r-prev.read(p).r); d+=float(v); c+=uint(v>half(0.12)); }\n"
+"  threadgroup float diffs[256]; threadgroup uint changed[256]; float d=0; uint c=0; uint w=cur.get_width(), n=w*cur.get_height();\n"
+"  for(uint i=tid;i<n;i+=256) { uint2 p=uint2(i%w,i/w); half v=abs(cur.read(p).r-prev.read(p).r); d+=float(v); c+=uint(v>half(0.12)); }\n"
 "  diffs[tid]=d; changed[tid]=c; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
 "  for(uint stride=128;stride;stride>>=1) { if(tid<stride) { diffs[tid]+=diffs[tid+stride]; changed[tid]+=changed[tid+stride]; } threadgroup_barrier(mem_flags::mem_threadgroup); }\n"
 "  if(tid==0) { float mad=diffs[0]/float(n), frac=float(changed[0])/float(n); stats->mad=mad; stats->changedFrac=frac; stats->sceneCut=float(mad>cfg.sceneMad || frac>cfg.sceneFrac); stats->pad=0; }\n"
 "}\n"
 "kernel void fg_flow_coarse(texture2d<half,access::sample> cur [[texture(0)]], texture2d<half,access::sample> prev [[texture(1)]], texture2d<half,access::write> out [[texture(2)]], constant FGParams &cfg [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {\n"
 "  if(any(p>=uint2(out.get_width(),out.get_height()))) return;\n"
+"  float2 fp=float2(p); half cp[9]; load3x3(cur,fp,cp);\n"
 "  float best=1e9; float2 mv=0; int r=clamp(cfg.radius,1,8);\n"
 "  int r2=(r/2)*2;\n"
-"  for(int y=-r2;y<=r2;y+=2) for(int x=-r2;x<=r2;x+=2) { float2 v=float2(x,y); float e=sad(cur,prev,float2(p),v)+0.0015*float(abs(x)+abs(y)); if(e<best) { best=e; mv=v; } }\n"
+"  for(int y=-r2;y<=r2;y+=2) for(int x=-r2;x<=r2;x+=2) { float2 v=float2(x,y); float e=sad3(cp,prev,fp,v)+0.0015*float(abs(x)+abs(y)); if(e<best) { best=e; mv=v; } }\n"
 "  // Check immediate 1-px neighbors of origin so odd small motion never loses to an aliased stride-2 match.\n"
-"  for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) { if(x==0 && y==0) continue; float2 v=float2(x,y); float e=sad(cur,prev,float2(p),v)+0.0015*float(abs(x)+abs(y)); if(e<best) { best=e; mv=v; } }\n"
+"  for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) { if(x==0 && y==0) continue; float2 v=float2(x,y); float e=sad3(cp,prev,fp,v)+0.0015*float(abs(x)+abs(y)); if(e<best) { best=e; mv=v; } }\n"
 "  float2 base=mv;\n"
-"  for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) { if(x==0 && y==0) continue; float2 v=clamp(base+float2(x,y),float2(-r),float2(r)); float e=sad(cur,prev,float2(p),v)+0.0015*(abs(v.x)+abs(v.y)); if(e<best) { best=e; mv=v; } } out.write(half4(half2(mv),0,0),p);\n"
+"  if(any(base!=0)) {\n"
+"    for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) { if(x==0 && y==0) continue; float2 v=clamp(base+float2(x,y),float2(-r),float2(r)); float e=sad3(cp,prev,fp,v)+0.0015*(abs(v.x)+abs(v.y)); if(e<best) { best=e; mv=v; } }\n"
+"  }\n"
+"  out.write(half4(half2(mv),0,0),p);\n"
 "}\n"
 "kernel void fg_flow_refine_8(texture2d<half,access::sample> cur [[texture(0)]], texture2d<half,access::sample> prev [[texture(1)]], texture2d<half,access::sample> coarse [[texture(2)]], texture2d<half,access::write> out [[texture(3)]], constant FGParams &cfg [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {\n"
 "  if(any(p>=uint2(out.get_width(),out.get_height()))) return;\n"
-"  float2 base=round(float2(coarse.sample(linearPixel,(float2(p)+0.5)*0.5).rg)*cfg.coarseScale), mv=0; float best=sad(cur,prev,float2(p),mv);\n"
+"  float2 fp=float2(p); half cp[9]; load3x3(cur,fp,cp);\n"
+"  float2 hp=(fp+0.5)*0.5; float2 base=round(float2(coarse.sample(linearPixel,hp).rg)*cfg.coarseScale), mv=0;\n"
+"  float zeroCost=sad3(cp,prev,fp,mv); float best=zeroCost;\n"
 "  // Neighbor hypotheses rescue a locally ambiguous coarse patch before refinement.\n"
-"  float seedCost=sad(cur,prev,float2(p),base);\n"
-"  for(int sy=-1;sy<=1;sy++) for(int sx=-1;sx<=1;sx++) { float2 seed=round(float2(coarse.sample(linearPixel,floor((float2(p)+0.5)*0.5)+0.5+float2(sx,sy)).rg)*cfg.coarseScale); float cost=sad(cur,prev,float2(p),seed); if(cost<seedCost) { seedCost=cost; base=seed; } }\n"
-"  for(int y=-2;y<=2;y++) for(int x=-2;x<=2;x++) { float2 v=base+float2(x,y); float e=sad(cur,prev,float2(p),v)+0.0005*length(v); if(e<best) { best=e; mv=v; } }\n"
+"  float seedCost=all(base==0) ? zeroCost : sad3(cp,prev,fp,base);\n"
+"  float2 lastSeed=base; float2 fhp=floor(hp)+0.5;\n"
+"  for(int sy=-1;sy<=1;sy++) for(int sx=-1;sx<=1;sx++) {\n"
+"    float2 seed=round(float2(coarse.sample(linearPixel,fhp+float2(sx,sy)).rg)*cfg.coarseScale);\n"
+"    if(all(seed==base) || all(seed==lastSeed)) continue;\n"
+"    lastSeed=seed;\n"
+"    float cost=all(seed==0) ? zeroCost : sad3(cp,prev,fp,seed);\n"
+"    if(cost<seedCost) { seedCost=cost; base=seed; }\n"
+"  }\n"
+"  int2 dummyB=0;\n"
+"  search5x5(cp,prev,fp,base,best,mv,dummyB,nullptr);\n"
 "  // Only run origin 5x5 recovery when a distant coarse seed failed to find a clean match.\n"
 "  if(any(abs(base)>2.0) && best>0.025) {\n"
-"    for(int y=-2;y<=2;y++) for(int x=-2;x<=2;x++) { float2 v=float2(x,y); float e=sad(cur,prev,float2(p),v)+0.0005*length(v); if(e<best) { best=e; mv=v; } }\n"
+"    search5x5(cp,prev,fp,float2(0),best,mv,dummyB,nullptr);\n"
 "  }\n"
 "  out.write(half4(half2(mv),0,0),p);\n"
 "}\n"
 "float parabola(float a,float b,float c) { float d=a-2*b+c; return d>1e-6 ? clamp(0.5*(a-c)/d,-0.5,0.5) : 0; }\n"
 "kernel void fg_flow_refine_4_subpx(texture2d<half,access::sample> cur [[texture(0)]], texture2d<half,access::sample> prev [[texture(1)]], texture2d<half,access::sample> flow8 [[texture(2)]], texture2d<half,access::write> out [[texture(3)]], uint2 p [[thread_position_in_grid]]) {\n"
 "  if(any(p>=uint2(out.get_width(),out.get_height()))) return;\n"
-"  float2 base=round(float2(flow8.sample(linearPixel,(float2(p)+0.5)*0.5).rg)*2), mv=0; float best=sad(cur,prev,float2(p),mv); int2 b=int2(9);\n"
-"  float seedCost=sad(cur,prev,float2(p),base);\n"
-"  for(int sy=-1;sy<=1;sy++) for(int sx=-1;sx<=1;sx++) { float2 seed=round(float2(flow8.sample(linearPixel,floor((float2(p)+0.5)*0.5)+0.5+float2(sx,sy)).rg)*2); float cost=sad(cur,prev,float2(p),seed); if(cost<seedCost) { seedCost=cost; base=seed; } }\n"
-"  for(int y=-2;y<=2;y++) for(int x=-2;x<=2;x++) { float2 v=base+float2(x,y); float e=sad(cur,prev,float2(p),v)+0.0005*length(v); if(e<best) { best=e; mv=v; b=int2(x,y); } }\n"
-"  // Keep a small 3x3 refinement around the local flow median. Repeated or\n"
-"  // low-contrast patches can prefer a distant seed even on a uniform pan.\n"
-"  half xs[9],ys[9]; uint k=0; for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) { half2 v=flow8.sample(linearPixel,(float2(p)+0.5)*0.5+float2(x,y)).rg*half(2); xs[k]=v.x; ys[k++]=v.y; }\n"
-"  for(uint pass=0;pass<9;pass++) for(uint j=pass%2;j+1<9;j+=2) { half a=xs[j],c=xs[j+1]; xs[j]=min(a,c); xs[j+1]=max(a,c); a=ys[j]; c=ys[j+1]; ys[j]=min(a,c); ys[j+1]=max(a,c); }\n"
-"  float2 robust=round(float2(xs[4],ys[4]));\n"
-"  if(any(robust!=base) && best>0.035) {\n"
-"    for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) { float2 v=robust+float2(x,y); float e=sad(cur,prev,float2(p),v)+0.0005*length(v); if(e<best) { best=e; mv=v; b=int2(x,y); } }\n"
+"  float2 fp=float2(p); half cp[9]; load3x3(cur,fp,cp);\n"
+"  float2 hp=(fp+0.5)*0.5; float2 base=round(float2(flow8.sample(linearPixel,hp).rg)*2), mv=0;\n"
+"  float zeroCost=sad3(cp,prev,fp,mv); float best=zeroCost; int2 b=int2(9);\n"
+"  float seedCost=all(base==0) ? zeroCost : sad3(cp,prev,fp,base);\n"
+"  float2 lastSeed=base; float2 fhp=floor(hp)+0.5;\n"
+"  for(int sy=-1;sy<=1;sy++) for(int sx=-1;sx<=1;sx++) {\n"
+"    float2 seed=round(float2(flow8.sample(linearPixel,fhp+float2(sx,sy)).rg)*2);\n"
+"    if(all(seed==base) || all(seed==lastSeed)) continue;\n"
+"    lastSeed=seed;\n"
+"    float cost=all(seed==0) ? zeroCost : sad3(cp,prev,fp,seed);\n"
+"    if(cost<seedCost) { seedCost=cost; base=seed; }\n"
 "  }\n"
-"  if(all(abs(b)<=int2(1))) { float2 q=float2(p); float center=sad(cur,prev,q,mv); float sx=parabola(sad(cur,prev,q,mv-float2(1,0)),center,sad(cur,prev,q,mv+float2(1,0))); float sy=parabola(sad(cur,prev,q,mv-float2(0,1)),center,sad(cur,prev,q,mv+float2(0,1))); mv+=float2(sx,sy); } out.write(half4(half2(mv),0,0),p);\n"
+"  half sads[25];\n"
+"  search5x5(cp,prev,fp,base,best,mv,b,sads);\n"
+"  bool fromGrid=true;\n"
+"  // Guard the 9 flow8 fetches + median network behind best>0.035 (~90% of patches skip it).\n"
+"  if(best>0.035) {\n"
+"    half2 vs[9]; uint k=0; for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) { vs[k++]=flow8.sample(linearPixel,hp+float2(x,y)).rg*half(2); }\n"
+"    float2 robust=round(float2(median9(vs)));\n"
+"    if(any(robust!=base) && best>0.035) {\n"
+"      for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) { float2 v=robust+float2(x,y); float e=sad3(cp,prev,fp,v)+0.0005*length(v); if(e<best) { best=e; mv=v; b=int2(x,y); fromGrid=false; } }\n"
+"    }\n"
+"  }\n"
+"  if(all(abs(b)<=int2(1))) {\n"
+"    float center, l, r, u, d;\n"
+"    if(fromGrid) {\n"
+"      int idx=(b.y+2)*5+(b.x+2);\n"
+"      center=float(sads[idx])*(1.0/9.0); l=float(sads[idx-1])*(1.0/9.0); r=float(sads[idx+1])*(1.0/9.0); u=float(sads[idx-5])*(1.0/9.0); d=float(sads[idx+5])*(1.0/9.0);\n"
+"    } else {\n"
+"      center=sad3(cp,prev,fp,mv); l=sad3(cp,prev,fp,mv-float2(1,0)); r=sad3(cp,prev,fp,mv+float2(1,0)); u=sad3(cp,prev,fp,mv-float2(0,1)); d=sad3(cp,prev,fp,mv+float2(0,1));\n"
+"    }\n"
+"    mv+=float2(parabola(l,center,r),parabola(u,center,d));\n"
+"  }\n"
+"  out.write(half4(half2(mv),0,0),p);\n"
 "}\n"
 "kernel void fg_hud_and_filter(texture2d<half,access::sample> raw [[texture(0)]], texture2d<half,access::sample> back [[texture(1)]], texture2d<half,access::sample> cur [[texture(2)]], texture2d<half,access::sample> prev [[texture(3)]], texture2d<half,access::sample> oldHud [[texture(4)]], texture2d<half,access::write> hud [[texture(5)]], texture2d<half,access::write> out [[texture(6)]], constant FGParams &cfg [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {\n"
 "  if(any(p>=uint2(out.get_width(),out.get_height()))) return;\n"
-"  half xs[9],ys[9]; half2 minv=raw.sample(linearPixel,float2(p)+0.5).rg; half diff=0; uint i=0;\n"
-"  for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) { float2 q=float2(p)+float2(x,y); half2 v=raw.sample(linearPixel,q+0.5).rg; xs[i]=v.x; ys[i]=v.y; i++; if(dot(float2(v),float2(v))<dot(float2(minv),float2(minv))) minv=v; diff+=abs(lum(cur,q)-lum(prev,q)); }\n"
-"  // Fixed-size odd-even sorting network: all compare-exchanges stay in registers.\n"
-"  for(uint pass=0;pass<9;pass++) for(uint j=pass%2;j+1<9;j+=2) { half a=xs[j],b=xs[j+1]; xs[j]=min(a,b); xs[j+1]=max(a,b); a=ys[j]; b=ys[j+1]; ys[j]=min(a,b); ys[j+1]=max(a,b); }\n"
-"  half2 v=half2(xs[4],ys[4]); half2 bw=back.sample(linearPixel,(float2(p)+float2(v)+0.5)*0.5).rg*half(2);\n"
-"  if(length(float2(v+bw))>max(1.5f,0.35f*length(float2(v)))) v=mix(v,minv,half(0.8));\n"
-"  half grad=max(abs(lum(cur,float2(p)+float2(1,0))-lum(cur,float2(p)-float2(1,0))),abs(lum(cur,float2(p)+float2(0,1))-lum(cur,float2(p)-float2(0,1))))*half(0.5);\n"
-"  half bg=0; for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) if(x||y) bg=max(bg,half(length(float2(raw.sample(linearPixel,float2(p)+float2(x,y)*3+0.5).rg))));\n"
-"  half conf=cfg.resetHud ? half(0) : lum(oldHud,float2(p)); diff*=half(1.0/9.0);\n"
-"  half centerDiff=abs(lum(cur,float2(p))-lum(prev,float2(p)));\n"
+"  float2 fp=float2(p), fc=fp+0.5;\n"
+"  half2 vs[9]; half diff=0; uint i=0;\n"
+"  half cL=0, cR=0, cU=0, cD=0, centerDiff=0;\n"
+"  for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) {\n"
+"    float2 qc=fc+float2(x,y);\n"
+"    vs[i++]=raw.sample(linearPixel,qc).rg;\n"
+"    half cl=cur.sample(linearPixel,qc).r, pl=prev.sample(linearPixel,qc).r;\n"
+"    half ad=abs(cl-pl); diff+=ad;\n"
+"    if(y==0 && x==-1) cL=cl; else if(y==0 && x==1) cR=cl;\n"
+"    else if(x==0 && y==-1) cU=cl; else if(x==0 && y==1) cD=cl;\n"
+"    else if(x==0 && y==0) centerDiff=ad;\n"
+"  }\n"
+"  half2 minv=vs[4]; float minv2=dot(float2(minv),float2(minv));\n"
+"  for(int k=0;k<9;k++) { float v2=dot(float2(vs[k]),float2(vs[k])); if(v2<minv2) { minv2=v2; minv=vs[k]; } }\n"
+"  half2 v=median9(vs); half2 bw=back.sample(linearPixel,(fp+float2(v)+0.5)*0.5).rg*half(2);\n"
+"  float2 vf=float2(v), vbw=float2(v+bw);\n"
+"  if(dot(vbw,vbw)>max(2.25f,0.1225f*dot(vf,vf))) v=mix(v,minv,half(0.8));\n"
+"  half grad=max(abs(cR-cL),abs(cD-cU))*half(0.5);\n"
+"  half conf=cfg.resetHud ? half(0) : oldHud.sample(linearPixel,fc).r; diff*=half(1.0/9.0);\n"
 "  bool thinEdge=(cfg.lumaStep>=8)?(centerDiff<half(0.055) && (diff<half(0.24) || centerDiff<diff*half(0.55))):(centerDiff<half(0.004) && diff<half(0.08));\n"
-"  if((diff<half(0.015) || thinEdge) && grad>half(0.02) && bg>half(0.4)) conf=min(half(1.0),conf+half(0.30)); else if(diff<half(0.018)) conf*=half(0.96); else if(diff>half(0.045)) conf=max(half(0.0),conf-half(0.50)); else conf*=half(0.85);\n"
+"  bool bgFast=false;\n"
+"  if((diff<half(0.015) || thinEdge) && grad>half(0.02)) {\n"
+"    for(int y=-1;y<=1 && !bgFast;y++) for(int x=-1;x<=1;x++) if(x||y) {\n"
+"      float2 rv=float2(raw.sample(linearPixel,fc+float2(x,y)*3.0).rg);\n"
+"      if(dot(rv,rv)>0.16f) { bgFast=true; break; }\n"
+"    }\n"
+"  }\n"
+"  if(bgFast) conf=min(half(1.0),conf+half(0.30)); else if(diff<half(0.018)) conf*=half(0.96); else if(diff>half(0.045)) conf=max(half(0.0),conf-half(0.50)); else conf*=half(0.85);\n"
 "  half mask=smoothstep(half(0.38),half(0.72),conf)*half(cfg.hudStrength); hud.write(half4(conf),p); out.write(half4(v*(half(1.0)-mask),0,0),p);\n"
 "}\n"
 "kernel void fg_hud_dilate(texture2d<half,access::sample> hud [[texture(0)]], texture2d<half,access::write> out [[texture(1)]], uint2 p [[thread_position_in_grid]]) {\n"
 "  if(any(p>=uint2(out.get_width(),out.get_height()))) return;\n"
-"  half conf=0; for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) conf=max(conf,hud.sample(linearPixel,float2(p)+float2(x,y)+0.5).r);\n"
+"  float2 fc=float2(p)+0.5;\n"
+"  half conf=0; for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) conf=max(conf,hud.sample(linearPixel,fc+float2(x,y)).r);\n"
 "  out.write(half4(conf),p);\n"
 "}\n"
 "kernel void fg_motion_upsample(texture2d<half,access::sample> flow [[texture(0)]], texture2d<half,access::sample> hud [[texture(1)]], texture2d<float,access::read> cur [[texture(2)]], texture2d<float,access::read> prev [[texture(3)]], texture2d<half,access::write> out [[texture(4)]], device const FGSceneStats *stats [[buffer(0)]], constant FGParams &cfg [[buffer(1)]], uint2 p [[thread_position_in_grid]]) {\n"
@@ -138,60 +231,72 @@ static const char g_fg_msl[] =
 "  if(stats->sceneCut>0.5 || u.t>=0.94) return float4(curCol.sample(linNorm,in.uv));\n"
 "  if(u.t<=0.06) return float4(prevCol.sample(linNorm,in.uv));\n"
 "  float2 sz=float2(curCol.get_width(),curCol.get_height());\n"
-"  float2 invSz=1.0/sz; float2 p=in.uv*sz;\n"
-"  float invStep=1.0/float(max(u.lumaStep,1)); float2 q=p*invStep;\n"
+"  float2 invSz=1.0/sz; float invStep=1.0/float(max(u.lumaStep,1));\n"
+"  float2 q=in.uv*(sz*invStep);\n"
 "  half conf=hudMask.sample(linPx,q).r;\n"
-"  half hMask=smoothstep(half(0.38),half(0.72),conf)*half(u.hudStrength);\n"
-"  half4 curCenter=curCol.sample(linNorm,in.uv);\n"
-"  half4 prevCenter=prevCol.sample(linNorm,in.uv);\n"
-"  if(hMask>half(0.25)) { half3 cd=abs(curCenter.rgb-prevCenter.rgb); if(max(cd.r,max(cd.g,cd.b))<half(0.025)) return float4(curCenter); }\n"
 "  float2 v0=float2(fwdFlow.sample(linPx,q).rg)*u.mvScale;\n"
-"  float2 vAdv=float2(fwdFlow.sample(linPx,(p-(1.0-u.t)*v0)*invStep).rg)*u.mvScale;\n"
+"  half hMask=smoothstep(half(0.38),half(0.72),conf)*half(u.hudStrength);\n"
+"  if(hMask>half(0.25)) {\n"
+"    half3 cc=curCol.sample(linNorm,in.uv).rgb, pc=prevCol.sample(linNorm,in.uv).rgb;\n"
+"    half3 cd=abs(cc-pc);\n"
+"    if(max(cd.r,max(cd.g,cd.b))<half(0.025)) return float4(float3(cc),1.0);\n"
+"  }\n"
+"  float omt=1.0-u.t;\n"
+"  float2 tInvSz=u.t*invSz, omtInvSz=omt*invSz;\n"
+"  float2 vAdv=float2(fwdFlow.sample(linPx,q-(omt*invStep)*v0).rg)*u.mvScale;\n"
 "  float2 bestV=vAdv;\n"
-"  half4 bestC0=prevCol.sample(linNorm,(p+u.t*vAdv)*invSz);\n"
-"  half4 bestC1=curCol.sample(linNorm,(p-(1.0-u.t)*vAdv)*invSz);\n"
-"  float bestErr=float(dot(abs(bestC0.rgb-bestC1.rgb),half3(0.299,0.587,0.114)));\n"
-"  if(length(vAdv-v0)>1.5 || bestErr>0.045) {\n"
-"    float2 vBwd=-float2(bwdFlow.sample(linPx,(p+u.t*v0)*(invStep*0.5)).rg)*u.bwdScale;\n"
+"  half3 bestC0=prevCol.sample(linNorm,in.uv+tInvSz*vAdv).rgb;\n"
+"  half3 bestC1=curCol.sample(linNorm,in.uv-omtInvSz*vAdv).rgb;\n"
+"  half bestErr=dot(abs(bestC0-bestC1),half3(0.299,0.587,0.114));\n"
+"  float2 dv=vAdv-v0;\n"
+"  if(dot(dv,dv)>2.25 || bestErr>half(0.045)) {\n"
+"    float2 vBwd=-float2(bwdFlow.sample(linPx,(q+(u.t*invStep)*v0)*0.5).rg)*u.bwdScale;\n"
 "    // vAdv's center samples are already in bestC0/bestC1.\n"
 "    float2 cands[2]={v0,vBwd};\n"
-"    float bias[2]={0.005,0.010};\n"
+"    half bias[2]={half(0.005),half(0.010)};\n"
 "    for(int i=0;i<2;i++) {\n"
 "      float2 v=cands[i];\n"
-"      float2 base0=p+u.t*v, base1=p-(1.0-u.t)*v;\n"
-"      half4 c0=prevCol.sample(linNorm,base0*invSz);\n"
-"      half4 c1=curCol.sample(linNorm,base1*invSz);\n"
-"      float err=float(dot(abs(c0.rgb-c1.rgb),half3(0.299,0.587,0.114)))+bias[i];\n"
+"      half3 c0=prevCol.sample(linNorm,in.uv+tInvSz*v).rgb;\n"
+"      half3 c1=curCol.sample(linNorm,in.uv-omtInvSz*v).rgb;\n"
+"      half err=dot(abs(c0-c1),half3(0.299,0.587,0.114))+bias[i];\n"
 "      if(err<bestErr) { bestErr=err; bestC0=c0; bestC1=c1; bestV=v; }\n"
 "    }\n"
 "  }\n"
-"  float2 p0=p+u.t*bestV, p1=p-(1.0-u.t)*bestV;\n"
-"  float fb0=length(bestV+float2(bwdFlow.sample(linPx,p0*(invStep*0.5)).rg)*u.bwdScale);\n"
-"  float fb1=length(float2(fwdFlow.sample(linPx,p1*invStep).rg)*u.mvScale+float2(bwdFlow.sample(linPx,(p1+bestV)*(invStep*0.5)).rg)*u.bwdScale);\n"
-"  float sharpT=mix(u.t,smoothstep(0.18,0.82,u.t),smoothstep(0.025,0.12,bestErr));\n"
-"  float occ=smoothstep(0.05,0.18,bestErr);\n"
-"  float fbDiff=clamp((fb0-fb1)*0.30,-1.0,1.0);\n"
-"  float pref=clamp(0.5+0.5*fbDiff,0.0,1.0);\n"
-"  float disoccPref=mix(smoothstep(0.32,0.68,u.t),pref,smoothstep(0.5,2.2,abs(fb0-fb1)));\n"
-"  float w=mix(sharpT,disoccPref,occ);\n"
-"  half4 outCol=mix(bestC0,bestC1,half(w));\n"
-"  float fail=smoothstep(0.22,0.40,bestErr);\n"
-"  half4 nearestReal=mix(prevCenter,curCenter,half(smoothstep(0.42,0.58,u.t)));\n"
-"  outCol=mix(outCol,nearestReal,half(fail*0.70));\n"
-"  float sharpAmt=(1.0-float(hMask))*(1.0-fail)*0.32;\n"
-"  if(u.disableSharpen==0 && sharpAmt>0.02) {\n"
-"    half3 avgN, sc;\n"
-"    if(w>=0.5) {\n"
-"      sc=bestC1.rgb;\n"
-"      avgN=half(0.25)*(curCol.sample(linNorm,(p1+float2(-1,0))*invSz).rgb+curCol.sample(linNorm,(p1+float2(1,0))*invSz).rgb+curCol.sample(linNorm,(p1+float2(0,-1))*invSz).rgb+curCol.sample(linNorm,(p1+float2(0,1))*invSz).rgb);\n"
-"    } else {\n"
-"      sc=bestC0.rgb;\n"
-"      avgN=half(0.25)*(prevCol.sample(linNorm,(p0+float2(-1,0))*invSz).rgb+prevCol.sample(linNorm,(p0+float2(1,0))*invSz).rgb+prevCol.sample(linNorm,(p0+float2(0,-1))*invSz).rgb+prevCol.sample(linNorm,(p0+float2(0,1))*invSz).rgb);\n"
-"    }\n"
-"    outCol.rgb=clamp(outCol.rgb+clamp(sc-avgN,half(-0.07),half(0.07))*half(sharpAmt),half(0.0),half(1.0));\n"
+"  half sharpT=mix(half(u.t),half(smoothstep(0.18,0.82,u.t)),smoothstep(half(0.025),half(0.12),bestErr));\n"
+"  half occ=smoothstep(half(0.05),half(0.18),bestErr);\n"
+"  half w=sharpT;\n"
+"  // Skip the 3 forward-backward flow lookups when occ==0 (~85-90% of pixels).\n"
+"  if(occ>half(0.0)) {\n"
+"    float2 q0=q+(u.t*invStep)*bestV, q1=q-(omt*invStep)*bestV;\n"
+"    float fb0=length(bestV+float2(bwdFlow.sample(linPx,q0*0.5).rg)*u.bwdScale);\n"
+"    float fb1=length(float2(fwdFlow.sample(linPx,q1).rg)*u.mvScale+float2(bwdFlow.sample(linPx,(q1+bestV*invStep)*0.5).rg)*u.bwdScale);\n"
+"    float fbDiff=clamp((fb0-fb1)*0.30,-1.0,1.0);\n"
+"    float pref=clamp(0.5+0.5*fbDiff,0.0,1.0);\n"
+"    float disoccPref=mix(smoothstep(0.32,0.68,u.t),pref,smoothstep(0.5,2.2,abs(fb0-fb1)));\n"
+"    w=mix(sharpT,half(disoccPref),occ);\n"
 "  }\n"
-"  outCol=mix(outCol,curCenter,hMask*half(0.85));\n"
-"  return float4(float3(outCol.rgb),1.0);\n"
+"  half3 outCol=mix(bestC0,bestC1,w);\n"
+"  half fail=smoothstep(half(0.22),half(0.40),bestErr);\n"
+"  if(fail>half(0.0)) {\n"
+"    half3 nearestReal=mix(prevCol.sample(linNorm,in.uv).rgb,curCol.sample(linNorm,in.uv).rgb,half(smoothstep(0.42,0.58,u.t)));\n"
+"    outCol=mix(outCol,nearestReal,fail*half(0.70));\n"
+"  }\n"
+"  if(u.disableSharpen==0) {\n"
+"    half sharpAmt=(half(1.0)-hMask)*(half(1.0)-fail)*half(0.32);\n"
+"    if(sharpAmt>half(0.02)) {\n"
+"      half3 avgN, sc;\n"
+"      if(w>=half(0.5)) {\n"
+"        float2 uv1=in.uv-omtInvSz*bestV; sc=bestC1;\n"
+"        avgN=half(0.25)*(curCol.sample(linNorm,uv1-float2(invSz.x,0)).rgb+curCol.sample(linNorm,uv1+float2(invSz.x,0)).rgb+curCol.sample(linNorm,uv1-float2(0,invSz.y)).rgb+curCol.sample(linNorm,uv1+float2(0,invSz.y)).rgb);\n"
+"      } else {\n"
+"        float2 uv0=in.uv+tInvSz*bestV; sc=bestC0;\n"
+"        avgN=half(0.25)*(prevCol.sample(linNorm,uv0-float2(invSz.x,0)).rgb+prevCol.sample(linNorm,uv0+float2(invSz.x,0)).rgb+prevCol.sample(linNorm,uv0-float2(0,invSz.y)).rgb+prevCol.sample(linNorm,uv0+float2(0,invSz.y)).rgb);\n"
+"      }\n"
+"      outCol=clamp(outCol+clamp(sc-avgN,half(-0.07),half(0.07))*sharpAmt,half(0.0),half(1.0));\n"
+"    }\n"
+"  }\n"
+"  if(hMask>half(0.0)) outCol=mix(outCol,curCol.sample(linNorm,in.uv).rgb,hMask*half(0.85));\n"
+"  return float4(float3(outCol),1.0);\n"
 "}\n"
 "// Samples src at exact Y-plane pixel centers: 1:1 hits texel centers (bit-exact), while a smaller\n"
 "// ANE working size gets free hardware bilinear downscaling inside this same compute pass.\n"
@@ -826,10 +931,13 @@ static inline void fg_atomic_store_double(_Atomic uint64_t *p, double v) {
     dispatch_queue_t presentQueue;
     _Atomic uint64_t realToken, realPresented, realDropped, adaptiveClamped, lastRealWaitUs, gpuTimeUsEma, lastGpuEndBits, dispSkipped;
     _Atomic int dispGpuInFlight;
-    _Atomic uint64_t dispGpuUsEma, paceSkipped;
+    int maxDispInFlight;
+    _Atomic uint64_t dispGpuUsEma, paceSkipped, dispResampled;
     _Atomic uint64_t dispHzX10, dispDropInFlight, dispDropBusy, dispDropNoDraw, dispDropEncode;
     _Atomic bool adaptResetRequested;
     _Atomic bool tickInFlight, displayLinkArmed;
+    pthread_mutex_t tickMu;
+    MadeiraFGTickSched tickSched;
 #if TARGET_OS_IOS
     MadeiraFGDisplayLinkDriver *displayDriver;
 #endif
@@ -874,6 +982,8 @@ static void freeNV12Pool(MadeiraFGState *s) {
     if (self) {
         pthread_mutex_init(&adaptMu, NULL);
         pthread_mutex_init(&vtMu, NULL);
+        pthread_mutex_init(&tickMu, NULL);
+        maxDispInFlight = MADEIRA_FG_DISP_INFLIGHT_DEFAULT;
         for (int i = 0; i < kAdaptiveSlots; i++) {
             slotPrev[i] = -1;
             slotKind[i] = MADEIRA_FG_AUTO_OPTICAL_FLOW;
@@ -895,6 +1005,7 @@ static void freeNV12Pool(MadeiraFGState *s) {
         atomic_init(&dispDropBusy, 0);
         atomic_init(&dispDropNoDraw, 0);
         atomic_init(&dispDropEncode, 0);
+        atomic_init(&dispResampled, 0);
         adaptLastWritten = -1;
         adaptPrevWritten = -1;
         adaptPinnedPrev = -1;
@@ -922,6 +1033,7 @@ static void freeNV12Pool(MadeiraFGState *s) {
     }
 #endif
     freeNV12Pool(self);
+    pthread_mutex_destroy(&tickMu);
     pthread_mutex_destroy(&vtMu);
     pthread_mutex_destroy(&adaptMu);
 }
@@ -1240,6 +1352,14 @@ static inline int adaptivePaceActive(MadeiraFGState *s) {
         s->adaptivePaceMode, atomic_load_explicit(&g_fg_thermal_state, memory_order_relaxed));
 }
 
+// MADEIRA_FRAMEGEN_DISP_INFLIGHT: max in-flight DisplayLink command buffers on
+// displayQueue (1..2, default 2). CAMetalLayer provides 3 drawables (1 on screen,
+// up to 2 in flight), so 2 lets tick N+1 encode while tick N finishes behind an
+// 11-15 ms game CB without queueing 3 CBs or starving the game queue.
+static int fgDispInFlightLimit(void) {
+    return madeira_fg_disp_inflight_limit(getenv("MADEIRA_FRAMEGEN_DISP_INFLIGHT"));
+}
+
 static void ensureMemoryWarningObserver(void) {
 #if TARGET_OS_IOS
     static dispatch_once_t once;
@@ -1417,8 +1537,10 @@ static MadeiraFGState *setup(id<MTLCommandBuffer> cb, CAMetalLayer *layer, id<MT
         atomic_init(&s->lastGpuEndBits, 0);
         atomic_init(&s->dispSkipped, 0);
         atomic_init(&s->dispGpuInFlight, 0);
+        s->maxDispInFlight = fgDispInFlightLimit();
         atomic_init(&s->dispGpuUsEma, 0);
         atomic_init(&s->paceSkipped, 0);
+        atomic_init(&s->dispResampled, 0);
         atomic_init(&s->adaptResetRequested, false);
         atomic_init(&s->adaptDisplayHz, 0);
         s->adaptivePaceMode = madeira_fg_adaptive_pace_mode(getenv("MADEIRA_FRAMEGEN_ADAPTIVE_PACE"));
@@ -1486,6 +1608,7 @@ static MadeiraFGState *setup(id<MTLCommandBuffer> cb, CAMetalLayer *layer, id<MT
                 s->flowQueue = [s->device newCommandQueue];
                 s->adaptIngestEvent = [s->device newSharedEvent];
                 if (!s->displayQueue || !s->flowQueue || !s->adaptIngestEvent) return nil;
+                s->displayQueue.label = @"Madeira FG display";
                 s->flowQueue.label = @"Madeira VT ingest";
                 s->adaptIngestEvent.label = @"Madeira ingest ready";
                 for (int i = 0; i < kAdaptiveSlots; i++) {
@@ -1622,8 +1745,10 @@ static MadeiraFGState *setup(id<MTLCommandBuffer> cb, CAMetalLayer *layer, id<MT
     atomic_init(&s->lastGpuEndBits, 0);
     atomic_init(&s->dispSkipped, 0);
     atomic_init(&s->dispGpuInFlight, 0);
+    s->maxDispInFlight = fgDispInFlightLimit();
     atomic_init(&s->dispGpuUsEma, 0);
     atomic_init(&s->paceSkipped, 0);
+    atomic_init(&s->dispResampled, 0);
     atomic_init(&s->adaptResetRequested, false);
     atomic_init(&s->adaptDisplayHz, 0);
     // MADEIRA_FRAMEGEN_ADAPTIVE_PACE: auto (default) enables redundant-synth
@@ -1655,6 +1780,7 @@ static MadeiraFGState *setup(id<MTLCommandBuffer> cb, CAMetalLayer *layer, id<MT
         s->flowQueue = [s->device newCommandQueue];
         s->adaptIngestEvent = [s->device newSharedEvent];
         if (!s->displayQueue || !s->flowQueue || !s->adaptIngestEvent) return nil;
+        s->displayQueue.label = @"Madeira FG display";
         s->flowQueue.label = (s->fgMode == 5) ? @"Madeira auto framegen" : @"Madeira optical flow";
         s->adaptIngestEvent.label = @"Madeira ingest ready";
         MTLTextureUsage colorUsage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead |
@@ -1969,6 +2095,55 @@ static void vtLaunchAsyncMidpoint(MadeiraFGState *state, unsigned epoch, int pre
 }
 #endif
 
+static id<MTLTexture> fgBlitViewForTarget(id<MTLTexture> src, MTLPixelFormat dstFmt) {
+    if (!src || src.pixelFormat == dstFmt) return src;
+    if (src.usage & MTLTextureUsagePixelFormatView) {
+        id<MTLTexture> view = [src newTextureViewWithPixelFormat:dstFmt];
+        if (view) return view;
+    }
+    return src;
+}
+
+// Acquires a real CAMetalDrawable without holding adaptMu or slotReaders so
+// game submissions can recycle slots freely if CoreAnimation blocks across a
+// VSync boundary. Tracks in_next_drawable under tickMu so arriving 120 Hz ticks
+// coalesce cleanly and returns a fresh re-sample timestamp whenever waiting
+// exceeds 2 ms or a newer DisplayLink tick arrived during the wait.
+static id<CAMetalDrawable> acquireAdaptiveDrawable(MadeiraFGState *state, double sampleNow,
+                                                   double *outEffectiveNow) {
+    if (outEffectiveNow) *outEffectiveNow = sampleNow;
+    CAMetalLayer *capturedLayer = state->layer;
+    if (!capturedLayer) return nil;
+
+    pthread_mutex_lock(&state->tickMu);
+    madeira_fg_tick_sched_enter_next_drawable(&state->tickSched);
+    pthread_mutex_unlock(&state->tickMu);
+
+    double w0 = CACurrentMediaTime();
+    id<CAMetalDrawable> dispDrawable = realNextDrawable(capturedLayer);
+    double rWait = CACurrentMediaTime() - w0;
+
+    pthread_mutex_lock(&state->tickMu);
+    double latestTickTs = madeira_fg_tick_sched_leave_next_drawable(&state->tickSched);
+    pthread_mutex_unlock(&state->tickMu);
+
+    atomic_store_explicit(&state->lastRealWaitUs, (uint64_t)(fmax(0.0, rWait) * 1e6), memory_order_relaxed);
+    BOOL matchingSize = dispDrawable &&
+        ((dispDrawable.texture.width == state->width && dispDrawable.texture.height == state->height) ||
+         (state->deferredUpscale && dispDrawable.texture.width == state->outWidth && dispDrawable.texture.height == state->outHeight));
+    if (!dispDrawable || state->epoch != atomic_load(&g_epoch) || madeira_fg_hook_enabled() <= 0 || !matchingSize) {
+        atomic_fetch_add(&state->realDropped, 1);
+        atomic_fetch_add_explicit(&state->dispDropNoDraw, 1, memory_order_relaxed);
+        return nil;
+    }
+    double effNow = madeira_fg_adaptive_resample_time(sampleNow, rWait, latestTickTs);
+    if (effNow > sampleNow + 1e-9) {
+        atomic_fetch_add_explicit(&state->dispResampled, 1, memory_order_relaxed);
+    }
+    if (outEffectiveNow) *outEffectiveNow = effNow;
+    return dispDrawable;
+}
+
 // Mode 4 DisplayLink tick: never touches the ANE. Shows the pre-synthesized ANE midpoint
 // when it is ready for the sampled pair, otherwise the nearest real frame. Each distinct
 // frame is encoded once (repeat ticks are skipped, so MetalFX never re-runs on a held frame).
@@ -1979,49 +2154,76 @@ static void renderAdaptiveTickVT(MadeiraFGState *state, double sampleNow) {
     uint64_t curSeq = 0, targetRealSeq = 0;
     BOOL useMid = NO;
 
+    // Phase 1: Read-only peek under adaptMu so held/paced ticks skip BEFORE
+    // acquiring a CAMetalDrawable (never acquire & abandon a drawable).
     pthread_mutex_lock(&state->adaptMu);
-    MadeiraFGAdaptiveSample sample = madeira_fg_adaptive_sample(
+    MadeiraFGAdaptiveSample peek = madeira_fg_adaptive_sample(
         state->slotTs, state->slotPrev, state->slotReady, kAdaptiveSlots,
         sampleNow, state->adaptEmaDt, state->adaptLag, state->adaptDispTime);
-    if (sample.cur_slot < 0) {
+    if (peek.cur_slot < 0) {
         pthread_mutex_unlock(&state->adaptMu);
         return;
     }
-    double now = CACurrentMediaTime();
-    // slotReady[sample.cur_slot] is true, so GPU completion guarantees coherent stats.
-    BOOL isCutEarly = (((FGSceneStats *)state->adaptSceneBuf[sample.cur_slot].contents)->sceneCut > 0.5f);
-    uint64_t sampleSeq = state->slotSeq[sample.cur_slot];
-    BOOL pairUsable = (sample.prev_slot != sample.cur_slot && !isCutEarly);
-    useMid = (pairUsable && sample.t > 0.25 && sample.t < 0.75 &&
-              state->slotMidReady[sample.cur_slot] && state->slotMidSeq[sample.cur_slot] == sampleSeq);
-    BOOL usePrev = NO;
-    if (useMid) {
-        if (state->adaptLastPresentedMidSeq == sampleSeq &&
-            state->adaptLastPresentedTs > 0 && (now - state->adaptLastPresentedTs) < 0.5) {
+    double nowPeek = CACurrentMediaTime();
+    // slotReady[peek.cur_slot] is true, so GPU completion guarantees coherent stats.
+    BOOL peekCut = (((FGSceneStats *)state->adaptSceneBuf[peek.cur_slot].contents)->sceneCut > 0.5f);
+    uint64_t peekSeq = state->slotSeq[peek.cur_slot];
+    BOOL peekPairUsable = (peek.prev_slot != peek.cur_slot && !peekCut);
+    BOOL peekUseMid = (peekPairUsable && peek.t > 0.25 && peek.t < 0.75 &&
+                       state->slotMidReady[peek.cur_slot] && state->slotMidSeq[peek.cur_slot] == peekSeq &&
+                       state->vtOutY[peek.cur_slot] != nil && state->vtOutUV[peek.cur_slot] != nil);
+    if (peekUseMid) {
+        if (state->adaptLastPresentedMidSeq == peekSeq &&
+            state->adaptLastPresentedTs > 0 && (nowPeek - state->adaptLastPresentedTs) < 0.5) {
             pthread_mutex_unlock(&state->adaptMu);
             atomic_fetch_add_explicit(&state->dispSkipped, 1, memory_order_relaxed);
             return;
         }
-        unsigned synthCount = state->adaptSynthSeq == sampleSeq ? state->adaptSynthCountForSeq : 0;
+        unsigned synthCount = state->adaptSynthSeq == peekSeq ? state->adaptSynthCountForSeq : 0;
         if (madeira_fg_adaptive_skip_synth(
                 adaptivePaceActive(state), state->adaptEmaDt,
                 (double)atomic_load_explicit(&state->dispGpuUsEma, memory_order_relaxed) / 1000.0,
-                synthCount, sample.t)) {
+                synthCount, peek.t)) {
             pthread_mutex_unlock(&state->adaptMu);
             atomic_fetch_add_explicit(&state->paceSkipped, 1, memory_order_relaxed);
             return;
         }
     } else {
-        usePrev = (pairUsable && sample.t < 0.5);
-        targetRealSeq = usePrev ? state->slotSeq[sample.prev_slot] : sampleSeq;
+        BOOL peekUsePrev = (peekPairUsable && peek.t < 0.5);
+        uint64_t peekTargetRealSeq = peekUsePrev ? state->slotSeq[peek.prev_slot] : peekSeq;
         // Avoid re-running 120Hz upscaling on an unchanged real frame. Refresh every 0.5s when idle.
-        if (state->adaptLastPresentedRealSeq == targetRealSeq &&
-            state->adaptLastPresentedTs > 0 && (now - state->adaptLastPresentedTs) < 0.5) {
+        if (state->adaptLastPresentedRealSeq == peekTargetRealSeq &&
+            state->adaptLastPresentedTs > 0 && (nowPeek - state->adaptLastPresentedTs) < 0.5) {
             pthread_mutex_unlock(&state->adaptMu);
             atomic_fetch_add_explicit(&state->dispSkipped, 1, memory_order_relaxed);
             return;
         }
     }
+    pthread_mutex_unlock(&state->adaptMu);
+
+    // Phase 2: Acquire drawable without holding adaptMu or pinning slotReaders.
+    double effectiveNow = sampleNow;
+    id<CAMetalDrawable> dispDrawable = acquireAdaptiveDrawable(state, sampleNow, &effectiveNow);
+    if (!dispDrawable) return;
+
+    // Phase 3: Re-sample with fresh post-wait timestamp, commit pacing, and pin readers.
+    pthread_mutex_lock(&state->adaptMu);
+    MadeiraFGAdaptiveSample sample = madeira_fg_adaptive_sample(
+        state->slotTs, state->slotPrev, state->slotReady, kAdaptiveSlots,
+        effectiveNow, state->adaptEmaDt, state->adaptLag, state->adaptDispTime);
+    if (sample.cur_slot < 0) {
+        pthread_mutex_unlock(&state->adaptMu);
+        return;
+    }
+    double now = CACurrentMediaTime();
+    BOOL isCutEarly = (((FGSceneStats *)state->adaptSceneBuf[sample.cur_slot].contents)->sceneCut > 0.5f);
+    uint64_t sampleSeq = state->slotSeq[sample.cur_slot];
+    BOOL pairUsable = (sample.prev_slot != sample.cur_slot && !isCutEarly);
+    useMid = (pairUsable && sample.t > 0.25 && sample.t < 0.75 &&
+              state->slotMidReady[sample.cur_slot] && state->slotMidSeq[sample.cur_slot] == sampleSeq &&
+              state->vtOutY[sample.cur_slot] != nil && state->vtOutUV[sample.cur_slot] != nil);
+    BOOL usePrev = (!useMid && pairUsable && sample.t < 0.5);
+    targetRealSeq = useMid ? 0 : (usePrev ? state->slotSeq[sample.prev_slot] : sampleSeq);
     state->adaptLag = sample.lag;
     state->adaptDispTime = sample.disp_time;
     s0 = sample.prev_slot;
@@ -2050,20 +2252,7 @@ static void renderAdaptiveTickVT(MadeiraFGState *state, double sampleNow) {
         pthread_mutex_unlock(&state->adaptMu);
     };
 
-    CAMetalLayer *capturedLayer = state->layer;
-    if (!capturedLayer || (useMid && (!midY || !midUV))) { releaseReaders(); return; }
-    double w0 = CACurrentMediaTime();
-    id<CAMetalDrawable> dispDrawable = realNextDrawable(capturedLayer);
-    double rWait = CACurrentMediaTime() - w0;
-    atomic_store_explicit(&state->lastRealWaitUs, (uint64_t)(fmax(0.0, rWait) * 1e6), memory_order_relaxed);
-    BOOL matchingSize = (dispDrawable.texture.width == state->width && dispDrawable.texture.height == state->height) ||
-        (state->deferredUpscale && dispDrawable.texture.width == state->outWidth && dispDrawable.texture.height == state->outHeight);
-    if (!dispDrawable || state->epoch != atomic_load(&g_epoch) || madeira_fg_hook_enabled() <= 0 || !matchingSize) {
-        releaseReaders();
-        atomic_fetch_add(&state->realDropped, 1);
-        atomic_fetch_add_explicit(&state->dispDropNoDraw, 1, memory_order_relaxed);
-        return;
-    }
+    if ((useMid && (!midY || !midUV)) || (!useMid && !directSrc)) { releaseReaders(); return; }
     id<MTLCommandBuffer> dispCb = [state->displayQueue commandBuffer];
     if (!dispCb) {
         releaseReaders();
@@ -2117,7 +2306,7 @@ static void renderAdaptiveTickVT(MadeiraFGState *state, double sampleNow) {
                 0, nil, &state->displayScaler);
     } else if (fgNonSrgbFormat(directSrc.pixelFormat) == fgNonSrgbFormat(dstTex.pixelFormat)) {
         id<MTLBlitCommandEncoder> blit = [dispCb blitCommandEncoder];
-        [blit copyFromTexture:directSrc toTexture:dstTex];
+        [blit copyFromTexture:fgBlitViewForTarget(directSrc, dstTex.pixelFormat) toTexture:dstTex];
         [blit endEncoding];
         encoded = (blit != nil);
     } else {
@@ -2192,10 +2381,60 @@ static void renderAdaptiveTickMfx(MadeiraFGState *state, double sampleNow) {
     uint64_t curSeq = 0, targetRealSeq = 0;
     BOOL useMid = NO;
 
+    // Phase 1: Read-only peek under adaptMu (skip held/paced frames before acquiring a drawable).
+    pthread_mutex_lock(&state->adaptMu);
+    MadeiraFGAdaptiveSample peek = madeira_fg_adaptive_sample(
+        state->slotTs, state->slotPrev, state->slotReady, kAdaptiveSlots,
+        sampleNow, state->adaptEmaDt, state->adaptLag, state->adaptDispTime);
+    if (peek.cur_slot < 0) {
+        pthread_mutex_unlock(&state->adaptMu);
+        return;
+    }
+    double nowPeek = CACurrentMediaTime();
+    BOOL peekCut = (((FGSceneStats *)state->adaptSceneBuf[peek.cur_slot].contents)->sceneCut > 0.5f);
+    uint64_t peekSeq = state->slotSeq[peek.cur_slot];
+    BOOL peekPairUsable = (peek.prev_slot != peek.cur_slot && !peekCut);
+    BOOL peekUseMid = (peekPairUsable && peek.t > 0.25 && peek.t < 0.75 &&
+                       state->slotMfxReady[peek.cur_slot] && state->slotMfxSeq[peek.cur_slot] == peekSeq &&
+                       state->adaptMfxOut[peek.cur_slot] != nil);
+    if (peekUseMid) {
+        if (state->adaptLastPresentedMidSeq == peekSeq &&
+            state->adaptLastPresentedTs > 0 && (nowPeek - state->adaptLastPresentedTs) < 0.5) {
+            pthread_mutex_unlock(&state->adaptMu);
+            atomic_fetch_add_explicit(&state->dispSkipped, 1, memory_order_relaxed);
+            return;
+        }
+        unsigned synthCount = state->adaptSynthSeq == peekSeq ? state->adaptSynthCountForSeq : 0;
+        if (madeira_fg_adaptive_skip_synth(
+                adaptivePaceActive(state), state->adaptEmaDt,
+                (double)atomic_load_explicit(&state->dispGpuUsEma, memory_order_relaxed) / 1000.0,
+                synthCount, peek.t)) {
+            pthread_mutex_unlock(&state->adaptMu);
+            atomic_fetch_add_explicit(&state->paceSkipped, 1, memory_order_relaxed);
+            return;
+        }
+    } else {
+        BOOL peekUsePrev = (peekPairUsable && peek.t < 0.5);
+        uint64_t peekTargetRealSeq = peekUsePrev ? state->slotSeq[peek.prev_slot] : peekSeq;
+        if (state->adaptLastPresentedRealSeq == peekTargetRealSeq &&
+            state->adaptLastPresentedTs > 0 && (nowPeek - state->adaptLastPresentedTs) < 0.5) {
+            pthread_mutex_unlock(&state->adaptMu);
+            atomic_fetch_add_explicit(&state->dispSkipped, 1, memory_order_relaxed);
+            return;
+        }
+    }
+    pthread_mutex_unlock(&state->adaptMu);
+
+    // Phase 2: Acquire drawable without holding adaptMu or pinning slotReaders.
+    double effectiveNow = sampleNow;
+    id<CAMetalDrawable> dispDrawable = acquireAdaptiveDrawable(state, sampleNow, &effectiveNow);
+    if (!dispDrawable) return;
+
+    // Phase 3: Re-sample with fresh post-wait timestamp, commit pacing, and pin readers.
     pthread_mutex_lock(&state->adaptMu);
     MadeiraFGAdaptiveSample sample = madeira_fg_adaptive_sample(
         state->slotTs, state->slotPrev, state->slotReady, kAdaptiveSlots,
-        sampleNow, state->adaptEmaDt, state->adaptLag, state->adaptDispTime);
+        effectiveNow, state->adaptEmaDt, state->adaptLag, state->adaptDispTime);
     if (sample.cur_slot < 0) {
         pthread_mutex_unlock(&state->adaptMu);
         return;
@@ -2207,33 +2446,8 @@ static void renderAdaptiveTickMfx(MadeiraFGState *state, double sampleNow) {
     useMid = (pairUsable && sample.t > 0.25 && sample.t < 0.75 &&
               state->slotMfxReady[sample.cur_slot] && state->slotMfxSeq[sample.cur_slot] == sampleSeq &&
               state->adaptMfxOut[sample.cur_slot] != nil);
-    BOOL usePrev = NO;
-    if (useMid) {
-        if (state->adaptLastPresentedMidSeq == sampleSeq &&
-            state->adaptLastPresentedTs > 0 && (now - state->adaptLastPresentedTs) < 0.5) {
-            pthread_mutex_unlock(&state->adaptMu);
-            atomic_fetch_add_explicit(&state->dispSkipped, 1, memory_order_relaxed);
-            return;
-        }
-        unsigned synthCount = state->adaptSynthSeq == sampleSeq ? state->adaptSynthCountForSeq : 0;
-        if (madeira_fg_adaptive_skip_synth(
-                adaptivePaceActive(state), state->adaptEmaDt,
-                (double)atomic_load_explicit(&state->dispGpuUsEma, memory_order_relaxed) / 1000.0,
-                synthCount, sample.t)) {
-            pthread_mutex_unlock(&state->adaptMu);
-            atomic_fetch_add_explicit(&state->paceSkipped, 1, memory_order_relaxed);
-            return;
-        }
-    } else {
-        usePrev = (pairUsable && sample.t < 0.5);
-        targetRealSeq = usePrev ? state->slotSeq[sample.prev_slot] : sampleSeq;
-        if (state->adaptLastPresentedRealSeq == targetRealSeq &&
-            state->adaptLastPresentedTs > 0 && (now - state->adaptLastPresentedTs) < 0.5) {
-            pthread_mutex_unlock(&state->adaptMu);
-            atomic_fetch_add_explicit(&state->dispSkipped, 1, memory_order_relaxed);
-            return;
-        }
-    }
+    BOOL usePrev = (!useMid && pairUsable && sample.t < 0.5);
+    targetRealSeq = useMid ? 0 : (usePrev ? state->slotSeq[sample.prev_slot] : sampleSeq);
     state->adaptLag = sample.lag;
     state->adaptDispTime = sample.disp_time;
     s0 = sample.prev_slot;
@@ -2258,21 +2472,8 @@ static void renderAdaptiveTickMfx(MadeiraFGState *state, double sampleNow) {
         pthread_mutex_unlock(&state->adaptMu);
     };
 
-    CAMetalLayer *capturedLayer = state->layer;
     id<MTLTexture> srcTex = useMid ? mfxOut : directSrc;
-    if (!capturedLayer || !srcTex) { releaseReaders(); return; }
-    double w0 = CACurrentMediaTime();
-    id<CAMetalDrawable> dispDrawable = realNextDrawable(capturedLayer);
-    double rWait = CACurrentMediaTime() - w0;
-    atomic_store_explicit(&state->lastRealWaitUs, (uint64_t)(fmax(0.0, rWait) * 1e6), memory_order_relaxed);
-    BOOL matchingSize = (dispDrawable.texture.width == state->width && dispDrawable.texture.height == state->height) ||
-        (state->deferredUpscale && dispDrawable.texture.width == state->outWidth && dispDrawable.texture.height == state->outHeight);
-    if (!dispDrawable || state->epoch != atomic_load(&g_epoch) || madeira_fg_hook_enabled() <= 0 || !matchingSize) {
-        releaseReaders();
-        atomic_fetch_add(&state->realDropped, 1);
-        atomic_fetch_add_explicit(&state->dispDropNoDraw, 1, memory_order_relaxed);
-        return;
-    }
+    if (!srcTex) { releaseReaders(); return; }
     id<MTLCommandBuffer> dispCb = [state->displayQueue commandBuffer];
     if (!dispCb) {
         releaseReaders();
@@ -2289,7 +2490,7 @@ static void renderAdaptiveTickMfx(MadeiraFGState *state, double sampleNow) {
             0, nil, &state->displayScaler);
     } else if (!needUpscale && fgNonSrgbFormat(srcTex.pixelFormat) == fgNonSrgbFormat(dstTex.pixelFormat)) {
         id<MTLBlitCommandEncoder> blit = [dispCb blitCommandEncoder];
-        [blit copyFromTexture:srcTex toTexture:dstTex];
+        [blit copyFromTexture:fgBlitViewForTarget(srcTex, dstTex.pixelFormat) toTexture:dstTex];
         [blit endEncoding];
         encoded = (blit != nil);
     } else {
@@ -2386,44 +2587,67 @@ static void renderAdaptiveTick(MadeiraFGState *state, double sampleNow) {
     id<MTLTexture> prevCol = nil, curCol = nil, fwdFlow = nil, bwdFlow = nil, hudMask = nil;
     id<MTLBuffer> sceneBuf = nil;
     int s0 = -1, s1 = -1;
-    uint64_t curSeq = 0;
+    uint64_t prevSeq = 0, curSeq = 0;
     double tVal = 1.0;
     float mvScale = 1.0f, bwdScale = 2.0f, hudStrength = 1.0f;
     int lumaStep = (int)state->lumaStep;
     BOOL slotIsOpticalFlow = YES;
 
+    // Phase 1: Read-only peek under adaptMu so held/paced ticks skip BEFORE
+    // acquiring a CAMetalDrawable (never acquire & abandon a drawable).
     pthread_mutex_lock(&state->adaptMu);
-    MadeiraFGAdaptiveSample sample = madeira_fg_adaptive_sample(
+    MadeiraFGAdaptiveSample peek = madeira_fg_adaptive_sample(
         state->slotTs, state->slotPrev, state->slotReady, kAdaptiveSlots,
         sampleNow, state->adaptEmaDt, state->adaptLag, state->adaptDispTime);
-    if (sample.cur_slot < 0) {
+    if (peek.cur_slot < 0) {
         pthread_mutex_unlock(&state->adaptMu);
         return;
     }
-    double now = CACurrentMediaTime();
-    // slotReady[sample.cur_slot] is true, so GPU completion guarantees coherent stats.
-    slotIsOpticalFlow = (state->fgMode != 5 || state->slotKind[sample.cur_slot] == MADEIRA_FG_AUTO_OPTICAL_FLOW);
-    BOOL isCutEarly = !slotIsOpticalFlow || (((FGSceneStats *)state->adaptSceneBuf[sample.cur_slot].contents)->sceneCut > 0.5f);
-    BOOL willPresentRealCur = (sample.prev_slot == sample.cur_slot || isCutEarly || sample.t >= 0.94);
-    uint64_t sampleSeq = state->slotSeq[sample.cur_slot];
-    unsigned synthCount = state->adaptSynthSeq == sampleSeq ? state->adaptSynthCountForSeq : 0;
-    if (!willPresentRealCur && madeira_fg_adaptive_skip_synth(
+    double nowPeek = CACurrentMediaTime();
+    // slotReady[peek.cur_slot] is true, so GPU completion guarantees coherent stats.
+    BOOL peekSlotIsOF = (state->fgMode != 5 || state->slotKind[peek.cur_slot] == MADEIRA_FG_AUTO_OPTICAL_FLOW);
+    BOOL peekCut = !peekSlotIsOF || (((FGSceneStats *)state->adaptSceneBuf[peek.cur_slot].contents)->sceneCut > 0.5f);
+    BOOL peekWillRealCur = (peek.prev_slot == peek.cur_slot || peekCut || peek.t >= 0.94);
+    BOOL peekWillRealPrev = (!peekWillRealCur && peek.t <= 0.06);
+    uint64_t peekSeq = state->slotSeq[peek.cur_slot];
+    unsigned synthCount = state->adaptSynthSeq == peekSeq ? state->adaptSynthCountForSeq : 0;
+    if (!peekWillRealCur && !peekWillRealPrev && madeira_fg_adaptive_skip_synth(
         adaptivePaceActive(state), state->adaptEmaDt,
         (double)atomic_load_explicit(&state->dispGpuUsEma, memory_order_relaxed) / 1000.0,
-        synthCount, sample.t)) {
+        synthCount, peek.t)) {
         pthread_mutex_unlock(&state->adaptMu);
         atomic_fetch_add_explicit(&state->paceSkipped, 1, memory_order_relaxed);
         return;
     }
     // Avoid re-running 120Hz upscaling on an unchanged real frame (clamped stalls or
     // hi_bypass ticks between game presents). Refresh every 0.5s when fully idle.
-    if (willPresentRealCur &&
-        state->adaptLastPresentedRealSeq == state->slotSeq[sample.cur_slot] &&
-        state->adaptLastPresentedTs > 0 && (now - state->adaptLastPresentedTs) < 0.5) {
+    if ((peekWillRealCur || peekWillRealPrev) &&
+        state->adaptLastPresentedTs > 0 && (nowPeek - state->adaptLastPresentedTs) < 0.5) {
+        uint64_t peekRealSeq = peekWillRealPrev ? state->slotSeq[peek.prev_slot] : peekSeq;
+        if (state->adaptLastPresentedRealSeq == peekRealSeq) {
+            pthread_mutex_unlock(&state->adaptMu);
+            atomic_fetch_add_explicit(&state->dispSkipped, 1, memory_order_relaxed);
+            return;
+        }
+    }
+    pthread_mutex_unlock(&state->adaptMu);
+
+    // Phase 2: Acquire drawable without holding adaptMu or pinning slotReaders.
+    double effectiveNow = sampleNow;
+    id<CAMetalDrawable> dispDrawable = acquireAdaptiveDrawable(state, sampleNow, &effectiveNow);
+    if (!dispDrawable) return;
+
+    // Phase 3: Re-sample with fresh post-wait timestamp, commit pacing, and pin readers.
+    pthread_mutex_lock(&state->adaptMu);
+    MadeiraFGAdaptiveSample sample = madeira_fg_adaptive_sample(
+        state->slotTs, state->slotPrev, state->slotReady, kAdaptiveSlots,
+        effectiveNow, state->adaptEmaDt, state->adaptLag, state->adaptDispTime);
+    if (sample.cur_slot < 0) {
         pthread_mutex_unlock(&state->adaptMu);
-        atomic_fetch_add_explicit(&state->dispSkipped, 1, memory_order_relaxed);
         return;
     }
+    double now = CACurrentMediaTime();
+    slotIsOpticalFlow = (state->fgMode != 5 || state->slotKind[sample.cur_slot] == MADEIRA_FG_AUTO_OPTICAL_FLOW);
     state->adaptLag = sample.lag;
     state->adaptDispTime = sample.disp_time;
     s0 = sample.prev_slot;
@@ -2439,6 +2663,7 @@ static void renderAdaptiveTick(MadeiraFGState *state, double sampleNow) {
     bwdFlow = state->adaptBwd8[s1];
     hudMask = state->adaptHud[s1];
     sceneBuf = state->adaptSceneBuf[s1];
+    prevSeq = state->slotSeq[s0];
     curSeq = state->slotSeq[s1];
     mvScale = state->adaptMvScale;
     bwdScale = state->adaptBwdScale;
@@ -2453,20 +2678,6 @@ static void renderAdaptiveTick(MadeiraFGState *state, double sampleNow) {
         pthread_mutex_unlock(&state->adaptMu);
     };
 
-    CAMetalLayer *capturedLayer = state->layer;
-    if (!capturedLayer) { releaseReaders(); return; }
-    double w0 = CACurrentMediaTime();
-    id<CAMetalDrawable> dispDrawable = realNextDrawable(capturedLayer);
-    double rWait = CACurrentMediaTime() - w0;
-    atomic_store_explicit(&state->lastRealWaitUs, (uint64_t)(fmax(0.0, rWait) * 1e6), memory_order_relaxed);
-    BOOL matchingSize = (dispDrawable.texture.width == state->width && dispDrawable.texture.height == state->height) ||
-        (state->deferredUpscale && dispDrawable.texture.width == state->outWidth && dispDrawable.texture.height == state->outHeight);
-    if (!dispDrawable || state->epoch != atomic_load(&g_epoch) || madeira_fg_hook_enabled() <= 0 || !matchingSize) {
-        releaseReaders();
-        atomic_fetch_add(&state->realDropped, 1);
-        atomic_fetch_add_explicit(&state->dispDropNoDraw, 1, memory_order_relaxed);
-        return;
-    }
     id<MTLCommandBuffer> dispCb = [state->displayQueue commandBuffer];
     if (!dispCb) {
         releaseReaders();
@@ -2487,7 +2698,7 @@ static void renderAdaptiveTick(MadeiraFGState *state, double sampleNow) {
     } else if (!needUpscale && direct &&
                fgNonSrgbFormat(directSrc.pixelFormat) == fgNonSrgbFormat(dispDrawable.texture.pixelFormat)) {
         id<MTLBlitCommandEncoder> blit = [dispCb blitCommandEncoder];
-        [blit copyFromTexture:directSrc toTexture:dispDrawable.texture];
+        [blit copyFromTexture:fgBlitViewForTarget(directSrc, dispDrawable.texture.pixelFormat) toTexture:dispDrawable.texture];
         [blit endEncoding];
         encoded = (blit != nil);
     } else {
@@ -2570,10 +2781,65 @@ static void renderAdaptiveTick(MadeiraFGState *state, double sampleNow) {
         state->adaptSynthSeq = curSeq;
         state->adaptSynthCountForSeq = 0;
     }
-    if (!direct) state->adaptSynthCountForSeq++;
-    if (direct && directSrc == curCol) state->adaptLastPresentedRealSeq = curSeq;
+    if (!direct) {
+        state->adaptSynthCountForSeq++;
+        state->adaptLastPresentedRealSeq = 0;
+    } else {
+        state->adaptLastPresentedRealSeq = (directSrc == prevCol) ? prevSeq : curSeq;
+    }
     pthread_mutex_unlock(&state->adaptMu);
     atomic_fetch_add(&state->realPresented, 1);
+}
+
+// Schedules a 120 Hz DisplayLink tick onto serial presentQueue with:
+//  - configurable GPU in-flight ceiling (default 2, matching 3-drawable pool),
+//  - 1-slot coalescing pending tick when an active tick is finishing encoding,
+//  - live timestamp refresh when an active tick is blocked in realNextDrawable().
+static void scheduleAdaptiveTick(MadeiraFGState *s, double sampleNow) __attribute__((unused));
+static void scheduleAdaptiveTick(MadeiraFGState *s, double sampleNow) {
+    if (!s || !s->presentQueue) return;
+    int maxInFlight = s->maxDispInFlight;
+    if (maxInFlight < MADEIRA_FG_DISP_INFLIGHT_MIN) maxInFlight = MADEIRA_FG_DISP_INFLIGHT_MIN;
+    if (maxInFlight > MADEIRA_FG_DISP_INFLIGHT_MAX) maxInFlight = MADEIRA_FG_DISP_INFLIGHT_MAX;
+    int gpuInFlight = atomic_load_explicit(&s->dispGpuInFlight, memory_order_acquire);
+    pthread_mutex_lock(&s->tickMu);
+    int action = madeira_fg_tick_sched_arrive(&s->tickSched, sampleNow, gpuInFlight, maxInFlight);
+    if (action == MADEIRA_FG_TICK_DISPATCH) {
+        atomic_store_explicit(&s->tickInFlight, true, memory_order_release);
+    }
+    pthread_mutex_unlock(&s->tickMu);
+    if (action == MADEIRA_FG_TICK_DROP_INFLIGHT) {
+        atomic_fetch_add_explicit(&s->dispSkipped, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&s->dispDropInFlight, 1, memory_order_relaxed);
+        return;
+    }
+    if (action == MADEIRA_FG_TICK_WAIT_REFRESH || action == MADEIRA_FG_TICK_OVERWRITTEN) {
+        atomic_fetch_add_explicit(&s->dispDropBusy, 1, memory_order_relaxed);
+        return;
+    }
+    if (action != MADEIRA_FG_TICK_DISPATCH) {
+        return;
+    }
+    dispatch_async(s->presentQueue, ^{ @autoreleasepool {
+        double curSample = sampleNow;
+        for (;;) {
+            renderAdaptiveTick(s, curSample);
+            int active = (s->epoch == atomic_load(&g_epoch) && madeira_fg_hook_enabled() > 0) ? 1 : 0;
+            int inFlightNow = atomic_load_explicit(&s->dispGpuInFlight, memory_order_acquire);
+            pthread_mutex_lock(&s->tickMu);
+            int nextAct = madeira_fg_tick_sched_next(&s->tickSched, active, inFlightNow, maxInFlight, &curSample);
+            if (nextAct <= 0) {
+                atomic_store_explicit(&s->tickInFlight, false, memory_order_release);
+            }
+            pthread_mutex_unlock(&s->tickMu);
+            if (nextAct < 0) {
+                atomic_fetch_add_explicit(&s->dispSkipped, 1, memory_order_relaxed);
+                atomic_fetch_add_explicit(&s->dispDropInFlight, 1, memory_order_relaxed);
+                break;
+            }
+            if (nextAct == 0) break;
+        }
+    }});
 }
 
 #if TARGET_OS_IOS
@@ -2659,7 +2925,7 @@ static void renderAdaptiveTick(MadeiraFGState *state, double sampleNow) {
         if (shouldRun) {
             CADisplayLink *link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
             if (@available(iOS 15.0, *)) {
-                link.preferredFrameRateRange = CAFrameRateRangeMake(60.0f, (float)maxHz, (float)maxHz);
+                link.preferredFrameRateRange = CAFrameRateRangeMake(MIN(60.0f, (float)maxHz), (float)maxHz, (float)maxHz);
             }
             [link addToRunLoop:[NSRunLoop currentRunLoop] forMode:NSRunLoopCommonModes];
             _link = link;
@@ -2684,56 +2950,44 @@ static void renderAdaptiveTick(MadeiraFGState *state, double sampleNow) {
     }
 }
 - (void)tick:(CADisplayLink *)link {
-    MadeiraFGState *s = _state;
-    if (!s || s->epoch != atomic_load(&g_epoch) || madeira_fg_hook_enabled() <= 0 || atomic_load(&_stopped)) {
-        atomic_store(&_stopped, true);
-        [self invalidateOnThread];
-        return;
-    }
-    double tickNow = CACurrentMediaTime();
-    if (s->dispHzWinStart <= 0.0) {
-        s->dispHzWinStart = tickNow;
-        s->dispHzWinTicks = 0;
-    } else {
-        s->dispHzWinTicks++;
-        double span = tickNow - s->dispHzWinStart;
-        if (span >= 0.5) {
-            double measuredHz = (double)s->dispHzWinTicks / span;
-            atomic_store_explicit(&s->dispHzX10, (uint64_t)llround(fmax(0.0, measuredHz) * 10.0), memory_order_relaxed);
+    @autoreleasepool {
+        MadeiraFGState *s = _state;
+        if (!s || s->epoch != atomic_load(&g_epoch) || madeira_fg_hook_enabled() <= 0 || atomic_load(&_stopped)) {
+            atomic_store(&_stopped, true);
+            [self invalidateOnThread];
+            return;
+        }
+        double tickNow = CACurrentMediaTime();
+        if (s->dispHzWinStart <= 0.0) {
             s->dispHzWinStart = tickNow;
             s->dispHzWinTicks = 0;
+        } else {
+            s->dispHzWinTicks++;
+            double span = tickNow - s->dispHzWinStart;
+            if (span >= 0.5) {
+                double measuredHz = (double)s->dispHzWinTicks / span;
+                atomic_store_explicit(&s->dispHzX10, (uint64_t)llround(fmax(0.0, measuredHz) * 10.0), memory_order_relaxed);
+                s->dispHzWinStart = tickNow;
+                s->dispHzWinTicks = 0;
+            }
         }
+        if (tickNow - s->adaptThermalPollTs >= 1.0) {
+            s->adaptThermalPollTs = tickNow;
+            fgRefreshThermalState();
+        }
+        pthread_mutex_lock(&s->adaptMu);
+        double emaDt = s->adaptEmaDt;
+        pthread_mutex_unlock(&s->adaptMu);
+        int hz = madeira_fg_adaptive_refresh(adaptivePaceActive(s), s->adaptPanelHz,
+            atomic_load(&s->adaptDisplayHz), emaDt, tickNow, &s->adaptRefreshSince);
+        if (hz != atomic_load(&s->adaptDisplayHz)) {
+            if (@available(iOS 15.0, *))
+                link.preferredFrameRateRange = CAFrameRateRangeMake(MIN(60, hz), hz, hz);
+            atomic_store(&s->adaptDisplayHz, hz);
+        }
+        double sampleNow = link.timestamp > 0 ? link.timestamp : tickNow;
+        scheduleAdaptiveTick(s, sampleNow);
     }
-    if (tickNow - s->adaptThermalPollTs >= 1.0) {
-        s->adaptThermalPollTs = tickNow;
-        fgRefreshThermalState();
-    }
-    pthread_mutex_lock(&s->adaptMu);
-    double emaDt = s->adaptEmaDt;
-    pthread_mutex_unlock(&s->adaptMu);
-    int hz = madeira_fg_adaptive_refresh(adaptivePaceActive(s), s->adaptPanelHz,
-        atomic_load(&s->adaptDisplayHz), emaDt, tickNow, &s->adaptRefreshSince);
-    if (hz != atomic_load(&s->adaptDisplayHz)) {
-        if (@available(iOS 15.0, *))
-            link.preferredFrameRateRange = CAFrameRateRangeMake(MIN(60, hz), hz, hz);
-        atomic_store(&s->adaptDisplayHz, hz);
-    }
-    // Keep at most 1 display CB in flight on the GPU so 120Hz DisplayLink never
-    // builds a 3-drawable backlog that starves the game's render queue.
-    if (atomic_load_explicit(&s->dispGpuInFlight, memory_order_acquire) >= 1) {
-        atomic_fetch_add_explicit(&s->dispSkipped, 1, memory_order_relaxed);
-        atomic_fetch_add_explicit(&s->dispDropInFlight, 1, memory_order_relaxed);
-        return;
-    }
-    if (atomic_exchange(&s->tickInFlight, true)) {
-        atomic_fetch_add_explicit(&s->dispDropBusy, 1, memory_order_relaxed);
-        return;
-    }
-    double sampleNow = link.timestamp > 0 ? link.timestamp : CACurrentMediaTime();
-    dispatch_async(s->presentQueue, ^{ @autoreleasepool {
-        renderAdaptiveTick(s, sampleNow);
-        atomic_store(&s->tickInFlight, false);
-    }});
 }
 @end
 
@@ -3194,10 +3448,11 @@ static int presentAdaptiveLocked(MadeiraFGState *s, id<MTLCommandBuffer> cb, id<
         unsigned long long dBusy = (unsigned long long)atomic_load_explicit(&s->dispDropBusy, memory_order_relaxed);
         unsigned long long dNoDraw = (unsigned long long)atomic_load_explicit(&s->dispDropNoDraw, memory_order_relaxed);
         unsigned long long dEncode = (unsigned long long)atomic_load_explicit(&s->dispDropEncode, memory_order_relaxed);
+        unsigned long long dResamp = (unsigned long long)atomic_load_explicit(&s->dispResampled, memory_order_relaxed);
         if (isAuto) {
             double vtMs = (double)atomic_load_explicit(&s->vtTimeUsEma, memory_order_relaxed) / 1000.0;
             double vtLoadMs = (double)atomic_load_explicit(&s->vtLoadMsX10, memory_order_relaxed) / 10.0;
-            fprintf(stderr, "[framegen] %llu real / %llu frames (shown=%llu clamp=%llu drop=%llu offscreen=%llu scenecut=%llu nodraw=%llu), dt=%.1f ms lag=%.1f ms wait=%.1f ms gpu=%.1f ms auto=1 sub=%s gpu_pct=%.0f sw=%llu mfx_mid=%llu vt_ms=%.2f vt_load_ms=%.1f step=%lu panel=%dHz adaptive=1 in=%lux%lu out=%lux%lu deferred_up=%d zerocopy=%llu hi_bypass=%llu dskip=%llu dgpu=%.1f ms pskip=%llu hz=%d disp_hz=%.1f ddrop=%llu/%llu/%llu/%llu thermal=%s pace=%d vt_res=%lux%lu vt_mid=%llu/%llu\n",
+            fprintf(stderr, "[framegen] %llu real / %llu frames (shown=%llu clamp=%llu drop=%llu offscreen=%llu scenecut=%llu nodraw=%llu), dt=%.1f ms lag=%.1f ms wait=%.1f ms gpu=%.1f ms auto=1 sub=%s gpu_pct=%.0f sw=%llu mfx_mid=%llu vt_ms=%.2f vt_load_ms=%.1f step=%lu panel=%dHz adaptive=1 in=%lux%lu out=%lux%lu deferred_up=%d zerocopy=%llu hi_bypass=%llu dskip=%llu dgpu=%.1f ms pskip=%llu hz=%d disp_hz=%.1f ddrop=%llu/%llu/%llu/%llu thermal=%s pace=%d vt_res=%lux%lu vt_mid=%llu/%llu inflight=%d resamp=%llu\n",
                     s->generated, s->frames, (unsigned long long)atomic_load(&s->realPresented),
                     (unsigned long long)atomic_load(&s->adaptiveClamped),
                     (unsigned long long)atomic_load(&s->realDropped),
@@ -3219,11 +3474,12 @@ static int presentAdaptiveLocked(MadeiraFGState *s, id<MTLCommandBuffer> cb, id<
                     fgThermalName(th), paceOn,
                     (unsigned long)s->vtWidth, (unsigned long)s->vtHeight,
                     (unsigned long long)atomic_load_explicit(&s->vtMidShown, memory_order_relaxed),
-                    (unsigned long long)atomic_load_explicit(&s->vtAsyncBusy, memory_order_relaxed));
+                    (unsigned long long)atomic_load_explicit(&s->vtAsyncBusy, memory_order_relaxed),
+                    s->maxDispInFlight, dResamp);
         } else if (isVTAdapt) {
             double vtMs = (double)atomic_load_explicit(&s->vtTimeUsEma, memory_order_relaxed) / 1000.0;
             double vtLoadMs = (double)atomic_load_explicit(&s->vtLoadMsX10, memory_order_relaxed) / 10.0;
-            fprintf(stderr, "[framegen] %llu real / %llu frames (shown=%llu clamp=%llu drop=%llu offscreen=%llu scenecut=%llu nodraw=%llu), dt=%.1f ms lag=%.1f ms wait=%.1f ms gpu=%.1f ms vt=2 vt_ms=%.2f vt_load_ms=%.1f step=%lu panel=%dHz adaptive=1 in=%lux%lu out=%lux%lu deferred_up=%d zerocopy=%llu hi_bypass=%llu dskip=%llu dgpu=%.1f ms pskip=%llu hz=%d disp_hz=%.1f ddrop=%llu/%llu/%llu/%llu thermal=%s pace=%d vt_res=%lux%lu vt_mid=%llu/%llu\n",
+            fprintf(stderr, "[framegen] %llu real / %llu frames (shown=%llu clamp=%llu drop=%llu offscreen=%llu scenecut=%llu nodraw=%llu), dt=%.1f ms lag=%.1f ms wait=%.1f ms gpu=%.1f ms vt=2 vt_ms=%.2f vt_load_ms=%.1f step=%lu panel=%dHz adaptive=1 in=%lux%lu out=%lux%lu deferred_up=%d zerocopy=%llu hi_bypass=%llu dskip=%llu dgpu=%.1f ms pskip=%llu hz=%d disp_hz=%.1f ddrop=%llu/%llu/%llu/%llu thermal=%s pace=%d vt_res=%lux%lu vt_mid=%llu/%llu inflight=%d resamp=%llu\n",
                     s->generated, s->frames, (unsigned long long)atomic_load(&s->realPresented),
                     (unsigned long long)atomic_load(&s->adaptiveClamped),
                     (unsigned long long)atomic_load(&s->realDropped),
@@ -3240,9 +3496,10 @@ static int presentAdaptiveLocked(MadeiraFGState *s, id<MTLCommandBuffer> cb, id<
                     fgThermalName(th), paceOn,
                     (unsigned long)s->vtWidth, (unsigned long)s->vtHeight,
                     (unsigned long long)atomic_load_explicit(&s->vtMidShown, memory_order_relaxed),
-                    (unsigned long long)atomic_load_explicit(&s->vtAsyncBusy, memory_order_relaxed));
+                    (unsigned long long)atomic_load_explicit(&s->vtAsyncBusy, memory_order_relaxed),
+                    s->maxDispInFlight, dResamp);
         } else {
-            fprintf(stderr, "[framegen] %llu real / %llu frames (shown=%llu clamp=%llu drop=%llu offscreen=%llu scenecut=%llu nodraw=%llu), dt=%.1f ms lag=%.1f ms wait=%.1f ms gpu=%.1f ms step=%lu panel=%dHz adaptive=1 in=%lux%lu out=%lux%lu deferred_up=%d zerocopy=%llu hi_bypass=%llu dskip=%llu dgpu=%.1f ms pskip=%llu hz=%d disp_hz=%.1f ddrop=%llu/%llu/%llu/%llu thermal=%s pace=%d\n",
+            fprintf(stderr, "[framegen] %llu real / %llu frames (shown=%llu clamp=%llu drop=%llu offscreen=%llu scenecut=%llu nodraw=%llu), dt=%.1f ms lag=%.1f ms wait=%.1f ms gpu=%.1f ms step=%lu panel=%dHz adaptive=1 in=%lux%lu out=%lux%lu deferred_up=%d zerocopy=%llu hi_bypass=%llu dskip=%llu dgpu=%.1f ms pskip=%llu hz=%d disp_hz=%.1f ddrop=%llu/%llu/%llu/%llu thermal=%s pace=%d inflight=%d resamp=%llu\n",
                     s->generated, s->frames, (unsigned long long)atomic_load(&s->realPresented),
                     (unsigned long long)atomic_load(&s->adaptiveClamped),
                     (unsigned long long)atomic_load(&s->realDropped),
@@ -3256,7 +3513,8 @@ static int presentAdaptiveLocked(MadeiraFGState *s, id<MTLCommandBuffer> cb, id<
                     (double)atomic_load(&s->dispGpuUsEma) / 1000.0,
                     (unsigned long long)atomic_load(&s->paceSkipped), atomic_load(&s->adaptDisplayHz),
                     dispHz, dInFlight, dBusy, dNoDraw, dEncode,
-                    fgThermalName(th), paceOn);
+                    fgThermalName(th), paceOn,
+                    s->maxDispInFlight, dResamp);
         }
     }
     return 1; // Sole presenter: 120 Hz CADisplayLink owns CAMetalLayer presentation

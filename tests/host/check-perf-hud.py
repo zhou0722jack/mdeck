@@ -223,11 +223,18 @@ int main(void) {
     # 5. Swift unit tests for OverlayStyle & PerformanceHUDFormat extracted from real Library.swift
     overlay_block = extract_block(lib_src, "enum OverlayStyle {")
     format_block = extract_block(lib_src, "enum PerformanceHUDFormat {")
+    hud_translations = {
+        field: strings[field]["localizations"]["zh-Hans"]["stringUnit"]["value"]
+        for field in ("Frame time", "Frame graph", "JIT memory")
+    }
+    translations_file = tmp / "hud-zh-Hans.json"
+    translations_file.write_text(json.dumps(hud_translations, ensure_ascii=False), encoding="utf-8")
     swift_src = tmp / "hud_format_test.swift"
     swift_src.write_text(
         """import Foundation
 import SwiftUI
-func L(_ s: String) -> String { s }
+var translations: [String: String] = [:]
+func L(_ s: String) -> String { translations[s] ?? s }
 func LF(_ format: String, _ args: CVarArg...) -> String { String(format: format, arguments: args) }
 """ + overlay_block + "\n" + format_block + r'''
 var failed = 0
@@ -244,12 +251,26 @@ expect(OverlayStyle.defaultFields.contains("FPS")
        && OverlayStyle.defaultFields.contains("VRR"),
        "defaultFields enables all 4 Build 131 HUD pipeline fields")
 
-let migrated = OverlayStyle.resolvedFields(["FPS", "帧耗时", "帧耗时图表", "JIT 内存", "RAM", "Battery"], migrateV2: true)
-expect(migrated == ["FPS", "Resolution", "Frame generation", "VRR", "Frame time", "Frame graph", "JIT memory", "RAM", "Battery"],
-       "legacy zh-Hans keys normalize cleanly and v2 migration inserts pipeline fields after FPS")
-
-let keptOff = OverlayStyle.resolvedFields(["FPS", "RAM"], migrateV2: false)
-expect(keptOff == ["FPS", "RAM"], "post-migration user choices stay respected when migrateV2=false")
+let data = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
+let chinese = try JSONDecoder().decode([String: String].self, from: data)
+for (language, table) in [("en", [:]), ("zh-Hans", chinese)] {
+    translations = table
+    for migrate in [false, true] {
+        let resolved = { (saved: [String]?) in OverlayStyle.resolvedFields(saved, migrateV2: migrate) }
+        let added = migrate ? ["Resolution", "Frame generation", "VRR"] : []
+        let context = "\(language), migrate=\(migrate)"
+        expect(resolved(nil) == OverlayStyle.defaultFields, "nil returns defaults: \(context)")
+        expect(resolved([]) == added, "empty selection: \(context)")
+        expect(resolved(["FPS"]) == ["FPS"] + added, "FPS-only selection: \(context)")
+        let saved = ["RAM", "FPS", "帧耗时", "Frame time", L("Frame graph"), "帧耗时图表",
+                     "JIT memory", "JIT 内存", "Future field", "Future field", "Battery"]
+        let expected = ["RAM", "FPS"] + added + ["Frame time", "Frame graph", "JIT memory", "Future field", "Battery"]
+        let result = resolved(saved)
+        expect(result == expected, "ordered, deduplicated aliases and unknown fields: \(context)")
+        expect(resolved(result) == expected, "repeated migration preserves selection: \(context)")
+    }
+}
+translations = [:]
 
 // Resolution formatting
 let rEmpty = PerformanceHUDFormat.resolution(inW: 0, inH: 0, outW: 0, outH: 0, backendCode: 0)
@@ -307,7 +328,7 @@ exit(failed == 0 ? 0 : 1)
 ''',
         encoding="utf-8",
     )
-    res_s = subprocess.run(["xcrun", "swift", str(swift_src)], capture_output=True, text=True)
+    res_s = subprocess.run(["xcrun", "swift", str(swift_src), str(translations_file)], capture_output=True, text=True)
     if res_s.stdout:
         print(res_s.stdout.strip())
     if res_s.stderr:

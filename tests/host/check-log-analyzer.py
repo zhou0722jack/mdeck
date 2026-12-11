@@ -302,9 +302,39 @@ struct LogAnalyzerHostCheck {
         expect(vrrReport.vrr?.totalPasses == 2600 && vrrReport.vrr?.totalSkipped == 640 && vrrReport.vrr?.switches == 2,
                "vrr counters parsed")
         expect(vrrReport.findings.contains(where: { $0.id == "vrr-active" }), "vrr-active finding emitted")
+        expect(vrrReport.vrr?.topSkipReason == nil, "Build 130/131 VRR lines without skip_top stay nil")
         expect(vrrReport.exportText.contains("passes=2600 skipped=640 sw=2"), "vrr stats in exportText")
 
-        print("PASS: all 10 LogAnalyzer streaming & diagnostic test suites passed")
+        // Case 11: Build 132 Metal Hardware VRR optional sleep=1 & skip_top=... telemetry
+        let vrr132Lines = [
+            "[12:15:00.000] [INFO] [build] v0.2.0 (132)",
+            "[vrr] mode=1 rate=100% passes=0 skipped=1234 resolve_ms=0.00 gpu_pct=0 sw=0 sleep=1 skip_top=dp_store:1234",
+            "[vrr] auto switch 100% -> 85% (gpu=84% thermal=nominal)",
+            "[vrr] mode=1 rate=85% passes=900 skipped=1554 resolve_ms=0.18 gpu_pct=82 sw=1 skip_top=sdr_nodp:320",
+        ]
+        let vrr132Report = LogAnalyzer.analyze(lines: vrr132Lines)
+        expect(vrr132Report.vrr?.mode == .auto && vrr132Report.vrr?.lastRatePct == 85 && vrr132Report.vrr?.minRatePct == 85,
+               "Build 132 VRR rates parsed with sleep/skip_top suffixes")
+        expect(vrr132Report.vrr?.totalPasses == 900 && vrr132Report.vrr?.totalSkipped == 1554 && vrr132Report.vrr?.switches == 1,
+               "Build 132 VRR counters parsed")
+        expect(vrr132Report.vrr?.topSkipReason == "sdr_nodp:320", "Build 132 skip_top parsed")
+        if let avgR = vrr132Report.vrr?.avgResolveMs {
+            expect(abs(avgR - 0.18) < 0.001, "sleeping 0-pass resolve_ms=0.00 must not dilute active avgResolveMs, got \(avgR)")
+        } else {
+            expect(false, "missing avgResolveMs")
+        }
+        expect(vrr132Report.exportText.contains("passes=900 skipped=1554 sw=1 skip_top=sdr_nodp:320"),
+               "Build 132 exportText includes skip_top")
+
+        let vrrSleepOnly = LogAnalyzer.analyze(lines: [
+            "[vrr] mode=1 rate=100% passes=0 skipped=4500 resolve_ms=0.00 gpu_pct=0 sw=0 sleep=1 skip_top=dp_store:4500",
+        ])
+        expect(vrrSleepOnly.vrr?.totalPasses == 0 && vrrSleepOnly.vrr?.totalSkipped == 4500, "sleep-only VRR counters parsed")
+        expect(vrrSleepOnly.vrr?.topSkipReason == "dp_store:4500", "sleep-only skip_top parsed")
+        expect(vrrSleepOnly.vrr?.avgResolveMs == nil, "sleep-only 0-pass line leaves avgResolveMs nil")
+        expect(!vrrSleepOnly.findings.contains(where: { $0.id == "vrr-active" }), "0-pass sleeping VRR must not emit vrr-active")
+
+        print("PASS: all 11 LogAnalyzer streaming & diagnostic test suites passed")
     }
 }
 """

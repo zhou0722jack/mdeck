@@ -66,6 +66,10 @@ def main() -> int:
         "madeira_vrr_after_end_encoding(",
         "madeira_vrr_on_commit(",
         "madeira_vrr_on_present(",
+        "MADEIRA_VRR_SLEEP_PROBE_INTERVAL",
+        "MADEIRA_VRR_SKIP_COUNT",
+        "madeira_vrr_get_stats(",
+        "madeira_vrr_skip_reason_name(",
     ):
         assert token in header, f"missing {token} in MadeiraVRR.h"
 
@@ -89,6 +93,12 @@ def main() -> int:
         "[vrr] auto switch %d%% -> %d%% (gpu=%.0f%% thermal=%s)",
         "[vrr] mode=%d rate=%d%% passes=%llu skipped=%llu resolve_ms=%.2f gpu_pct=%.0f sw=%llu",
         "MadeiraVRRResolve",
+        "MadeiraVRRResolveDepth",
+        "vrr_resolve_depth_fs",
+        "skip_top=%s:%llu",
+        "g_vrr_saw_present",
+        "g_vrr_env_mode_cache",
+        "privateDepthPool",
     ):
         assert token in source, f"missing {token} in MadeiraVRR.m"
 
@@ -125,8 +135,9 @@ def main() -> int:
         for line in block.splitlines()
         if line.lstrip().startswith('"')
     )
-    assert "vrr_resolve_vs" in msl and "vrr_resolve_fs" in msl
+    assert "vrr_resolve_vs" in msl and "vrr_resolve_fs" in msl and "vrr_resolve_depth_fs" in msl
     assert "rasterization_rate_map_decoder" in msl and "map_screen_to_physical_coordinates" in msl
+    assert "depth2d<float, access::sample>" in msl and "filter::nearest" in msl and "[[depth(any)]]" in msl
 
     with tempfile.TemporaryDirectory(prefix="madeira-vrr-") as tmp_str:
         tmp = Path(tmp_str)
@@ -289,7 +300,17 @@ int main(void) {
     dxmt_dirty = subprocess.check_output(["git", "-C", str(ROOT / "dxmt"), "status", "--porcelain"], text=True).strip()
     assert not dxmt_dirty, f"dxmt submodule is dirty: {dxmt_dirty}"
 
-    nm_out = subprocess.check_output(["xcrun", "nm", "-u", str(ARCHIVE)], env=ENV, text=True)
+    archive_path = ARCHIVE
+    if not archive_path.exists():
+        # In an isolated git worktree, gitignored build artifacts live in the common checkout.
+        common_git = subprocess.check_output(
+            ["git", "-C", str(ROOT), "rev-parse", "--git-common-dir"], text=True
+        ).strip()
+        cand = Path(common_git).resolve().parent / "app/Madeira/libdxmt_combined.a"
+        if cand.exists():
+            archive_path = cand
+
+    nm_out = subprocess.check_output(["xcrun", "nm", "-u", str(archive_path)], env=ENV, text=True)
     for sym in (
         "_madeira_vrr_prepare_render_pass",
         "_madeira_vrr_register_encoder",
@@ -298,9 +319,9 @@ int main(void) {
         "_madeira_vrr_on_commit",
         "_madeira_vrr_on_present",
     ):
-        assert sym in nm_out, f"missing {sym} in {ARCHIVE}"
+        assert sym in nm_out, f"missing {sym} in {archive_path}"
 
-    print("PASS: check-vrr.py complete (pure-C controller, Metal 3.0 MSL, iOS ARC, real Apple M2 GPU accuracy/whitelist/speedup, patch stack 0001-0009, libdxmt_combined.a hooks, UI & 6-lang l10n)")
+    print("PASS: check-vrr.py complete (pure-C controller, Metal 3.0 MSL color+depth, iOS ARC, real Apple M2 GPU Tier-1/Tier-2 accuracy/whitelist/fastpaths/speedup, patch stack 0001-0009, libdxmt_combined.a hooks, UI & 6-lang l10n)")
     return 0
 
 

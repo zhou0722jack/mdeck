@@ -11,6 +11,8 @@ root = Path(__file__).resolve().parents[2]
 config_src = (root / "app/Madeira/MadeiraConfig.swift").read_text(encoding="utf-8")
 library_src = (root / "app/Madeira/Library.swift").read_text(encoding="utf-8")
 bcd_src = (root / "app/Madeira/LibraryBCD.swift").read_text(encoding="utf-8")
+prefs_src = (root / "app/Madeira/LibraryPrefs.swift").read_text(encoding="utf-8")
+cards_src = (root / "app/Madeira/GPUCards.swift").read_text(encoding="utf-8")
 content_src = (root / "app/Madeira/ContentView.swift").read_text(encoding="utf-8")
 strings_json = json.loads((root / "app/Madeira/Localizable.xcstrings").read_text(encoding="utf-8"))
 
@@ -21,6 +23,20 @@ def check(cond, msg):
     print(("PASS: " if cond else "FAIL: ") + msg)
     if not cond:
         failures.append(msg)
+
+
+def extract_block(source: str, header: str) -> str:
+    start = source.index(header)
+    brace = source.index("{", start)
+    end, depth = brace + 1, 1
+    while depth:
+        ch = source[end]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        end += 1
+    return source[start:end]
 
 
 # 1. Source & localization wiring checks.
@@ -42,6 +58,12 @@ check("MadeiraConfig.setSteamBaseProfileURL(nil)" in bcd_src
       "BCDLaunch.applyLibrary layers Steam client base profile beneath customized Steam games")
 check("MadeiraConfig.setSteamBaseProfileURL(nil)\n                _ = try? MadeiraConfig.applyGame(nil)" in content_src,
       "ContentView clears Steam base profile URL on non-library launch")
+check("static func resolvedGPU(for entry: LibraryEntry) -> ResolvedGPU" in bcd_src
+      and "entry.steamUseGlobalSettings == false" in bcd_src
+      and "LibraryPrefs.nvidiaExplicit(path)" in bcd_src,
+      "BCDLaunch.resolvedGPU inherits Steam client GPU switches for customized Steam games when unset")
+check("let gpu = BCDLaunch.resolvedGPU(for: entry)" in content_src,
+      "ContentView.reassertBCDSwitches uses BCDLaunch.resolvedGPU so inherited nvidia survives applyEnvironment")
 
 required_keys = [
     "Performance mode",
@@ -308,5 +330,222 @@ with tempfile.TemporaryDirectory() as tmp:
     env.pop("CFFIXED_USER_HOME", None)
     res = subprocess.run(["swift", str(src)], env=env)
     check(res.returncode == 0, "Swift runtime checks for SteamPerformancePreset")
+
+# 3. Compile & execute the real LibraryPrefs + GPUCards + BCDLaunch.resolvedGPU / applyExtras logic on host.
+prefs_block = extract_block(prefs_src, "enum LibraryPrefs {").replace("UserDefaults.standard", "testDefaults")
+cards_body = cards_src.replace("import Foundation", "")
+resolved_struct = extract_block(bcd_src, "    struct ResolvedGPU: Equatable {")
+resolved_fn = extract_block(bcd_src, "    static func resolvedGPU(for entry: LibraryEntry) -> ResolvedGPU {")
+apply_extras_fn = extract_block(bcd_src, "    static func applyExtras(")
+apply_japanese_fn = extract_block(bcd_src, "    static func applyJapanese(")
+d3d9_card_struct = extract_block(bcd_src, "    struct Card {")
+d3d9_older = bcd_src[bcd_src.index("    static let olderNvidia = Card("):bcd_src.index("    ])", bcd_src.index("    static let olderNvidia = Card(")) + 6]
+
+gpu_inherit_test = f'''
+import Foundation
+import Metal
+
+func L(_ s: String) -> String {{ s }}
+
+let suiteName = "mdeck.test.steam-nvidia." + UUID().uuidString
+let testDefaults = UserDefaults(suiteName: suiteName)!
+defer {{ testDefaults.removePersistentDomain(forName: suiteName) }}
+
+struct GameProfile {{
+    var hasSettings = false
+    var url: URL? = nil
+}}
+
+struct LibraryEntry {{
+    var windowsPath: String
+    var desktop: Bool? = nil
+    var steamClientAppID: Int? = nil
+    var steamUseGlobalSettings: Bool? = nil
+    var steamSettingsPath: String? = nil
+    var reportNVIDIA: Bool? = nil
+    var settingsWindowsPath: String {{ steamSettingsPath ?? windowsPath }}
+}}
+
+enum SteamClient {{
+    static let settingsWindowsExecutable = "C:\\\\Program Files\\\\Steam Client\\\\Steam.exe"
+}}
+
+enum D3D9Identity {{
+    static let olderNvidiaName = "NVIDIA GeForce 7900 GS"
+{d3d9_card_struct}
+{d3d9_older}
+}}
+
+{prefs_block}
+{cards_body}
+
+enum BCDLaunch {{
+{apply_extras_fn}
+{apply_japanese_fn}
+{resolved_struct}
+{resolved_fn}
+}}
+
+var failed = 0
+func expect(_ cond: Bool, _ what: String) {{
+    print((cond ? "PASS: " : "FAIL: ") + what)
+    if !cond {{ failed += 1 }}
+}}
+
+let steamPath = SteamClient.settingsWindowsExecutable
+let gamePath = "C:\\\\Program Files (x86)\\\\Steam\\\\steamapps\\\\common\\\\Shift At Midnight"
+let otherSteamGamePath = "C:\\\\Program Files (x86)\\\\Steam\\\\steamapps\\\\common\\\\Other Steam Game"
+let nonSteamPath = "C:\\\\Games\\\\Standalone\\\\game.exe"
+
+func envStr(_ name: String) -> String? {{
+    getenv(name).map {{ String(cString: $0) }}
+}}
+
+// Enable NVIDIA on the Steam client entry.
+LibraryPrefs.setNvidia(true, for: steamPath)
+expect(LibraryPrefs.nvidiaExplicit(steamPath) == true && LibraryPrefs.nvidia(steamPath),
+       "Steam client entry has nvidia=true")
+
+// Case 1: Customized Steam game with nvidia == nil inherits Steam nvidia == true and exports DXMT/NVEXT env.
+let customizedUnset = LibraryEntry(
+    windowsPath: steamPath,
+    steamClientAppID: 3722690,
+    steamUseGlobalSettings: false,
+    steamSettingsPath: gamePath
+)
+expect(LibraryPrefs.nvidiaExplicit(gamePath) == nil,
+       "customized Steam game starts with nvidia unset (nil)")
+let gpu1 = BCDLaunch.resolvedGPU(for: customizedUnset)
+expect(gpu1.card == nil && gpu1.nvidia && !gpu1.olderNvidia && gpu1.inheritedSteamGPU,
+       "customized Steam game with nil nvidia inherits Steam client nvidia=true")
+BCDLaunch.applyExtras(avx: false, wineVCRT: false, nvidia: gpu1.nvidia, olderNvidia: gpu1.olderNvidia, card: gpu1.card, profile: nil)
+expect(envStr("DXMT_ENABLE_NVEXT") == "1"
+       && envStr("DXMT_WSI_MONITOR_IDENTITY") == "1"
+       && envStr("DXMT_WSI_MODE_TABLE") == "1"
+       && envStr("MADEIRA_DXMT_EXTRA") == "dxgi.customDeviceId=2544",
+       "inherited Steam nvidia exports DXMT_ENABLE_NVEXT=1 and dxgi.customDeviceId=2544")
+
+// Case 2: Explicit nvidia == false on customized Steam game stays false (does NOT inherit Steam true).
+LibraryPrefs.setNvidia(false, for: gamePath)
+expect(LibraryPrefs.nvidiaExplicit(gamePath) == false && !LibraryPrefs.nvidia(gamePath),
+       "LibraryPrefs.setNvidia(false) persists explicit false distinct from nil")
+let gpu2 = BCDLaunch.resolvedGPU(for: customizedUnset)
+expect(gpu2.card == nil && !gpu2.nvidia && !gpu2.olderNvidia && !gpu2.inheritedSteamGPU,
+       "customized Steam game with explicit nvidia=false stays false despite Steam nvidia=true")
+BCDLaunch.applyExtras(avx: false, wineVCRT: false, nvidia: gpu2.nvidia, olderNvidia: gpu2.olderNvidia, card: gpu2.card, profile: nil)
+expect(envStr("DXMT_ENABLE_NVEXT") == nil && envStr("MADEIRA_DXMT_EXTRA") == nil,
+       "explicit nvidia=false unsets DXMT_ENABLE_NVEXT and MADEIRA_DXMT_EXTRA")
+
+// Case 3: Legacy entry.reportNVIDIA == false also prevents inheriting Steam nvidia=true.
+var legacyOptOut = LibraryEntry(
+    windowsPath: steamPath,
+    steamClientAppID: 3722690,
+    steamUseGlobalSettings: false,
+    steamSettingsPath: otherSteamGamePath
+)
+legacyOptOut.reportNVIDIA = false
+let gpu3 = BCDLaunch.resolvedGPU(for: legacyOptOut)
+expect(!gpu3.nvidia && !gpu3.inheritedSteamGPU,
+       "legacy entry.reportNVIDIA == false does not inherit Steam nvidia=true")
+
+// Case 4: Non-Steam launch (steamClientAppID == nil) is completely unaffected by Steam nvidia=true.
+let nonSteam = LibraryEntry(windowsPath: nonSteamPath, steamClientAppID: nil, steamUseGlobalSettings: nil)
+let gpu4 = BCDLaunch.resolvedGPU(for: nonSteam)
+expect(gpu4.card == nil && !gpu4.nvidia && !gpu4.olderNvidia && !gpu4.inheritedSteamGPU,
+       "non-Steam game with unset nvidia is unaffected by Steam nvidia=true")
+
+// Case 5: Desktop entry is unaffected even if steamClientAppID/steamUseGlobalSettings are set.
+let desktop = LibraryEntry(
+    windowsPath: "C:\\\\windows\\\\explorer.exe",
+    desktop: true,
+    steamClientAppID: 3722690,
+    steamUseGlobalSettings: false,
+    steamSettingsPath: otherSteamGamePath
+)
+let gpu5 = BCDLaunch.resolvedGPU(for: desktop)
+expect(gpu5.card == nil && !gpu5.nvidia && !gpu5.inheritedSteamGPU,
+       "Desktop entry never inherits Steam nvidia")
+
+// Case 6: Global Steam game card (steamUseGlobalSettings != false, settingsWindowsPath == steamPath) reads Steam directly.
+let globalSteam = LibraryEntry(
+    windowsPath: steamPath,
+    steamClientAppID: 3722690,
+    steamUseGlobalSettings: true,
+    steamSettingsPath: steamPath
+)
+let gpu6 = BCDLaunch.resolvedGPU(for: globalSteam)
+expect(gpu6.card == nil && gpu6.nvidia && !gpu6.inheritedSteamGPU,
+       "global Steam game card uses Steam settings path directly")
+
+// Case 7: Explicit game gpuCard ("apple") overrides Steam nvidia=true.
+let cardGamePath = "C:\\\\Program Files (x86)\\\\Steam\\\\steamapps\\\\common\\\\Apple Card Game"
+LibraryPrefs.setGPUCard("apple", for: cardGamePath)
+let cardGame = LibraryEntry(
+    windowsPath: steamPath,
+    steamClientAppID: 9999,
+    steamUseGlobalSettings: false,
+    steamSettingsPath: cardGamePath
+)
+let gpu7 = BCDLaunch.resolvedGPU(for: cardGame)
+expect(gpu7.card?.id == "apple" && !gpu7.nvidia && !gpu7.olderNvidia && !gpu7.inheritedSteamGPU,
+       "explicit game gpuCard wins over Steam nvidia=true")
+
+// Case 8: Steam olderNvidia=true is inherited when game olderNvidia is nil, and blocked by explicit false.
+LibraryPrefs.setOlderNvidia(true, for: steamPath)
+let olderGamePath = "C:\\\\Program Files (x86)\\\\Steam\\\\steamapps\\\\common\\\\Older D3D9 Game"
+let olderGame = LibraryEntry(
+    windowsPath: steamPath,
+    steamClientAppID: 22380,
+    steamUseGlobalSettings: false,
+    steamSettingsPath: olderGamePath
+)
+let gpu8a = BCDLaunch.resolvedGPU(for: olderGame)
+expect(gpu8a.nvidia && gpu8a.olderNvidia && gpu8a.inheritedSteamGPU,
+       "customized Steam game with nil olderNvidia inherits Steam olderNvidia=true")
+LibraryPrefs.setOlderNvidia(false, for: olderGamePath)
+let gpu8b = BCDLaunch.resolvedGPU(for: olderGame)
+expect(gpu8b.nvidia && !gpu8b.olderNvidia && gpu8b.inheritedSteamGPU,
+       "explicit game olderNvidia=false stays false while unset nvidia still inherits Steam true")
+
+// Case 9: Steam gpuCard is inherited only when game left gpuCard/nvidia/olderNvidia all unset.
+LibraryPrefs.setGPUCard("nvidia-rtx3060", for: steamPath)
+let unsetCardGamePath = "C:\\\\Program Files (x86)\\\\Steam\\\\steamapps\\\\common\\\\Unset GPU Card Game"
+let unsetCardGame = LibraryEntry(
+    windowsPath: steamPath,
+    steamClientAppID: 10001,
+    steamUseGlobalSettings: false,
+    steamSettingsPath: unsetCardGamePath
+)
+let gpu9a = BCDLaunch.resolvedGPU(for: unsetCardGame)
+expect(gpu9a.card?.id == "nvidia-rtx3060" && !gpu9a.nvidia && gpu9a.inheritedSteamGPU,
+       "customized Steam game with all GPU prefs nil inherits Steam gpuCard")
+LibraryPrefs.setNvidia(false, for: unsetCardGamePath)
+let gpu9b = BCDLaunch.resolvedGPU(for: unsetCardGame)
+expect(gpu9b.card == nil && !gpu9b.nvidia && !gpu9b.inheritedSteamGPU,
+       "explicit game nvidia=false prevents inheriting Steam gpuCard")
+
+// Case 10: When Steam has nvidia=false and no gpuCard, unset customized game stays false.
+LibraryPrefs.setGPUCard(nil, for: steamPath)
+LibraryPrefs.setNvidia(false, for: steamPath)
+LibraryPrefs.setOlderNvidia(false, for: steamPath)
+let cleanGamePath = "C:\\\\Program Files (x86)\\\\Steam\\\\steamapps\\\\common\\\\Clean Game"
+let cleanGame = LibraryEntry(
+    windowsPath: steamPath,
+    steamClientAppID: 10002,
+    steamUseGlobalSettings: false,
+    steamSettingsPath: cleanGamePath
+)
+let gpu10 = BCDLaunch.resolvedGPU(for: cleanGame)
+expect(gpu10.card == nil && !gpu10.nvidia && !gpu10.olderNvidia && !gpu10.inheritedSteamGPU,
+       "customized Steam game stays nvidia=false when Steam nvidia=false")
+
+exit(failed == 0 ? 0 : 1)
+'''
+
+with tempfile.TemporaryDirectory(prefix="mdeck-steam-nvidia-") as tmp:
+    src = Path(tmp) / "test_gpu_inherit.swift"
+    src.write_text(gpu_inherit_test, encoding="utf-8")
+    res = subprocess.run(["swift", str(src)])
+    check(res.returncode == 0, "Swift runtime checks for Steam nvidia/GPU inheritance")
 
 sys.exit(0 if not failures else 1)

@@ -251,6 +251,7 @@ enum LogAnalyzer {
         let totalSkipped: UInt64
         let avgResolveMs: Double?
         let switches: UInt64
+        let topSkipReason: String?
     }
 
     struct ThermalSummary: Sendable, Equatable {
@@ -467,7 +468,11 @@ enum LogAnalyzer {
                     modeLine += String(format: " · resolve %.2f ms", rMs)
                 }
                 lines.append(modeLine)
-                lines.append("Counters: passes=\(vrr.totalPasses) skipped=\(vrr.totalSkipped) sw=\(vrr.switches)")
+                var counterLine = "Counters: passes=\(vrr.totalPasses) skipped=\(vrr.totalSkipped) sw=\(vrr.switches)"
+                if let topSkip = vrr.topSkipReason {
+                    counterLine += " skip_top=\(topSkip)"
+                }
+                lines.append(counterLine)
             }
 
             lines.append("")
@@ -678,6 +683,7 @@ enum LogAnalyzer {
         private var vrrSawAny = false
         private var vrrResolveMsSum = 0.0
         private var vrrResolveMsCount = 0
+        private var vrrTopSkipReason: String?
         private var fgPaceEverEnabled = false
         private var fgLastPaceEnabled: Bool?
 
@@ -1459,9 +1465,13 @@ enum LogAnalyzer {
                 vrrLastSkipped = skipped
                 vrrLastSwitches = sw
 
-                if let rMs = LogAnalyzer.doubleAfter(body, marker: "resolve_ms="), rMs >= 0 {
+                if let rMs = LogAnalyzer.doubleAfter(body, marker: "resolve_ms="), rMs >= 0,
+                   (passes > 0 || rMs > 0) {
                     vrrResolveMsSum += rMs
                     vrrResolveMsCount += 1
+                }
+                if let topSkip = LogAnalyzer.tokenAfter(body, marker: "skip_top=", delimiters: [" ", ","]) {
+                    vrrTopSkipReason = topSkip
                 }
             } else if body.contains("auto switch "),
                       let arrow = body.range(of: " -> "),
@@ -1484,7 +1494,8 @@ enum LogAnalyzer {
                 totalPasses: vrrTotalPasses,
                 totalSkipped: vrrTotalSkipped,
                 avgResolveMs: vrrResolveMsCount > 0 ? vrrResolveMsSum / Double(vrrResolveMsCount) : nil,
-                switches: max(vrrTotalSwitches, vrrSwitchLines)
+                switches: max(vrrTotalSwitches, vrrSwitchLines),
+                topSkipReason: vrrTopSkipReason
             )
         }
 
@@ -2250,7 +2261,8 @@ private struct LogAnalyzerView: View {
         Section("Dynamic rendering rate (VRR)") {
             LabeledContent("Mode", value: vrr.mode.title)
             LabeledContent("Active rate", value: "\(vrr.lastRatePct)% (min \(vrr.minRatePct)%)")
-            LabeledContent("VRR passes", value: "\(LogAnalyzer.formatCompactCount(vrr.totalPasses)) · skip \(LogAnalyzer.formatCompactCount(vrr.totalSkipped))")
+            let skipSuffix = vrr.topSkipReason.map { " (\($0))" } ?? ""
+            LabeledContent("VRR passes", value: "\(LogAnalyzer.formatCompactCount(vrr.totalPasses)) · skip \(LogAnalyzer.formatCompactCount(vrr.totalSkipped))\(skipSuffix)")
             if let rMs = vrr.avgResolveMs {
                 LabeledContent("Resolve time", value: String(format: "%.2f ms", rMs))
             }

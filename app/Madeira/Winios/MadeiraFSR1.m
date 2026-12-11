@@ -968,10 +968,9 @@ static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
     return self;
 }
 
-- (id<MTLTexture>)ensureMidTexForFormat:(MTLPixelFormat)fmt usage:(MTLTextureUsage)extra {
-    MTLTextureUsage want = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget | extra;
-    if (!self.midTex || self.midTex.pixelFormat != fmt || (self.midTex.usage & want) != want) {
-        self.midTex = make_private_tex(self.device, fmt, self.outW, self.outH, want, @"madeira.fsr1.mid");
+- (id<MTLTexture>)ensureMidTexForFormat:(MTLPixelFormat)fmt usage:(MTLTextureUsage)usage {
+    if (!self.midTex || self.midTex.pixelFormat != fmt || self.midTex.usage != usage) {
+        self.midTex = make_private_tex(self.device, fmt, self.outW, self.outH, usage, @"madeira.fsr1.mid");
     }
     return self.midTex;
 }
@@ -981,6 +980,15 @@ static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
     MTLTextureUsage want = MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView | extra;
     if (!self.outTex || self.outTex.pixelFormat != viewCompatFmt || (self.outTex.usage & want) != want) {
         self.outTex = make_private_tex(self.device, viewCompatFmt, self.outW, self.outH, want, @"madeira.fsr1.out");
+    }
+    return self.outTex;
+}
+
+- (id<MTLTexture>)ensureFxOutTexForFormat:(MTLPixelFormat)fmt usage:(MTLTextureUsage)usage {
+    // Keep exact format (including *_sRGB) and minimal usage (no ShaderWrite, and no
+    // PixelFormatView unless needed) so Apple Silicon retains lossless texture compression.
+    if (!self.outTex || self.outTex.pixelFormat != fmt || self.outTex.usage != usage) {
+        self.outTex = make_private_tex(self.device, fmt, self.outW, self.outH, usage, @"madeira.fsr1.fxOut");
     }
     return self.outTex;
 }
@@ -1007,22 +1015,29 @@ static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
            updateFence:(id<MTLFence>)updateFence {
     if (!src || !dst || src == dst) return;
 
-    // Matching byte-preserving sRGB view when src holds non-sRGB view of *_sRGB bytes.
+    // Match pixel formats via a zero-cost texture view when copying between *_sRGB and
+    // non-sRGB siblings so hardware blit preserves exact raw bytes and passes Metal validation.
     id<MTLTexture> blitSrc = src;
-    if (is_srgb_format(dst.pixelFormat) && src.pixelFormat != dst.pixelFormat &&
-        (src.usage & MTLTextureUsagePixelFormatView)) {
-        id<MTLTexture> v = [src newTextureViewWithPixelFormat:dst.pixelFormat];
-        if (v) blitSrc = v;
+    id<MTLTexture> blitDst = dst;
+    if (blitSrc.pixelFormat != blitDst.pixelFormat &&
+        non_srgb_format(blitSrc.pixelFormat) == non_srgb_format(blitDst.pixelFormat)) {
+        if (blitSrc.usage & MTLTextureUsagePixelFormatView) {
+            id<MTLTexture> v = [blitSrc newTextureViewWithPixelFormat:blitDst.pixelFormat];
+            if (v) blitSrc = v;
+        } else if (blitDst.usage & MTLTextureUsagePixelFormatView) {
+            id<MTLTexture> v = [blitDst newTextureViewWithPixelFormat:blitSrc.pixelFormat];
+            if (v) blitDst = v;
+        }
     }
 
     // Preserve raw sRGB-encoded bytes when copying *_sRGB -> non-sRGB (e.g. DX11
     // sRGB backbuffer without PixelFormatView), stay legal when src lacks ShaderRead,
     // and use hardware blit for same-size same-format copies (5-6x faster than fragment blit).
-    BOOL sameSize = (blitSrc.width == dst.width && blitSrc.height == dst.height);
-    BOOL rawBlitCompat = (non_srgb_format(blitSrc.pixelFormat) == non_srgb_format(dst.pixelFormat)) &&
-                         ((is_srgb_format(blitSrc.pixelFormat) && !is_srgb_format(dst.pixelFormat)) ||
+    BOOL sameSize = (blitSrc.width == blitDst.width && blitSrc.height == blitDst.height);
+    BOOL rawBlitCompat = (non_srgb_format(blitSrc.pixelFormat) == non_srgb_format(blitDst.pixelFormat)) &&
+                         ((is_srgb_format(blitSrc.pixelFormat) && !is_srgb_format(blitDst.pixelFormat)) ||
                           !(blitSrc.usage & MTLTextureUsageShaderRead) ||
-                          (sameSize && blitSrc.pixelFormat == dst.pixelFormat &&
+                          (sameSize && blitSrc.pixelFormat == blitDst.pixelFormat &&
                            dst.usage != MTLTextureUsageRenderTarget));
     if (rawBlitCompat) {
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
@@ -1031,8 +1046,8 @@ static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
                   sourceSlice:0
                   sourceLevel:0
                  sourceOrigin:MTLOriginMake(0, 0, 0)
-                   sourceSize:MTLSizeMake(MIN(blitSrc.width, dst.width), MIN(blitSrc.height, dst.height), 1)
-                    toTexture:dst
+                   sourceSize:MTLSizeMake(MIN(blitSrc.width, blitDst.width), MIN(blitSrc.height, blitDst.height), 1)
+                    toTexture:blitDst
              destinationSlice:0
              destinationLevel:0
             destinationOrigin:MTLOriginMake(0, 0, 0)];
@@ -1062,23 +1077,15 @@ static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
         }
     }
 
-    if (blitSrc.pixelFormat != dst.pixelFormat) {
-        if (non_srgb_format(blitSrc.pixelFormat) == non_srgb_format(dst.pixelFormat) &&
-            (dst.usage & MTLTextureUsagePixelFormatView)) {
-            id<MTLTexture> dstView = [dst newTextureViewWithPixelFormat:blitSrc.pixelFormat];
-            if (dstView) dst = dstView;
-        }
-    }
-
-    if (blitSrc.pixelFormat == dst.pixelFormat) {
+    if (blitSrc.pixelFormat == blitDst.pixelFormat && dst.usage != MTLTextureUsageRenderTarget) {
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
         if (waitFence) [blit waitForFence:waitFence];
         [blit copyFromTexture:blitSrc
                   sourceSlice:0
                   sourceLevel:0
                  sourceOrigin:MTLOriginMake(0, 0, 0)
-                   sourceSize:MTLSizeMake(MIN(blitSrc.width, dst.width), MIN(blitSrc.height, dst.height), 1)
-                    toTexture:dst
+                   sourceSize:MTLSizeMake(MIN(blitSrc.width, blitDst.width), MIN(blitSrc.height, blitDst.height), 1)
+                    toTexture:blitDst
              destinationSlice:0
              destinationLevel:0
             destinationOrigin:MTLOriginMake(0, 0, 0)];
@@ -1148,6 +1155,11 @@ static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
         id<MTLTexture> copyIn = [self ensureInCopyTexForFormat:copyFmt
                                                          usage:MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView];
         if (copyIn && cb) {
+            id<MTLTexture> blitDst = copyIn;
+            if (color.pixelFormat != copyIn.pixelFormat) {
+                id<MTLTexture> v = [copyIn newTextureViewWithPixelFormat:color.pixelFormat];
+                if (v) blitDst = v;
+            }
             id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
             if (ioFence && *ioFence) {
                 [blit waitForFence:*ioFence];
@@ -1157,8 +1169,8 @@ static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
                       sourceSlice:0
                       sourceLevel:0
                      sourceOrigin:MTLOriginMake(0, 0, 0)
-                       sourceSize:MTLSizeMake(MIN(color.width, copyIn.width), MIN(color.height, copyIn.height), 1)
-                        toTexture:copyIn
+                       sourceSize:MTLSizeMake(MIN(color.width, blitDst.width), MIN(color.height, blitDst.height), 1)
+                        toTexture:blitDst
                  destinationSlice:0
                  destinationLevel:0
                 destinationOrigin:MTLOriginMake(0, 0, 0)];
@@ -1246,7 +1258,8 @@ static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
         uint32_t srcIsSRGB = 0;
         id<MTLFence> waitFence = fence;
         id<MTLTexture> readSrc = [self prepareReadSource:color commandBuffer:cb waitFence:&waitFence outIsSRGB:&srcIsSRGB];
-        id<MTLTexture> mid = [self ensureMidTexForFormat:MTLPixelFormatRGBA16Float usage:0];
+        id<MTLTexture> mid = [self ensureMidTexForFormat:MTLPixelFormatRGBA16Float
+                                                   usage:MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite];
 
         FSR1EASUParamsHost ep = {
             .inSize = { (uint32_t)self.inW, (uint32_t)self.inH },
@@ -1299,8 +1312,12 @@ static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
         }
     }
 
+    // MTLFXSpatialScaler accepts both Private and Shared (including IOSurface-backed) colorTexture
+    // on Apple Silicon UMA (verified on M2 with MTL_DEBUG_LAYER=1 + MTL_SHADER_VALIDATION=1).
+    BOOL inputStorageOk = (fxInput.storageMode == MTLStorageModePrivate ||
+                           fxInput.storageMode == MTLStorageModeShared);
     if (fxInput.pixelFormat != fx.colorTextureFormat ||
-        fxInput.storageMode != MTLStorageModePrivate ||
+        !inputStorageOk ||
         (fxInput.usage & fx.colorTextureUsage) != fx.colorTextureUsage) {
         id<MTLTexture> copyIn = [self ensureInCopyTexForFormat:fx.colorTextureFormat
                                                          usage:fx.colorTextureUsage | MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView];
@@ -1310,7 +1327,8 @@ static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
     }
 
     if (self.backend == MadeiraUpscaleBackendMetalFXRCAS) {
-        id<MTLTexture> mid = [self ensureMidTexForFormat:fx.outputTextureFormat usage:fx.outputTextureUsage];
+        id<MTLTexture> mid = [self ensureMidTexForFormat:fx.outputTextureFormat
+                                                   usage:fx.outputTextureUsage | MTLTextureUsageShaderRead];
         fx.colorTexture = fxInput;
         fx.inputContentWidth = self.inW;
         fx.inputContentHeight = self.inH;
@@ -1323,11 +1341,17 @@ static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
     }
 
     // Plain MetalFX path.
+    // Apple's MTLFXSpatialScaler strictly requires MTLStorageModePrivate for outputTexture
+    // (MetalFXSpatialScalingEffectV1 asserts `outputTexture must have private storage mode`
+    // on Shared/IOSurface/CAMetalDrawable under MTL_DEBUG_LAYER=1).
     BOOL directOut = (output.pixelFormat == fx.outputTextureFormat) &&
                      (output.storageMode == MTLStorageModePrivate) &&
                      ((output.usage & fx.outputTextureUsage) == fx.outputTextureUsage);
-    id<MTLTexture> fxOut = directOut ? output : [self ensureOutTexForOutputFormat:fx.outputTextureFormat
-                                                                       extraUsage:fx.outputTextureUsage | MTLTextureUsageRenderTarget];
+    MTLTextureUsage fxOutUsage = fx.outputTextureUsage | MTLTextureUsageShaderRead;
+    if (fx.outputTextureFormat != output.pixelFormat) {
+        fxOutUsage |= MTLTextureUsagePixelFormatView;
+    }
+    id<MTLTexture> fxOut = directOut ? output : [self ensureFxOutTexForFormat:fx.outputTextureFormat usage:fxOutUsage];
     fx.colorTexture = fxInput;
     fx.inputContentWidth = self.inW;
     fx.inputContentHeight = self.inH;

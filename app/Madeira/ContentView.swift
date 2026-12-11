@@ -2,6 +2,7 @@ import SwiftUI
 import UIKit
 import QuartzCore
 import Metal
+import ObjectiveC
 import os.log
 
 // 2026-07-03 window-hosted Metal layer.
@@ -21,6 +22,179 @@ import os.log
 // tracks geometry and handles touch input. The host view sits on top of
 // the window but has interaction disabled, so touches fall through to the
 // SwiftUI hierarchy (and thus to the placeholder's touch handlers).
+
+/// ABI-safe invocations for private scalar/BOOL Objective-C selectors on
+/// CAMetalLayer. Calling `NSObject.perform(_:with:)` with an `NSNumber` passes
+/// the object pointer in x2 instead of a C BOOL / scalar on ARM64, feeding a
+/// 64-bit pointer address into setters such as `setNominalFramesPerSecond:` and
+/// relying on undefined pointer-bit behavior for `setDisplaySyncEnabled:`.
+enum MetalLayerPrivateAPI {
+    private static let setDisplaySyncSel = NSSelectorFromString("setDisplaySyncEnabled:")
+    private static let displaySyncSel = NSSelectorFromString("displaySyncEnabled")
+    private static let setNominalFPSSel = NSSelectorFromString("setNominalFramesPerSecond:")
+    private static let nominalFPSSel = NSSelectorFromString("nominalFramesPerSecond")
+
+    private static func baseEncoding(_ raw: String) -> Character? {
+        // Strip Objective-C method type qualifiers (const/in/inout/out/bycopy/byref/oneway/atomic).
+        let qualifiers: Set<Character> = ["r", "n", "N", "o", "O", "R", "V", "A"]
+        return raw.first { !qualifiers.contains($0) }
+    }
+
+    private static func argumentEncoding(_ method: Method, index: UInt32) -> Character? {
+        guard index < method_getNumberOfArguments(method) else { return nil }
+        var buf = [CChar](repeating: 0, count: 64)
+        method_getArgumentType(method, index, &buf, buf.count)
+        return baseEncoding(String(cString: buf))
+    }
+
+    private static func returnEncoding(_ method: Method) -> Character? {
+        var buf = [CChar](repeating: 0, count: 64)
+        method_getReturnType(method, &buf, buf.count)
+        return baseEncoding(String(cString: buf))
+    }
+
+    @discardableResult
+    static func setDisplaySyncEnabled(_ layer: NSObject, _ enabled: Bool) -> Bool {
+        let sel = setDisplaySyncSel
+        guard layer.responds(to: sel),
+              let cls: AnyClass = object_getClass(layer),
+              let method = class_getInstanceMethod(cls, sel),
+              method_getNumberOfArguments(method) == 3,
+              returnEncoding(method) == "v",
+              let argType = argumentEncoding(method, index: 2),
+              let imp = layer.method(for: sel) else {
+            return false
+        }
+        switch argType {
+        case "B":
+            typealias Setter = @convention(c) (AnyObject, Selector, ObjCBool) -> Void
+            unsafeBitCast(imp, to: Setter.self)(layer, sel, ObjCBool(enabled))
+            return true
+        case "c":
+            typealias Setter = @convention(c) (AnyObject, Selector, CChar) -> Void
+            unsafeBitCast(imp, to: Setter.self)(layer, sel, enabled ? 1 : 0)
+            return true
+        default:
+            return false
+        }
+    }
+
+    static func displaySyncEnabled(_ layer: NSObject) -> Bool? {
+        let sel = displaySyncSel
+        guard layer.responds(to: sel),
+              let cls: AnyClass = object_getClass(layer),
+              let method = class_getInstanceMethod(cls, sel),
+              method_getNumberOfArguments(method) == 2,
+              let retType = returnEncoding(method),
+              let imp = layer.method(for: sel) else {
+            return nil
+        }
+        switch retType {
+        case "B":
+            typealias Getter = @convention(c) (AnyObject, Selector) -> ObjCBool
+            return unsafeBitCast(imp, to: Getter.self)(layer, sel).boolValue
+        case "c":
+            typealias Getter = @convention(c) (AnyObject, Selector) -> CChar
+            return unsafeBitCast(imp, to: Getter.self)(layer, sel) != 0
+        default:
+            return nil
+        }
+    }
+
+    @discardableResult
+    static func setNominalFramesPerSecond(_ layer: NSObject, _ fps: Int) -> Bool {
+        let sel = setNominalFPSSel
+        guard layer.responds(to: sel),
+              let cls: AnyClass = object_getClass(layer),
+              let method = class_getInstanceMethod(cls, sel),
+              method_getNumberOfArguments(method) == 3,
+              returnEncoding(method) == "v",
+              let argType = argumentEncoding(method, index: 2),
+              let imp = layer.method(for: sel) else {
+            return false
+        }
+        switch argType {
+        case "q":
+            typealias Setter = @convention(c) (AnyObject, Selector, Int) -> Void
+            unsafeBitCast(imp, to: Setter.self)(layer, sel, fps)
+            return true
+        case "Q":
+            typealias Setter = @convention(c) (AnyObject, Selector, UInt) -> Void
+            unsafeBitCast(imp, to: Setter.self)(layer, sel, UInt(max(0, fps)))
+            return true
+        case "l":
+            typealias Setter = @convention(c) (AnyObject, Selector, CLong) -> Void
+            unsafeBitCast(imp, to: Setter.self)(layer, sel, CLong(fps))
+            return true
+        case "L":
+            typealias Setter = @convention(c) (AnyObject, Selector, CUnsignedLong) -> Void
+            unsafeBitCast(imp, to: Setter.self)(layer, sel, CUnsignedLong(max(0, fps)))
+            return true
+        case "i":
+            typealias Setter = @convention(c) (AnyObject, Selector, Int32) -> Void
+            unsafeBitCast(imp, to: Setter.self)(layer, sel, Int32(clamping: fps))
+            return true
+        case "I":
+            typealias Setter = @convention(c) (AnyObject, Selector, UInt32) -> Void
+            unsafeBitCast(imp, to: Setter.self)(layer, sel, UInt32(clamping: max(0, fps)))
+            return true
+        case "d":
+            typealias Setter = @convention(c) (AnyObject, Selector, Double) -> Void
+            unsafeBitCast(imp, to: Setter.self)(layer, sel, Double(fps))
+            return true
+        case "f":
+            typealias Setter = @convention(c) (AnyObject, Selector, Float) -> Void
+            unsafeBitCast(imp, to: Setter.self)(layer, sel, Float(fps))
+            return true
+        case "@":
+            typealias Setter = @convention(c) (AnyObject, Selector, AnyObject) -> Void
+            unsafeBitCast(imp, to: Setter.self)(layer, sel, NSNumber(value: fps))
+            return true
+        default:
+            return false
+        }
+    }
+
+    static func nominalFramesPerSecond(_ layer: NSObject) -> Int? {
+        let sel = nominalFPSSel
+        guard layer.responds(to: sel),
+              let cls: AnyClass = object_getClass(layer),
+              let method = class_getInstanceMethod(cls, sel),
+              method_getNumberOfArguments(method) == 2,
+              let retType = returnEncoding(method),
+              let imp = layer.method(for: sel) else {
+            return nil
+        }
+        switch retType {
+        case "q":
+            typealias Getter = @convention(c) (AnyObject, Selector) -> Int
+            return unsafeBitCast(imp, to: Getter.self)(layer, sel)
+        case "Q":
+            typealias Getter = @convention(c) (AnyObject, Selector) -> UInt
+            return Int(clamping: unsafeBitCast(imp, to: Getter.self)(layer, sel))
+        case "l":
+            typealias Getter = @convention(c) (AnyObject, Selector) -> CLong
+            return Int(unsafeBitCast(imp, to: Getter.self)(layer, sel))
+        case "L":
+            typealias Getter = @convention(c) (AnyObject, Selector) -> CUnsignedLong
+            return Int(clamping: unsafeBitCast(imp, to: Getter.self)(layer, sel))
+        case "i":
+            typealias Getter = @convention(c) (AnyObject, Selector) -> Int32
+            return Int(unsafeBitCast(imp, to: Getter.self)(layer, sel))
+        case "I":
+            typealias Getter = @convention(c) (AnyObject, Selector) -> UInt32
+            return Int(unsafeBitCast(imp, to: Getter.self)(layer, sel))
+        case "d":
+            typealias Getter = @convention(c) (AnyObject, Selector) -> Double
+            return Int(unsafeBitCast(imp, to: Getter.self)(layer, sel).rounded())
+        case "f":
+            typealias Getter = @convention(c) (AnyObject, Selector) -> Float
+            return Int(unsafeBitCast(imp, to: Getter.self)(layer, sel).rounded())
+        default:
+            return nil
+        }
+    }
+}
 
 /// Raw window-level host for the presenting CAMetalLayer.
 final class MetalHostView: UIView {
@@ -53,12 +227,12 @@ final class MetalHostView: UIView {
         // itself ticked at 120 Hz) and still parked 18-72 ms a frame in nextDrawable with
         // the GPU idle; a layer taken OUT of display sync is one of the two remaining
         // suspects for drawables that come back late (the other is MADEIRA_PROMOTE_KICK).
-        let syncSel = NSSelectorFromString("setDisplaySyncEnabled:")
         if MadeiraConfig.flag("MADEIRA_DISPLAY_SYNC", fallback: false) {
-            LogStore.shared.log("MetalLayer: displaySyncEnabled left on (env.MADEIRA_DISPLAY_SYNC = 1)")
-        } else if metalLayer.responds(to: syncSel) {
-            metalLayer.perform(syncSel, with: NSNumber(value: false))
-            LogStore.shared.log("MetalLayer: displaySyncEnabled=false (private API, MeloNX pattern)")
+            let confirmed = MetalLayerPrivateAPI.displaySyncEnabled(metalLayer).map { " confirmed=\($0)" } ?? ""
+            LogStore.shared.log("MetalLayer: displaySyncEnabled left on (env.MADEIRA_DISPLAY_SYNC = 1)\(confirmed)")
+        } else if MetalLayerPrivateAPI.setDisplaySyncEnabled(metalLayer, false) {
+            let confirmed = MetalLayerPrivateAPI.displaySyncEnabled(metalLayer).map { " confirmed=\($0)" } ?? ""
+            LogStore.shared.log("MetalLayer: displaySyncEnabled=false (private API, MeloNX pattern)\(confirmed)")
         }
         /* ml651: was hardcoded 60, which contradicted everything around it —
          * FPSOverlay asks the display link for CAFrameRateRange(preferred: 120)
@@ -69,11 +243,10 @@ final class MetalHostView: UIView {
          * value may well be inert. It is one line and it removes a genuine
          * contradiction; if the A/B shows nothing, the cap is elsewhere and we
          * have eliminated it rather than argued about it. */
-        let fpsSel = NSSelectorFromString("setNominalFramesPerSecond:")
-        if metalLayer.responds(to: fpsSel) {
-            let hz = UIScreen.main.maximumFramesPerSecond
-            metalLayer.perform(fpsSel, with: hz as NSNumber)
-            LogStore.shared.log("MetalLayer: ml651 nominalFPS=\(hz) (was hardcoded 60; "
+        let hz = UIScreen.main.maximumFramesPerSecond
+        if MetalLayerPrivateAPI.setNominalFramesPerSecond(metalLayer, hz) {
+            let confirmed = MetalLayerPrivateAPI.nominalFramesPerSecond(metalLayer).map { " confirmed=\($0)" } ?? ""
+            LogStore.shared.log("MetalLayer: ml651 nominalFPS=\(hz)\(confirmed) (was hardcoded 60; "
                                 + "display link asks preferred=120)")
         }
         UIApplication.shared.isIdleTimerDisabled = true
@@ -2823,13 +2996,14 @@ struct ContentView: View {
         var on: [String] = []
         if LibraryPrefs.avx(path) { setenv("MADEIRA_FEX_AVX", "1", 1); on.append("avx") }
         if LibraryPrefs.wineVCRT(path) { setenv("MADEIRA_WINE_VCRT", "1", 1); on.append("wine-vcrt") }
-        let card = GPUCards.card(LibraryPrefs.gpuCard(path))
-        if LibraryPrefs.nvidia(path), card == nil {
+        let gpu = BCDLaunch.resolvedGPU(for: entry)
+        let card = gpu.card
+        if gpu.nvidia, card == nil {
             setenv("DXMT_ENABLE_NVEXT", "1", 1)
             setenv("DXMT_WSI_MONITOR_IDENTITY", "1", 1)
             setenv("DXMT_WSI_MODE_TABLE", "1", 1)
             if entry.desktop == true, getenv("MADEIRA_DXMT_EXTRA") == nil { setenv("MADEIRA_DXMT_EXTRA", "dxgi.customDeviceId=2544", 1) }
-            on.append("nvidia")
+            on.append(gpu.inheritedSteamGPU ? "nvidia(steam)" : "nvidia")
         }
         // "Graphics card the game sees" replaces the NVIDIA switch (BCDLaunch.applyExtras);
         // applyEnvironment unset its NVAPI and monitor switches. The Desktop entry gets
@@ -2842,7 +3016,7 @@ struct ContentView: View {
             if entry.desktop == true {   // applyLibrary left the Desktop entry without any
                 setenv("MADEIRA_DXMT_EXTRA", GPUCards.dxmtOptions(card, metalName: metalName).joined(separator: ";"), 1)
             }
-            on.append("gpu-card=\(card.id)")
+            on.append(gpu.inheritedSteamGPU ? "gpu-card=\(card.id)(steam)" : "gpu-card=\(card.id)")
         }
         if !on.isEmpty { LogStore.shared.log("[bcd] game switches: \(on.joined(separator: " "))") }
     }

@@ -280,6 +280,139 @@ static inline MadeiraFGAdaptiveSample madeira_fg_adaptive_sample(
     return out;
 }
 
+// Build 132: Adaptive 120 Hz display in-flight ceiling, post-wait re-sampling,
+// and DisplayLink -> presentQueue coalescing scheduler.
+// CAMetalLayer provides 3 drawables (1 scanning out on screen, up to 2 in flight):
+// allowing up to 2 in-flight display CBs lets tick N+1 encode while tick N finishes
+// behind an 11-15 ms game CB without queueing 3 CBs or starving the game queue.
+enum {
+    MADEIRA_FG_DISP_INFLIGHT_MIN = 1,
+    MADEIRA_FG_DISP_INFLIGHT_DEFAULT = 2,
+    MADEIRA_FG_DISP_INFLIGHT_MAX = 2,
+};
+
+// Parse MADEIRA_FRAMEGEN_DISP_INFLIGHT (1..2, default 2).
+static inline int madeira_fg_disp_inflight_limit(const char *env) {
+    if (!env || !*env) return MADEIRA_FG_DISP_INFLIGHT_DEFAULT;
+    while (*env == ' ' || *env == '\t') env++;
+    if (!*env) return MADEIRA_FG_DISP_INFLIGHT_DEFAULT;
+    int neg = 0;
+    if (*env == '-') { neg = 1; env++; }
+    else if (*env == '+') { env++; }
+    if (*env < '0' || *env > '9') return MADEIRA_FG_DISP_INFLIGHT_DEFAULT;
+    long v = 0;
+    while (*env >= '0' && *env <= '9') {
+        if (v < 1000) v = v * 10 + (*env - '0');
+        env++;
+    }
+    while (*env == ' ' || *env == '\t') env++;
+    if (*env != '\0') return MADEIRA_FG_DISP_INFLIGHT_DEFAULT;
+    if (neg) v = -v;
+    if (v < MADEIRA_FG_DISP_INFLIGHT_MIN) return MADEIRA_FG_DISP_INFLIGHT_MIN;
+    if (v > MADEIRA_FG_DISP_INFLIGHT_MAX) return MADEIRA_FG_DISP_INFLIGHT_MAX;
+    return (int)v;
+}
+
+// Computes the fresh adaptive sampling timestamp after realNextDrawable() returns.
+// - Fast acquire (<= 2 ms) with no newer DisplayLink tick: preserves the exact
+//   VSync-anchored `sample_now` (zero jitter; deterministic in synthetic tests).
+// - Blocked acquire (> 2 ms) or a newer DisplayLink tick that arrived during the
+//   wait: advances to the fresh timestamp (snapping to `latest_tick_ts` when within
+//   2 ms of `sample_now + clamped_wait` so presentation stays locked to 120 Hz VSync).
+static inline double madeira_fg_adaptive_resample_time(
+    double sample_now, double wait_sec, double latest_tick_ts) {
+    if (!isfinite(sample_now)) return sample_now;
+    double w = (isfinite(wait_sec) && wait_sec > 0.0) ? fmin(wait_sec, 0.050) : 0.0;
+    int has_newer_tick = (isfinite(latest_tick_ts) &&
+                          latest_tick_ts > sample_now + 1e-6 &&
+                          (latest_tick_ts - sample_now) < 0.050);
+    if (w <= 0.002 && !has_newer_tick) return sample_now;
+    double advanced = sample_now + w;
+    if (has_newer_tick) {
+        if (fabs(advanced - latest_tick_ts) <= 0.002 || latest_tick_ts > advanced) {
+            return latest_tick_ts;
+        }
+    }
+    return advanced;
+}
+
+enum {
+    MADEIRA_FG_TICK_DROP_INFLIGHT = 0, // GPU queue full (>= max_inflight)
+    MADEIRA_FG_TICK_DISPATCH = 1,      // Start presentQueue drain loop now
+    MADEIRA_FG_TICK_COALESCED = 2,     // Worker is encoding; queued 1-slot pending tick
+    MADEIRA_FG_TICK_WAIT_REFRESH = 3,  // Worker blocked in realNextDrawable; will re-sample fresh
+    MADEIRA_FG_TICK_OVERWRITTEN = 4,   // Replaced an already-pending coalesced tick (busy)
+};
+
+typedef struct {
+    int running;          // 1 while presentQueue drain loop is active
+    int in_next_drawable; // 1 while presentQueue is blocked inside realNextDrawable()
+    int has_pending;      // 1 if a coalesced follow-up tick is waiting
+    double pending_ts;    // sampleNow for the coalesced follow-up tick
+    double last_tick_ts;  // latest DisplayLink timestamp observed (for post-wait re-sampling)
+} MadeiraFGTickSched;
+
+static inline int madeira_fg_tick_sched_arrive(
+    MadeiraFGTickSched *sc, double sample_now, int gpu_in_flight, int max_inflight) {
+    if (!sc) return MADEIRA_FG_TICK_DROP_INFLIGHT;
+    if (max_inflight < MADEIRA_FG_DISP_INFLIGHT_MIN) max_inflight = MADEIRA_FG_DISP_INFLIGHT_MIN;
+    if (max_inflight > MADEIRA_FG_DISP_INFLIGHT_MAX) max_inflight = MADEIRA_FG_DISP_INFLIGHT_MAX;
+    if (isfinite(sample_now) && sample_now > sc->last_tick_ts) {
+        sc->last_tick_ts = sample_now;
+    }
+    if (gpu_in_flight >= max_inflight) {
+        return MADEIRA_FG_TICK_DROP_INFLIGHT;
+    }
+    if (!sc->running) {
+        sc->running = 1;
+        sc->has_pending = 0;
+        return MADEIRA_FG_TICK_DISPATCH;
+    }
+    if (sc->in_next_drawable) {
+        return MADEIRA_FG_TICK_WAIT_REFRESH;
+    }
+    int overwritten = sc->has_pending;
+    sc->has_pending = 1;
+    sc->pending_ts = sample_now;
+    return overwritten ? MADEIRA_FG_TICK_OVERWRITTEN : MADEIRA_FG_TICK_COALESCED;
+}
+
+static inline void madeira_fg_tick_sched_enter_next_drawable(MadeiraFGTickSched *sc) {
+    if (sc) sc->in_next_drawable = 1;
+}
+
+static inline double madeira_fg_tick_sched_leave_next_drawable(MadeiraFGTickSched *sc) {
+    if (!sc) return 0.0;
+    sc->in_next_drawable = 0;
+    return sc->last_tick_ts;
+}
+
+// Called on presentQueue after renderAdaptiveTick() returns.
+// Returns 1 to run another iteration with *out_sample_now, 0 to stop cleanly,
+// or -1 if the pending tick was dropped because gpu_in_flight >= max_inflight.
+static inline int madeira_fg_tick_sched_next(
+    MadeiraFGTickSched *sc, int active, int gpu_in_flight, int max_inflight,
+    double *out_sample_now) {
+    if (!sc) return 0;
+    if (max_inflight < MADEIRA_FG_DISP_INFLIGHT_MIN) max_inflight = MADEIRA_FG_DISP_INFLIGHT_MIN;
+    if (max_inflight > MADEIRA_FG_DISP_INFLIGHT_MAX) max_inflight = MADEIRA_FG_DISP_INFLIGHT_MAX;
+    if (!sc->has_pending) {
+        sc->running = 0;
+        return 0;
+    }
+    sc->has_pending = 0;
+    if (!active) {
+        sc->running = 0;
+        return 0;
+    }
+    if (gpu_in_flight >= max_inflight) {
+        sc->running = 0;
+        return -1;
+    }
+    if (out_sample_now) *out_sample_now = sc->pending_ts;
+    return 1;
+}
+
 // Build 129: Smart Auto Frame Generation (Mode 5, MADEIRA_FRAMEGEN=5 / "auto").
 // Automatically picks the interpolation engine from raw FPS and GPU load:
 //   raw FPS <= 60 Hz                 -> MetalFX 2x midpoint (MTLFXFrameInterpolator)

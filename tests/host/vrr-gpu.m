@@ -1,10 +1,12 @@
 // Real Apple Silicon Metal GPU verification & benchmark for MadeiraVRR.m.
 // Tests:
 //   1. Case A (RGBA16Float, depth == nil): 1.00x vs 0.85x vs 0.75x alignment, HDR & pixel accuracy
-//   2. Case B (BGRA8Unorm_sRGB, depth+stencil Depth32Float_Stencil8 DontCare memoryless): depth test & sRGB accuracy
-//   3. 2-MRT identical-format shadow isolation + late storeAction DontCare resolve skip
-//   4. Full Tier-1 eligibility whitelist rejection suite (including IOSurface)
-//   5. 40-frame real Apple M2 GPU benchmark (1.00x vs 0.85x vs 0.75x including Resolve pass)
+//   2. Case B Tier-1 (BGRA8Unorm_sRGB, depth+stencil Depth32Float_Stencil8 DontCare memoryless): depth test & sRGB accuracy
+//   3. Case B Tier-2 (BGRA8Unorm_sRGB + stored Depth32Float): nearest depth resolve accuracy (sampling + Load occlusion) & DontCare skip
+//   4. 2-MRT identical-format shadow isolation + late storeAction DontCare resolve skip
+//   5. Full Tier-1/Tier-2 eligibility whitelist rejection suite + per-reason skip telemetry counters
+//   6. Zero-lock fastpaths: cached MADEIRA_VRR env, saw_present commit fastpath, 1-in-16 sleep probe & immediate wake
+//   7. 40-frame real Apple M2 GPU benchmarks (Case A + Tier-2 Color+Depth32Float Store including both resolve passes)
 #import "../../app/Madeira/Winios/MadeiraVRR.h"
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
@@ -106,6 +108,19 @@ static const char *const kTestShaders =
     "    o.c0 = float4(0.20f + 0.60f * uv.x, 0.75f, 0.30f, 1.0f);\n"
     "    o.c1 = float4(0.90f, 0.10f, 0.80f, 1.0f);\n"
     "    return o;\n"
+    "}\n"
+    "\n"
+    "fragment float test_depth_sample_fs(\n"
+    "    VOut in [[stage_in]],\n"
+    "    depth2d<float, access::sample> depthTex [[texture(0)]]) {\n"
+    "    constexpr sampler sNear(coord::normalized, address::clamp_to_edge, filter::nearest);\n"
+    "    return depthTex.sample(sNear, in.uv);\n"
+    "}\n"
+    "\n"
+    "fragment float4 test_overlay_fs(VOut in [[stage_in]], constant TestUniforms &u [[buffer(0)]]) {\n"
+    "    (void)in;\n"
+    "    (void)u;\n"
+    "    return float4(0.10f, 0.95f, 0.15f, 1.0f);\n"
     "}\n";
 
 typedef struct {
@@ -170,6 +185,16 @@ static id<MTLTexture> makeDepthTex(id<MTLDevice> dev, NSUInteger w, NSUInteger h
     return [dev newTextureWithDescriptor:td];
 }
 
+static id<MTLTexture> makeSampleableDepthTex(id<MTLDevice> dev, NSUInteger w, NSUInteger h, MTLPixelFormat fmt) {
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                                                  width:w
+                                                                                 height:h
+                                                                              mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    return [dev newTextureWithDescriptor:td];
+}
+
 static void readbackTexture(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLTexture> tex,
                             NSUInteger bpp, void *dst) {
     NSUInteger rowBytes = tex.width * bpp;
@@ -193,6 +218,31 @@ static void readbackTexture(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLText
     memcpy(dst, buf.contents, total);
 }
 
+static void sampleDepthToFloatBuf(id<MTLDevice> dev, id<MTLCommandQueue> q,
+                                  id<MTLRenderPipelineState> depthSamplePso,
+                                  id<MTLTexture> depthTex, float *dst) {
+    NSUInteger w = depthTex.width, h = depthTex.height;
+    id<MTLTexture> r32 = makeColorTex(dev, w, h, MTLPixelFormatR32Float, 1, 1);
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = r32;
+    rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+    assert(enc != nil);
+    TestUniforms u = { {(float)w, (float)h}, 0.0f, 0, {0, 0, 1, 1}, 0, {0, 0, 0} };
+    [enc setRenderPipelineState:depthSamplePso];
+    [enc setViewport:(MTLViewport){0, 0, (double)w, (double)h, 0.0, 1.0}];
+    [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
+    [enc setFragmentTexture:depthTex atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    assert(cb.status == MTLCommandBufferStatusCompleted);
+    readbackTexture(dev, q, r32, sizeof(float), dst);
+}
+
 static int cmpDouble(const void *a, const void *b) {
     double da = *(const double *)a, db = *(const double *)b;
     return (da < db) ? -1 : (da > db ? 1 : 0);
@@ -212,6 +262,7 @@ static void testWhitelistRejections(id<MTLDevice> dev, id<MTLCommandQueue> q) {
     id<MTLTexture> smallTex = makeColorTex(dev, 256, 256, MTLPixelFormatRGBA16Float, 1, 1);
     id<MTLTexture> mipTex = makeColorTex(dev, 1280, 720, MTLPixelFormatRGBA16Float, 1, 4);
     id<MTLTexture> depthTex = makeDepthTex(dev, 1280, 720, MTLPixelFormatDepth32Float_Stencil8);
+    id<MTLTexture> depth32Tex = makeSampleableDepthTex(dev, 1280, 720, MTLPixelFormatDepth32Float);
     id<MTLBuffer> visBuf = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
 
     // IOSurface-backed texture (drawable / swapchain protection)
@@ -379,7 +430,156 @@ static void testWhitelistRejections(id<MTLDevice> dev, id<MTLCommandQueue> q) {
         assert(madeira_vrr_prepare_render_pass(cb, rp, tok, sizeof(tok)) == 0);
         assert(rp.rasterizationRateMap == nil);
     }
-    printf("PASS: all 13 Tier-1 eligibility whitelist rejections left rasterizationRateMap == nil\n");
+    // 14. Combined Depth32Float_Stencil8 with depth Store + stencil DontCare MUST STILL be rejected
+    {
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = ldr1280;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rp.depthAttachment.texture = depthTex;
+        rp.depthAttachment.loadAction = MTLLoadActionClear;
+        rp.depthAttachment.storeAction = MTLStoreActionStore;
+        rp.stencilAttachment.texture = depthTex;
+        rp.stencilAttachment.loadAction = MTLLoadActionClear;
+        rp.stencilAttachment.storeAction = MTLStoreActionDontCare;
+        assert(madeira_vrr_prepare_render_pass(cb, rp, tok, sizeof(tok)) == 0);
+        assert(rp.rasterizationRateMap == nil);
+    }
+    // 15. Depth32Float with loadAction == Load + storeAction == Store MUST be rejected (dp_load)
+    {
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = ldr1280;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rp.depthAttachment.texture = depth32Tex;
+        rp.depthAttachment.loadAction = MTLLoadActionLoad;
+        rp.depthAttachment.storeAction = MTLStoreActionStore;
+        assert(madeira_vrr_prepare_render_pass(cb, rp, tok, sizeof(tok)) == 0);
+        assert(rp.rasterizationRateMap == nil);
+    }
+    // 16. Depth32Float with Store + separate stencil attachment MUST be rejected (stencil)
+    {
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = ldr1280;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rp.depthAttachment.texture = depth32Tex;
+        rp.depthAttachment.loadAction = MTLLoadActionClear;
+        rp.depthAttachment.storeAction = MTLStoreActionStore;
+        rp.stencilAttachment.texture = depthTex;
+        rp.stencilAttachment.loadAction = MTLLoadActionClear;
+        rp.stencilAttachment.storeAction = MTLStoreActionDontCare;
+        assert(madeira_vrr_prepare_render_pass(cb, rp, tok, sizeof(tok)) == 0);
+        assert(rp.rasterizationRateMap == nil);
+    }
+
+    // Verify all 10 atomic skip-reason buckets populated accurately
+    MadeiraVRRStats st;
+    madeira_vrr_get_stats(&st);
+    uint64_t bucketSum = 0;
+    for (int i = 0; i < MADEIRA_VRR_SKIP_COUNT; i++) {
+        assert(st.skip_counts[i] > 0);
+        bucketSum += st.skip_counts[i];
+    }
+    assert(bucketSum == st.total_skipped && st.total_skipped == 17);
+    assert(st.skip_counts[MADEIRA_VRR_SKIP_MRT] == 1);
+    assert(st.skip_counts[MADEIRA_VRR_SKIP_SMALL] == 1);
+    assert(st.skip_counts[MADEIRA_VRR_SKIP_IOSURF] == 1);
+    assert(st.skip_counts[MADEIRA_VRR_SKIP_LOAD] == 1);
+    assert(st.skip_counts[MADEIRA_VRR_SKIP_SDR_NODP] == 1);
+    assert(st.skip_counts[MADEIRA_VRR_SKIP_DP_STORE] == 2); // tests 5 & 6 (Depth32Float_Stencil8 Store/Unknown)
+    assert(st.skip_counts[MADEIRA_VRR_SKIP_DP_LOAD] == 1);
+    assert(st.skip_counts[MADEIRA_VRR_SKIP_STENCIL] == 3);  // tests 13, 14, 16
+    assert(st.skip_counts[MADEIRA_VRR_SKIP_MSAA] == 2);     // tests 1 & 2
+    assert(st.skip_counts[MADEIRA_VRR_SKIP_OTHER] == 4);    // tests 3(x2), 8, 12
+    printf("PASS: all 16 Tier-1/Tier-2 whitelist rejections + all 10 atomic skip-reason buckets verified\n");
+}
+
+static void testFastpathsAndSleepProbe(id<MTLDevice> dev, id<MTLCommandQueue> q) {
+    // 1. Cached MADEIRA_VRR env parsing (re-read on reset_session / set_live_mode)
+    setenv("MADEIRA_VRR", "2", 1);
+    madeira_vrr_reset_session();
+    MadeiraVRRHUDStatus hud = {0};
+    madeira_vrr_hud_status(&hud);
+    assert(hud.mode == MADEIRA_VRR_MODE_BALANCED);
+
+    // Mutating env mid-session must NOT re-parse until reset_session / set_live_mode
+    setenv("MADEIRA_VRR", "3", 1);
+    madeira_vrr_hud_status(&hud);
+    assert(hud.mode == MADEIRA_VRR_MODE_BALANCED);
+
+    // set_live_mode(-1) invalidates env cache and re-reads MADEIRA_VRR
+    madeira_vrr_set_live_mode(-1);
+    madeira_vrr_hud_status(&hud);
+    assert(hud.mode == MADEIRA_VRR_MODE_PERFORMANCE);
+
+    unsetenv("MADEIRA_VRR");
+    madeira_vrr_reset_session();
+    madeira_vrr_hud_status(&hud);
+    assert(hud.mode == MADEIRA_VRR_MODE_OFF);
+
+    // 2. Smart Auto 1-in-16 sleep probe fastpath & immediate wake + saw_present on_commit fastpath
+    id<MTLTexture> ldr = makeColorTex(dev, 1280, 720, MTLPixelFormatBGRA8Unorm, 1, 1);
+    id<MTLTexture> hdr = makeColorTex(dev, 1280, 720, MTLPixelFormatRGBA16Float, 1, 1);
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    uint8_t tok[256];
+
+    madeira_vrr_reset_session();
+    madeira_vrr_set_live_mode(MADEIRA_VRR_MODE_AUTO);
+    for (int f = 0; f < MADEIRA_VRR_IDLE_FRAMES; f++) {
+        madeira_vrr_on_present(cb);
+    }
+    MadeiraVRRStats st;
+    madeira_vrr_get_stats(&st);
+    assert(st.sleeping == 1 && st.saw_present == 1 && st.present_frames == MADEIRA_VRR_IDLE_FRAMES);
+
+    // Zero-lock on_commit fastpath with active==0 && saw_present==1
+    madeira_vrr_on_commit(cb);
+
+    // Across 16 consecutive sleeping frames, EXACTLY 1 frame probes descriptors and 15 skip immediately
+    int probedFrames = 0;
+    for (int f = 0; f < MADEIRA_VRR_SLEEP_PROBE_INTERVAL; f++) {
+        MadeiraVRRStats before, after;
+        madeira_vrr_get_stats(&before);
+        for (int p = 0; p < 4; p++) {
+            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = ldr;
+            rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            assert(madeira_vrr_prepare_render_pass(cb, rp, tok, sizeof(tok)) == 0);
+        }
+        madeira_vrr_get_stats(&after);
+        uint64_t delta = after.total_skipped - before.total_skipped;
+        if (delta > 0) {
+            assert(delta == 4);
+            assert(after.skip_counts[MADEIRA_VRR_SKIP_SDR_NODP] - before.skip_counts[MADEIRA_VRR_SKIP_SDR_NODP] == 4);
+            probedFrames++;
+        }
+        madeira_vrr_on_present(cb);
+    }
+    assert(probedFrames == 1);
+    madeira_vrr_get_stats(&st);
+    assert(st.sleeping == 1);
+
+    // Advance to the next probe frame and present an eligible HDR pass -> must wake immediately!
+    while ((st.present_frames & (uint64_t)(MADEIRA_VRR_SLEEP_PROBE_INTERVAL - 1)) != 0) {
+        madeira_vrr_on_present(cb);
+        madeira_vrr_get_stats(&st);
+    }
+    MTLRenderPassDescriptor *wakeRp = [MTLRenderPassDescriptor renderPassDescriptor];
+    wakeRp.colorAttachments[0].texture = hdr;
+    wakeRp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    wakeRp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    // Wakes immediately (rate is 100% on wake frame so prepare returns 0, but sleeping clears to 0!)
+    assert(madeira_vrr_prepare_render_pass(cb, wakeRp, tok, sizeof(tok)) == 0);
+    madeira_vrr_get_stats(&st);
+    assert(st.sleeping == 0);
+    madeira_vrr_on_present(cb);
+    madeira_vrr_get_stats(&st);
+    assert(st.sleeping == 0);
+
+    madeira_vrr_reset_session();
+    printf("PASS: env cache, saw_present zero-lock on_commit, 1-in-16 sleep probe & immediate wake verified\n");
 }
 
 static void renderCaseA(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLRenderPipelineState> pso,
@@ -563,6 +763,274 @@ static void testMRTAndLateDontCare(id<MTLDevice> dev, id<MTLCommandQueue> q,
     printf("PASS: 2-MRT distinct shadow textures + late MTLStoreActionDontCare resolve skip verified\n");
 }
 
+static void renderTier2DepthStore(id<MTLDevice> dev, id<MTLCommandQueue> q,
+                                  id<MTLRenderPipelineState> depth32QuadPso,
+                                  id<MTLDepthStencilState> dss,
+                                  id<MTLRenderPipelineState> depthSamplePso,
+                                  id<MTLRenderPipelineState> overlayPso,
+                                  id<MTLDepthStencilState> overlayDss,
+                                  NSUInteger w, NSUInteger h, int vrrMode,
+                                  uint8_t *outColorBGRA,
+                                  float *outSampledDepth,
+                                  uint8_t *outOccludedBGRA) {
+    madeira_vrr_set_live_mode(vrrMode);
+    id<MTLTexture> target = makeColorTex(dev, w, h, MTLPixelFormatBGRA8Unorm_sRGB, 1, 1);
+    id<MTLTexture> depth = makeSampleableDepthTex(dev, w, h, MTLPixelFormatDepth32Float);
+
+    MadeiraVRRStats beforeStats, afterStats;
+    madeira_vrr_get_stats(&beforeStats);
+
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = target;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].clearColor = MTLClearColorMake(0.05, 0.05, 0.08, 1.0);
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rp.depthAttachment.texture = depth;
+    rp.depthAttachment.loadAction = MTLLoadActionClear;
+    rp.depthAttachment.clearDepth = 1.0;
+    rp.depthAttachment.storeAction = MTLStoreActionStore;
+
+    uint8_t tok[256];
+    int active = madeira_vrr_prepare_render_pass(cb, rp, tok, sizeof(tok));
+    if (vrrMode == MADEIRA_VRR_MODE_OFF) {
+        assert(active == 0 && rp.rasterizationRateMap == nil && rp.depthAttachment.texture == depth);
+    } else {
+        assert(active == 1 && rp.rasterizationRateMap != nil && rp.depthAttachment.texture != depth);
+    }
+
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+    assert(enc != nil);
+    if (active) madeira_vrr_register_encoder(enc, cb, tok);
+
+    [enc setRenderPipelineState:depth32QuadPso];
+    [enc setDepthStencilState:dss];
+    [enc setViewport:(MTLViewport){0, 0, (double)w, (double)h, 0.0, 1.0}];
+
+    TestUniforms nearU = { {(float)w, (float)h}, 0.30f, 12, {0.30f, 0.30f, 0.70f, 0.70f}, 1, {0, 0, 0} };
+    [enc setVertexBytes:&nearU length:sizeof(nearU) atIndex:0];
+    [enc setFragmentBytes:&nearU length:sizeof(nearU) atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+
+    TestUniforms farU = { {(float)w, (float)h}, 0.70f, 12, {0.10f, 0.10f, 0.90f, 0.90f}, 1, {0, 0, 0} };
+    [enc setVertexBytes:&farU length:sizeof(farU) atIndex:0];
+    [enc setFragmentBytes:&farU length:sizeof(farU) atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+
+    [enc endEncoding];
+    madeira_vrr_after_end_encoding(enc);
+    madeira_vrr_on_commit(cb);
+    [cb commit];
+    [cb waitUntilCompleted];
+    assert(cb.status == MTLCommandBufferStatusCompleted);
+
+    madeira_vrr_get_stats(&afterStats);
+    if (vrrMode == MADEIRA_VRR_MODE_OFF) {
+        assert(afterStats.total_depth_resolves == beforeStats.total_depth_resolves);
+    } else {
+        assert(afterStats.total_depth_resolves == beforeStats.total_depth_resolves + 1);
+    }
+
+    readbackTexture(dev, q, target, 4, outColorBGRA);
+    // (a) Sample resolved origDepth in a subsequent fragment pass (simulating Unity SSAO/fog)
+    sampleDepthToFloatBuf(dev, q, depthSamplePso, depth, outSampledDepth);
+
+    // (b) Bind resolved origDepth with MTLLoadActionLoad in a follow-up depth-tested pass
+    //     (simulating transparent/HUD occlusion at z=0.50 between near=0.30 and far=0.70)
+    id<MTLCommandBuffer> cb2 = [q commandBuffer];
+    MTLRenderPassDescriptor *rp2 = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp2.colorAttachments[0].texture = target;
+    rp2.colorAttachments[0].loadAction = MTLLoadActionLoad;
+    rp2.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rp2.depthAttachment.texture = depth;
+    rp2.depthAttachment.loadAction = MTLLoadActionLoad;
+    rp2.depthAttachment.storeAction = MTLStoreActionDontCare;
+
+    uint8_t tok2[256];
+    // Load pass MUST be skipped by VRR cleanly
+    assert(madeira_vrr_prepare_render_pass(cb2, rp2, tok2, sizeof(tok2)) == 0);
+    assert(rp2.rasterizationRateMap == nil);
+
+    id<MTLRenderCommandEncoder> enc2 = [cb2 renderCommandEncoderWithDescriptor:rp2];
+    assert(enc2 != nil);
+    [enc2 setRenderPipelineState:overlayPso];
+    [enc2 setDepthStencilState:overlayDss];
+    [enc2 setViewport:(MTLViewport){0, 0, (double)w, (double)h, 0.0, 1.0}];
+    TestUniforms ovU = { {(float)w, (float)h}, 0.50f, 0, {0.20f, 0.20f, 0.80f, 0.80f}, 1, {0, 0, 0} };
+    [enc2 setVertexBytes:&ovU length:sizeof(ovU) atIndex:0];
+    [enc2 setFragmentBytes:&ovU length:sizeof(ovU) atIndex:0];
+    [enc2 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+    [enc2 endEncoding];
+    madeira_vrr_on_commit(cb2);
+    [cb2 commit];
+    [cb2 waitUntilCompleted];
+    assert(cb2.status == MTLCommandBufferStatusCompleted);
+
+    readbackTexture(dev, q, target, 4, outOccludedBGRA);
+}
+
+static void testTier2DepthDontCareSkipAndCommitFallback(id<MTLDevice> dev, id<MTLCommandQueue> q,
+                                                        id<MTLRenderPipelineState> depth32QuadPso,
+                                                        id<MTLDepthStencilState> dss,
+                                                        id<MTLRenderPipelineState> depthSamplePso) {
+    madeira_vrr_set_live_mode(MADEIRA_VRR_MODE_PERFORMANCE);
+    const NSUInteger w = 1280, h = 720;
+    id<MTLTexture> target = makeColorTex(dev, w, h, MTLPixelFormatBGRA8Unorm_sRGB, 1, 1);
+    id<MTLTexture> sentinelDepth = makeSampleableDepthTex(dev, w, h, MTLPixelFormatDepth32Float);
+
+    // Pre-fill sentinelDepth with 0.42 so we can prove DontCare skipped resolving depth.
+    {
+        id<MTLCommandBuffer> initCb = [q commandBuffer];
+        MTLRenderPassDescriptor *clr = [MTLRenderPassDescriptor renderPassDescriptor];
+        clr.depthAttachment.texture = sentinelDepth;
+        clr.depthAttachment.loadAction = MTLLoadActionClear;
+        clr.depthAttachment.clearDepth = 0.42;
+        clr.depthAttachment.storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> ce = [initCb renderCommandEncoderWithDescriptor:clr];
+        [ce endEncoding];
+        [initCb commit];
+        [initCb waitUntilCompleted];
+        assert(initCb.status == MTLCommandBufferStatusCompleted);
+    }
+
+    MadeiraVRRStats beforeStats, afterStats;
+    madeira_vrr_get_stats(&beforeStats);
+
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = target;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].clearColor = MTLClearColorMake(0.05, 0.05, 0.08, 1.0);
+    rp.colorAttachments[0].storeAction = MTLStoreActionUnknown;
+    rp.depthAttachment.texture = sentinelDepth;
+    rp.depthAttachment.loadAction = MTLLoadActionClear;
+    rp.depthAttachment.clearDepth = 1.0;
+    rp.depthAttachment.storeAction = MTLStoreActionUnknown;
+
+    uint8_t tok[256];
+    int active = madeira_vrr_prepare_render_pass(cb, rp, tok, sizeof(tok));
+    assert(active == 1 && rp.rasterizationRateMap != nil && rp.depthAttachment.texture != sentinelDepth);
+
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+    assert(enc != nil);
+    madeira_vrr_register_encoder(enc, cb, tok);
+
+    [enc setRenderPipelineState:depth32QuadPso];
+    [enc setDepthStencilState:dss];
+    [enc setViewport:(MTLViewport){0, 0, (double)w, (double)h, 0.0, 1.0}];
+    TestUniforms nearU = { {(float)w, (float)h}, 0.30f, 4, {0.30f, 0.30f, 0.70f, 0.70f}, 1, {0, 0, 0} };
+    [enc setVertexBytes:&nearU length:sizeof(nearU) atIndex:0];
+    [enc setFragmentBytes:&nearU length:sizeof(nearU) atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+
+    [enc setColorStoreAction:MTLStoreActionStore atIndex:0];
+    [enc setDepthStoreAction:MTLStoreActionDontCare];
+    uint8_t lateColors[8] = { (uint8_t)MTLStoreActionStore, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+    madeira_vrr_note_store_actions(enc, lateColors, (uint8_t)MTLStoreActionDontCare);
+
+    [enc endEncoding];
+    madeira_vrr_after_end_encoding(enc);
+    madeira_vrr_on_commit(cb);
+    [cb commit];
+    [cb waitUntilCompleted];
+    assert(cb.status == MTLCommandBufferStatusCompleted);
+
+    madeira_vrr_get_stats(&afterStats);
+    assert(afterStats.total_depth_resolves == beforeStats.total_depth_resolves);
+
+    float *depthBuf = malloc(w * h * sizeof(float));
+    sampleDepthToFloatBuf(dev, q, depthSamplePso, sentinelDepth, depthBuf);
+    float centerD = depthBuf[(h / 2) * w + (w / 2)];
+    assert(fabsf(centerD - 0.42f) < 1e-4f);
+    free(depthBuf);
+
+    // Also test on_commit fallback slot release when after_end_encoding is skipped
+    {
+        id<MTLCommandBuffer> cb3 = [q commandBuffer];
+        MTLRenderPassDescriptor *rp3 = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp3.colorAttachments[0].texture = target;
+        rp3.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp3.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rp3.depthAttachment.texture = sentinelDepth;
+        rp3.depthAttachment.loadAction = MTLLoadActionClear;
+        rp3.depthAttachment.storeAction = MTLStoreActionStore;
+        uint8_t tok3[256];
+        int act3 = madeira_vrr_prepare_render_pass(cb3, rp3, tok3, sizeof(tok3));
+        assert(act3 == 1);
+        id<MTLRenderCommandEncoder> enc3 = [cb3 renderCommandEncoderWithDescriptor:rp3];
+        assert(enc3 != nil);
+        madeira_vrr_register_encoder(enc3, cb3, tok3);
+        [enc3 endEncoding];
+        // Intentionally skip madeira_vrr_after_end_encoding(enc3); on_commit must release both slots
+        madeira_vrr_on_commit(cb3);
+        [cb3 commit];
+        [cb3 waitUntilCompleted];
+        assert(cb3.status == MTLCommandBufferStatusCompleted);
+    }
+
+    printf("PASS: Tier-2 late depth_action=DontCare skip + on_commit private-depth slot fallback verified\n");
+}
+
+static double runTier2GpuBenchmark(id<MTLDevice> dev, id<MTLCommandQueue> q,
+                                   id<MTLRenderPipelineState> depth32QuadPso,
+                                   id<MTLDepthStencilState> dss,
+                                   NSUInteger w, NSUInteger h,
+                                   int vrrMode, int aluIters, int passesPerFrame,
+                                   int warmup, int frames, double *outAvgMs) {
+    madeira_vrr_set_live_mode(vrrMode);
+    id<MTLTexture> target = makeColorTex(dev, w, h, MTLPixelFormatBGRA8Unorm_sRGB, 1, 1);
+    id<MTLTexture> depth = makeSampleableDepthTex(dev, w, h, MTLPixelFormatDepth32Float);
+    TestUniforms u = { {(float)w, (float)h}, 0.35f, aluIters, {0.0f, 0.0f, 1.0f, 1.0f}, 1, {0, 0, 0} };
+    double *samples = malloc((size_t)frames * sizeof(double));
+    double sum = 0.0;
+
+    for (int f = 0; f < warmup + frames; f++) {
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            for (int p = 0; p < passesPerFrame; p++) {
+                MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                rp.colorAttachments[0].texture = target;
+                rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+                rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+                rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                rp.depthAttachment.texture = depth;
+                rp.depthAttachment.loadAction = MTLLoadActionClear;
+                rp.depthAttachment.clearDepth = 1.0;
+                rp.depthAttachment.storeAction = MTLStoreActionStore;
+
+                uint8_t tok[256];
+                int active = madeira_vrr_prepare_render_pass(cb, rp, tok, sizeof(tok));
+                id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+                assert(enc != nil);
+                if (active) madeira_vrr_register_encoder(enc, cb, tok);
+                [enc setRenderPipelineState:depth32QuadPso];
+                [enc setDepthStencilState:dss];
+                [enc setViewport:(MTLViewport){0, 0, (double)w, (double)h, 0.0, 1.0}];
+                [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
+                [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                [enc endEncoding];
+                madeira_vrr_after_end_encoding(enc);
+            }
+            madeira_vrr_on_commit(cb);
+            [cb commit];
+            [cb waitUntilCompleted];
+            assert(cb.status == MTLCommandBufferStatusCompleted);
+            if (f >= warmup) {
+                double ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+                samples[f - warmup] = ms;
+                sum += ms;
+            }
+        }
+    }
+
+    qsort(samples, (size_t)frames, sizeof(double), cmpDouble);
+    double median = samples[frames / 2];
+    if (outAvgMs) *outAvgMs = sum / (double)frames;
+    free(samples);
+    return median;
+}
+
 static double runGpuBenchmark(id<MTLDevice> dev, id<MTLCommandQueue> q,
                               id<MTLRenderPipelineState> pso, NSUInteger w, NSUInteger h,
                               int vrrMode, int aluIters, int passesPerFrame,
@@ -634,6 +1102,8 @@ int main(void) {
         id<MTLFunction> hdrFs = [lib newFunctionWithName:@"test_hdr_fs"];
         id<MTLFunction> quadFs = [lib newFunctionWithName:@"test_quad_fs"];
         id<MTLFunction> mrtFs = [lib newFunctionWithName:@"test_mrt_fs"];
+        id<MTLFunction> depthSampleFs = [lib newFunctionWithName:@"test_depth_sample_fs"];
+        id<MTLFunction> overlayFs = [lib newFunctionWithName:@"test_overlay_fs"];
 
         MTLRenderPipelineDescriptor *hdrPd = [[MTLRenderPipelineDescriptor alloc] init];
         hdrPd.vertexFunction = vs;
@@ -651,10 +1121,38 @@ int main(void) {
         id<MTLRenderPipelineState> quadPso = [dev newRenderPipelineStateWithDescriptor:quadPd error:&err];
         assert(quadPso != nil);
 
+        MTLRenderPipelineDescriptor *depth32QuadPd = [[MTLRenderPipelineDescriptor alloc] init];
+        depth32QuadPd.vertexFunction = vs;
+        depth32QuadPd.fragmentFunction = quadFs;
+        depth32QuadPd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm_sRGB;
+        depth32QuadPd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+        id<MTLRenderPipelineState> depth32QuadPso = [dev newRenderPipelineStateWithDescriptor:depth32QuadPd error:&err];
+        assert(depth32QuadPso != nil);
+
+        MTLRenderPipelineDescriptor *depthSamplePd = [[MTLRenderPipelineDescriptor alloc] init];
+        depthSamplePd.vertexFunction = vs;
+        depthSamplePd.fragmentFunction = depthSampleFs;
+        depthSamplePd.colorAttachments[0].pixelFormat = MTLPixelFormatR32Float;
+        id<MTLRenderPipelineState> depthSamplePso = [dev newRenderPipelineStateWithDescriptor:depthSamplePd error:&err];
+        assert(depthSamplePso != nil);
+
+        MTLRenderPipelineDescriptor *overlayPd = [[MTLRenderPipelineDescriptor alloc] init];
+        overlayPd.vertexFunction = vs;
+        overlayPd.fragmentFunction = overlayFs;
+        overlayPd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm_sRGB;
+        overlayPd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+        id<MTLRenderPipelineState> overlayPso = [dev newRenderPipelineStateWithDescriptor:overlayPd error:&err];
+        assert(overlayPso != nil);
+
         MTLDepthStencilDescriptor *dsd = [[MTLDepthStencilDescriptor alloc] init];
         dsd.depthCompareFunction = MTLCompareFunctionLess;
         dsd.depthWriteEnabled = YES;
         id<MTLDepthStencilState> dss = [dev newDepthStencilStateWithDescriptor:dsd];
+
+        MTLDepthStencilDescriptor *ovDsd = [[MTLDepthStencilDescriptor alloc] init];
+        ovDsd.depthCompareFunction = MTLCompareFunctionLess;
+        ovDsd.depthWriteEnabled = NO;
+        id<MTLDepthStencilState> overlayDss = [dev newDepthStencilStateWithDescriptor:ovDsd];
 
         MTLRenderPipelineDescriptor *mrtPd = [[MTLRenderPipelineDescriptor alloc] init];
         mrtPd.vertexFunction = vs;
@@ -664,8 +1162,9 @@ int main(void) {
         id<MTLRenderPipelineState> mrtPso = [dev newRenderPipelineStateWithDescriptor:mrtPd error:&err];
         assert(mrtPso != nil);
 
-        // 1. Whitelist rejection suite
+        // 1. Whitelist rejection suite + skip-reason buckets + zero-lock fastpaths & 1-in-16 sleep probe
         testWhitelistRejections(dev, q);
+        testFastpathsAndSleepProbe(dev, q);
 
         // 2. Case A (RGBA16Float, depth == nil) pixel accuracy & spatial alignment
         const NSUInteger w = 1280, h = 720;
@@ -737,13 +1236,17 @@ int main(void) {
         }
         free(refA); free(p85A); free(p75A);
 
-        // 3. Case B (BGRA8Unorm_sRGB + Depth32Float_Stencil8 DontCare memoryless)
+        // 3. Case B Tier-1 (BGRA8Unorm_sRGB + Depth32Float_Stencil8 DontCare memoryless)
+        madeira_vrr_reset_session();
         uint8_t *refB = malloc(w * h * 4);
         uint8_t *p85B = malloc(w * h * 4);
         uint8_t *p75B = malloc(w * h * 4);
         renderCaseB(dev, q, quadPso, dss, w, h, MADEIRA_VRR_MODE_OFF, refB);
         renderCaseB(dev, q, quadPso, dss, w, h, MADEIRA_VRR_MODE_BALANCED, p85B);
         renderCaseB(dev, q, quadPso, dss, w, h, MADEIRA_VRR_MODE_PERFORMANCE, p75B);
+        MadeiraVRRStats stB;
+        madeira_vrr_get_stats(&stB);
+        assert(stB.total_depth_resolves == 0);
 
         uint8_t *outsB[2] = {p85B, p75B};
         for (int m = 0; m < 2; m++) {
@@ -758,7 +1261,7 @@ int main(void) {
             // Far-only region (250, 360) must be FAR blue quad (B > 220, R < 110 in sRGB BGRA)
             size_t farP = (360 * w + 250) * 4;
             uint8_t farB = outsB[m][farP + 0], farR = outsB[m][farP + 2];
-            printf("Case B BGRA8_sRGB+Depth %d%%: MAE=%.5f nearCenter(R=%u,B=%u) farSide(R=%u,B=%u)\n",
+            printf("Case B Tier-1 BGRA8_sRGB+DepthDontCare %d%%: MAE=%.5f nearCenter(R=%u,B=%u) farSide(R=%u,B=%u)\n",
                    modesA[m], mae, midR, midB, farR, farB);
             assert(mae < 0.01);
             assert(midR > 220 && midB < 130);
@@ -766,10 +1269,77 @@ int main(void) {
         }
         free(refB); free(p85B); free(p75B);
 
-        // 4. 2-MRT + late DontCare resolve skip
+        // 4. Case B Tier-2 (BGRA8Unorm_sRGB + stored Depth32Float: nearest depth resolve + sampling + Load occlusion)
+        madeira_vrr_reset_session();
+        uint8_t *refT2Col = malloc(w * h * 4), *p85T2Col = malloc(w * h * 4), *p75T2Col = malloc(w * h * 4);
+        float *refT2Dep = malloc(w * h * sizeof(float)), *p85T2Dep = malloc(w * h * sizeof(float)), *p75T2Dep = malloc(w * h * sizeof(float));
+        uint8_t *refT2Occ = malloc(w * h * 4), *p85T2Occ = malloc(w * h * 4), *p75T2Occ = malloc(w * h * 4);
+
+        renderTier2DepthStore(dev, q, depth32QuadPso, dss, depthSamplePso, overlayPso, overlayDss,
+                              w, h, MADEIRA_VRR_MODE_OFF, refT2Col, refT2Dep, refT2Occ);
+        renderTier2DepthStore(dev, q, depth32QuadPso, dss, depthSamplePso, overlayPso, overlayDss,
+                              w, h, MADEIRA_VRR_MODE_BALANCED, p85T2Col, p85T2Dep, p85T2Occ);
+        renderTier2DepthStore(dev, q, depth32QuadPso, dss, depthSamplePso, overlayPso, overlayDss,
+                              w, h, MADEIRA_VRR_MODE_PERFORMANCE, p75T2Col, p75T2Dep, p75T2Occ);
+
+        uint8_t *t2Cols[2] = {p85T2Col, p75T2Col};
+        float *t2Deps[2] = {p85T2Dep, p75T2Dep};
+        uint8_t *t2Occs[2] = {p85T2Occ, p75T2Occ};
+        for (int m = 0; m < 2; m++) {
+            double colMaeSum = 0.0, depMaeSum = 0.0;
+            size_t badDepthCount = 0;
+            for (size_t i = 0; i < w * h * 4; i++) {
+                colMaeSum += fabs((double)refT2Col[i] - (double)t2Cols[m][i]) / 255.0;
+            }
+            for (size_t i = 0; i < w * h; i++) {
+                float d = t2Deps[m][i];
+                assert(isfinite(d));
+                // Nearest sampling MUST NEVER interpolate intermediate ghost depth values across edges
+                if (!(fabsf(d - 0.30f) < 1e-4f || fabsf(d - 0.70f) < 1e-4f || fabsf(d - 1.00f) < 1e-4f)) {
+                    badDepthCount++;
+                }
+                depMaeSum += fabs((double)refT2Dep[i] - (double)d);
+            }
+            double colMae = colMaeSum / (double)(w * h * 4);
+            double depMae = depMaeSum / (double)(w * h);
+            float dNear = t2Deps[m][360 * w + 640];
+            float dFar  = t2Deps[m][360 * w + 250];
+            float dClr  = t2Deps[m][40 * w + 40];
+
+            // Verify follow-up depth-tested Load pass occlusion:
+            //   (640,360): near=0.30 < overlay=0.50 -> stays NEAR orange
+            //   (280,360): far=0.70 > overlay=0.50 -> green overlay visible
+            //   (170,360): outside overlay [256..1024] -> stays FAR blue
+            size_t occNear = (360 * w + 640) * 4;
+            size_t occMid  = (360 * w + 280) * 4;
+            size_t occFar  = (360 * w + 170) * 4;
+            uint8_t onR = t2Occs[m][occNear + 2], onG = t2Occs[m][occNear + 1], onB = t2Occs[m][occNear + 0];
+            uint8_t omR = t2Occs[m][occMid + 2],  omG = t2Occs[m][occMid + 1],  omB = t2Occs[m][occMid + 0];
+            uint8_t ofR = t2Occs[m][occFar + 2],  ofB = t2Occs[m][occFar + 0];
+
+            printf("Case B Tier-2 BGRA8_sRGB+Depth32FloatStore %d%%: colorMAE=%.5f depthMAE=%.5f ghostEdges=%zu depth=(%.2f,%.2f,%.2f) occMid=(R=%u,G=%u,B=%u)\n",
+                   modesA[m], colMae, depMae, badDepthCount, dNear, dFar, dClr, omR, omG, omB);
+            assert(badDepthCount == 0);
+            assert(colMae < 0.01);
+            assert(depMae < 0.005);
+            assert(fabsf(dNear - 0.30f) < 1e-4f);
+            assert(fabsf(dFar - 0.70f) < 1e-4f);
+            assert(fabsf(dClr - 1.00f) < 1e-4f);
+            assert(onR > 220 && onG < 210 && onB < 130);
+            assert(omG > 235 && omR < 110 && omB < 120);
+            assert(ofB > 220 && ofR < 110);
+        }
+        free(refT2Col); free(p85T2Col); free(p75T2Col);
+        free(refT2Dep); free(p85T2Dep); free(p75T2Dep);
+        free(refT2Occ); free(p85T2Occ); free(p75T2Occ);
+
+        testTier2DepthDontCareSkipAndCommitFallback(dev, q, depth32QuadPso, dss, depthSamplePso);
+
+        // 5. 2-MRT + late DontCare resolve skip
         testMRTAndLateDontCare(dev, q, mrtPso);
 
-        // 5. Real Apple M2 GPU Benchmark (40 frames each at 1920x1080 heavy fragment ALU)
+        // 6. Real Apple M2 GPU Benchmarks:
+        // 6a. Case A (RGBA16Float, 1920x1080 heavy fragment ALU, 2 passes/frame, 40 frames)
         const NSUInteger bw = 1920, bh = 1080;
         const int aluIters = 128;
         const int passesPerFrame = 2;
@@ -790,7 +1360,7 @@ int main(void) {
         double spd75 = (med100 / med75 - 1.0) * 100.0;
         double red85 = (1.0 - med85 / med100) * 100.0;
         double red75 = (1.0 - med75 / med100) * 100.0;
-        printf("BENCH 1920x1080 (2 passes/frame, 128 ALU iters, 40 frames):\n");
+        printf("BENCH Case A 1920x1080 RGBA16Float (2 passes/frame, 128 ALU iters, 40 frames):\n");
         printf("  1.00x (Off):  median=%.3f ms avg=%.3f ms\n", med100, avg100);
         printf("  0.85x (Bal):  median=%.3f ms avg=%.3f ms | frame_time -%.1f%% (+%.1f%% FPS) | est_resolve=%.3f ms/pass\n",
                med85, avg85, red85, spd85, estResolve85);
@@ -801,8 +1371,36 @@ int main(void) {
         assert(med75 < med85 * 0.95);
         assert(med75 < med100 * 0.75);
 
+        // 6b. Tier-2 Unity-style Color+Depth32Float Store Benchmark (1280x720 ~13ms/frame GPU-bound scene, INCLUDING both color & depth resolves!)
+        const int t2AluIters = 256;
+        double t2Avg100 = 0, t2Avg85 = 0, t2Avg75 = 0;
+        double t2Med100 = runTier2GpuBenchmark(dev, q, depth32QuadPso, dss, w, h, MADEIRA_VRR_MODE_OFF, t2AluIters, passesPerFrame, 5, 40, &t2Avg100);
+        double t2Med85  = runTier2GpuBenchmark(dev, q, depth32QuadPso, dss, w, h, MADEIRA_VRR_MODE_BALANCED, t2AluIters, passesPerFrame, 5, 40, &t2Avg85);
+        double t2Med75  = runTier2GpuBenchmark(dev, q, depth32QuadPso, dss, w, h, MADEIRA_VRR_MODE_PERFORMANCE, t2AluIters, passesPerFrame, 5, 40, &t2Avg75);
+
+        double t2Clr100 = runTier2GpuBenchmark(dev, q, depth32QuadPso, dss, w, h, MADEIRA_VRR_MODE_OFF, 0, 1, 5, 40, NULL);
+        double t2Clr85  = runTier2GpuBenchmark(dev, q, depth32QuadPso, dss, w, h, MADEIRA_VRR_MODE_BALANCED, 0, 1, 5, 40, NULL);
+        double t2Clr75  = runTier2GpuBenchmark(dev, q, depth32QuadPso, dss, w, h, MADEIRA_VRR_MODE_PERFORMANCE, 0, 1, 5, 40, NULL);
+        double t2Res85 = fmax(0.0, t2Clr85 - t2Clr100 * 0.72);
+        double t2Res75 = fmax(0.0, t2Clr75 - t2Clr100 * 0.56);
+
+        double t2Spd85 = (t2Med100 / t2Med85 - 1.0) * 100.0;
+        double t2Spd75 = (t2Med100 / t2Med75 - 1.0) * 100.0;
+        double t2Red85 = (1.0 - t2Med85 / t2Med100) * 100.0;
+        double t2Red75 = (1.0 - t2Med75 / t2Med100) * 100.0;
+        printf("BENCH Tier-2 1280x720 BGRA8_sRGB+Depth32Float Store (2 passes/frame, %d ALU iters, color+depth resolve, 40 frames):\n", t2AluIters);
+        printf("  1.00x (Off):  median=%.3f ms avg=%.3f ms\n", t2Med100, t2Avg100);
+        printf("  0.85x (Bal):  median=%.3f ms avg=%.3f ms | frame_time -%.1f%% (+%.1f%% FPS) | est_col+dep_resolve=%.3f ms/pass\n",
+               t2Med85, t2Avg85, t2Red85, t2Spd85, t2Res85);
+        printf("  0.75x (Perf): median=%.3f ms avg=%.3f ms | frame_time -%.1f%% (+%.1f%% FPS) | est_col+dep_resolve=%.3f ms/pass\n",
+               t2Med75, t2Avg75, t2Red75, t2Spd75, t2Res75);
+
+        assert(t2Med85 < t2Med100 * 0.90);
+        assert(t2Med75 < t2Med85 * 0.95);
+        assert(t2Med75 < t2Med100 * 0.78);
+
         madeira_vrr_reset_session();
-        printf("PASS: real Apple Silicon Metal VRR GPU accuracy, depth, MRT, whitelist & speedup benchmark\n");
+        printf("PASS: real Apple Silicon Metal VRR GPU accuracy, Tier-1/Tier-2 depth, MRT, whitelist, fastpaths & speedup benchmarks\n");
     }
     return 0;
 }

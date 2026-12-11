@@ -346,6 +346,87 @@ def main() -> int:
             "    assert(out8[0] == 0 && out8[(7 * 8) * 4] == 255);\n"
             '    run_scale_case(dev, q, "nis", stepVert, 8, 8, YES, out8);\n'
             "    assert(out8[0] == 0 && out8[(7 * 8) * 4] == 255);\n"
+            "\n"
+            "    /* MetalFX direct-out (Private), Shared colorTexture direct-in, *_sRGB->*_sRGB,\n"
+            "       and RT-only *_sRGB -> non-sRGB view-matched blit under Metal validation */\n"
+            "    {\n"
+            '        setenv("MADEIRA_UPSCALE_BACKEND", "metalfx", 1);\n'
+            "        const NSUInteger inW = 64, inH = 64, outW = 96, outH = 96;\n"
+            "        uint8_t *inBuf = malloc(inW * inH * 4);\n"
+            "        uint8_t *gotBuf = malloc(outW * outH * 4);\n"
+            "        for (NSUInteger i = 0; i < inW * inH; i++) {\n"
+            "            inBuf[i*4+0] = 64; inBuf[i*4+1] = 128; inBuf[i*4+2] = 192; inBuf[i*4+3] = 255;\n"
+            "        }\n"
+            "        /* 1) Shared colorTexture -> Shared outputTexture (BGRA8Unorm) */\n"
+            "        MTLTextureDescriptor *sdSh = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:inW height:inH mipmapped:NO];\n"
+            "        sdSh.storageMode = MTLStorageModeShared;\n"
+            "        sdSh.usage = MTLTextureUsageShaderRead;\n"
+            "        id<MTLTexture> srcSh = [dev newTextureWithDescriptor:sdSh];\n"
+            "        [srcSh replaceRegion:MTLRegionMake2D(0, 0, inW, inH) mipmapLevel:0 withBytes:inBuf bytesPerRow:inW * 4];\n"
+            "        MTLTextureDescriptor *ddSh = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:outW height:outH mipmapped:NO];\n"
+            "        ddSh.storageMode = MTLStorageModeShared;\n"
+            "        ddSh.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;\n"
+            "        id<MTLTexture> dstSh = [dev newTextureWithDescriptor:ddSh];\n"
+            "        id mfxCache = nil;\n"
+            "        id<MTLCommandBuffer> cb = [q commandBuffer];\n"
+            "        assert(madeira_fsr_encode_to_output(dev, cb, srcSh, dstSh, inW, inH, outW, outH, 0, nil, &mfxCache));\n"
+            "        [cb commit]; [cb waitUntilCompleted];\n"
+            "        assert(cb.status == MTLCommandBufferStatusCompleted);\n"
+            "        [dstSh getBytes:gotBuf bytesPerRow:outW * 4 fromRegion:MTLRegionMake2D(0, 0, outW, outH) mipmapLevel:0];\n"
+            "        assert(abs((int)gotBuf[(48*outW+48)*4+0] - 64) <= 2 && abs((int)gotBuf[(48*outW+48)*4+1] - 128) <= 2 && abs((int)gotBuf[(48*outW+48)*4+2] - 192) <= 2);\n"
+            "        /* 2) Private -> Private directOut MetalFX */\n"
+            "        MTLTextureDescriptor *ddPr = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:outW height:outH mipmapped:NO];\n"
+            "        ddPr.storageMode = MTLStorageModePrivate;\n"
+            "        ddPr.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;\n"
+            "        id<MTLTexture> dstPr = [dev newTextureWithDescriptor:ddPr];\n"
+            "        cb = [q commandBuffer];\n"
+            "        assert(madeira_fsr_encode_to_output(dev, cb, srcSh, dstPr, inW, inH, outW, outH, 0, nil, &mfxCache));\n"
+            "        id<MTLBlitCommandEncoder> rb = [cb blitCommandEncoder];\n"
+            "        [rb copyFromTexture:dstPr toTexture:dstSh];\n"
+            "        [rb endEncoding];\n"
+            "        [cb commit]; [cb waitUntilCompleted];\n"
+            "        assert(cb.status == MTLCommandBufferStatusCompleted);\n"
+            "        [dstSh getBytes:gotBuf bytesPerRow:outW * 4 fromRegion:MTLRegionMake2D(0, 0, outW, outH) mipmapLevel:0];\n"
+            "        assert(abs((int)gotBuf[(48*outW+48)*4+0] - 64) <= 2 && abs((int)gotBuf[(48*outW+48)*4+1] - 128) <= 2 && abs((int)gotBuf[(48*outW+48)*4+2] - 192) <= 2);\n"
+            "        /* 3) BGRA8Unorm_sRGB -> BGRA8Unorm_sRGB Shared output (exact fxOut format) */\n"
+            "        MTLTextureDescriptor *sdSrgb = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB width:inW height:inH mipmapped:NO];\n"
+            "        sdSrgb.storageMode = MTLStorageModeShared;\n"
+            "        sdSrgb.usage = MTLTextureUsageShaderRead;\n"
+            "        id<MTLTexture> srcSrgb = [dev newTextureWithDescriptor:sdSrgb];\n"
+            "        [srcSrgb replaceRegion:MTLRegionMake2D(0, 0, inW, inH) mipmapLevel:0 withBytes:inBuf bytesPerRow:inW * 4];\n"
+            "        MTLTextureDescriptor *ddSrgb = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB width:outW height:outH mipmapped:NO];\n"
+            "        ddSrgb.storageMode = MTLStorageModeShared;\n"
+            "        ddSrgb.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;\n"
+            "        id<MTLTexture> dstSrgb = [dev newTextureWithDescriptor:ddSrgb];\n"
+            "        cb = [q commandBuffer];\n"
+            "        assert(madeira_fsr_encode_to_output(dev, cb, srcSrgb, dstSrgb, inW, inH, outW, outH, 0, nil, &mfxCache));\n"
+            "        [cb commit]; [cb waitUntilCompleted];\n"
+            "        assert(cb.status == MTLCommandBufferStatusCompleted);\n"
+            "        [dstSrgb getBytes:gotBuf bytesPerRow:outW * 4 fromRegion:MTLRegionMake2D(0, 0, outW, outH) mipmapLevel:0];\n"
+            "        assert(abs((int)gotBuf[(48*outW+48)*4+0] - 64) <= 2 && abs((int)gotBuf[(48*outW+48)*4+1] - 128) <= 2 && abs((int)gotBuf[(48*outW+48)*4+2] - 192) <= 2);\n"
+            "        /* 4) RT-only BGRA8Unorm_sRGB (no ShaderRead/PFV) -> BGRA8Unorm Shared via metalfx + fsr1 */\n"
+            "        MTLTextureDescriptor *sdRt = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB width:inW height:inH mipmapped:NO];\n"
+            "        sdRt.storageMode = MTLStorageModePrivate;\n"
+            "        sdRt.usage = MTLTextureUsageRenderTarget;\n"
+            "        id<MTLTexture> srcRt = [dev newTextureWithDescriptor:sdRt];\n"
+            "        cb = [q commandBuffer];\n"
+            "        id<MTLBlitCommandEncoder> up = [cb blitCommandEncoder];\n"
+            "        [up copyFromTexture:srcSrgb toTexture:srcRt];\n"
+            "        [up endEncoding];\n"
+            "        assert(madeira_fsr_encode_to_output(dev, cb, srcRt, dstSh, inW, inH, outW, outH, 0, nil, &mfxCache));\n"
+            "        [cb commit]; [cb waitUntilCompleted];\n"
+            "        assert(cb.status == MTLCommandBufferStatusCompleted);\n"
+            "        [dstSh getBytes:gotBuf bytesPerRow:outW * 4 fromRegion:MTLRegionMake2D(0, 0, outW, outH) mipmapLevel:0];\n"
+            "        assert(abs((int)gotBuf[(48*outW+48)*4+0] - 64) <= 2 && abs((int)gotBuf[(48*outW+48)*4+1] - 128) <= 2 && abs((int)gotBuf[(48*outW+48)*4+2] - 192) <= 2);\n"
+            '        setenv("MADEIRA_UPSCALE_BACKEND", "fsr1", 1);\n'
+            "        cb = [q commandBuffer];\n"
+            "        assert(madeira_fsr_encode_to_output(dev, cb, srcRt, dstSh, inW, inH, outW, outH, 0, nil, &mfxCache));\n"
+            "        [cb commit]; [cb waitUntilCompleted];\n"
+            "        assert(cb.status == MTLCommandBufferStatusCompleted);\n"
+            "        [dstSh getBytes:gotBuf bytesPerRow:outW * 4 fromRegion:MTLRegionMake2D(0, 0, outW, outH) mipmapLevel:0];\n"
+            "        assert(abs((int)gotBuf[(48*outW+48)*4+0] - 64) <= 2 && abs((int)gotBuf[(48*outW+48)*4+1] - 128) <= 2 && abs((int)gotBuf[(48*outW+48)*4+2] - 192) <= 2);\n"
+            "        free(inBuf); free(gotBuf);\n"
+            "    }\n"
             "    return 0;\n"
             "}\n"
         )
@@ -364,10 +445,11 @@ def main() -> int:
             text=True,
         )
         if r_host.returncode == 0:
-            r_run = subprocess.run([str(td_p / "size_test")], capture_output=True, text=True)
+            dbg_env = dict(env, MTL_DEBUG_LAYER="1")
+            r_run = subprocess.run([str(td_p / "size_test")], env=dbg_env, capture_output=True, text=True)
             check(
                 r_run.returncode == 0,
-                f"Metal GPU compute & sizing checks pass across all 7 compute backends + flipY (stderr={r_run.stderr.strip()})",
+                f"Metal GPU compute, MetalFX Shared/Private/sRGB & sizing checks pass with MTL_DEBUG_LAYER=1 (stderr={r_run.stderr.strip()})",
             )
         else:
             check(False, f"host size_test compile failed: {r_host.stderr.strip()}")
@@ -375,7 +457,7 @@ def main() -> int:
                         str(fsr_m_path), str(ROOT / "tests/host/fsr1-deferred-gpu.m"),
                         "-framework", "Foundation", "-framework", "Metal", "-framework", "MetalFX",
                         "-framework", "QuartzCore", *weak_hooks, "-o", str(td_p / "deferred-gpu")], env=env, check=True)
-        subprocess.run([str(td_p / "deferred-gpu")], env=env, check=True)
+        subprocess.run([str(td_p / "deferred-gpu")], env=dict(env, MTL_DEBUG_LAYER="1"), check=True)
         check(True, "deferred handoff + shared display scaler + flipY exact GPU pixels across all 9 backends")
 
     r_patch = subprocess.run(

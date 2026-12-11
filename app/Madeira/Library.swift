@@ -8729,14 +8729,14 @@ enum OverlayStyle {
 
     static func resolvedFields(_ saved: [String]?, migrateV2: Bool = false) -> [String] {
         guard let saved else { return defaultFields }
-        let legacyMap: [String: String] = [
+        var legacyMap: [String: String] = [
             "帧耗时": "Frame time",
             "帧耗时图表": "Frame graph",
             "JIT 内存": "JIT memory",
-            L("Frame time"): "Frame time",
-            L("Frame graph"): "Frame graph",
-            L("JIT memory"): "JIT memory",
         ]
+        for field in ["Frame time", "Frame graph", "JIT memory"] {
+            legacyMap[L(field)] = field
+        }
         var seen = Set<String>()
         var out: [String] = []
         for raw in saved {

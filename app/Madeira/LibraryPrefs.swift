@@ -36,12 +36,15 @@ enum LibraryPrefs {
     static func wineVCRT(_ windowsPath: String) -> Bool { (dict(vcrtKey) as [String: Bool])[windowsPath] ?? false }
     static func setWineVCRT(_ on: Bool, for windowsPath: String) { store(on ? true : nil, vcrtKey, windowsPath) }
 
-    static func nvidia(_ windowsPath: String) -> Bool { (dict(nvidiaKey) as [String: Bool])[windowsPath] ?? false }
-    static func setNvidia(_ on: Bool, for windowsPath: String) { store(on ? true : nil, nvidiaKey, windowsPath) }
+    /// Explicit per-game choice (`nil` when unset, `true`/`false` when explicitly set).
+    static func nvidiaExplicit(_ windowsPath: String) -> Bool? { (dict(nvidiaKey) as [String: Bool])[windowsPath] }
+    static func nvidia(_ windowsPath: String) -> Bool { nvidiaExplicit(windowsPath) ?? false }
+    static func setNvidia(_ on: Bool, for windowsPath: String) { store(on, nvidiaKey, windowsPath) }
 
     /// "Older NVIDIA card (Direct3D 9)": D3D9 names a GeForce 7900 GS (D3D9Identity).
-    static func olderNvidia(_ windowsPath: String) -> Bool { (dict(olderNvidiaKey) as [String: Bool])[windowsPath] ?? false }
-    static func setOlderNvidia(_ on: Bool, for windowsPath: String) { store(on ? true : nil, olderNvidiaKey, windowsPath) }
+    static func olderNvidiaExplicit(_ windowsPath: String) -> Bool? { (dict(olderNvidiaKey) as [String: Bool])[windowsPath] }
+    static func olderNvidia(_ windowsPath: String) -> Bool { olderNvidiaExplicit(windowsPath) ?? false }
+    static func setOlderNvidia(_ on: Bool, for windowsPath: String) { store(on, olderNvidiaKey, windowsPath) }
 
     /// "Japanese locale": Wine runs the game with a Japanese system locale (code page 932)
     /// and a Japanese font (MADEIRA_JAPANESE, WineProcessBridge.m madeira_japanese_prefix).

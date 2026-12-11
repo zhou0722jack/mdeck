@@ -14,6 +14,21 @@ enum {
 
 enum {
     MADEIRA_VRR_IDLE_FRAMES = 60,
+    MADEIRA_VRR_SLEEP_PROBE_INTERVAL = 16,
+};
+
+enum {
+    MADEIRA_VRR_SKIP_MRT = 0,
+    MADEIRA_VRR_SKIP_SMALL = 1,
+    MADEIRA_VRR_SKIP_IOSURF = 2,
+    MADEIRA_VRR_SKIP_LOAD = 3,
+    MADEIRA_VRR_SKIP_SDR_NODP = 4,
+    MADEIRA_VRR_SKIP_DP_STORE = 5,
+    MADEIRA_VRR_SKIP_DP_LOAD = 6,
+    MADEIRA_VRR_SKIP_STENCIL = 7,
+    MADEIRA_VRR_SKIP_MSAA = 8,
+    MADEIRA_VRR_SKIP_OTHER = 9,
+    MADEIRA_VRR_SKIP_COUNT = 10,
 };
 
 typedef struct {
@@ -176,12 +191,24 @@ typedef struct {
     int supported;     // 1 if Metal device supports MTLRasterizationRateMap
 } MadeiraVRRHUDStatus;
 
+typedef struct {
+    uint64_t total_passes;
+    uint64_t total_depth_resolves;
+    uint64_t total_skipped;
+    uint64_t skip_counts[MADEIRA_VRR_SKIP_COUNT];
+    uint64_t present_frames;
+    int saw_present;
+    int sleeping;
+} MadeiraVRRStats;
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 void madeira_vrr_set_live_mode(int mode);
 int madeira_vrr_active_rate_pct(void);
 void madeira_vrr_hud_status(MadeiraVRRHUDStatus *out);
+void madeira_vrr_get_stats(MadeiraVRRStats *out);
+const char *madeira_vrr_skip_reason_name(int reason);
 int madeira_vrr_is_supported(void);
 void madeira_vrr_reset_session(void);
 void madeira_vrr_release_memory(void);

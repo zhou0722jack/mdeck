@@ -83,6 +83,55 @@ enum BCDLaunch {
         }
     }
 
+    struct ResolvedGPU: Equatable {
+        let card: GPUCard?
+        let nvidia: Bool
+        let olderNvidia: Bool
+        let inheritedSteamGPU: Bool
+    }
+
+    /// Resolves the effective GPU switches (`gpuCard`, `nvidia`, `olderNvidia`)
+    /// for a library launch.
+    ///
+    /// Build 132: when launching a customized Steam game through Steam.exe
+    /// (`steamClientAppID != nil`, `steamUseGlobalSettings == false`,
+    /// `settingsWindowsPath != SteamClient.settingsWindowsExecutable`), inherit
+    /// Steam's `nvidia` (and safely `olderNvidia` / `gpuCard`) whenever the game
+    /// entry left that choice unset (`nil`). Any explicit choice on the game
+    /// entry — including explicitly turning `nvidia` off (`false`) or picking a
+    /// `gpuCard` — always wins.
+    static func resolvedGPU(for entry: LibraryEntry) -> ResolvedGPU {
+        let path = entry.settingsWindowsPath
+        if let ownCard = GPUCards.card(LibraryPrefs.gpuCard(path)) {
+            return ResolvedGPU(card: ownCard, nvidia: false, olderNvidia: false, inheritedSteamGPU: false)
+        }
+        let steamPath = SteamClient.settingsWindowsExecutable
+        let canInheritSteam = entry.desktop != true
+            && entry.steamClientAppID != nil
+            && entry.steamUseGlobalSettings == false
+            && path.caseInsensitiveCompare(steamPath) != .orderedSame
+        guard canInheritSteam else {
+            return ResolvedGPU(
+                card: nil,
+                nvidia: LibraryPrefs.nvidia(path),
+                olderNvidia: LibraryPrefs.olderNvidia(path),
+                inheritedSteamGPU: false
+            )
+        }
+        let ownNvidia = LibraryPrefs.nvidiaExplicit(path) ?? entry.reportNVIDIA
+        let ownOlderNvidia = LibraryPrefs.olderNvidiaExplicit(path)
+        let steamCard = GPUCards.card(LibraryPrefs.gpuCard(steamPath))
+        if let steamCard, ownNvidia == nil, ownOlderNvidia == nil {
+            return ResolvedGPU(card: steamCard, nvidia: false, olderNvidia: false, inheritedSteamGPU: true)
+        }
+        let steamNvidia = steamCard == nil && LibraryPrefs.nvidia(steamPath)
+        let steamOlderNvidia = steamCard == nil && LibraryPrefs.olderNvidia(steamPath)
+        let nvidia = ownNvidia ?? steamNvidia
+        let olderNvidia = ownOlderNvidia ?? steamOlderNvidia
+        let inherited = (ownNvidia == nil && steamNvidia) || (ownOlderNvidia == nil && steamOlderNvidia)
+        return ResolvedGPU(card: nil, nvidia: nvidia, olderNvidia: olderNvidia, inheritedSteamGPU: inherited)
+    }
+
     /// A start from upstream's library: this game's madeira-bcd options. The
     /// FPS limit is the entry's (upstream's FPS picker, which offers 40 FPS too).
     static func applyLibrary(_ entry: LibraryEntry) {
@@ -106,10 +155,12 @@ enum BCDLaunch {
                 hasSteamBase = true
             }
         }
-        // A chosen card replaces both NVIDIA switches.
-        let card = GPUCards.card(LibraryPrefs.gpuCard(path))
-        let nvidia = card == nil && LibraryPrefs.nvidia(path)
-        let olderNvidia = card == nil && LibraryPrefs.olderNvidia(path)
+        // A chosen card replaces both NVIDIA switches; customized Steam games
+        // inherit unset Steam GPU switches through resolvedGPU(for:).
+        let gpu = resolvedGPU(for: entry)
+        let card = gpu.card
+        let nvidia = gpu.nvidia
+        let olderNvidia = gpu.olderNvidia
         applyExtras(avx: LibraryPrefs.avx(path), wineVCRT: LibraryPrefs.wineVCRT(path),
                     nvidia: nvidia, olderNvidia: olderNvidia, card: card, profile: profile)
         applyJapanese(LibraryPrefs.japanese(path))
@@ -123,7 +174,8 @@ enum BCDLaunch {
                             + "wine-vcrt=\(LibraryPrefs.wineVCRT(path) ? 1 : 0) nvidia=\(nvidia ? 1 : 0) "
                             + "older-nvidia=\(olderNvidia ? 1 : 0) gpu-card=\(cardLog) "
                             + "japanese=\(LibraryPrefs.japanese(path) ? 1 : 0) "
-                            + "game-config=\(profile.hasSettings ? 1 : 0) steam-base=\(hasSteamBase ? 1 : 0)")
+                            + "game-config=\(profile.hasSettings ? 1 : 0) steam-base=\(hasSteamBase ? 1 : 0)"
+                            + (gpu.inheritedSteamGPU ? " steam-gpu=1" : ""))
     }
 
     /// "Pause threads fully" (Game details › Compatibility): MADEIRA_REAL_SUSPEND for

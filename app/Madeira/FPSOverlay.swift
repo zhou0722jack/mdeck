@@ -142,11 +142,10 @@ final class ProMotionIntent {
         guard !displaySyncApplied, now - armedAt >= 1 else { return }
         displaySyncApplied = true
         let layer = MetalHostView.shared.metalLayer
-        let sel = NSSelectorFromString("setDisplaySyncEnabled:")
-        guard layer.responds(to: sel) else { return }
         let on = MadeiraConfig.flag("MADEIRA_DISPLAY_SYNC", fallback: false)
-        layer.perform(sel, with: NSNumber(value: on))
-        LogStore.shared.log("[promote] game layer displaySyncEnabled=\(on ? "true (env.MADEIRA_DISPLAY_SYNC = 1)" : "false (default; env.MADEIRA_DISPLAY_SYNC = 1 keeps display sync)")")
+        guard MetalLayerPrivateAPI.setDisplaySyncEnabled(layer, on) else { return }
+        let confirmed = MetalLayerPrivateAPI.displaySyncEnabled(layer).map { " confirmed=\($0)" } ?? ""
+        LogStore.shared.log("[promote] game layer displaySyncEnabled=\(on ? "true (env.MADEIRA_DISPLAY_SYNC = 1)" : "false (default; env.MADEIRA_DISPLAY_SYNC = 1 keeps display sync)")\(confirmed)")
     }
 
     @objc private func tick(_ sender: CADisplayLink) {
