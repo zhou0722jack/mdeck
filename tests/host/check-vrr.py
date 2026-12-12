@@ -9,7 +9,7 @@ Checks:
    and relocatable link with MadeiraFrameGen.o verifying shared GPU meter refcount.
 3. Real Apple Silicon GPU verification & 40-frame benchmark (tests/host/vrr-gpu.m)
    covering Case A (RGBA16Float, depth==nil), Case B (BGRA8Unorm_sRGB + Depth32Float_Stencil8
-   DontCare memoryless), 2-MRT + late DontCare resolve skip, 13 Tier-1 whitelist rejections,
+   DontCare memoryless), 2-MRT, D32S8, HDR Load pre-seeds, 600-texture diagnostic dedup,
    and 1.00x vs 0.85x vs 0.75x net GPU frame-time speedup.
 4. Darwin stderr error recovery after descriptor redirection and VRR logging with the error set.
 5. Patch stack (0001..0010 apply + reverse on clean dxmt archive), clean dxmt submodule,
@@ -149,6 +149,11 @@ def main() -> int:
     assert "vrr_resolve_vs" in msl and "vrr_resolve_fs" in msl and "vrr_resolve_depth_fs" in msl
     assert "rasterization_rate_map_decoder" in msl and "map_screen_to_physical_coordinates" in msl
     assert "depth2d<float, access::sample>" in msl and "filter::nearest" in msl and "[[depth(any)]]" in msl
+    for name in ("vrr_resolve_depth_stencil_fs", "vrr_seed_fs", "vrr_seed_depth_fs", "vrr_seed_depth_stencil_fs",
+                 "map_physical_to_screen_coordinates", "[[stencil]]", "stencil.read("):
+        assert name in msl, name
+    assert 'graphics_export_entry("MADEIRA_VRR_LOAD_PASS", -1)' in bridge_m
+    assert 'unsetenv("MADEIRA_VRR_LOAD_PASS")' in bridge_m
 
     with tempfile.TemporaryDirectory(prefix="madeira-vrr-") as tmp_str:
         tmp = Path(tmp_str)
@@ -291,7 +296,13 @@ int main(void) {
         assert match and match[1].split(",") == [f"{i}:1@0" for i in range(1, 40)]
         assert re.search(r"diag_overflow=[1-9]\d* final=1", debug.stderr)
         captures = re.findall(r"^\[vrr-frame\] capture_seconds=(\d+) .*frame_capacity=(\d+)", debug.stderr, re.M)
-        assert captures == [(seconds, "128") for seconds in ("30", "180", "5", "600", "30")], captures
+        assert captures == [(seconds, "128") for seconds in ("30", "180", "5", "600", "30", "30")], captures
+        assert re.search(r"sig=1 frame=1 cb=1 ordinal=1 first=1 count=600 .*id=[1-9a-f][0-9a-f]*,", debug.stderr)
+        assert "diag_frames=1 signatures=1 representative_frames=1 diag_overflow=0 final=1" in debug.stderr
+        counters = re.findall(r"rt_fail=0 skip_delta=\S+ ds_resolves=(\d+) load_seeds=(\d+)\n", debug.stderr)
+        for pair in (("1", "0"), ("1", "2"), ("0", "1"), ("0", "2")):
+            assert pair in counters, counters
+        print("PASS: 600 distinct mip targets in one frame -> one signature, zero overflow")
         assert "diag_frames=128 signatures=128 representative_frames=128 diag_overflow=0 final=1" in debug.stderr
         run(gpu_bin)
 

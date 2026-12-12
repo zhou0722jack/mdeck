@@ -84,6 +84,11 @@ OVERLAY = {
                 "note": "Default off. Uses Apple Silicon hardware MTLRasterizationRateMap uniform scaling on eligible 3D "
                         "render passes while keeping 2D UI crisp. 1: Smart Auto (scales to 85% above 75% GPU or 75% above 88% GPU "
                         "with 1.5 s hysteresis and thermal caps); 2: Balanced (85%); 3: Performance (75%). Live-switchable."},
+    "env.MADEIRA_VRR_LOAD_PASS": {"category": "Windows, display & input", "title": "Apply VRR to reused HDR targets",
+                "kind": "bool", "default": "1",
+                "sources": ["app/Madeira/Winios/MadeiraVRR.m", "app/Madeira/WineProcessBridge.m"],
+                "note": "With VRR active, seed reduced-size HDR targets from their previous contents before Load passes. "
+                        "Set to 0 to compare image quality and GPU time without this extra copy. Clear passes are unchanged."},
     "env.MADEIRA_VRR_DIAG": {"category": "Windows, display & input", "title": "Capture Metal render passes",
                 "kind": "int", "default": "0",
                 "sources": ["app/Madeira/Winios/MadeiraVRR.m"],

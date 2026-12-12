@@ -68,11 +68,14 @@ static char *graphics_export_entry(const char *key, int mode) {
     return saved;
 }
 
-static void graphics_restore_environment(char *vrr, char *fg, char *diag) {
+static void graphics_restore_environment(char *vrr, char *fg, char *diag, char *load_pass) {
     unsetenv("MADEIRA_VRR"); unsetenv("MADEIRA_FRAMEGEN"); unsetenv("MADEIRA_VRR_DIAG");
+    unsetenv("MADEIRA_VRR_LOAD_PASS");
     if (vrr) setenv("MADEIRA_VRR", vrr, 1);
     if (fg) setenv("MADEIRA_FRAMEGEN", fg, 1);
     if (diag) setenv("MADEIRA_VRR_DIAG", diag, 1);
+    if (load_pass) setenv("MADEIRA_VRR_LOAD_PASS", load_pass, 1);
+    free(load_pass);
     free(vrr);
     free(fg);
     free(diag);
@@ -1604,6 +1607,7 @@ static BOOL madeira_link_matches_prefix(NSFileManager *fm, NSString *dst, NSStri
 static void *wine_process_thread(void *arg) {
     @autoreleasepool {
         char *inherited_vrr = NULL, *inherited_fg = NULL, *inherited_diag = NULL;
+        char *inherited_load_pass = NULL;
         /* Perf: the guest main thread runs ON this pthread. Promote to
          * USER_INTERACTIVE so it schedules on P-cores with minimal kernel
          * timer coalescing (same rationale as start_thread in
@@ -1991,6 +1995,7 @@ static void *wine_process_thread(void *arg) {
                 inherited_vrr = graphics_export_entry(vrr_key, g_graphics_launch.vrr_entry);
                 inherited_fg = graphics_export_entry(fg_key, g_graphics_launch.fg_entry);
                 inherited_diag = graphics_export_entry("MADEIRA_VRR_DIAG", -1);
+                inherited_load_pass = graphics_export_entry("MADEIRA_VRR_LOAD_PASS", -1);
                 const char *vrr_source = vrr_entry ? "entry" : (inherited_vrr ? "env" : "default");
                 const char *fg_source = fg_entry ? "entry" : (inherited_fg ? "env" : "default");
                 /* ml1095: "env.NAME = value" lines of madeira.cfg; the legacy
@@ -2800,7 +2805,7 @@ static void *wine_process_thread(void *arg) {
             ios_steam_compile_log_configure(0);
             winios_allocation_stats_configure(0);
             winios_surface_stats_configure(0);
-            graphics_restore_environment(inherited_vrr, inherited_fg, inherited_diag);
+            graphics_restore_environment(inherited_vrr, inherited_fg, inherited_diag, inherited_load_pass);
             g_wine_running = 0;
             wineserver_stop();
             return NULL;
@@ -2972,7 +2977,7 @@ static void *wine_process_thread(void *arg) {
         unsetenv("MADEIRA_SRV_FGETPATH");
         g_madeira_srv_fgetpath = 0;
         unsetenv("MADEIRA_FEX_AVX");
-        graphics_restore_environment(inherited_vrr, inherited_fg, inherited_diag);
+        graphics_restore_environment(inherited_vrr, inherited_fg, inherited_diag, inherited_load_pass);
         unsetenv("MADEIRA_PROC_AUTO_ECO"); unsetenv("MADEIRA_PROCESS_QOS");
         unsetenv("MADEIRA_UPSCALE_BACKEND"); unsetenv("MADEIRA_FSR_SHARPNESS");
         unsetenv("MADEIRA_UPSCALE_FACTOR");

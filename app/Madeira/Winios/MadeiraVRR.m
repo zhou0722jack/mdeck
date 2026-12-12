@@ -1,9 +1,6 @@
-// Build 130/132: Metal Hardware Variable Rasterization Rate (MTLRasterizationRateMap).
-// Full-screen uniform scaling (1.00x / 0.85x / 0.75x) with Tier-1 ephemeral depth
-// and Tier-2 stored Depth32Float support, pooled private shadow color/depth &
-// memoryless ephemeral depth textures, immediate fullscreen-triangle fragment-shader
-// resolve (linear color + nearest depth), zero-lock hot paths, skip-reason telemetry,
-// and Smart Auto GPU/thermal hysteresis control.
+// Metal Hardware Variable Rasterization Rate (MTLRasterizationRateMap).
+// Physical shadows: ephemeral depth (Tier 1), stored D32/D32S8 (Tier 2),
+// HDR Load pre-seeding (Tier 3). Linear color, nearest depth and stencil.
 #import "MadeiraVRR.h"
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -71,7 +68,60 @@ static const char *const kMadeiraVRRMSL =
     "    VRRDepthResolveOut o;\n"
     "    o.depth = physDepth.sample(sNear, phys * u.invPhysSize);\n"
     "    return o;\n"
-    "}\n";
+    "}\n"
+    "fragment float4 vrr_seed_fs(VRRResolveOut in [[stage_in]],\n"
+    "    texture2d<float> color [[texture(0)]],\n"
+    "    constant rasterization_rate_map_data &data [[buffer(0)]],\n"
+    "    constant VRRResolveUniforms &u [[buffer(1)]]) {\n"
+    "    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);\n"
+    "    rasterization_rate_map_decoder decoder(data);\n"
+    "    float2 p = decoder.map_physical_to_screen_coordinates(in.position.xy);\n"
+    "    return color.sample(s, clamp(p, float2(0.5f), u.maxPhysCoord) * u.invPhysSize);\n"
+    "}\n"
+    "fragment VRRDepthResolveOut vrr_seed_depth_fs(VRRResolveOut in [[stage_in]],\n"
+    "    depth2d<float> depth [[texture(0)]],\n"
+    "    constant rasterization_rate_map_data &data [[buffer(0)]],\n"
+    "    constant VRRResolveUniforms &u [[buffer(1)]]) {\n"
+    "    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::nearest);\n"
+    "    rasterization_rate_map_decoder decoder(data);\n"
+    "    float2 p = decoder.map_physical_to_screen_coordinates(in.position.xy);\n"
+    "    return {depth.sample(s, clamp(p, float2(0.5f), u.maxPhysCoord) * u.invPhysSize)};\n"
+    "}\n"
+    "#ifndef VRR_NO_STENCIL\n"
+    "struct VRRDepthStencilOut { float depth [[depth(any)]]; uint stencil [[stencil]]; };\n"
+    "inline VRRDepthStencilOut vrr_sample_ds(float2 p, constant VRRResolveUniforms &u,\n"
+    "    depth2d<float, access::sample> depth, texture2d<uint, access::read> stencil) {\n"
+    "    constexpr sampler s(coord::pixel, address::clamp_to_edge, filter::nearest);\n"
+    "    float2 coord = clamp(p, float2(0.5f), u.maxPhysCoord);\n"
+    "    uint2 pixel = uint2(clamp(floor(coord), float2(0), float2(stencil.get_width()-1, stencil.get_height()-1)));\n"
+    "    return {depth.sample(s, coord), stencil.read(pixel).r};\n"
+    "}\n"
+    "fragment VRRDepthStencilOut vrr_resolve_depth_stencil_fs(VRRResolveOut in [[stage_in]],\n"
+    "    depth2d<float, access::sample> physDepth [[texture(0)]],\n"
+    "    texture2d<uint, access::read> physStencil [[texture(1)]],\n"
+    "    constant rasterization_rate_map_data &data [[buffer(0)]],\n"
+    "    constant VRRResolveUniforms &u [[buffer(1)]]) {\n"
+    "    rasterization_rate_map_decoder decoder(data);\n"
+    "    return vrr_sample_ds(decoder.map_screen_to_physical_coordinates(in.position.xy), u, physDepth, physStencil);\n"
+    "}\n"
+    "fragment VRRDepthStencilOut vrr_seed_depth_stencil_fs(VRRResolveOut in [[stage_in]],\n"
+    "    depth2d<float, access::sample> depth [[texture(0)]],\n"
+    "    texture2d<uint, access::read> stencil [[texture(1)]],\n"
+    "    constant rasterization_rate_map_data &data [[buffer(0)]],\n"
+    "    constant VRRResolveUniforms &u [[buffer(1)]]) {\n"
+    "    rasterization_rate_map_decoder decoder(data);\n"
+    "    return vrr_sample_ds(decoder.map_physical_to_screen_coordinates(in.position.xy), u, depth, stencil);\n"
+    "}\n"
+    "struct VRRStencilOut { uint stencil [[stencil]]; };\n"
+    "fragment VRRStencilOut vrr_resolve_stencil_fs(VRRResolveOut in [[stage_in]],\n"
+    "    texture2d<uint, access::read> stencil [[texture(1)]],\n"
+    "    constant rasterization_rate_map_data &data [[buffer(0)]],\n"
+    "    constant VRRResolveUniforms &u [[buffer(1)]]) {\n"
+    "    rasterization_rate_map_decoder decoder(data);\n"
+    "    float2 p = decoder.map_screen_to_physical_coordinates(in.position.xy);\n"
+    "    return {stencil.read(uint2(floor(clamp(p, float2(0.5f), u.maxPhysCoord)))).r};\n"
+    "}\n"
+    "#endif\n";
 // === MADEIRA_VRR_MSL_END ===
 
 const char *madeira_vrr_msl_source(void) {
@@ -87,27 +137,7 @@ typedef struct {
 
 typedef struct {
     uint32_t magic;
-    uint32_t colorCount;
-    uint32_t ratePct;
-    uint32_t logicalW;
-    uint32_t logicalH;
-    uint32_t physW;
-    uint32_t physH;
-    float mappedMaxX;
-    float mappedMaxY;
-    uint8_t colorSlot[2];
-    uint8_t initialStoreAction[2];
-    uint8_t needsDepthResolve;
-    uint8_t depthStoreAction;
-    uint8_t pad[2];
-    int32_t shadowPoolIdx[2];
-    int32_t shadowDepthPoolIdx;
-    void *origColor[2];
-    void *shadowColor[2];
-    void *origDepth;
-    void *shadowDepth;
-    void *paramBuf;
-    void *device;
+    uintptr_t passKey; // activePasses owns resources between prepare and register.
 } MadeiraVRRPassToken;
 
 _Static_assert(sizeof(MadeiraVRRPassToken) <= 256, "MadeiraVRRPassToken must fit in 256-byte winemetal stack buffer");
@@ -137,6 +167,7 @@ _Static_assert(sizeof(MadeiraVRRPassToken) <= 256, "MadeiraVRRPassToken must fit
 @property (nonatomic, assign) BOOL isDepth;
 @property (nonatomic, assign) BOOL inUse;
 @property (nonatomic, strong) id<MTLTexture> texture;
+@property (nonatomic, strong) id<MTLTexture> stencilView;
 @property (nonatomic, assign) uint64_t lastUse;
 @end
 
@@ -147,11 +178,8 @@ _Static_assert(sizeof(MadeiraVRRPassToken) <= 256, "MadeiraVRRPassToken must fit
 @property (nonatomic, strong) id<MTLDevice> device;
 @property (nonatomic, strong) id<MTLLibrary> library;
 @property (nonatomic, strong) id<MTLFunction> vsFunc;
-@property (nonatomic, strong) id<MTLFunction> fsFunc;
-@property (nonatomic, strong) id<MTLFunction> depthFsFunc;
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *psos;
-@property (nonatomic, strong) id<MTLRenderPipelineState> depthPso;
-@property (nonatomic, strong) id<MTLDepthStencilState> depthStencilState;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, id<MTLDepthStencilState>> *states;
 @end
 
 @implementation MadeiraVRRPipelineCache
@@ -161,20 +189,14 @@ _Static_assert(sizeof(MadeiraVRRPassToken) <= 256, "MadeiraVRRPassToken must fit
 @property (nonatomic, assign) uintptr_t encKey;
 @property (nonatomic, assign) uintptr_t cbKey;
 @property (nonatomic, strong) id<MTLCommandBuffer> cb;
-@property (nonatomic, strong) id<MTLDevice> device;
-@property (nonatomic, strong) id<MTLBuffer> paramBuf;
+@property (nonatomic, strong) MadeiraVRRRateEntry *rate;
 @property (nonatomic, assign) uint32_t colorCount;
-@property (nonatomic, assign) uint32_t logicalW;
-@property (nonatomic, assign) uint32_t logicalH;
-@property (nonatomic, assign) uint32_t physW;
-@property (nonatomic, assign) uint32_t physH;
-@property (nonatomic, assign) float mappedMaxX;
-@property (nonatomic, assign) float mappedMaxY;
 @property (nonatomic, assign) uint8_t colorSlot0;
 @property (nonatomic, assign) uint8_t colorSlot1;
 @property (nonatomic, assign) BOOL skipResolve0;
 @property (nonatomic, assign) BOOL skipResolve1;
 @property (nonatomic, assign) BOOL needsDepthResolve;
+@property (nonatomic, assign) BOOL needsStencilResolve;
 @property (nonatomic, assign) BOOL skipDepthResolve;
 @property (nonatomic, assign) int32_t shadowPoolIdx0;
 @property (nonatomic, assign) int32_t shadowPoolIdx1;
@@ -185,6 +207,9 @@ _Static_assert(sizeof(MadeiraVRRPassToken) <= 256, "MadeiraVRRPassToken must fit
 @property (nonatomic, strong) id<MTLTexture> shadowColor1;
 @property (nonatomic, strong) id<MTLTexture> origDepth;
 @property (nonatomic, strong) id<MTLTexture> shadowDepth;
+@property (nonatomic, strong) id<MTLTexture> stencilView;
+@property (nonatomic, strong) id<MTLRenderPipelineState> colorPSO0, colorPSO1, depthPSO, stencilOnlyPSO;
+@property (nonatomic, strong) id<MTLDepthStencilState> depthDSS, stencilOnlyDSS;
 @end
 
 @implementation MadeiraVRRActivePass
@@ -197,7 +222,7 @@ enum {
     kVRRMaxPrivateDepthSlots = 12,
     kVRRDiagSignatures = 512,
     kVRRDiagHashSlots = 1024,
-    kVRRDiagFramePasses = 256,
+    kVRRDiagFramePasses = 1024,
     kVRRDiagFrames = 128,
     kVRRDiagDefaultSeconds = 30,
     kVRRDiagMinSeconds = 5,
@@ -205,21 +230,26 @@ enum {
 };
 
 typedef struct {
-    uintptr_t texture, resolveTexture;
+    uint32_t hasTexture, hasResolveTexture;
     uint32_t format, type, samples, usage, storage, surface;
     uint32_t width, height, mip, slice, plane, load, store;
-    double clear[4];
 } VRRDiagAttachment;
+
+typedef struct {
+    uintptr_t texture, resolveTexture;
+    double clear[4];
+} VRRDiagExample;
 
 typedef struct {
     VRRDiagAttachment attachments[10]; // colors 0–7, depth, stencil
     uint32_t width, height, targetW, targetH, layers, samples, mrt;
-    uint32_t hasRRM, hasVisibility, rejectMask, otherMask;
+    uint32_t hasRRM, hasVisibility, stencilSharesDepth, rejectMask, otherMask;
     int firstReject;
 } VRRDiagSignature;
 
 typedef struct {
     VRRDiagSignature descriptor;
+    VRRDiagExample examples[10];
     unsigned long long count, reported, frame, cb;
     unsigned ordinal;
 } VRRDiagEntry;
@@ -281,6 +311,7 @@ typedef struct {
     uint64_t lastLoggedSkips[MADEIRA_VRR_SKIP_COUNT];
     double physicalAreaPct;
     uint64_t totalDepthResolves;
+    uint64_t dsResolves, loadSeeds;
     uint64_t autoSwitches;
     double resolveMsEma;
     double lastLogTime;
@@ -292,6 +323,7 @@ static pthread_mutex_t g_vrr_mu = PTHREAD_MUTEX_INITIALIZER;
 static MadeiraVRRContext *g_vrr = NULL;
 static _Atomic int g_vrr_live_mode = -1;      // -1 = defer to MADEIRA_VRR env var
 static _Atomic int g_vrr_env_mode_cache = -1; // -1 = uninitialized / invalidated
+static _Atomic int g_vrr_load_pass = -1;
 static _Atomic int g_vrr_active_rate_pct = 100;
 static _Atomic int g_vrr_hud_sleeping = 0;
 static _Atomic int g_vrr_hud_passes = 0;
@@ -515,12 +547,13 @@ static void vrrUpdateGpuSampleLocked(MadeiraVRRContext *ctx, double now) {
 }
 
 static inline BOOL vrrIsHDRFloatFormat(MTLPixelFormat fmt) {
-    return fmt == MTLPixelFormatRGBA16Float || fmt == MTLPixelFormatRG11B10Float;
+    return fmt == MTLPixelFormatRGBA16Float || fmt == MTLPixelFormatRG11B10Float || fmt == MTLPixelFormatRGBA32Float;
 }
 
 static inline BOOL vrrIsAllowedColorFormat(MTLPixelFormat fmt) {
     switch (fmt) {
     case MTLPixelFormatRGBA16Float:
+    case MTLPixelFormatRGBA32Float:
     case MTLPixelFormatRG11B10Float:
     case MTLPixelFormatBGRA8Unorm:
     case MTLPixelFormatBGRA8Unorm_sRGB:
@@ -538,144 +571,27 @@ typedef struct {
     uint32_t logicalW;
     uint32_t logicalH;
     uint8_t colorSlot[2];
-    uint8_t storeAction[2];
-    uint8_t depthStoreAction;
+    BOOL seedColor[2], seedDepth, seedStencil;
     __unsafe_unretained id<MTLTexture> origColor[2];
     __unsafe_unretained id<MTLTexture> origDepth;
     BOOL hasCombinedStencil;
     BOOL needsDepthResolve;
+    BOOL needsStencilResolve;
 } VRREligibleInfo;
 
-#define VRR_REJECT(reason) do { if (outSkipReason) *outSkipReason = (reason); return NO; } while (0)
-
-// Safe Tier-1 + Tier-2 RenderPass eligibility whitelist (zero UI blur, zero G-Buffer/stencil corruption).
-static BOOL vrrEvaluateDescriptor(MTLRenderPassDescriptor *desc,
-                                  VRREligibleInfo *out,
-                                  int *outSkipReason) {
-    if (!desc || !out) VRR_REJECT(MADEIRA_VRR_SKIP_OTHER);
-    if (desc.rasterizationRateMap != nil) VRR_REJECT(MADEIRA_VRR_SKIP_OTHER);
-    if (desc.renderTargetArrayLength > 1) VRR_REJECT(MADEIRA_VRR_SKIP_OTHER);
-    if (desc.defaultRasterSampleCount > 1) VRR_REJECT(MADEIRA_VRR_SKIP_MSAA);
-    if (desc.visibilityResultBuffer != nil) VRR_REJECT(MADEIRA_VRR_SKIP_OTHER);
-
-    uint32_t nColors = 0;
-    NSUInteger logicalW = 0, logicalH = 0;
-    BOOL allHDRFloat = YES;
-    uint8_t slots[2] = {0, 0};
-    uint8_t stores[2] = {0, 0};
-    __unsafe_unretained id<MTLTexture> colors[2] = {nil, nil};
-
-    for (NSUInteger i = 0; i < 8; i++) {
-        MTLRenderPassColorAttachmentDescriptor *att = desc.colorAttachments[i];
-        if (!att) continue;
-        id<MTLTexture> tex = att.texture;
-        if (!tex) {
-            if (att.resolveTexture != nil) VRR_REJECT(MADEIRA_VRR_SKIP_MSAA);
-            continue;
-        }
-        if (nColors >= 2) VRR_REJECT(MADEIRA_VRR_SKIP_MRT); // Never touch 3-8 MRT G-Buffer passes.
-        if (tex.sampleCount > 1 || att.resolveTexture != nil) VRR_REJECT(MADEIRA_VRR_SKIP_MSAA);
-        if (tex.textureType != MTLTextureType2D) VRR_REJECT(MADEIRA_VRR_SKIP_OTHER);
-        if (att.level != 0 || att.slice != 0 || att.depthPlane != 0) VRR_REJECT(MADEIRA_VRR_SKIP_OTHER);
-        if (tex.width < 640 || tex.height < 360) VRR_REJECT(MADEIRA_VRR_SKIP_SMALL);
-        if (tex.iosurface != NULL) VRR_REJECT(MADEIRA_VRR_SKIP_IOSURF); // Never intercept final CAMetalDrawable / IOSurface.
-        if ((tex.usage & MTLTextureUsageRenderTarget) == 0) VRR_REJECT(MADEIRA_VRR_SKIP_OTHER);
-        if (att.loadAction == MTLLoadActionLoad) VRR_REJECT(MADEIRA_VRR_SKIP_LOAD);
-        if (att.storeAction != MTLStoreActionStore && att.storeAction != MTLStoreActionUnknown) {
-            VRR_REJECT(MADEIRA_VRR_SKIP_OTHER);
-        }
-        if (!vrrIsAllowedColorFormat(tex.pixelFormat)) VRR_REJECT(MADEIRA_VRR_SKIP_OTHER);
-
-        if (nColors == 0) {
-            logicalW = tex.width;
-            logicalH = tex.height;
-        } else if (tex.width != logicalW || tex.height != logicalH) {
-            VRR_REJECT(MADEIRA_VRR_SKIP_OTHER);
-        }
-        if (!vrrIsHDRFloatFormat(tex.pixelFormat)) allHDRFloat = NO;
-        slots[nColors] = (uint8_t)i;
-        stores[nColors] = (uint8_t)att.storeAction;
-        colors[nColors] = tex;
-        nColors++;
+static BOOL vrrLoadPassEnabled(void) {
+    int enabled = atomic_load_explicit(&g_vrr_load_pass, memory_order_relaxed);
+    if (enabled < 0) {
+        const char *value = getenv("MADEIRA_VRR_LOAD_PASS");
+        enabled = !value || strcmp(value, "0") != 0;
+        atomic_store_explicit(&g_vrr_load_pass, enabled, memory_order_relaxed);
     }
-
-    if (nColors == 0) VRR_REJECT(MADEIRA_VRR_SKIP_OTHER);
-    if ((desc.renderTargetWidth != 0 && desc.renderTargetWidth != logicalW) ||
-        (desc.renderTargetHeight != 0 && desc.renderTargetHeight != logicalH)) {
-        VRR_REJECT(MADEIRA_VRR_SKIP_OTHER);
-    }
-
-    MTLRenderPassDepthAttachmentDescriptor *dpAtt = desc.depthAttachment;
-    MTLRenderPassStencilAttachmentDescriptor *stAtt = desc.stencilAttachment;
-    id<MTLTexture> depthTex = dpAtt ? dpAtt.texture : nil;
-    id<MTLTexture> stencilTex = stAtt ? stAtt.texture : nil;
-    BOOL needsDepthResolve = NO;
-    uint8_t depthStoreAction = 0xff;
-
-    if (depthTex == nil) {
-        if (stencilTex != nil) VRR_REJECT(MADEIRA_VRR_SKIP_STENCIL);
-        // Case A: Deferred Lighting / Volumetric / HDR Post-Process (never 2D UI).
-        if (!allHDRFloat) VRR_REJECT(MADEIRA_VRR_SKIP_SDR_NODP);
-    } else {
-        if (dpAtt.resolveTexture != nil || depthTex.sampleCount != 1) VRR_REJECT(MADEIRA_VRR_SKIP_MSAA);
-        if (dpAtt.level != 0 || dpAtt.slice != 0 || dpAtt.depthPlane != 0) VRR_REJECT(MADEIRA_VRR_SKIP_OTHER);
-        if (depthTex.textureType != MTLTextureType2D) VRR_REJECT(MADEIRA_VRR_SKIP_OTHER);
-        if (depthTex.width != logicalW || depthTex.height != logicalH) VRR_REJECT(MADEIRA_VRR_SKIP_OTHER);
-        if (dpAtt.loadAction == MTLLoadActionLoad) VRR_REJECT(MADEIRA_VRR_SKIP_DP_LOAD);
-
-        if (dpAtt.storeAction == MTLStoreActionDontCare) {
-            // Case B (Tier 1): Ephemeral depth (+ optional combined ephemeral stencil) -> memoryless shadow.
-            if (stencilTex != nil) {
-                if (stAtt.loadAction == MTLLoadActionLoad || stAtt.storeAction != MTLStoreActionDontCare) {
-                    VRR_REJECT(MADEIRA_VRR_SKIP_STENCIL);
-                }
-                if (stAtt.level != 0 || stAtt.slice != 0 || stAtt.depthPlane != 0) {
-                    VRR_REJECT(MADEIRA_VRR_SKIP_STENCIL);
-                }
-                if (stencilTex.textureType != MTLTextureType2D || stencilTex.sampleCount != 1) {
-                    VRR_REJECT(MADEIRA_VRR_SKIP_MSAA);
-                }
-                if (stencilTex != depthTex) VRR_REJECT(MADEIRA_VRR_SKIP_STENCIL);
-            }
-            needsDepthResolve = NO;
-            depthStoreAction = (uint8_t)MTLStoreActionDontCare;
-        } else if (dpAtt.storeAction == MTLStoreActionStore || dpAtt.storeAction == MTLStoreActionUnknown) {
-            // Case B (Tier 2): Stored single-plane Depth32Float (Unity / UE forward & deferred) ->
-            // private shadow depth + exact nearest-filter depth resolve into origDepth.
-            if (stencilTex != nil) VRR_REJECT(MADEIRA_VRR_SKIP_STENCIL);
-            if (depthTex.pixelFormat != MTLPixelFormatDepth32Float) VRR_REJECT(MADEIRA_VRR_SKIP_DP_STORE);
-            if (depthTex.iosurface != NULL) VRR_REJECT(MADEIRA_VRR_SKIP_IOSURF);
-            if ((depthTex.usage & MTLTextureUsageRenderTarget) == 0) VRR_REJECT(MADEIRA_VRR_SKIP_OTHER);
-#if TARGET_OS_IOS
-            if (depthTex.storageMode == MTLStorageModeMemoryless) VRR_REJECT(MADEIRA_VRR_SKIP_DP_STORE);
-#else
-            if (@available(macOS 11.0, *)) {
-                if (depthTex.storageMode == MTLStorageModeMemoryless) VRR_REJECT(MADEIRA_VRR_SKIP_DP_STORE);
-            }
-#endif
-            needsDepthResolve = YES;
-            depthStoreAction = (uint8_t)dpAtt.storeAction;
-        } else {
-            VRR_REJECT(MADEIRA_VRR_SKIP_DP_STORE);
-        }
-    }
-
-    out->colorCount = nColors;
-    out->logicalW = (uint32_t)logicalW;
-    out->logicalH = (uint32_t)logicalH;
-    out->colorSlot[0] = slots[0];
-    out->colorSlot[1] = slots[1];
-    out->storeAction[0] = stores[0];
-    out->storeAction[1] = stores[1];
-    out->depthStoreAction = depthStoreAction;
-    out->origColor[0] = colors[0];
-    out->origColor[1] = colors[1];
-    out->origDepth = depthTex;
-    out->hasCombinedStencil = (stencilTex != nil && stencilTex == depthTex);
-    out->needsDepthResolve = needsDepthResolve;
-    return YES;
+    return enabled;
 }
-#undef VRR_REJECT
+
+static BOOL vrrSupportsStencilExport(id<MTLDevice> device) {
+    return [device supportsFamily:MTLGPUFamilyApple5];
+}
 
 enum {
     VRR_DIAG_NO_COLOR, VRR_DIAG_NON_2D, VRR_DIAG_MIP, VRR_DIAG_SLICE,
@@ -692,9 +608,9 @@ static const char *const kVRRDiagOtherNames[VRR_DIAG_OTHER_COUNT] = {
 
 static void vrrDiagReadAttachment(VRRDiagAttachment *slot, MTLRenderPassAttachmentDescriptor *att) {
     id<MTLTexture> tex = att.texture;
-    slot->texture = (uintptr_t)(__bridge void *)tex;
-    slot->resolveTexture = (uintptr_t)(__bridge void *)att.resolveTexture;
-    if (!tex && !slot->resolveTexture) return;
+    slot->hasTexture = tex != nil;
+    slot->hasResolveTexture = att.resolveTexture != nil;
+    if (!tex && !slot->hasResolveTexture) return;
     slot->format = (uint32_t)tex.pixelFormat;
     slot->type = (uint32_t)tex.textureType;
     slot->samples = (uint32_t)tex.sampleCount;
@@ -710,101 +626,126 @@ static void vrrDiagReadAttachment(VRRDiagAttachment *slot, MTLRenderPassAttachme
     slot->store = (uint32_t)att.storeAction;
 }
 
-static uint32_t vrrDiagTextureOther(const VRRDiagAttachment *att) {
-    uint32_t mask = 0;
-    if (att->type != MTLTextureType2D) mask |= 1u << VRR_DIAG_NON_2D;
-    if (att->mip) mask |= 1u << VRR_DIAG_MIP;
-    if (att->slice) mask |= 1u << VRR_DIAG_SLICE;
-    if (att->plane) mask |= 1u << VRR_DIAG_PLANE;
-    return mask;
+// The hot path stops at the first veto. Diagnostics run the same predicates
+// without short-circuiting, so the mask also explains secondary vetoes.
+static BOOL vrrEvaluateDescriptor(MTLRenderPassDescriptor *desc, VRREligibleInfo *out,
+                                  int *first, VRRDiagSignature *sig) {
+    *first = -1;
+#define VRR_REJECT(reason) do { if (*first < 0) *first = (reason); if (!sig) return NO; sig->rejectMask |= 1u << (reason); } while (0)
+#define VRR_OTHER(detail) do { VRR_REJECT(MADEIRA_VRR_SKIP_OTHER); sig->otherMask |= 1u << (detail); } while (0)
+    if (desc.rasterizationRateMap) VRR_OTHER(VRR_DIAG_RRM);
+    if (desc.renderTargetArrayLength > 1) VRR_OTHER(VRR_DIAG_ARRAY);
+    if (desc.defaultRasterSampleCount > 1) VRR_REJECT(MADEIRA_VRR_SKIP_MSAA);
+    if (desc.visibilityResultBuffer) VRR_OTHER(VRR_DIAG_VISIBILITY);
+
+    BOOL allHDRFloat = YES, colorLoad = NO;
+    for (NSUInteger i = 0; i < 8; i++) {
+        MTLRenderPassColorAttachmentDescriptor *att = desc.colorAttachments[i];
+        id<MTLTexture> tex = att.texture;
+        if (att.resolveTexture || tex.sampleCount > 1) VRR_REJECT(MADEIRA_VRR_SKIP_MSAA);
+        if (!tex) continue;
+        unsigned n = out->colorCount++;
+        if (n >= 2) VRR_REJECT(MADEIRA_VRR_SKIP_MRT);
+        if (tex.textureType != MTLTextureType2D) VRR_OTHER(VRR_DIAG_NON_2D);
+        if (att.level) VRR_OTHER(VRR_DIAG_MIP);
+        if (att.slice) VRR_OTHER(VRR_DIAG_SLICE);
+        if (att.depthPlane) VRR_OTHER(VRR_DIAG_PLANE);
+        if (tex.width < 640 || tex.height < 360) VRR_REJECT(MADEIRA_VRR_SKIP_SMALL);
+        if (tex.iosurface) VRR_REJECT(MADEIRA_VRR_SKIP_IOSURF);
+        if (!(tex.usage & MTLTextureUsageRenderTarget) || tex.storageMode == MTLStorageModeMemoryless)
+            VRR_OTHER(VRR_DIAG_USAGE);
+        if (!vrrIsHDRFloatFormat(tex.pixelFormat)) allHDRFloat = NO;
+        BOOL load = att.loadAction == MTLLoadActionLoad;
+        if (load) {
+            colorLoad = YES;
+            if (!vrrLoadPassEnabled() || !(tex.usage & MTLTextureUsageShaderRead) || tex.framebufferOnly)
+                VRR_REJECT(MADEIRA_VRR_SKIP_LOAD);
+        }
+        if (colorLoad && !allHDRFloat) VRR_REJECT(MADEIRA_VRR_SKIP_LOAD);
+        if (att.storeAction != MTLStoreActionStore && att.storeAction != MTLStoreActionUnknown)
+            VRR_OTHER(VRR_DIAG_STORE);
+        if (!vrrIsAllowedColorFormat(tex.pixelFormat)) VRR_OTHER(VRR_DIAG_FORMAT);
+        if (n == 0) {
+            out->logicalW = (uint32_t)tex.width;
+            out->logicalH = (uint32_t)tex.height;
+        } else if (tex.width != out->logicalW || tex.height != out->logicalH) VRR_OTHER(VRR_DIAG_SIZE);
+        if (n < 2) {
+            out->colorSlot[n] = (uint8_t)i;
+            out->origColor[n] = tex;
+            out->seedColor[n] = load;
+        }
+    }
+
+    MTLRenderPassDepthAttachmentDescriptor *dpAtt = desc.depthAttachment;
+    MTLRenderPassStencilAttachmentDescriptor *stAtt = desc.stencilAttachment;
+    id<MTLTexture> depthTex = dpAtt.texture, stencilTex = stAtt.texture;
+    if (!out->colorCount) {
+        VRR_OTHER(VRR_DIAG_NO_COLOR);
+        out->logicalW = (uint32_t)(depthTex.width ?: stencilTex.width ?: desc.renderTargetWidth);
+        out->logicalH = (uint32_t)(depthTex.height ?: stencilTex.height ?: desc.renderTargetHeight);
+    }
+    if ((desc.renderTargetWidth && desc.renderTargetWidth != out->logicalW) ||
+        (desc.renderTargetHeight && desc.renderTargetHeight != out->logicalH)) VRR_OTHER(VRR_DIAG_TARGET_SIZE);
+    if (dpAtt.resolveTexture || stAtt.resolveTexture || stencilTex.sampleCount > 1)
+        VRR_REJECT(MADEIRA_VRR_SKIP_MSAA);
+    if (!depthTex) {
+        if (stencilTex) VRR_REJECT(MADEIRA_VRR_SKIP_STENCIL);
+        if (!allHDRFloat) VRR_REJECT(MADEIRA_VRR_SKIP_SDR_NODP);
+    } else {
+        if (depthTex.sampleCount != 1) VRR_REJECT(MADEIRA_VRR_SKIP_MSAA);
+        if (dpAtt.level) VRR_OTHER(VRR_DIAG_MIP);
+        if (dpAtt.slice) VRR_OTHER(VRR_DIAG_SLICE);
+        if (dpAtt.depthPlane) VRR_OTHER(VRR_DIAG_PLANE);
+        if (depthTex.textureType != MTLTextureType2D) VRR_OTHER(VRR_DIAG_NON_2D);
+        if (depthTex.width != out->logicalW || depthTex.height != out->logicalH) VRR_OTHER(VRR_DIAG_SIZE);
+        if (depthTex.iosurface) VRR_REJECT(MADEIRA_VRR_SKIP_IOSURF);
+        if (!(depthTex.usage & MTLTextureUsageRenderTarget)) VRR_OTHER(VRR_DIAG_USAGE);
+        BOOL combined = depthTex.pixelFormat == MTLPixelFormatDepth32Float_Stencil8;
+        BOOL supportedDepth = combined || depthTex.pixelFormat == MTLPixelFormatDepth32Float;
+        out->origDepth = depthTex;
+        out->hasCombinedStencil = stencilTex && stencilTex == depthTex;
+        out->seedDepth = dpAtt.loadAction == MTLLoadActionLoad;
+        out->seedStencil = stencilTex && stAtt.loadAction == MTLLoadActionLoad;
+        out->needsDepthResolve = dpAtt.storeAction == MTLStoreActionStore || dpAtt.storeAction == MTLStoreActionUnknown;
+        out->needsStencilResolve = stencilTex && (stAtt.storeAction == MTLStoreActionStore || stAtt.storeAction == MTLStoreActionUnknown);
+        if (out->seedDepth || out->seedStencil) {
+            if (!allHDRFloat || !vrrLoadPassEnabled() || !supportedDepth || depthTex.framebufferOnly ||
+                !(depthTex.usage & MTLTextureUsageShaderRead) || depthTex.storageMode == MTLStorageModeMemoryless)
+                VRR_REJECT(MADEIRA_VRR_SKIP_DP_LOAD);
+            if (out->seedStencil && !(depthTex.usage & MTLTextureUsagePixelFormatView))
+                VRR_REJECT(MADEIRA_VRR_SKIP_STENCIL);
+        }
+        if (dpAtt.storeAction != MTLStoreActionDontCare &&
+            (!out->needsDepthResolve || !supportedDepth || depthTex.storageMode == MTLStorageModeMemoryless))
+            VRR_REJECT(MADEIRA_VRR_SKIP_DP_STORE);
+        if (stencilTex && (!out->hasCombinedStencil || !combined || stAtt.level || stAtt.slice || stAtt.depthPlane ||
+            (stAtt.storeAction != MTLStoreActionDontCare && !out->needsStencilResolve)))
+            VRR_REJECT(MADEIRA_VRR_SKIP_STENCIL);
+        if ((out->needsStencilResolve || out->seedStencil) &&
+            (!vrrSupportsStencilExport(depthTex.device) || depthTex.storageMode == MTLStorageModeMemoryless))
+            VRR_REJECT(MADEIRA_VRR_SKIP_STENCIL);
+    }
+#undef VRR_OTHER
+#undef VRR_REJECT
+    return *first < 0;
 }
 
 static void vrrDiagScan(MTLRenderPassDescriptor *desc, VRRDiagSignature *sig) {
     VRREligibleInfo info = {0};
-    int first = -1;
-    vrrEvaluateDescriptor(desc, &info, &first);
-    sig->firstReject = first;
-    if (first >= 0) sig->rejectMask = 1u << first;
+    vrrEvaluateDescriptor(desc, &info, &sig->firstReject, sig);
+    sig->width = info.logicalW;
+    sig->height = info.logicalH;
+    sig->mrt = info.colorCount;
+    sig->stencilSharesDepth = info.hasCombinedStencil;
     sig->targetW = (uint32_t)desc.renderTargetWidth;
     sig->targetH = (uint32_t)desc.renderTargetHeight;
     sig->layers = (uint32_t)desc.renderTargetArrayLength;
     sig->samples = (uint32_t)desc.defaultRasterSampleCount;
     sig->hasRRM = desc.rasterizationRateMap != nil;
     sig->hasVisibility = desc.visibilityResultBuffer != nil;
-
-    if (sig->hasRRM) sig->otherMask |= 1u << VRR_DIAG_RRM;
-    if (sig->layers > 1) sig->otherMask |= 1u << VRR_DIAG_ARRAY;
-    if (sig->hasVisibility) sig->otherMask |= 1u << VRR_DIAG_VISIBILITY;
-    if (sig->samples > 1) sig->rejectMask |= 1u << MADEIRA_VRR_SKIP_MSAA;
-    BOOL allHDR = YES;
-    for (NSUInteger i = 0; i < 8; i++) {
-        MTLRenderPassColorAttachmentDescriptor *color = desc.colorAttachments[i];
-        VRRDiagAttachment *att = &sig->attachments[i];
-        vrrDiagReadAttachment(att, color);
-        if (att->resolveTexture || att->samples > 1) sig->rejectMask |= 1u << MADEIRA_VRR_SKIP_MSAA;
-        if (!att->texture) continue;
-        if (att->load == MTLLoadActionClear) {
-            MTLClearColor c = color.clearColor;
-            att->clear[0] = c.red;
-            att->clear[1] = c.green;
-            att->clear[2] = c.blue;
-            att->clear[3] = c.alpha;
-        }
-        if (sig->mrt++ == 0) {
-            sig->width = att->width;
-            sig->height = att->height;
-        } else if (sig->width != att->width || sig->height != att->height) {
-            sig->otherMask |= 1u << VRR_DIAG_SIZE;
-        }
-        sig->otherMask |= vrrDiagTextureOther(att);
-        if (att->width < 640 || att->height < 360) sig->rejectMask |= 1u << MADEIRA_VRR_SKIP_SMALL;
-        if (att->surface) sig->rejectMask |= 1u << MADEIRA_VRR_SKIP_IOSURF;
-        if (att->load == MTLLoadActionLoad) sig->rejectMask |= 1u << MADEIRA_VRR_SKIP_LOAD;
-        if (!(att->usage & MTLTextureUsageRenderTarget)) sig->otherMask |= 1u << VRR_DIAG_USAGE;
-        if (att->store != MTLStoreActionStore && att->store != MTLStoreActionUnknown)
-            sig->otherMask |= 1u << VRR_DIAG_STORE;
-        if (!vrrIsAllowedColorFormat(att->format)) sig->otherMask |= 1u << VRR_DIAG_FORMAT;
-        if (!vrrIsHDRFloatFormat(att->format)) allHDR = NO;
-    }
-    if (sig->mrt > 2) sig->rejectMask |= 1u << MADEIRA_VRR_SKIP_MRT;
-
-    VRRDiagAttachment *depth = &sig->attachments[8], *stencil = &sig->attachments[9];
-    vrrDiagReadAttachment(depth, desc.depthAttachment);
-    vrrDiagReadAttachment(stencil, desc.stencilAttachment);
-    if (depth->texture && depth->load == MTLLoadActionClear) depth->clear[0] = desc.depthAttachment.clearDepth;
-    if (stencil->texture && stencil->load == MTLLoadActionClear) stencil->clear[0] = desc.stencilAttachment.clearStencil;
-    if (!sig->mrt) {
-        sig->otherMask |= 1u << VRR_DIAG_NO_COLOR;
-        sig->width = depth->width ?: (stencil->width ?: sig->targetW);
-        sig->height = depth->height ?: (stencil->height ?: sig->targetH);
-    }
-    if ((sig->targetW && sig->targetW != sig->width) || (sig->targetH && sig->targetH != sig->height))
-        sig->otherMask |= 1u << VRR_DIAG_TARGET_SIZE;
-    if (!depth->texture) {
-        if (!allHDR) sig->rejectMask |= 1u << MADEIRA_VRR_SKIP_SDR_NODP;
-        if (stencil->texture) sig->rejectMask |= 1u << MADEIRA_VRR_SKIP_STENCIL;
-    } else {
-        if (depth->resolveTexture || depth->samples != 1) sig->rejectMask |= 1u << MADEIRA_VRR_SKIP_MSAA;
-        sig->otherMask |= vrrDiagTextureOther(depth);
-        if (depth->width != sig->width || depth->height != sig->height) sig->otherMask |= 1u << VRR_DIAG_SIZE;
-        if (depth->load == MTLLoadActionLoad) sig->rejectMask |= 1u << MADEIRA_VRR_SKIP_DP_LOAD;
-        if (depth->store != MTLStoreActionDontCare) {
-            if (depth->format != MTLPixelFormatDepth32Float || depth->storage == MTLStorageModeMemoryless ||
-                (depth->store != MTLStoreActionStore && depth->store != MTLStoreActionUnknown))
-                sig->rejectMask |= 1u << MADEIRA_VRR_SKIP_DP_STORE;
-            if (depth->surface) sig->rejectMask |= 1u << MADEIRA_VRR_SKIP_IOSURF;
-            if (!(depth->usage & MTLTextureUsageRenderTarget)) sig->otherMask |= 1u << VRR_DIAG_USAGE;
-        }
-        if (stencil->texture &&
-            (depth->store != MTLStoreActionDontCare || stencil->load == MTLLoadActionLoad ||
-             stencil->store != MTLStoreActionDontCare || stencil->texture != depth->texture ||
-             stencil->mip || stencil->slice || stencil->plane))
-            sig->rejectMask |= 1u << MADEIRA_VRR_SKIP_STENCIL;
-    }
-    if (stencil->resolveTexture ||
-        (stencil->texture && (stencil->samples != 1 || stencil->type != MTLTextureType2D)))
-        sig->rejectMask |= 1u << MADEIRA_VRR_SKIP_MSAA;
-    if (sig->otherMask) sig->rejectMask |= 1u << MADEIRA_VRR_SKIP_OTHER;
+    for (NSUInteger i = 0; i < 8; i++) vrrDiagReadAttachment(&sig->attachments[i], desc.colorAttachments[i]);
+    vrrDiagReadAttachment(&sig->attachments[8], desc.depthAttachment);
+    vrrDiagReadAttachment(&sig->attachments[9], desc.stencilAttachment);
 }
 
 static void vrrDiagMaskText(char *out, size_t cap, uint32_t mask, const char *const *names, unsigned count) {
@@ -818,15 +759,15 @@ static void vrrDiagMaskText(char *out, size_t cap, uint32_t mask, const char *co
     if (!used) snprintf(out, cap, "none");
 }
 
-static void vrrDiagAppendAttachment(NSMutableString *line, NSString *prefix, const VRRDiagAttachment *att) {
-    if (!att->texture && !att->resolveTexture) return;
-    // Metal enum values are decimal. Texture addresses identify resources within the capture.
+static void vrrDiagAppendAttachment(NSMutableString *line, NSString *prefix, const VRRDiagAttachment *att,
+                                    const VRRDiagExample *example) {
+    if (!att->hasTexture && !att->hasResolveTexture) return;
     [line appendFormat:@" %@={fmt=%u,load=%u,store=%u,type=%u,sampleCount=%u,usage=%u,storage=%u,iosurface=%u,"
                         "mip=%u,slice=%u,plane=%u,size=%ux%u,id=%llx,resolve=%llx,clear=%g/%g/%g/%g}",
         prefix, att->format, att->load, att->store, att->type, att->samples, att->usage, att->storage, att->surface,
         att->mip, att->slice, att->plane, att->width, att->height,
-        (unsigned long long)att->texture, (unsigned long long)att->resolveTexture,
-        att->clear[0], att->clear[1], att->clear[2], att->clear[3]];
+        (unsigned long long)example->texture, (unsigned long long)example->resolveTexture,
+        example->clear[0], example->clear[1], example->clear[2], example->clear[3]];
 }
 
 static void vrrDiagFlushLocked(VRRDiagnostics *diag, double now, BOOL final) {
@@ -851,13 +792,13 @@ static void vrrDiagFlushLocked(VRRDiagnostics *diag, double now, BOOL final) {
                     sig->targetW, sig->targetH, sig->layers, sig->hasVisibility, sig->hasRRM];
                 for (unsigned j = 0; j < 8; j++) {
                     const VRRDiagAttachment *color = &sig->attachments[j];
-                    if (!color->texture && !color->resolveTexture) continue;
+                    if (!color->hasTexture && !color->hasResolveTexture) continue;
                     [line appendFormat:@" cfmt[%u]=%u cload[%u]=%u cstore[%u]=%u",
                         j, color->format, j, color->load, j, color->store];
-                    vrrDiagAppendAttachment(line, [NSString stringWithFormat:@"c%u", j], color);
+                    vrrDiagAppendAttachment(line, [NSString stringWithFormat:@"c%u", j], color, &entry->examples[j]);
                 }
-                vrrDiagAppendAttachment(line, @"depth", depth);
-                vrrDiagAppendAttachment(line, @"stencil", stencil);
+                vrrDiagAppendAttachment(line, @"depth", depth, &entry->examples[8]);
+                vrrDiagAppendAttachment(line, @"stencil", stencil, &entry->examples[9]);
                 dprintf(STDERR_FILENO, "%s\n", line.UTF8String);
             } else {
                 dprintf(STDERR_FILENO, "[vrr-pass] sig=%u count=%llu delta=%llu\n",
@@ -1017,6 +958,22 @@ static void vrrDiagRecord(id<MTLCommandBuffer> cb, MTLRenderPassDescriptor *desc
         VRRDiagEntry *entry = &diag->signatures[diag->signatureCount++];
         diag->signatureSlots[slot] = (uint16_t)(index + 1);
         memcpy(&entry->descriptor, &signature, sizeof(signature));
+        // Resource identities and clear values describe the first example only.
+        for (unsigned i = 0; i < 10; ++i) {
+            VRRDiagExample *example = &entry->examples[i];
+            MTLRenderPassAttachmentDescriptor *att;
+            if (i < 8) att = desc.colorAttachments[i];
+            else if (i == 8) att = desc.depthAttachment;
+            else att = desc.stencilAttachment;
+            example->texture = (uintptr_t)(__bridge void *)att.texture;
+            example->resolveTexture = (uintptr_t)(__bridge void *)att.resolveTexture;
+            if (!example->texture || att.loadAction != MTLLoadActionClear) continue;
+            if (i < 8) {
+                MTLClearColor c = desc.colorAttachments[i].clearColor;
+                example->clear[0] = c.red; example->clear[1] = c.green;
+                example->clear[2] = c.blue; example->clear[3] = c.alpha;
+            } else example->clear[0] = i == 8 ? desc.depthAttachment.clearDepth : desc.stencilAttachment.clearStencil;
+        }
         entry->frame = frame->number;
         entry->cb = diag->cbNumber;
         entry->ordinal = frame->count + 1;
@@ -1253,6 +1210,7 @@ static id<MTLTexture> vrrAcquireShadowPrivateDepthLocked(MadeiraVRRContext *ctx,
                                                                               mipmapped:NO];
     td.storageMode = MTLStorageModePrivate;
     td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    if (fmt == MTLPixelFormatDepth32Float_Stencil8) td.usage |= MTLTextureUsagePixelFormatView;
     id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
     if (!tex) return nil;
 
@@ -1291,6 +1249,7 @@ static MadeiraVRRPipelineCache *vrrEnsurePipelineCacheLocked(MadeiraVRRContext *
                                                              id<MTLDevice> dev) {
     if (ctx->pipeCache && ctx->pipeCache.device == dev) return ctx->pipeCache;
     MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+    if (!vrrSupportsStencilExport(dev)) opts.preprocessorMacros = @{@"VRR_NO_STENCIL": @1};
     NSError *err = nil;
     id<MTLLibrary> lib = [dev newLibraryWithSource:@(kMadeiraVRRMSL) options:opts error:&err];
     if (!lib) {
@@ -1299,39 +1258,47 @@ static MadeiraVRRPipelineCache *vrrEnsurePipelineCacheLocked(MadeiraVRRContext *
         return nil;
     }
     id<MTLFunction> vs = [lib newFunctionWithName:@"vrr_resolve_vs"];
-    id<MTLFunction> fs = [lib newFunctionWithName:@"vrr_resolve_fs"];
-    id<MTLFunction> dfs = [lib newFunctionWithName:@"vrr_resolve_depth_fs"];
-    if (!vs || !fs || !dfs) return nil;
+    if (!vs) return nil;
     MadeiraVRRPipelineCache *pc = [[MadeiraVRRPipelineCache alloc] init];
     pc.device = dev;
     pc.library = lib;
     pc.vsFunc = vs;
-    pc.fsFunc = fs;
-    pc.depthFsFunc = dfs;
+    pc.states = [NSMutableDictionary dictionaryWithCapacity:3];
     pc.psos = [NSMutableDictionary dictionaryWithCapacity:8];
     ctx->pipeCache = pc;
     return pc;
 }
 
-static id<MTLRenderPipelineState> vrrGetResolvePSOLocked(MadeiraVRRContext *ctx,
-                                                         id<MTLDevice> dev,
-                                                         MTLPixelFormat fmt) {
-    MadeiraVRRPipelineCache *pc = vrrEnsurePipelineCacheLocked(ctx, dev);
-    if (!pc) return nil;
+typedef NS_OPTIONS(unsigned, VRRPlanes) {
+    VRRColor = 0, VRRDepth = 1, VRRStencil = 2, VRRDepthStencil = VRRDepth | VRRStencil,
+};
 
-    NSNumber *key = @((NSUInteger)fmt);
+static id<MTLRenderPipelineState> vrrPipeline(MadeiraVRRPipelineCache *pc, MTLPixelFormat fmt,
+                                             VRRPlanes planes, BOOL seed) {
+    NSNumber *key = @((fmt << 3) | (planes << 1) | seed);
     id<MTLRenderPipelineState> cached = pc.psos[key];
     if (cached) return cached;
 
+    NSString *name;
+    switch (planes) {
+        case VRRColor: name = seed ? @"vrr_seed_fs" : @"vrr_resolve_fs"; break;
+        case VRRDepth: name = seed ? @"vrr_seed_depth_fs" : @"vrr_resolve_depth_fs"; break;
+        case VRRDepthStencil: name = seed ? @"vrr_seed_depth_stencil_fs" : @"vrr_resolve_depth_stencil_fs"; break;
+        case VRRStencil: name = @"vrr_resolve_stencil_fs"; break;
+        default: return nil;
+    }
     MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
-    pd.label = [NSString stringWithFormat:@"MadeiraVRRResolve_%lu", (unsigned long)fmt];
+    pd.label = name;
     pd.vertexFunction = pc.vsFunc;
-    pd.fragmentFunction = pc.fsFunc;
-    pd.colorAttachments[0].pixelFormat = fmt;
+    pd.fragmentFunction = [pc.library newFunctionWithName:name];
+    if (!pd.fragmentFunction) return nil;
+    if (planes == VRRColor) pd.colorAttachments[0].pixelFormat = fmt;
+    pd.depthAttachmentPixelFormat = (planes & VRRDepth) ? fmt : MTLPixelFormatInvalid;
+    pd.stencilAttachmentPixelFormat = (planes & VRRStencil) ? fmt : MTLPixelFormatInvalid;
     NSError *err = nil;
-    id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+    id<MTLRenderPipelineState> pso = [pc.device newRenderPipelineStateWithDescriptor:pd error:&err];
     if (!pso) {
-        dprintf(STDERR_FILENO, "[vrr] failed to create resolve PSO for fmt %lu: %s\n",
+        dprintf(STDERR_FILENO, "[vrr] failed to create %s fmt %lu: %s\n", name.UTF8String,
                 (unsigned long)fmt, err.localizedDescription.UTF8String ?: "unknown");
         return nil;
     }
@@ -1339,34 +1306,60 @@ static id<MTLRenderPipelineState> vrrGetResolvePSOLocked(MadeiraVRRContext *ctx,
     return pso;
 }
 
-static MadeiraVRRPipelineCache *vrrGetDepthResolveCacheLocked(MadeiraVRRContext *ctx,
-                                                              id<MTLDevice> dev) {
-    MadeiraVRRPipelineCache *pc = vrrEnsurePipelineCacheLocked(ctx, dev);
-    if (!pc) return nil;
-    if (!pc.depthPso) {
-        MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
-        pd.label = @"MadeiraVRRResolveDepth";
-        pd.vertexFunction = pc.vsFunc;
-        pd.fragmentFunction = pc.depthFsFunc;
-        pd.colorAttachments[0].pixelFormat = MTLPixelFormatInvalid;
-        pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-        NSError *err = nil;
-        id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
-        if (!pso) {
-            dprintf(STDERR_FILENO, "[vrr] failed to create depth resolve PSO: %s\n",
-                    err.localizedDescription.UTF8String ?: "unknown");
-            return nil;
-        }
-        pc.depthPso = pso;
+static id<MTLDepthStencilState> vrrDepthState(MadeiraVRRPipelineCache *pc, VRRPlanes planes) {
+    id<MTLDepthStencilState> state = pc.states[@(planes)];
+    if (state) return state;
+    MTLDepthStencilDescriptor *ds = [[MTLDepthStencilDescriptor alloc] init];
+    ds.depthCompareFunction = MTLCompareFunctionAlways;
+    ds.depthWriteEnabled = (planes & VRRDepth) != 0;
+    if (planes & VRRStencil) {
+        MTLStencilDescriptor *st = [[MTLStencilDescriptor alloc] init];
+        st.stencilCompareFunction = MTLCompareFunctionAlways;
+        st.stencilFailureOperation = MTLStencilOperationReplace;
+        st.depthFailureOperation = MTLStencilOperationReplace;
+        st.depthStencilPassOperation = MTLStencilOperationReplace;
+        st.readMask = st.writeMask = 0xff;
+        ds.frontFaceStencil = ds.backFaceStencil = st;
     }
-    if (!pc.depthStencilState) {
-        MTLDepthStencilDescriptor *dsd = [[MTLDepthStencilDescriptor alloc] init];
-        dsd.label = @"MadeiraVRRResolveDepthDSS";
-        dsd.depthCompareFunction = MTLCompareFunctionAlways;
-        dsd.depthWriteEnabled = YES;
-        pc.depthStencilState = [dev newDepthStencilStateWithDescriptor:dsd];
-    }
-    return (pc.depthPso && pc.depthStencilState) ? pc : nil;
+    state = [pc.device newDepthStencilStateWithDescriptor:ds];
+    if (state) pc.states[@(planes)] = state;
+    return state;
+}
+
+static void vrrSetTarget(MTLRenderPassAttachmentDescriptor *att, id<MTLTexture> target) {
+    att.texture = target;
+    att.loadAction = MTLLoadActionDontCare;
+    att.storeAction = MTLStoreActionStore;
+}
+
+// Both transfers write a regular (no RRM) target. Bounds are in source texels;
+// the padded end of the physical texture must not bleed into a resolve.
+static BOOL vrrTransfer(MadeiraVRRActivePass *pass, BOOL seed, VRRPlanes planes,
+                        id<MTLRenderPipelineState> pso, id<MTLDepthStencilState> dss,
+                        id<MTLTexture> src, id<MTLTexture> stencil, id<MTLTexture> dst) {
+    if (!pso || !src || !dst || (planes && !dss) || ((planes & VRRStencil) && !stencil)) return NO;
+    MadeiraVRRRateEntry *r = pass.rate;
+    MadeiraVRRResolveUniforms u = {
+        {1.0f / src.width, 1.0f / src.height},
+        {(seed ? r.logicalW : r.mappedMaxX) - 0.5f, (seed ? r.logicalH : r.mappedMaxY) - 0.5f}
+    };
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    if (planes == VRRColor) vrrSetTarget(rp.colorAttachments[0], dst);
+    if (planes & VRRDepth) vrrSetTarget(rp.depthAttachment, dst);
+    if (planes & VRRStencil) vrrSetTarget(rp.stencilAttachment, dst);
+    id<MTLRenderCommandEncoder> enc = [pass.cb renderCommandEncoderWithDescriptor:rp];
+    if (!enc) return NO;
+    enc.label = seed ? @"MadeiraVRRSeed" : (planes ? @"MadeiraVRRResolveDepth" : @"MadeiraVRRResolve");
+    [enc setRenderPipelineState:pso];
+    if (dss) [enc setDepthStencilState:dss];
+    [enc setViewport:(MTLViewport){0, 0, (double)dst.width, (double)dst.height, 0, 1}];
+    if (planes != VRRStencil) [enc setFragmentTexture:src atIndex:0];
+    if (planes & VRRStencil) [enc setFragmentTexture:stencil atIndex:1];
+    [enc setFragmentBuffer:r.paramBuf offset:0 atIndex:0];
+    [enc setFragmentBytes:&u length:sizeof(u) atIndex:1];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+    return YES;
 }
 
 static void vrrSetSlotInUseLocked(NSMutableArray<MadeiraVRRTextureSlot *> *pool,
@@ -1395,7 +1388,7 @@ static void vrrReleasePassSlotsLocked(MadeiraVRRContext *ctx, MadeiraVRRActivePa
     if (pass.colorCount > 1) {
         vrrSetSlotInUseLocked(ctx->colorPool, pass.shadowPoolIdx1, pass.shadowColor1, NO);
     }
-    if (pass.needsDepthResolve && pass.shadowDepth) {
+    if (pass.shadowDepthPoolIdx >= 0) {
         vrrSetSlotInUseLocked(ctx->privateDepthPool, pass.shadowDepthPoolIdx, pass.shadowDepth, NO);
     }
 }
@@ -1443,7 +1436,7 @@ static void vrrMaybeLogLocked(MadeiraVRRContext *ctx, int mode, int activeRate, 
             " sleep_fast_frames=%llu diag_frames=%llu"
             " skip_mrt=%llu skip_small=%llu skip_iosurf=%llu skip_load=%llu skip_sdr_nodp=%llu"
             " skip_dp_store=%llu skip_dp_load=%llu skip_stencil=%llu skip_msaa=%llu skip_other=%llu rt_fail=%llu"
-            " skip_delta=%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
+            " skip_delta=%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu ds_resolves=%llu load_seeds=%llu\n",
             mode, activeRate, (unsigned long long)ctx->totalPasses, (unsigned long long)skipped,
             ctx->resolveMsEma, ctx->gpuSampleValid ? ctx->gpuPctEma : 0.0,
             (unsigned long long)ctx->autoSwitches, suffix, raw, ctx->gpuSampleValid,
@@ -1455,7 +1448,8 @@ static void vrrMaybeLogLocked(MadeiraVRRContext *ctx, int mode, int activeRate, 
             (unsigned long long)(ctx->diag ? ctx->diag->frames : ctx->diagFrames),
             skip[0], skip[1], skip[2], skip[3], skip[4], skip[5], skip[6], skip[7], skip[8], skip[9],
             (unsigned long long)ctx->runtimeFailures,
-            delta[0], delta[1], delta[2], delta[3], delta[4], delta[5], delta[6], delta[7], delta[8], delta[9]);
+            delta[0], delta[1], delta[2], delta[3], delta[4], delta[5], delta[6], delta[7], delta[8], delta[9],
+            (unsigned long long)ctx->dsResolves, (unsigned long long)ctx->loadSeeds);
 }
 
 static void vrrStepFrameLocked(MadeiraVRRContext *ctx, double now) {
@@ -1577,6 +1571,8 @@ static int vrrApplyMode(int mode, BOOL setLive) {
     int clamped = mode < 0 ? -1 : (mode > 3 ? 3 : mode);
     pthread_mutex_lock(&g_vrr_mu);
     int previous = vrrCurrentMode();
+    atomic_store_explicit(&g_vrr_load_pass, -1, memory_order_relaxed);
+    vrrLoadPassEnabled();
     atomic_store_explicit(&g_vrr_env_mode_cache, -1, memory_order_relaxed);
     if (setLive) atomic_store_explicit(&g_vrr_live_mode, clamped, memory_order_relaxed);
     int eff = vrrCurrentMode();
@@ -1644,6 +1640,7 @@ void madeira_vrr_reset_session(void) {
     vrrDiagFinishLocked(g_vrr, vrrNow());
     g_vrr_diag_session++;
     atomic_store_explicit(&g_vrr_live_mode, -1, memory_order_relaxed);
+    atomic_store_explicit(&g_vrr_load_pass, -1, memory_order_relaxed);
     atomic_store_explicit(&g_vrr_env_mode_cache, -1, memory_order_relaxed);
     atomic_store_explicit(&g_vrr_active_rate_pct, 100, memory_order_relaxed);
     atomic_store_explicit(&g_vrr_hud_sleeping, 0, memory_order_relaxed);
@@ -1674,6 +1671,7 @@ void madeira_vrr_reset_session(void) {
         g_vrr->physicalAreaPct = 0.0;
         memset(g_vrr->lastLoggedSkips, 0, sizeof(g_vrr->lastLoggedSkips));
         g_vrr->totalDepthResolves = 0;
+        g_vrr->dsResolves = g_vrr->loadSeeds = 0;
         g_vrr->autoSwitches = 0;
         g_vrr->resolveMsEma = 0.0;
         g_vrr->sawPresent = NO;
@@ -1685,6 +1683,52 @@ void madeira_vrr_reset_session(void) {
 }
 
 // ---- DXMT weak hooks ----
+
+// Called under g_vrr_mu, before rewriting any game attachment. Nothing has
+// been marked in-use yet; a failure leaves every pool slot available.
+static BOOL vrrPrepareTransfersLocked(MadeiraVRRContext *ctx, MadeiraVRRActivePass *pass,
+                                      const VRREligibleInfo *elig) {
+    MadeiraVRRPipelineCache *pc = vrrEnsurePipelineCacheLocked(ctx, pass.cb.device);
+    if (!pc) return NO;
+    pass.colorPSO0 = vrrPipeline(pc, pass.origColor0.pixelFormat, VRRColor, NO);
+    if (!pass.colorPSO0) return NO;
+    if (pass.colorCount > 1) {
+        pass.colorPSO1 = vrrPipeline(pc, pass.origColor1.pixelFormat, VRRColor, NO);
+        if (!pass.colorPSO1) return NO;
+    }
+    MTLPixelFormat fmt = pass.origDepth.pixelFormat;
+    if (pass.needsDepthResolve) {
+        VRRPlanes planes = pass.needsStencilResolve ? VRRDepthStencil : VRRDepth;
+        pass.depthPSO = vrrPipeline(pc, fmt, planes, NO);
+        pass.depthDSS = vrrDepthState(pc, planes);
+        if (!pass.depthPSO || !pass.depthDSS) return NO;
+    }
+    if (pass.needsStencilResolve) {
+        // The weak hook reports late depth DontCare, but no late stencil action.
+        pass.stencilOnlyPSO = vrrPipeline(pc, fmt, VRRStencil, NO);
+        pass.stencilOnlyDSS = vrrDepthState(pc, VRRStencil);
+        MadeiraVRRTextureSlot *slot = ctx->privateDepthPool[pass.shadowDepthPoolIdx];
+        if (!slot.stencilView) slot.stencilView = [slot.texture newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8];
+        pass.stencilView = slot.stencilView;
+        if (!pass.stencilView || !pass.stencilOnlyPSO || !pass.stencilOnlyDSS) return NO;
+    }
+
+    for (unsigned i = 0; i < pass.colorCount; ++i) {
+        if (!elig->seedColor[i]) continue;
+        id<MTLTexture> src = elig->origColor[i];
+        id<MTLRenderPipelineState> pso = vrrPipeline(pc, src.pixelFormat, VRRColor, YES);
+        if (!vrrTransfer(pass, YES, VRRColor, pso, nil, src, nil, i ? pass.shadowColor1 : pass.shadowColor0)) return NO;
+    }
+    if (elig->seedDepth || elig->seedStencil) {
+        // If only stencil loads, the game immediately clears/discards the seeded depth plane.
+        VRRPlanes planes = elig->seedStencil ? VRRDepthStencil : VRRDepth;
+        id<MTLTexture> view = elig->seedStencil ? [pass.origDepth newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8] : nil;
+        if (!vrrTransfer(pass, YES, planes, vrrPipeline(pc, fmt, planes, YES), vrrDepthState(pc, planes),
+                         pass.origDepth, view, pass.shadowDepth)) return NO;
+    }
+    ctx->loadSeeds += elig->seedColor[0] + elig->seedColor[1] + (elig->seedDepth || elig->seedStencil);
+    return YES;
+}
 
 int madeira_vrr_prepare_render_pass(id<MTLCommandBuffer> cb,
                                     MTLRenderPassDescriptor *desc,
@@ -1717,7 +1761,7 @@ int madeira_vrr_prepare_render_pass(id<MTLCommandBuffer> cb,
     VRREligibleInfo elig;
     memset(&elig, 0, sizeof(elig));
     int skipReason = MADEIRA_VRR_SKIP_OTHER;
-    if (!vrrEvaluateDescriptor(desc, &elig, &skipReason)) {
+    if (!vrrEvaluateDescriptor(desc, &elig, &skipReason, NULL)) {
         vrrRecordSkip(skipReason);
         return 0;
     }
@@ -1783,7 +1827,7 @@ int madeira_vrr_prepare_render_pass(id<MTLCommandBuffer> cb,
 
     id<MTLTexture> shadowDepth = nil;
     if (elig.origDepth != nil) {
-        if (elig.needsDepthResolve) {
+        if (elig.needsDepthResolve || elig.needsStencilResolve || elig.seedDepth || elig.seedStencil) {
             shadowDepth = vrrAcquireShadowPrivateDepthLocked(
                 ctx, dev, rateEntry.physW, rateEntry.physH, elig.origDepth.pixelFormat, &depthPoolIdx);
         } else {
@@ -1796,6 +1840,35 @@ int madeira_vrr_prepare_render_pass(id<MTLCommandBuffer> cb,
             return 0;
         }
     }
+
+    MadeiraVRRActivePass *pass = [[MadeiraVRRActivePass alloc] init];
+    pass.cbKey = (uintptr_t)(__bridge void *)cb;
+    pass.cb = cb;
+    pass.rate = rateEntry;
+    pass.colorCount = elig.colorCount;
+    pass.colorSlot0 = elig.colorSlot[0];
+    pass.colorSlot1 = elig.colorSlot[1];
+    pass.origColor0 = elig.origColor[0];
+    pass.origColor1 = elig.origColor[1];
+    pass.origDepth = elig.origDepth;
+    pass.shadowColor0 = shadow0;
+    pass.shadowColor1 = shadow1;
+    pass.shadowDepth = shadowDepth;
+    pass.shadowPoolIdx0 = poolIdx0;
+    pass.shadowPoolIdx1 = poolIdx1;
+    pass.shadowDepthPoolIdx = depthPoolIdx;
+    pass.needsDepthResolve = elig.needsDepthResolve;
+    pass.needsStencilResolve = elig.needsStencilResolve;
+    if (!vrrPrepareTransfersLocked(ctx, pass, &elig)) {
+        ctx->runtimeFailures++;
+        pthread_mutex_unlock(&g_vrr_mu);
+        return 0;
+    }
+    ctx->colorPool[poolIdx0].inUse = YES;
+    if (poolIdx1 >= 0) ctx->colorPool[poolIdx1].inUse = YES;
+    if (depthPoolIdx >= 0) ctx->privateDepthPool[depthPoolIdx].inUse = YES;
+    [ctx->activePasses addObject:pass];
+    atomic_fetch_add_explicit(&g_vrr_active_encoders, 1, memory_order_release);
 
     // Mutate descriptor to render into the physical shadow textures under RRM.
     desc.rasterizationRateMap = rateEntry.rrm;
@@ -1812,34 +1885,7 @@ int madeira_vrr_prepare_render_pass(id<MTLCommandBuffer> cb,
         }
     }
 
-    MadeiraVRRPassToken tok;
-    memset(&tok, 0, sizeof(tok));
-    tok.magic = VRR_TOKEN_MAGIC;
-    tok.colorCount = elig.colorCount;
-    tok.ratePct = (uint32_t)ratePct;
-    tok.logicalW = elig.logicalW;
-    tok.logicalH = elig.logicalH;
-    tok.physW = (uint32_t)rateEntry.physW;
-    tok.physH = (uint32_t)rateEntry.physH;
-    tok.mappedMaxX = rateEntry.mappedMaxX;
-    tok.mappedMaxY = rateEntry.mappedMaxY;
-    tok.colorSlot[0] = elig.colorSlot[0];
-    tok.colorSlot[1] = elig.colorSlot[1];
-    tok.initialStoreAction[0] = elig.storeAction[0];
-    tok.initialStoreAction[1] = elig.storeAction[1];
-    tok.needsDepthResolve = elig.needsDepthResolve ? 1 : 0;
-    tok.depthStoreAction = elig.depthStoreAction;
-    tok.shadowPoolIdx[0] = poolIdx0;
-    tok.shadowPoolIdx[1] = poolIdx1;
-    tok.shadowDepthPoolIdx = depthPoolIdx;
-    tok.origColor[0] = (__bridge void *)elig.origColor[0];
-    tok.origColor[1] = (__bridge void *)elig.origColor[1];
-    tok.shadowColor[0] = (__bridge void *)shadow0;
-    tok.shadowColor[1] = (__bridge void *)shadow1;
-    tok.origDepth = elig.needsDepthResolve ? (__bridge void *)elig.origDepth : NULL;
-    tok.shadowDepth = elig.needsDepthResolve ? (__bridge void *)shadowDepth : NULL;
-    tok.paramBuf = (__bridge void *)rateEntry.paramBuf;
-    tok.device = (__bridge void *)dev;
+    MadeiraVRRPassToken tok = {VRR_TOKEN_MAGIC, (uintptr_t)(__bridge void *)pass};
     memcpy(out_token_buf, &tok, sizeof(tok));
 
     ctx->totalPasses++;
@@ -1853,54 +1899,25 @@ void madeira_vrr_register_encoder(id<MTLRenderCommandEncoder> enc,
                                   id<MTLCommandBuffer> cb,
                                   const void *token_buf) {
     if (!cb || !token_buf) return;
-    if (!enc) {
-        pthread_mutex_lock(&g_vrr_mu);
-        if (g_vrr) g_vrr->runtimeFailures++;
-        pthread_mutex_unlock(&g_vrr_mu);
-        return;
-    }
     MadeiraVRRPassToken tok;
     memcpy(&tok, token_buf, sizeof(tok));
-    if (tok.magic != VRR_TOKEN_MAGIC || tok.colorCount == 0 || tok.colorCount > 2) return;
-
-    MadeiraVRRActivePass *pass = [[MadeiraVRRActivePass alloc] init];
-    pass.encKey = (uintptr_t)(__bridge void *)enc;
-    pass.cbKey = (uintptr_t)(__bridge void *)cb;
-    pass.cb = cb;
-    pass.device = (__bridge id<MTLDevice>)tok.device;
-    pass.paramBuf = (__bridge id<MTLBuffer>)tok.paramBuf;
-    pass.colorCount = tok.colorCount;
-    pass.logicalW = tok.logicalW;
-    pass.logicalH = tok.logicalH;
-    pass.physW = tok.physW;
-    pass.physH = tok.physH;
-    pass.mappedMaxX = tok.mappedMaxX;
-    pass.mappedMaxY = tok.mappedMaxY;
-    pass.colorSlot0 = tok.colorSlot[0];
-    pass.colorSlot1 = tok.colorSlot[1];
-    pass.needsDepthResolve = tok.needsDepthResolve != 0;
-    pass.skipDepthResolve = NO;
-    pass.shadowPoolIdx0 = tok.shadowPoolIdx[0];
-    pass.shadowPoolIdx1 = tok.shadowPoolIdx[1];
-    pass.shadowDepthPoolIdx = tok.shadowDepthPoolIdx;
-    pass.origColor0 = (__bridge id<MTLTexture>)tok.origColor[0];
-    pass.origColor1 = tok.colorCount > 1 ? (__bridge id<MTLTexture>)tok.origColor[1] : nil;
-    pass.shadowColor0 = (__bridge id<MTLTexture>)tok.shadowColor[0];
-    pass.shadowColor1 = tok.colorCount > 1 ? (__bridge id<MTLTexture>)tok.shadowColor[1] : nil;
-    pass.origDepth = pass.needsDepthResolve ? (__bridge id<MTLTexture>)tok.origDepth : nil;
-    pass.shadowDepth = pass.needsDepthResolve ? (__bridge id<MTLTexture>)tok.shadowDepth : nil;
-
+    if (tok.magic != VRR_TOKEN_MAGIC) return;
     pthread_mutex_lock(&g_vrr_mu);
-    MadeiraVRRContext *ctx = vrrContextLocked();
-    vrrSetSlotInUseLocked(ctx->colorPool, pass.shadowPoolIdx0, pass.shadowColor0, YES);
-    if (pass.colorCount > 1) {
-        vrrSetSlotInUseLocked(ctx->colorPool, pass.shadowPoolIdx1, pass.shadowColor1, YES);
+    if (g_vrr) {
+        for (NSUInteger i = 0; i < g_vrr->activePasses.count; ++i) {
+            MadeiraVRRActivePass *pass = g_vrr->activePasses[i];
+            if ((uintptr_t)(__bridge void *)pass != tok.passKey || pass.cb != cb) continue;
+            if (enc) {
+                pass.encKey = (uintptr_t)(__bridge void *)enc;
+            } else {
+                vrrReleasePassSlotsLocked(g_vrr, pass);
+                [g_vrr->activePasses removeObjectAtIndex:i];
+                atomic_fetch_sub_explicit(&g_vrr_active_encoders, 1, memory_order_relaxed);
+                g_vrr->runtimeFailures++;
+            }
+            break;
+        }
     }
-    if (pass.needsDepthResolve && pass.shadowDepth) {
-        vrrSetSlotInUseLocked(ctx->privateDepthPool, pass.shadowDepthPoolIdx, pass.shadowDepth, YES);
-    }
-    [ctx->activePasses addObject:pass];
-    atomic_fetch_add_explicit(&g_vrr_active_encoders, 1, memory_order_release);
     pthread_mutex_unlock(&g_vrr_mu);
 }
 
@@ -1944,10 +1961,6 @@ void madeira_vrr_after_end_encoding(id<MTLCommandEncoder> enc) {
 
     uintptr_t key = (uintptr_t)(__bridge void *)enc;
     MadeiraVRRActivePass *pass = nil;
-    id<MTLRenderPipelineState> pso0 = nil;
-    id<MTLRenderPipelineState> pso1 = nil;
-    id<MTLRenderPipelineState> depthPso = nil;
-    id<MTLDepthStencilState> depthDss = nil;
 
     pthread_mutex_lock(&g_vrr_mu);
     if (g_vrr) {
@@ -1960,90 +1973,32 @@ void madeira_vrr_after_end_encoding(id<MTLCommandEncoder> enc) {
                 break;
             }
         }
-        if (pass) {
-            if (!pass.skipResolve0 && pass.origColor0 && pass.shadowColor0) {
-                pso0 = vrrGetResolvePSOLocked(g_vrr, pass.device, pass.origColor0.pixelFormat);
-            }
-            if (pass.colorCount > 1 && !pass.skipResolve1 && pass.origColor1 && pass.shadowColor1) {
-                pso1 = vrrGetResolvePSOLocked(g_vrr, pass.device, pass.origColor1.pixelFormat);
-            }
-            if (pass.needsDepthResolve && !pass.skipDepthResolve && pass.origDepth && pass.shadowDepth) {
-                MadeiraVRRPipelineCache *pc = vrrGetDepthResolveCacheLocked(g_vrr, pass.device);
-                if (pc) {
-                    depthPso = pc.depthPso;
-                    depthDss = pc.depthStencilState;
-                }
-            }
-        }
     }
     pthread_mutex_unlock(&g_vrr_mu);
 
     if (!pass) return;
 
     double t0 = vrrNow();
-    MadeiraVRRResolveUniforms u;
-    u.invPhysSize[0] = 1.0f / (float)pass.physW;
-    u.invPhysSize[1] = 1.0f / (float)pass.physH;
-    u.maxPhysCoord[0] = fmaxf(0.5f, pass.mappedMaxX - 0.5f);
-    u.maxPhysCoord[1] = fmaxf(0.5f, pass.mappedMaxY - 0.5f);
-    MTLViewport vp = {0.0, 0.0, (double)pass.logicalW, (double)pass.logicalH, 0.0, 1.0};
-
-    id<MTLTexture> origs[2] = {pass.origColor0, pass.origColor1};
-    id<MTLTexture> shadows[2] = {pass.shadowColor0, pass.shadowColor1};
-    id<MTLRenderPipelineState> psos[2] = {pso0, pso1};
-    BOOL skips[2] = {pass.skipResolve0, pass.skipResolve1};
-    BOOL didResolve = NO;
-    BOOL didDepthResolve = NO;
+    BOOL didResolve = NO, didDepthResolve = NO, didStencilResolve = NO;
     unsigned failures = 0;
-
-    for (uint32_t k = 0; k < pass.colorCount; k++) {
-        if (skips[k]) continue;
-        if (!psos[k] || !origs[k] || !shadows[k]) {
-            failures++;
-            continue;
-        }
-        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
-        rp.colorAttachments[0].texture = origs[k];
-        rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-        id<MTLRenderCommandEncoder> renc = [pass.cb renderCommandEncoderWithDescriptor:rp];
-        if (!renc) {
-            failures++;
-            continue;
-        }
-        [renc setLabel:@"MadeiraVRRResolve"];
-        [renc setRenderPipelineState:psos[k]];
-        [renc setViewport:vp];
-        [renc setFragmentTexture:shadows[k] atIndex:0];
-        [renc setFragmentBuffer:pass.paramBuf offset:0 atIndex:0];
-        [renc setFragmentBytes:&u length:sizeof(u) atIndex:1];
-        [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-        [renc endEncoding];
-        didResolve = YES;
-    }
-
-    if (pass.needsDepthResolve && !pass.skipDepthResolve &&
-        depthPso && depthDss && pass.origDepth && pass.shadowDepth) {
-        MTLRenderPassDescriptor *drp = [MTLRenderPassDescriptor renderPassDescriptor];
-        drp.depthAttachment.texture = pass.origDepth;
-        drp.depthAttachment.loadAction = MTLLoadActionDontCare;
-        drp.depthAttachment.storeAction = MTLStoreActionStore;
-        id<MTLRenderCommandEncoder> denc = [pass.cb renderCommandEncoderWithDescriptor:drp];
-        if (denc) {
-            [denc setLabel:@"MadeiraVRRResolveDepth"];
-            [denc setRenderPipelineState:depthPso];
-            [denc setDepthStencilState:depthDss];
-            [denc setViewport:vp];
-            [denc setFragmentTexture:pass.shadowDepth atIndex:0];
-            [denc setFragmentBuffer:pass.paramBuf offset:0 atIndex:0];
-            [denc setFragmentBytes:&u length:sizeof(u) atIndex:1];
-            [denc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-            [denc endEncoding];
+    for (unsigned i = 0; i < pass.colorCount; ++i) {
+        if (i ? pass.skipResolve1 : pass.skipResolve0) continue;
+        if (vrrTransfer(pass, NO, VRRColor, i ? pass.colorPSO1 : pass.colorPSO0, nil,
+                        i ? pass.shadowColor1 : pass.shadowColor0, nil, i ? pass.origColor1 : pass.origColor0))
             didResolve = YES;
-            didDepthResolve = YES;
-        }
+        else failures++;
     }
-    if (pass.needsDepthResolve && !pass.skipDepthResolve && !didDepthResolve) failures++;
+    BOOL depth = pass.needsDepthResolve && !pass.skipDepthResolve;
+    BOOL stencil = pass.needsStencilResolve;
+    if (depth || stencil) {
+        VRRPlanes planes = (depth ? VRRDepth : 0) | (stencil ? VRRStencil : 0);
+        if (vrrTransfer(pass, NO, planes, depth ? pass.depthPSO : pass.stencilOnlyPSO,
+                        depth ? pass.depthDSS : pass.stencilOnlyDSS, pass.shadowDepth, pass.stencilView, pass.origDepth)) {
+            didResolve = YES;
+            didDepthResolve = depth;
+            didStencilResolve = stencil;
+        } else failures++;
+    }
     double resolveMs = didResolve ? (vrrNow() - t0) * 1000.0 : 0.0;
 
     pthread_mutex_lock(&g_vrr_mu);
@@ -2051,6 +2006,7 @@ void madeira_vrr_after_end_encoding(id<MTLCommandEncoder> enc) {
         vrrReleasePassSlotsLocked(g_vrr, pass);
         g_vrr->runtimeFailures += failures;
         if (didDepthResolve) g_vrr->totalDepthResolves++;
+        if (didDepthResolve && didStencilResolve) g_vrr->dsResolves++;
         if (didResolve) {
             g_vrr->resolveMsEma = (g_vrr->resolveMsEma > 0.0)
                 ? (g_vrr->resolveMsEma * 0.85 + resolveMs * 0.15) : resolveMs;
