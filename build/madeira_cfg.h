@@ -18,10 +18,8 @@
  * re-reads the file; every caller runs once at start-up and caches its own
  * answer, and a file this small costs nothing.
  *
- * COMPATIBILITY: when madeira.cfg is ABSENT, the legacy Documents/madeira-<key>.txt
- * is consulted, so a device without the new file keeps behaving exactly as
- * before. When madeira.cfg is PRESENT the legacy files are ignored entirely,
- * which is what makes a single file the single source of truth. */
+ * Only the flat preamble is global. The app flattens a selected profile
+ * into a temporary launch file. Legacy switch files are never read. */
 #ifndef MADEIRA_CFG_H
 #define MADEIRA_CFG_H
 
@@ -31,18 +29,7 @@
 #include <unistd.h>
 
 #define MADEIRA_CFG_FILE "madeira.cfg"
-#define MADEIRA_CFG_MAX  (64 * 1024)
-
-static int madeira_cfg__read_file(const char *path, char *buf, size_t cap)
-{
-    int fd = open(path, O_RDONLY);
-    ssize_t total = 0, got;
-    if (fd < 0) return -1;
-    while (total < (ssize_t)cap - 1 && (got = read(fd, buf + total, cap - 1 - total)) > 0) total += got;
-    close(fd);
-    buf[total] = '\0';
-    return (int)total;
-}
+#include <stdio.h>
 
 static void madeira_cfg__trim(char *s)
 {
@@ -105,84 +92,45 @@ static int madeira_cfg_present(void)
     return access(path, R_OK) == 0;
 }
 
-/* Scan one key = value file for `key` (the last occurrence wins). Returns -1
- * when the file cannot be read, else 1 or 0 for found or not found; out is
- * written only when the key is found. buf is scratch of MADEIRA_CFG_MAX bytes. */
-static int madeira_cfg__scan(const char *path, const char *key, char *out, size_t cap, char *buf)
+/* Read complete lines, not a fixed prefix of an increasingly large library. */
+static int madeira_cfg__scan(const char *path, const char *key, char *out, size_t cap)
 {
-    size_t klen = strlen(key);
-    int found = 0;
-    char *line, *next;
-    if (madeira_cfg__read_file(path, buf, MADEIRA_CFG_MAX) < 0) return -1;
-    line = buf;
-    /* A UTF-8 byte-order mark (added by some editors) is not part of the
-     * first key; Foundation drops it on the Swift side, so drop it here. */
-    if ((unsigned char)line[0] == 0xef && (unsigned char)line[1] == 0xbb && (unsigned char)line[2] == 0xbf) line += 3;
-    for (; line && *line; line = next)
+    FILE *file = fopen(path, "r");
+    char *buf = NULL;
+    size_t n = 0;
+    int found = 0, first = 1;
+    if (!file) return 0;
+    while (getline(&buf, &n, file) >= 0)
     {
-        char *eq;
-        next = strchr(line, '\n');
-        if (next) *next++ = '\0';
+        char *line = buf, *eq;
+        if (first && !strncmp(line, "\xef\xbb\xbf", 3)) line += 3;
+        first = 0;
         madeira_cfg__trim(line);
+        if (*line == '[') break;
         if (!*line || *line == '#') continue;
         eq = strchr(line, '=');
         if (!eq) continue;
-        *eq = '\0';
+        *eq = 0;
         madeira_cfg__trim(line);
-        if (strlen(line) != klen || strncmp(line, key, klen)) continue;
+        if (strcmp(line, key)) continue;
         madeira_cfg__trim(eq + 1);
-        if (cap) { strncpy(out, eq + 1, cap - 1); out[cap - 1] = '\0'; }
-        found = 1;   /* keep going: the last occurrence wins */
+        if (cap) { strncpy(out, eq + 1, cap - 1); out[cap - 1] = 0; }
+        found = 1;
     }
+    free(buf);
+    fclose(file);
     return found;
 }
 
-/* Look `key` up. Returns 1 and the trimmed value in out (may be empty) when the
- * key is set; 0 when it is not (out is then "").
- *
- * $MADEIRA_CFG_GAME names the running game's own file (the library's Game
- * details > This game's config, same syntax, written by the app for each
- * launch). A key set there wins over madeira.cfg and the legacy files, so one
- * game can change a switch without touching the others. */
 static int madeira_cfg_get(const char *key, char *out, size_t cap)
 {
     char path[1024];
-    char *buf;
-    const char *game;
-    int found = 0, r;
-    size_t klen = strlen(key);
-
-    if (cap) out[0] = '\0';
+    const char *game = getenv("MADEIRA_CFG_GAME");
+    if (cap) out[0] = 0;
+    if (game && *game && madeira_cfg__scan(game, key, out, cap)) return 1;
     if (!madeira_cfg__dir(path, sizeof path - 64)) return 0;
-
-    buf = (char *)malloc(MADEIRA_CFG_MAX);
-    if (!buf) return 0;
     strcat(path, "/" MADEIRA_CFG_FILE);
-    r = madeira_cfg__scan(path, key, out, cap, buf);
-    if (r >= 0) found = r;
-    else
-    {
-        /* No madeira.cfg: the legacy one-value-per-file layout. */
-        path[strlen(path) - strlen(MADEIRA_CFG_FILE)] = '\0';
-        if (strlen(path) + 9 + klen + 4 < sizeof path)
-        {
-            strcat(path, "madeira-"); strcat(path, key); strcat(path, ".txt");
-            if (madeira_cfg__read_file(path, buf, MADEIRA_CFG_MAX) >= 0)
-            {
-                char *nl = strchr(buf, '\n');
-                /* a legacy file is ONE value; multi-line ones (env, dxmt) have their
-                 * own readers and never come through here */
-                if (nl) *nl = '\0';
-                madeira_cfg__trim(buf);
-                if (cap) { strncpy(out, buf, cap - 1); out[cap - 1] = '\0'; }
-                found = 1;
-            }
-        }
-    }
-    game = getenv("MADEIRA_CFG_GAME");   /* set by the app for a library game's own lines; not a madeira.cfg option */
-    if (game && *game && madeira_cfg__scan(game, key, out, cap, buf) == 1) found = 1;
-    free(buf);
-    return found;
+    return madeira_cfg__scan(path, key, out, cap);
 }
 
 /* Convenience: the value as an integer, or `dflt` when unset or not a number. */

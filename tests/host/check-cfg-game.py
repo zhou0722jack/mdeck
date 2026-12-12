@@ -92,7 +92,7 @@ with tempfile.TemporaryDirectory(prefix="madeira-cfg-game-") as tmp:
     legacy.mkdir()
     (legacy / "madeira-pool.txt").write_text("512\n", encoding="utf-8")
     r = run(legacy)
-    check(r["pool"] == "512", "no madeira.cfg: legacy file", r)
+    check(r["pool"] == "<unset>", "no madeira.cfg: legacy file stays inactive", r)
     game.write_text("pool = 384\n", encoding="utf-8")
     r = run(legacy, game=game)
     check(r["pool"] == "384", "no madeira.cfg: game file wins over the legacy file", r)

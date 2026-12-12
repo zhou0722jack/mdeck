@@ -49,8 +49,8 @@ check("madeira_fsr_note_present_size" in winios_src, "Winios.m reports visible d
 check("onChange(of: model.frameGenerationModeLive)" in lib_src
       and "onChange(of: model.vrrModeLive)" in lib_src,
       "LibraryMetrics refreshes immediately on live FrameGen/VRR mode toggles")
-check("OverlayStyle.resolvedFields(entry.overlayFields, migrateV2: shouldMigrateHUD)" in lib_src,
-      "LibraryModel.begin applies legacy key normalization and one-time v2 HUD field migration")
+check("OverlayStyle.resolvedFields(entry.overlayFields, migrateV2: false)" in lib_src,
+      "LibraryModel.begin normalizes aliases without adding fields to an explicit cfg selection")
 
 # 2. 6-language localization parity check
 hud_keys = [

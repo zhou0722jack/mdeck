@@ -1,9 +1,48 @@
 import Foundation
 import SwiftUI
 
+@MainActor private final class PreferenceChanges: ObservableObject {
+    static let shared = PreferenceChanges()
+    private var token: NSObjectProtocol?
+    private init() {
+        token = NotificationCenter.default.addObserver(forName: SettingsFile.changed, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.objectWillChange.send() }
+        }
+    }
+}
+
+@MainActor @propertyWrapper struct ConfigStorage<Value>: DynamicProperty {
+    @ObservedObject private var changes = PreferenceChanges.shared
+    private let fallback: Value
+    private let key: String
+    init(wrappedValue: Value, _ key: String) { fallback = wrappedValue; self.key = key }
+    var wrappedValue: Value {
+        get { ConfigPreferences.standard.object(forKey: key) as? Value ?? fallback }
+        nonmutating set { ConfigPreferences.standard.set(newValue, forKey: key) }
+    }
+    var projectedValue: Binding<Value> { Binding(get: { wrappedValue }, set: { wrappedValue = $0 }) }
+}
+
 @main
 struct MadeiraApp: App {
+    private var failure: String?
     init() {
+        do {
+            let support = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+            let prefixes = ["deck.", "mdeck.steam.", "madeiraLibrary", "madeiraOverlay", "madeira.library."]
+            let names: Set<String> = ["madeiraControlsStyle", "madeiraFrontend", "madeiraJITMethod", "MadeiraDockStartProgram",
+                "steam-game-languages", "steam-dlc-off", "steam-branches", "madeira.steam.lanEnabled", "madeira.steam.lanPeerHost"]
+            let legacy = UserDefaults.standard.dictionaryRepresentation().filter { key, _ in
+                names.contains(key) || prefixes.contains(where: key.hasPrefix) || key.hasSuffix("ShowUninstalled")
+            }
+            let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "135"
+            try SettingsFile.shared.install(build: "135/" + build, support: support,
+                defaults: MadeiraConfig.defaults(steam: GameRecommendations.steamBigPicture.fileText), legacy: legacy)
+        } catch {
+            failure = "Unable to initialize madeira.cfg. Check storage and restart. \(error.localizedDescription)"
+            return
+        }
+        madeira_config_ready()
         // Request attachment immediately, alongside startup initialization and
         // the movie. Do not wait for a scene, component downloads or a Play tap.
         AppEntryJIT.shared.requestAtAppEntry()
@@ -26,10 +65,6 @@ struct MadeiraApp: App {
         if SigningRefresh.enabled { SigningAccountStore.takeIn() }
         // Use one profile before Wine or Steam Cloud reads the prefix.
         ProfileUnification.run()
-        MadeiraConfig.installMdeckRuntimeDefaults()
-        MadeiraConfig.installPerformanceLogDefaults()
-        MadeiraConfig.installMdeckCpuDefaults()
-        GameRecommendations.installSteamRuntimeDefaults(windowsPath: SteamClient.settingsWindowsExecutable)
         SteamClientSignInSync.shared.start()
         // Games and downloads keep going when Madeira leaves the screen (BackgroundRun.swift).
         BackgroundRun.shared.start()
@@ -39,6 +74,7 @@ struct MadeiraApp: App {
 
     var body: some Scene {
         WindowGroup {
+            if let failure { Text(failure) } else {
             DeckThemeHost { DeckStartupRoot { ContentView() } }
                 .environment(\.locale, AppLanguage.locale)
                 .background(InteractionFrameRateInstaller())   // touch frame-rate request (New library grid)
@@ -58,6 +94,18 @@ struct MadeiraApp: App {
                     if JITNetworkShortcut.shared.handle(url) || GameSetupInbox.shared.handle(url) { return }
                     ShortcutRouter.shared.handle(url)
                 }
+                .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+                    SettingsFile.shared.invalidate()
+                    NotificationCenter.default.post(name: SettingsFile.changed, object: nil)
+                    if LibraryModel.shared.current == nil {
+                        LibraryModel.shared.reloadSettings()
+                        InputSettings.shared.reload()
+                        TouchControlsModel.shared.reload()
+                        GestureZonesModel.shared.reload()
+                        DeckAppearance.shared.reload()
+                    }
+                }
+            }
         }
     }
 }

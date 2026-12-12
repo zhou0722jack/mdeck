@@ -133,9 +133,9 @@ struct SettingsPageView: View {
     @State private var sheet: SettingsSheet?
     @State private var refresh = 0
     @ObservedObject private var liquidMetal = LiquidMetalSetting.shared
-    @AppStorage(LibraryGridArm.key) private var zoomableGrid = false
-    @AppStorage(GridZoomHapticPlayer.key) private var zoomHaptics = true
-    @AppStorage(TouchControlStyle.key) private var controlStyle = "glass"
+    @ConfigStorage(LibraryGridArm.key) private var zoomableGrid = false
+    @ConfigStorage(GridZoomHapticPlayer.key) private var zoomHaptics = true
+    @ConfigStorage(TouchControlStyle.key) private var controlStyle = "glass"
     @State private var developerUI = !FrontendChoice.preferNew
     @State private var restartNotice = false
 
@@ -164,6 +164,9 @@ struct SettingsPageView: View {
     @ViewBuilder private var content: some View {
         switch page {
         case .steam:
+            if SteamOwnedLibrary.enabled {
+                Section("下载") { SteamCDNSettingsRows() }
+            }
             Section {
                 NavigationLink("Steam game settings") {
                     LibraryDetail(entry: SteamClient.settingsEntry, play: { _ in }, scope: .steamGlobal)
@@ -188,6 +191,7 @@ struct SettingsPageView: View {
         case .appearance: appearance
         case .advanced:
             Section {
+                SteamConnectivityTest()
                 LogAnalyzerLink()
                 AddressSpaceScanLink()
                 // ClaudeHelp.swift: the fixes guide, logs and madeira.cfg to a chat.

@@ -63,8 +63,8 @@ struct EpicGamesSection: View {
     let open: (LibraryEntry) -> Void
     @ObservedObject private var epic = EpicLibrary.shared
     @ObservedObject private var library = LibraryModel.shared
-    @AppStorage("madeiraLibraryHideEpic") private var hidden = false
-    @AppStorage("madeiraEpicShowUninstalled") private var showUninstalled = true
+    @ConfigStorage("madeiraLibraryHideEpic") private var hidden = false
+    @ConfigStorage("madeiraEpicShowUninstalled") private var showUninstalled = true
     /// In the zoomable grid the section sits in a collection view cell: the grid's page attaches EpicSheets (LibraryGridPage.swift).
     var inGrid = false
     @ObservedObject private var sheets = LibraryStoreSheets.shared

@@ -4,7 +4,7 @@
 1. Swift: compiles the production MadeiraConfig (app/Madeira/MadeiraConfig.swift)
    with HOME pointed at a scratch directory and checks MadeiraConfig.set():
    it keeps comments and other keys, replaces earlier lines for the key,
-   removes a key for nil, migrates legacy madeira-*.txt files before creating
+   removes a key for nil, ignores legacy madeira-*.txt files before creating
    madeira.cfg, and MadeiraConfig.flag() reads env.NAME lines. With the
    production SyncEngine (Library.swift): no key is Fastsync (the default);
    Fastsync removes both keys; Madsync writes inproc-sync = 1 and removes
@@ -56,11 +56,11 @@ let docs = MadeiraConfig.documents!
 try? FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
 let cfg = docs.appendingPathComponent("madeira.cfg")
 
-// No madeira.cfg, one legacy file: set() migrates it first, so it is not hidden.
+// No madeira.cfg, one legacy file: old settings must not come back.
 try! "2048\n".write(to: docs.appendingPathComponent("madeira-vram-mb.txt"), atomically: true, encoding: .utf8)
 expect(!MadeiraConfig.present, "no madeira.cfg at the start")
 expect(MadeiraConfig.set("swap-mb", "1024"), "set() creates madeira.cfg")
-expect(MadeiraConfig.get("vram-mb") == "2048" && MadeiraConfig.get("swap-mb") == "1024", "legacy value migrated, new key written")
+expect(MadeiraConfig.get("vram-mb") == nil && MadeiraConfig.get("swap-mb") == "1024", "legacy value ignored, new key written")
 
 // Comments and other keys survive; the key's earlier lines are replaced.
 try! "# my notes\nswap-mb = 4096\nwx = 1\nswap-mb=2048\nenv.MADEIRA_PROMOTE = 0\n".write(to: cfg, atomically: true, encoding: .utf8)
@@ -301,7 +301,8 @@ exit(failed == 0 ? 0 : 1)
 
 with tempfile.TemporaryDirectory() as tmp:
     sp = Path(tmp) / 'settings.swift'
-    sp.write_text(swift)
+    sp.write_text(swift.replace('FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first',
+                                'URL(fileURLWithPath: ProcessInfo.processInfo.environment["HOME"]! + "/Documents")'))
     home = Path(tmp) / 'home'
     home.mkdir()
     env = dict(os.environ, HOME=str(home), CFFIXED_USER_HOME=str(home))
@@ -316,25 +317,25 @@ display = lib[lib.index('struct DisplayRateSettings: View'):lib.index('struct Ru
 engine = block(lib, 'enum SyncEngine: String, CaseIterable, Identifiable')
 detail = lib[lib.index('struct LibraryDetail: View'):lib.index('struct RuntimeMemorySyncSettings: View')]
 check('Toggle("Performance logging"' in detail and 'PerformanceLogSettings.enabled(global: MadeiraConfig.all(), profile: bcd.configText)' in detail
-      and 'PerformanceLogSettings.text(file.text, enabled: enabled)' in detail
+      and 'PerformanceLogSettings.text(previous, enabled: enabled)' in detail
       and '.accessibilityIdentifier("steam-performance-logging")' in detail,
       'Steam advanced settings read and persist the standalone performance preset')
 check('Toggle("Steam performance diagnostics"' in detail
       and 'SteamSurfaceLogSettings.enabled(global: MadeiraConfig.all(), profile: bcd.configText)' in detail
-      and 'SteamSurfaceLogSettings.text(file.text, enabled: enabled)' in detail
+      and 'SteamSurfaceLogSettings.text(previous, enabled: enabled)' in detail
       and '.accessibilityIdentifier("steam-surface-performance-logging")' in detail,
       'Steam advanced settings expose independent surface diagnostics')
 check('Toggle("Steam allocation and retry diagnostics"' in detail
       and 'SteamAllocationLogSettings.enabled(global: MadeiraConfig.all(), profile: bcd.configText)' in detail
-      and 'SteamAllocationLogSettings.text(file.text, enabled: enabled)' in detail
+      and 'SteamAllocationLogSettings.text(previous, enabled: enabled)' in detail
       and '.accessibilityIdentifier("steam-allocation-performance-logging")' in detail,
       'Steam advanced settings expose independent allocation/retry diagnostics')
-check('Toggle("CEF hotspot capture"' in detail and 'SteamHotspotSettings.text(file.text, enabled: enabled)' in detail
+check('Toggle("CEF hotspot capture"' in detail and 'SteamHotspotSettings.text(previous, enabled: enabled)' in detail
       and '.accessibilityIdentifier("steam-cef-hotspot-capture")' in detail
       and 'Button("Stop CEF hotspot capture") { winios_hotspot_stop() }' in detail,
       'Steam advanced settings expose finite hotspot capture and a manual stop action')
 app_source = (root / 'app/Madeira/MadeiraApp.swift').read_text()
-check(app_source.index('MadeiraConfig.installMdeckRuntimeDefaults()') < app_source.index('MadeiraConfig.installPerformanceLogDefaults()')
+check(app_source.index('try SettingsFile.shared.install') < app_source.index('MadeiraConfig.defaults(steam:')
       < app_source.index('SteamClientSignInSync.shared.start()'), 'sampling defaults initialize before runtime startup')
 apply_env = block(lib, 'func applyEnvironment()')
 entry = block(lib, 'struct LibraryEntry: Codable, Identifiable')
@@ -360,7 +361,7 @@ check('if SyncEngine.current == .fastsync {' in apply_env and 'setenv("MADEIRA_F
 check('static let swapChoices = [0, 1024, 2048, 3072, 4096]' in settings and 'mb > 0 ? String(mb) : nil' in settings,
       'swap tier: Off removes swap-mb after the initial 4 GB seed')
 startup = (root / 'app/Madeira/MadeiraApp.swift').read_text()
-check(startup.index('MadeiraConfig.installMdeckRuntimeDefaults()') < startup.index('SteamOwnedLibrary.shared.start()'),
+check(startup.index('try SettingsFile.shared.install') < startup.index('SteamOwnedLibrary.shared.start()'),
       'selected runtime defaults are installed before frontend and library startup')
 check('@State private var hold = ProMotionIntent.holdMaximum' in display
       and 'MadeiraConfig.set("env.MADEIRA_PROMOTE", on ? "1" : nil)' in display, 'display-rate hold writes env.MADEIRA_PROMOTE')

@@ -57,11 +57,7 @@ enum BCDLaunch {
             for name in GPUCards.identityNames { unsetenv(name) }
         }
         // The game's own settings (GameProfiles.swift).
-        if let p = profile, p.hasSettings, let u = p.url {
-            setenv("MADEIRA_CFG_GAME", u.path, 1)
-        } else {
-            unsetenv("MADEIRA_CFG_GAME")
-        }
+        MadeiraConfig.stage(profile: profile?.text ?? "")
         if dxmtExtra.isEmpty { unsetenv("MADEIRA_DXMT_EXTRA") }
         else { setenv("MADEIRA_DXMT_EXTRA", dxmtExtra.joined(separator: ";"), 1)   /* DXMT splits on ";" */ }
     }
@@ -107,8 +103,7 @@ enum BCDLaunch {
         }
         let steamPath = SteamClient.settingsWindowsExecutable
         let canInheritSteam = entry.desktop != true
-            && entry.steamClientAppID != nil
-            && entry.steamUseGlobalSettings == false
+            && ((entry.steamClientAppID != nil && entry.steamUseGlobalSettings == false) || entry.steamAppID != nil)
             && path.caseInsensitiveCompare(steamPath) != .orderedSame
         guard canInheritSteam else {
             return ResolvedGPU(
@@ -135,7 +130,7 @@ enum BCDLaunch {
     /// A start from upstream's library: this game's madeira-bcd options. The
     /// FPS limit is the entry's (upstream's FPS picker, which offers 40 FPS too).
     static func applyLibrary(_ entry: LibraryEntry) {
-        MadeiraConfig.setSteamBaseProfileURL(nil)
+        MadeiraConfig.stage()
         if entry.desktop == true {
             applyExtras(avx: false, wineVCRT: false, nvidia: false, profile: nil)
             return
@@ -146,24 +141,17 @@ enum BCDLaunch {
         // (steamUseGlobalSettings == false), layer Steam's own base GameProfile
         // underneath the game's settings so CEF/memory/FEX base lines are kept
         // while any key set by the game still wins.
-        var hasSteamBase = false
-        if entry.steamClientAppID != nil,
-           path.caseInsensitiveCompare(SteamClient.settingsWindowsExecutable) != .orderedSame {
-            let steamBase = GameProfile(windowsPath: SteamClient.settingsWindowsExecutable)
-            if steamBase.hasSettings, let baseURL = steamBase.url {
-                MadeiraConfig.setSteamBaseProfileURL(baseURL)
-                hasSteamBase = true
-            }
-        }
+        let hasSteamBase = (entry.steamClientAppID != nil || entry.steamAppID != nil) && profile.scope != "steam"
         // A chosen card replaces both NVIDIA switches; customized Steam games
         // inherit unset Steam GPU switches through resolvedGPU(for:).
         let gpu = resolvedGPU(for: entry)
         let card = gpu.card
         let nvidia = gpu.nvidia
         let olderNvidia = gpu.olderNvidia
-        applyExtras(avx: LibraryPrefs.avx(path), wineVCRT: LibraryPrefs.wineVCRT(path),
+        applyExtras(avx: LibraryPrefs.avx(path, steam: hasSteamBase), wineVCRT: LibraryPrefs.wineVCRT(path, steam: hasSteamBase),
                     nvidia: nvidia, olderNvidia: olderNvidia, card: card, profile: profile)
-        applyJapanese(LibraryPrefs.japanese(path))
+        if hasSteamBase { MadeiraConfig.stage(profile: profile.text, steam: SettingsFile.shared.text("steam")) }
+        applyJapanese(LibraryPrefs.japanese(path, steam: hasSteamBase))
         if let appID = entry.steamAppID ?? entry.steamClientAppID {
             if let card { D3D9Identity.syncGamePrefs(appID: appID, card: card) }
             else { D3D9Identity.syncGamePrefs(appID: appID, olderNvidia: olderNvidia) }
@@ -190,7 +178,7 @@ enum BCDLaunch {
     /// real suspension can deadlock a game that suspends a thread holding a lock
     /// Madeira's own code needs, so it stays off for everything else.
     static func realSuspend(_ entry: LibraryEntry?) -> (value: String, source: String)? {
-        if let entry, entry.desktop != true, let on = LibraryPrefs.realSuspend(entry.settingsWindowsPath) {
+        if let entry, entry.desktop != true, let on = LibraryPrefs.realSuspend(entry.settingsWindowsPath, steam: entry.steamClientAppID != nil || entry.steamAppID != nil) {
             return (on ? "1" : "0", "this game's switch")
         }
         if let v = MadeiraConfig.get("real-suspend")?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty {

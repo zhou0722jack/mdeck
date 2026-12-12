@@ -137,7 +137,6 @@ enum SteamSignIn {
 func wine_process_is_running()->Int32{0}
 func wineserver_is_running()->Int32{0}
 enum SteamClient { static let clientDirectory="Program Files/Steam Client" }
-enum MadeiraConfig { static func get(_ key:String)->String?{nil} }
 enum SteamLog { static func event(_ value:String){}; static func trace(_ value:@autoclosure ()->String){} }
 @MainActor final class SteamOwnedLibrary {
     static let shared=SteamOwnedLibrary()
@@ -152,6 +151,7 @@ enum SteamLog { static func event(_ value:String){}; static func trace(_ value:@
         'SteamSession.swift', 'SteamConnection.swift', 'SteamCMSession.swift', 'CMServerList.swift',
         'SteamProtocol.swift', 'SteamMessageCodec.swift', 'LicenseListBox.swift']]
     actual_cm.append(APP / 'SwiftSteam/Content/SteamLANPeer.swift')
+    actual_cm.append(APP / 'MadeiraConfig.swift')
     actual_cm.append(APP / 'SwiftSteam/Content/ContentDecryptor.swift')
     bridge_header = temp / 'SteamContentBridge.h'
     bridge_header.write_text('#include "' + str(APP / 'SwiftSteam/lzma_shim.h') + '"\n')

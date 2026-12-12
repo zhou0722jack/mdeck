@@ -471,8 +471,8 @@ struct SteamGamesSection: View {
     @ObservedObject private var library = LibraryModel.shared
     @Environment(\.scenePhase) private var scenePhase
     // Collapsed state of the installed games (the Steam title) and of Not installed.
-    @AppStorage("madeiraLibraryHideInstalled") private var hideInstalled = false
-    @AppStorage("madeiraSteamShowUninstalled") private var showUninstalled = true
+    @ConfigStorage("madeiraLibraryHideInstalled") private var hideInstalled = false
+    @ConfigStorage("madeiraSteamShowUninstalled") private var showUninstalled = true
     @State private var selected: SteamGameSelection?
     @State private var showSignIn = false
     @State private var showWorkshop = false

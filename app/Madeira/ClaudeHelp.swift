@@ -71,10 +71,9 @@ enum ClaudeHelp {
             if (try? gameText(entry).write(to: file, atomically: true, encoding: .utf8)) != nil { out.append(file) }
         }
         // Chats take .txt files more readily than .cfg ones.
-        let cfg = docs.appendingPathComponent(MadeiraConfig.fileName)
         let cfgCopy = folder.appendingPathComponent("madeira.cfg.txt")
-        if let text = try? String(contentsOf: cfg, encoding: .utf8),
-           (try? ("# Documents/madeira.cfg (global settings)\n" + text).write(to: cfgCopy, atomically: true, encoding: .utf8)) != nil {
+        let text = SettingsFile.shared.text("global")
+        if (try? ("# Documents/madeira.cfg (global settings)\n" + text).write(to: cfgCopy, atomically: true, encoding: .utf8)) != nil {
             out.append(cfgCopy)
         }
         // The logs are shared where they are: they can be tens of MB.

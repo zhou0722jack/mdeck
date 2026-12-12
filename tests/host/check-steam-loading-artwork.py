@@ -36,14 +36,16 @@ assert 'metal' not in predicate and 'g_surface_present_count' not in predicate
 library = (APP / 'Library.swift').read_text()
 assert 'drawn: winios_window_has_visible_frame(window.hwnd) != 0' in library
 assert 'steamLoading.observe(DeckSteamNativeFrames.snapshot())' in library
-reveal = library.index('if steamLoading.phase == .revealing && launching')
-assert library.index('showGameView(reason: "steam-target-first-frame")', reveal) < library.index('if !steamLoading.presented', reveal)
+reveal = library.index('func revealSession(request:')
+assert library.index('showGameView(reason: "steam-target-first-frame")', reveal) < library.index('TouchControlsHost.attach()', reveal)
 startup = (APP / 'DeckStartup.swift').read_text()
+assert startup.index('revealSession(requestID, session, manual)') < startup.index('phase = .revealing')
+assert 'launchRequest == request' in library and 'current == session' in library
 assert '.opacity(layerOpacity)' in startup and 'completionCriteria: .removed' in startup
 assert 'launch.completeReveal(id)' in startup and '.task(id: launch.phase)' in startup
 content = (APP / 'ContentView.swift').read_text()
 assert 'if steamLoading.presented && !steamJIT.showSetup' in content
-assert 'return JITCoordinator.shared.showSetup ? nil : super.hitTest(point, with: event)' in content
+assert 'if JITCoordinator.shared.showSetup { return nil }' in content
 assert 'if let steamRequest, !steamPreparation.permitsLaunch(steamRequest)' in content
 
 main = r'''

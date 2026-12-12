@@ -64,6 +64,7 @@ struct GameSetup {
         "folderBytes", "metadataChecked", "metadataRevision", "desktop", "steamAppID",
         "steamMetadataInstall", "gogProductID", "itchGameID", "epicAppName", "eaOfferID",
         "config", "avx", "reportNVIDIA", "controlLayout", "workingDirectory", "liveLogs",
+        "settingsBase", "steamSettingsPath", "steamClientAppID", "steamUseGlobalSettings",
     ]
     /// Fields that only mean something for the same Steam game: its chosen program.
     static let sameGameKeys: Set<String> = [
@@ -326,10 +327,11 @@ extension GameSetup {
         }
         if !controls { updated.controlLayout = entry.controlLayout }
         else if updated.controls != nil { updated.controlLayout = nil }   // a layout of this device's would take the edits
+        if entry.steamAppID != nil { updated.steamUseGlobalSettings = false }
         try updated.validate()
         let path = entry.windowsPath
         let profile = GameProfile(windowsPath: path)
-        profile.text = config
+        guard profile.write(config) else { throw CocoaError(.fileWriteUnknown) }
         LibraryPrefs.applySharedSwitches(switches, for: path)
         var written = 0
         if applyIni {

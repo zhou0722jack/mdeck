@@ -84,8 +84,7 @@ print("label=" + GameIniFiles.label("users/steamuser/Documents/My Games/FalloutN
                          gameFolder: "Program Files (x86)/Steam/steamapps/common/Fallout New Vegas"))
 print("folder=" + GameIniFiles.gameFolder(relativePath: "Games/NV/FalloutNV.exe", isDirectory: false) + "|" +
       GameIniFiles.gameFolder(relativePath: "Games/NV", isDirectory: true))
-let defaults = UserDefaults(suiteName: "check-ini-editor")!
-defaults.removePersistentDomain(forName: "check-ini-editor")
+let defaults = ConfigPreferences.standard
 GameIniFiles.add("x/A.ini", for: "C:\\Game", defaults: defaults)
 GameIniFiles.add("x/a.ini", for: "c:\\game", defaults: defaults)
 GameIniFiles.add("x/B.ini", for: "C:\\Game", defaults: defaults)
@@ -109,9 +108,12 @@ else:
         model = foundation.replace('import SwiftUI\n', '')
         (temporary / 'GameIniFiles.swift').write_text(model)
         (temporary / 'main.swift').write_text(main_swift)
+        (temporary / 'MadeiraConfig.swift').write_text((app / 'MadeiraConfig.swift').read_text().replace(
+            'FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first',
+            'URL(fileURLWithPath: CommandLine.arguments[1]).deletingLastPathComponent()'))
         binary = temporary / 'ini'
         subprocess.run([compiler, '-swift-version', '5', str(temporary / 'GameIniFiles.swift'), str(temporary / 'main.swift'),
-                        str(app / 'Localization.swift'), '-o', str(binary)], check=True)
+                        str(app / 'Localization.swift'), str(temporary / 'MadeiraConfig.swift'), '-o', str(binary)], check=True)
         drive = temporary / 'drive_c'
         (drive / 'users/steamuser/Documents/My Games/FalloutNV').mkdir(parents=True)
         (drive / 'users/steamuser/Documents/My Games/FalloutNV/Fallout.ini').write_text('a=1\n')

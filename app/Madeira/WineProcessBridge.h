@@ -5,6 +5,10 @@
 extern "C" {
 #endif
 
+void madeira_config_ready(void);
+void madeira_config_export(const char *name, const char *value);
+void madeira_config_end(void);
+
 typedef enum {
     MADEIRA_GRAPHICS_PROFILE_NONE = 0,
     MADEIRA_GRAPHICS_PROFILE_STEAM_BASE,

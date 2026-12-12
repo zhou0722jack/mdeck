@@ -136,6 +136,7 @@ with tempfile.TemporaryDirectory() as tmp:
     exe = tmp / 'check'
     build = subprocess.run([SWIFTC, '-parse-as-library', '-swift-version', '5', '-o', str(exe),
                             str(steam / 'Content/SteamLANPeer.swift'), str(steam / 'Proto/SteamProtoMessages.swift'),
+                            str(steam.parent / 'MadeiraConfig.swift'), str(steam.parent / 'Localization.swift'),
                             str(steam / 'Core/SteamError.swift'), str(tmp / 'stub.swift'), str(tmp / 'main.swift')],
                            capture_output=True, text=True)
     if build.returncode != 0:

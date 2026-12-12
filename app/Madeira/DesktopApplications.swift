@@ -326,8 +326,9 @@ enum DesktopApplications {
                       relative.lowercased() != "program files/steam client/steam.exe" else { continue }
                 let target = windowsPath(relative)
                 if launchable(target, drive: drive) {
-                    put(App(name: name, target: target, arguments: entry["arguments"] as? String ?? "",
-                            workingDirectory: entry["workingDirectory"] as? String ?? ""))
+                    let profile = try? LibraryEntry.fromMetadata(entry)
+                    put(App(name: name, target: target, arguments: profile?.arguments ?? "",
+                            workingDirectory: profile?.workingDirectory ?? ""))
                 }
             }
         } else if fm.fileExists(atPath: libraryFile.path) { reliable = false }

@@ -95,13 +95,11 @@ say("outside", DockStartProgram.apply(launcher: launcher, program: "../Other Gam
 say("steam", DockStartProgram.apply(launcher: launcher, program: nil, folder: folder))
 say("after", DockStartProgram.apply(launcher: launcher, program: nil, folder: folder))
 
-let defaults = UserDefaults(suiteName: "madeira-dock-start-program-test")!
-defaults.removePersistentDomain(forName: "madeira-dock-start-program-test")
+let defaults = ConfigPreferences.standard
 DockStartProgram.setChosen(22380, "FalloutNV.exe", defaults: defaults)
 DockStartProgram.setChosen(49520, "Binaries/Win32/Borderlands2.exe", defaults: defaults)
 DockStartProgram.setChosen(49520, nil, defaults: defaults)
 print("stored=\(DockStartProgram.chosen(22380, defaults: defaults) ?? "nil"),\(DockStartProgram.chosen(49520, defaults: defaults) ?? "nil")")
-defaults.removePersistentDomain(forName: "madeira-dock-start-program-test")
 '''
 
 with tempfile.TemporaryDirectory(prefix='madeira-dock-start-program-') as directory:
@@ -113,9 +111,12 @@ with tempfile.TemporaryDirectory(prefix='madeira-dock-start-program-') as direct
         print('SKIP: Swift compiler unavailable locally; macOS CI runs this check with --require-swift')
     else:
         (temporary / 'main.swift').write_text(main_swift)
+        (temporary / 'MadeiraConfig.swift').write_text((app / 'MadeiraConfig.swift').read_text().replace(
+            'FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first',
+            'URL(fileURLWithPath: CommandLine.arguments[1]).deletingLastPathComponent()'))
         binary = temporary / 'dockstartprogram'
         subprocess.run([compiler, '-swift-version', '5', str(app / 'DockStartProgram.swift'), str(temporary / 'main.swift'),
-                        '-o', str(binary)], check=True)
+                        str(app / 'Localization.swift'), str(temporary / 'MadeiraConfig.swift'), '-o', str(binary)], check=True)
         game = temporary / 'Fallout New Vegas'
         (game / 'bin').mkdir(parents=True)
         (game / 'FalloutNVLauncher.exe').write_text('launcher')

@@ -81,6 +81,7 @@ def block(source, start_marker):
 
 # ---------------------------------------------------------------- Part A
 library_swift = [
+    'SwiftSteam/Content/SteamCDN.swift',
     'SteamInstall.swift', 'SteamOwnedLibrary.swift', 'SteamDownloadBackground.swift', 'SteamGames.swift',
     'SwiftSteam/Core/CMServerList.swift', 'SwiftSteam/Core/LicenseListBox.swift', 'SwiftSteam/Core/SteamCMSession.swift',
     'SwiftSteam/Core/SteamConnection.swift', 'SwiftSteam/Core/SteamMessageCodec.swift', 'SwiftSteam/Core/SteamProtocol.swift',
@@ -206,6 +207,19 @@ relative_root = re.search(r'static let relativeRoot = "([^"]+)"', runtime).group
 require(sources['SteamInstall.swift'].count(f'"{relative_root}/steamapps"') == 1,
         "downloads go into Madeira Dock's own Steam library folder (SteamRuntimeFiles.relativeRoot + /steamapps)")
 downloader = sources['SwiftSteam/Content/DepotDownloader.swift']
+settings_page = (app / 'SettingsPages.swift').read_text()
+settings_rows = (app / 'Onboarding.swift').read_text()
+library = (app / 'Library.swift').read_text()
+require('Section("下载") { SteamCDNSettingsRows() }' in settings_page and 'SteamCDNSettingsRows()' in settings_rows
+        and 'LabeledContent("下载地区")' in settings_rows and 'SteamRegionPicker(selection: settings.cell)' in settings_rows
+        and 'SteamDownloadRegion.search(query)' in settings_rows and 'save(String(region.id))' in settings_rows
+        and 'save("")' in settings_rows and 'SteamCDNSettings.save(cell: value)' in settings_rows
+        and 'save(draft)' in settings_rows and 'SettingsFile.changed' in settings_rows
+        and 'SteamDownloadRegions.json in Resources */,' in project
+        and 'SteamAccountSettingsView()' in (app / 'DeckSteamCatalog.swift').read_text()
+        and 'SteamAccountSettingsView()' in library and 'isSteamGlobal, deckSelectedPage == .display' in library
+        and 'Section("下载") { SteamCDNSettingsRows() }' in library,
+        'Steam settings and both account sheets share the same region menu, automatic reset and config refresh')
 require('SteamLog.event("[steam-depot] install begin' in downloader and 'depot-key refused' in downloader, 'the download logs App IDs and depot IDs')
 require(not re.search(r'LibraryFlags|MADEIRA_STEAM_[A-Z_]+', downloader), 'the downloader has no switches of its own')
 require('app.installDepots(ownedDLC: ownedDLC)' in downloader and 'dlcAppID: dlcApps[plan.depotID]' in downloader,
@@ -229,7 +243,16 @@ try:
         return e.update(data) + e.finalize()
 except ImportError:
     def _openssl(args, data):
-        return subprocess.run(['openssl', 'enc'] + args, input=data, capture_output=True, check=True).stdout
+        if sys.platform == 'darwin':
+            import ctypes as c
+            crypt = c.CDLL('/usr/lib/system/libcommonCrypto.dylib').CCCrypt
+            key = bytes.fromhex(args[args.index('-K') + 1])
+            iv = bytes.fromhex(args[args.index('-iv') + 1]) if '-iv' in args else None
+            buf, written = c.create_string_buffer(len(data)), c.c_size_t()
+            assert crypt(int('-d' in args), 0, 0 if iv else 2, key, len(key), iv,
+                         data, len(data), buf, len(buf), c.byref(written)) == 0
+            return buf.raw[:written.value]
+        return subprocess.run(['openssl', 'enc'] + args, input=data, capture_output=True, check=True, timeout=10).stdout
     def aes_ecb(key, data, decrypt=False):
         return _openssl(['-aes-256-ecb', '-nopad', '-K', key.hex()] + (['-d'] if decrypt else []), data)
     def aes_cbc_encrypt(key, iv, data):
@@ -252,8 +275,13 @@ def steam_encrypt(key, data, pad_nul=False):
 def container(kind, data):
     """One of Steam's chunk containers around already-final bytes."""
     if kind == 'zstd':
-        from compression import zstd
-        frame = zstd.compress(data)
+        try:
+            from compression import zstd
+            frame = zstd.compress(data)
+        except ImportError:
+            # Older system Python: single-segment Zstandard frame, one raw block.
+            assert 256 <= len(data) < 65536
+            frame = b'\x28\xb5\x2f\xfd\x60' + struct.pack('<H', len(data) - 256) + ((len(data) << 3) | 1).to_bytes(3, 'little') + data
         # header: magic + crc32; footer (15 bytes): crc32 + decompressed size + 4 bytes + 'zsv'
         return b'VSZa' + struct.pack('<I', zlib.crc32(data)) + frame + struct.pack('<II', zlib.crc32(data), len(data)) + bytes(4) + b'zsv'
     if kind == 'lzma':
@@ -407,6 +435,7 @@ class State:
         self.refuse_manifests = False       # every manifest request answers 401
         self.refuse_first_manifest = False  # the first manifest request of each depot answers 401
         self.refused_once = set()
+        self.redirect_hits = 0
 
     def reset_counters(self):
         with self.lock:
@@ -424,6 +453,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         server, state = self.server, self.server.state
         path, _, query = self.path.partition('?')
         parts = path.strip('/').split('/')
+        if server.mode == 'redirect':
+            self.send_response(302)
+            self.send_header('Location', state.redirect_target + '/unexpected')
+            self.end_headers()
+            return
+        if path == '/unexpected':
+            with state.lock: state.redirect_hits += 1
+            return self.reply(403)
         if server.mode == 'dead':
             return self.reply(503)
         if query != f'auth={state.auth}':
@@ -540,19 +577,15 @@ import Foundation
 import FoundationNetworking
 #endif
 
-nonisolated(unsafe) var loggedEvents: [String] = []
+nonisolated(unsafe) private var events: [String] = []
+private let logLock = NSLock()
+var loggedEvents: [String] { logLock.lock(); defer { logLock.unlock() }; return events }
 enum SteamLog {
     static func trace(_ m: @autoclosure () -> String) {}
-    static func event(_ m: String) { loggedEvents.append(m) }
+    static func event(_ m: String) { logLock.lock(); events.append(m); logLock.unlock() }
 }
 enum SteamSignIn {
     static func flag(_ name: String, default fallback: Bool) -> Bool { getenv(name).map { String(cString: $0) != "0" } ?? fallback }
-}
-// madeira.cfg for SteamLanguage: the setting starts at English, whatever the host's locale.
-nonisolated(unsafe) var configValues: [String: String] = ["env.MADEIRA_STEAM_LANGUAGE": "english"]
-enum MadeiraConfig {
-    static func get(_ key: String) -> String? { configValues[key] }
-    @discardableResult static func set(_ key: String, _ value: String?) -> Bool { configValues[key] = value; return true }
 }
 enum SteamRuntimeFiles {
     static let relativeRoot = "RELATIVE_ROOT"
@@ -593,6 +626,9 @@ func le(_ v: UInt32) -> [UInt8] { [UInt8(v & 0xff), UInt8(v >> 8 & 0xff), UInt8(
     var refused: Set<UInt32> = []
     var requestCode: UInt64 = 0
     var authToken = ""
+    var publicHosts = Set<String>()
+    var emptyAnswer = false
+    var refusePublic = false
     var keyRequests: [(depot: UInt32, app: UInt32)] = []
     var codeRequests: [(app: UInt32, depot: UInt32, gid: UInt64)] = []
     var authRequests: [(depot: UInt32, host: String, app: UInt32)] = []
@@ -691,6 +727,10 @@ func le(_ v: UInt32) -> [UInt8] { [UInt8(v & 0xff), UInt8(v >> 8 & 0xff), UInt8(
         }
         return [message(out.data)]
     }
+    func callServiceMethodWithResult(method: SteamServiceMethod, body: Data, timeout: TimeInterval) async throws -> (eresult: Int32, body: Data) {
+        let answer = try await callServiceMethod(method: method, body: body, timeout: timeout)
+        return (refusePublic && method == .getCDNAuthToken && timeout == 4 ? 15 : 1, answer)
+    }
     func callServiceMethod(method: SteamServiceMethod, body: Data, timeout: TimeInterval) async throws -> Data {
         var d = ProtobufDecoder(body); var out = ProtobufEncoder()
         switch method {
@@ -715,7 +755,8 @@ func le(_ v: UInt32) -> [UInt8] { [UInt8(v & 0xff), UInt8(v >> 8 & 0xff), UInt8(
                 else { try d.skip(wireType: tag.wireType) }
             }
             authRequests.append((depot, host, app))
-            out.writeString(fieldNumber: 1, value: authToken)
+            if publicHosts.contains(host) { return emptyAnswer ? Data() : Data([0x0a, 0]) }
+            out.writeString(fieldNumber: 1, value: authToken == "scoped" ? "fixture-\(steamID)-\(host)-\(app)-\(depot)" : authToken)
         default: throw SteamError.invalidMessage
         }
         return out.data
@@ -1075,6 +1116,7 @@ func packageBuffer(apps: [UInt32], depots: [UInt32]) -> Data {
 }
 
 @MainActor func install(_ fx: [String: Any], phase: String) async throws {
+    if phase == "refused" || phase == "token-refresh" { require(SteamCDNSettings.save(chunks: 1), "serial refusal fixture") }
     let tmp = URL(fileURLWithPath: fx["tmp"] as! String)
     let drive = tmp.appendingPathComponent("drive_c")
     let steamApps = SteamInstallPaths.steamApps(drive: drive)
@@ -1180,10 +1222,12 @@ func packageBuffer(apps: [UInt32], depots: [UInt32]) -> Data {
     @MainActor static func main() async {
         setvbuf(stdout, nil, _IONBF, 0)
         let args = CommandLine.arguments
+        MadeiraConfig.set(SteamLanguage.configKey, "english")
         guard args.count >= 3, let raw = FileManager.default.contents(atPath: args[2]),
               let fx = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] else { print("FAIL: fixture"); exit(2) }
         do {
-            if args[1] == "units" { try await units(fx) } else { try await install(fx, phase: args[1]) }
+            if args[1] == "cdn" { try await cdnChecks(fx) }
+            else if args[1] == "units" { try await units(fx) } else { try await install(fx, phase: args[1]) }
         } catch {
             print("FAIL: \(args[1]) threw \(error)"); failures += 1
         }
@@ -1212,13 +1256,9 @@ if sys.platform != 'darwin':
     # F_NOCACHE and F_RDAHEAD are Darwin's fcntl read hints; Linux reads the same bytes without them.
     for hint in ('        _ = fcntl(fd, F_NOCACHE, 1)\n', '        _ = fcntl(fd, F_RDAHEAD, 1)\n'):
         downloader_host = downloader_host.replace(hint, '')
-    # swift-corelibs-foundation's URLSession.data(from:) sometimes never returns once its task
-    # is cancelled (the interrupt phase hung about one run in four), where Apple's throws
-    # URLError.cancelled. Fetch outside the group's cancellation; the sibling chunks still
-    # stop at their next cancellation check.
-    downloader_host = downloader_host.replace(
-        '        let (data, response) = try await http.data(from: url)\n',
-        '        let (data, response) = try await Task.detached { try await http.data(from: url) }.value\n', 1)
+# No HTTPS request can leave the process. Only loopback goes to the real URLSession.
+assert downloader_host.count('try await http.data(for:') == 1
+downloader_host = downloader_host.replace('try await http.data(for:', 'try await FixtureNetwork.load(http, request:')
 fetcher_source = sources['SwiftSteam/Library/SteamLibraryFetcher.swift']
 require('encoder.writeString(fieldNumber: 4, value: branch)' in downloader and 'branch: depot.hasOwnManifest(app.branch) ? app.branch : nil' in downloader
         and 'buildID: app.branchBuildID' in downloader and 'betaKey: app.branch' in downloader,
@@ -1269,12 +1309,21 @@ try:
         'var status = Status.satisfied }; var currentPath = Path(); func start(queue: DispatchQueue) {} }\n#endif\n') + dock_head + dock_body)
     (work / 'owned.swift').write_text('import Foundation\n' + owned_game + playtime_source)
     (work / 'downloader.swift').write_text(downloader_host)
-    production = [steam / 'Proto/SteamProtoMessages.swift', steam / 'Core/SteamError.swift', steam / 'Core/SteamProtocol.swift',
+    (work / 'MadeiraConfig.swift').write_text((app / 'MadeiraConfig.swift').read_text().replace(
+        'FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first',
+        'URL(fileURLWithPath: CommandLine.arguments[2]).deletingLastPathComponent().appendingPathComponent("Documents")'))
+    cdn_source = (steam / 'Content/SteamCDN.swift').read_text()
+    marker = 'session = URLSession(configuration: config, delegate: self, delegateQueue: nil)'
+    assert cdn_source.count(marker) == 1
+    (work / 'SteamCDN.swift').write_text(cdn_source.replace(marker, 'config.protocolClasses = [PublicFixtureProtocol.self]\n        ' + marker))
+    production = [work / 'MadeiraConfig.swift', work / 'SteamCDN.swift', root / 'tests/host/fixtures/SteamCDNCheck.swift',
+                  steam / 'Proto/SteamProtoMessages.swift', steam / 'Core/SteamError.swift', steam / 'Core/SteamProtocol.swift',
                   steam / 'Core/SteamMessageCodec.swift', steam / 'Core/SteamCMSession.swift',
                   steam / 'Content/ContentDecryptor.swift', steam / 'Content/DepotManifest.swift', steam / 'Content/SteamLANPeer.swift',
                   steam / 'Library/SteamAppInfo.swift', steam / 'Library/SteamLibraryFetcher.swift',
                   steam / 'Install/AppManifestWriter.swift', app / 'SteamInstall.swift', app / 'SteamKeyValues.swift', app / 'ExternalStorage.swift', app / 'Localization.swift']
     exe = work / 'check'
+    shutil.copyfile(app / 'SteamDownloadRegions.json', work / 'SteamDownloadRegions.json')
     build = subprocess.run([SWIFTC, '-parse-as-library', '-swift-version', '5', '-sanitize=address', '-g', '-o', str(exe),
                             '-import-objc-header', str(work / 'decoders.h'),
                             str(work / 'stubs.swift'), str(work / 'checks.swift'), str(work / 'dock.swift'), str(work / 'owned.swift'),
@@ -1287,7 +1336,7 @@ try:
         sys.exit(1)
 
     # The Swift crash handler would sit on the pipes for 30 s after a trap; AddressSanitizer reports on its own.
-    env = dict(os.environ, ASAN_OPTIONS='detect_leaks=0', SWIFT_BACKTRACE='enable=no')
+    env = dict(os.environ, ASAN_OPTIONS='detect_leaks=0', SWIFT_BACKTRACE='enable=no', HOME=str(work), CFFIXED_USER_HOME=str(work))
     output = {}
     def run(phase, fixture, timeout=300):
         path = work / f'fixture-{phase}.json'
@@ -1318,13 +1367,29 @@ try:
     ms, _ = shared.manifest_zip()
     state.manifests = {(9001, gid1): m1, (9001, gid2): m2, (9003, gid_shared): ms}
     dead, flaky, good = ContentServer('dead', state), ContentServer('flaky', state), ContentServer('good', state)
-    servers = [dead, flaky, good]
+    redirect = ContentServer('redirect', state)
+    state.redirect_target = good.url
+    servers = [dead, flaky, good, redirect]
     for server in servers: serve(server)
     fixture = dict(key=KEY_MAIN.hex(), keyShared=KEY_SHARED.hex(), vectorPlain=VEC_PLAIN.hex(), vectors=VEC, rawEncrypted=RAW,
                    hosts=[dead.url, flaky.url, good.url], requestCode=state.request_code, auth=state.auth,
                    gid1=gid1, gid2=gid2, gidShared=gid_shared, tmp=str(work / 'root'))
 
     run('units', fixture)
+    cdn_depots = {}
+    for i in range(1, 6):
+        depot = Depot(i, KEY_MAIN, [dict(name='overlap.bin', data=data(4000, i), chunks=[('zstd', 4000)]),
+                                    dict(name=f'part-{i}.bin', data=data(3000, i), chunks=[('lzma', 3000)])])
+        meta = f_varint(1, i) + f_varint(2, i)
+        packet = struct.pack('<II', 0x71F617D0, len(depot.payload())) + depot.payload()
+        packet += struct.pack('<II', 0x1F4812BE, len(meta)) + meta
+        packet += struct.pack('<II', 0x1B81B817, 3) + b'\x0a\x01\x01' + struct.pack('<I', 0x32C415AB)
+        cdn_depots[str(i)] = dict(manifest=packet.hex(), chunks={k: v.hex() for k, v in depot.chunks.items()})
+    speed = Depot(6, KEY_MAIN, [dict(name='speed.bin', data=data(24 * 4096, 6), chunks=[('zstd', 4096)] * 24)])
+    cdn_depots['6'] = dict(manifest=speed.payload().hex(), chunks={k: v.hex() for k, v in speed.chunks.items()})
+    run('cdn', dict(fixture, tmp=str(work / 'cdn'), redirect=redirect.url, depots=cdn_depots,
+                    expected=data(4000, 5).hex(), part=data(3000, 1).hex()))
+    require(state.redirect_hits == 0, 'the production session refuses to forward any request across origins')
 
     # ---- an install that is interrupted: chunks were finished, no install record yet
     root_dir = work / 'root'

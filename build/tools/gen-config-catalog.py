@@ -6,7 +6,7 @@
 Two kinds of option live in Documents/madeira.cfg:
   - plain keys ("vram-mb = 4352"), read through build/madeira_cfg.h
     (madeira_cfg_get/int/bool), the D3D12 runtime (mad_cfg_int_pe/str_pe) or
-    the app (MadeiraConfig.get/bool/flag);
+    the app (MadeiraConfig.get/runtime/bool/flag);
   - environment switches ("env.NAME = value"), which the app exports before
     Wine starts; any MADEIRA_*/DXMT_*/MYTHIC_* name the code reads with getenv,
     GetEnvironmentVariable, env::getEnvVar, madeiraSwitch, ios_srv_switch or a flag helper.
@@ -34,7 +34,7 @@ EXT = (".c", ".h", ".m", ".mm", ".cpp", ".hpp", ".cc", ".swift")
 SKIP = ("/host-tests/", "/ffmpeg/", "ConfigCatalog.generated.swift")
 
 CFG = re.compile(r'\b(madeira_cfg_(?:get|int|bool)|mad_cfg_(?:int|str)_pe|'
-                 r'MadeiraConfig\.(?:get|bool|flag))\(\s*"([A-Za-z0-9._-]+)"\s*(?:,\s*([^,)]+))?')
+                 r'MadeiraConfig\.(?:get|runtime|bool|flag))\(\s*"([A-Za-z0-9._-]+)"\s*(?:,\s*([^,)]+))?')
 ENV = re.compile(r'\b(getenv|GetEnvironmentVariable[AW]?|env::getEnvVar|madeiraSwitch|'
                  r'madeira_switch_for_caller|mad_env_is_zero|flag|envFlag|envf|ios_srv_switch)\(\s*L?"((?:MADEIRA|DXMT|MYTHIC)_[A-Z0-9_]+)"'
                  r'\s*(?:,\s*(?:fallback:|default:)?\s*([^,)]+))?')
@@ -45,6 +45,7 @@ INT_READERS = {"madeira_cfg_int", "mad_cfg_int_pe"}
 # Titles, kinds and fixed choices for options with a dedicated Settings row.
 # "choices" are (value, label); the empty value means "remove the key".
 OVERLAY = {
+    "env.MADEIRA_CFG_GAME": {"note": "set by the app for a library game's own lines; not a madeira.cfg option"},
     # Madeira in the background (app/Madeira/BackgroundRun.swift, build/ntdll-unix/audio_null_ios.c).
     "background-run": {"category": "App & front end", "title": "Keep a game running in the background (minutes)",
                 "kind": "int", "default": "10", "sources": ["app/Madeira/BackgroundRun.swift"],

@@ -59,11 +59,14 @@ with tempfile.TemporaryDirectory(prefix='mdeck-steam-catalog-') as tmp:
     model.write_text(catalog_rules)
     harness.write_text(main)
     fixture = ROOT / 'tests/host/fixtures/SteamCatalogStubs.swift'
+    storage = folder / 'ConfigStorage.swift'
+    storage.write_text((APP / 'MadeiraApp.swift').read_text().split('\n@main')[0])
     binary = folder / 'check'
     subprocess.run(['xcrun', 'swiftc', '-parse-as-library', str(fixture), str(rules_file), str(model), str(harness), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
     sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
     subprocess.run(['xcrun', 'swiftc', '-typecheck', '-sdk', sdk, '-target', 'arm64-apple-ios18.0',
-                    str(fixture), str(rules_file), str(APP / 'DeckSteamCatalog.swift')], check=True)
+                    str(fixture), str(rules_file), str(storage), str(APP / 'MadeiraConfig.swift'),
+                    str(APP / 'DeckSteamCatalog.swift')], check=True)
 print('PASS: Steam catalog, inline detail transitions, all layouts, download actions and controller navigation typecheck against iOS SDK')
 print('No IPA build, account login or real game download performed.')

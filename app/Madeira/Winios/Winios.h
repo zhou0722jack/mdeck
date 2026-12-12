@@ -135,6 +135,7 @@ struct winios_census_window {
     unsigned char restore_sent;   /* born minimized; SC_RESTORE posted */
     unsigned char caption;        /* WS_CAPTION: a title bar (a message box or a dialog) */
     char image[WINIOS_CENSUS_IMAGE];
+    unsigned short steam_title[96]; /* ephemeral, never logged */
 };
 
 /* Main thread. on=1 starts an empty census (and forgets cached process paths,

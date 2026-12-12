@@ -234,8 +234,8 @@ with tempfile.TemporaryDirectory(prefix='mdeck-steam-setup-') as tmp:
     subprocess.run(['xcrun','--sdk','iphoneos','clang','-target','arm64-apple-ios18.0',
                     '-std=gnu11','-Wall','-Wextra','-Werror','-fsyntax-only',
                     '-I',str(ROOT/'build/win32u-unix'),str(file)],check=True)
-    method=source[source.index('    static func configureSession('):source.index('    static func cancelPreparation(')]
-    preferences=source[source.index('    static let bigPictureKey ='):source.index('    /// One controller owns')]
+    method=source[source.index('    static func configureSession('):source.index('    @MainActor static func prepareSelectedClient(')]
+    preferences=source[source.index('    static let bigPictureKey ='):source.index('    /// Old saved installer')]
     architecture=source[source.index('    enum Architecture:'):source.index('    static let installerID')]
     swift=Path(tmp)/'Session.swift'
     swift.write_text('''import Foundation
@@ -248,7 +248,7 @@ enum SteamClient {
     static let clientID=2
     static let clientArguments="-no-cef-sandbox -cef-disable-gpu -language schinese"
     static func owns(_ entry:LibraryEntry)->Bool { entry.id==1 || entry.id==2 }
-''' + architecture + preferences + method + r'''}
+''' + architecture.replace('ConfigPreferences.standard','UserDefaults.standard') + preferences.replace('ConfigPreferences.standard','UserDefaults.standard') + method + r'''}
 @main struct Check {
     static func main() {
         let defaults=UserDefaults.standard
@@ -267,14 +267,14 @@ enum SteamClient {
         precondition(UUID(uuidString:firstRun) != nil && SteamClientRuntimeFailure.matchesActiveRun(firstRun))
         precondition(String(cString:getenv("MADEIRA_DESKTOP"))=="1")
         precondition(String(cString:getenv("MADEIRA_CHILD_ARGS"))=="steam.exe "+SteamClient.clientArguments)
-        precondition(String(cString:getenv("MADEIRA_STEAM_AUTOINSTALL"))=="1")
+        precondition(String(cString:getenv("MADEIRA_STEAM_AUTOINSTALL"))=="0")
         setenv("MADEIRA_CHILD_ARGS","custom.exe --user",1)
         setenv("MADEIRA_STEAM_AUTOINSTALL","0",1)
         SteamClient.configureSession(LibraryEntry(id:1))
         precondition(String(cString:getenv("MADEIRA_STEAM_RUN_ID")) != firstRun)
         precondition(String(cString:getenv("MADEIRA_CHILD_ARGS"))=="steam.exe "+SteamClient.clientArguments)
-        precondition(String(cString:getenv("MADEIRA_STEAM_AUTOINSTALL"))=="1")
-        precondition(String(cString:getenv("MADEIRA_STEAM_CONTROLLED_SETUP"))=="1")
+        precondition(String(cString:getenv("MADEIRA_STEAM_AUTOINSTALL"))=="0")
+        precondition(getenv("MADEIRA_STEAM_CONTROLLED_SETUP")==nil)
         unsetenv("MADEIRA_STEAM_AUTOINSTALL")
         SteamClient.configureSession(LibraryEntry(id:2))
         precondition(String(cString:getenv("MADEIRA_STEAM_AUTOINSTALL"))=="0")
@@ -295,7 +295,7 @@ enum SteamClient {
         defaults.set("64",forKey:SteamClient.architectureKey)
         SteamClient.configureSession(LibraryEntry(id:2))
         precondition(!String(cString:getenv("MADEIRA_CHILD_ARGS")).contains("-cef-force-32bit"))
-        print("PASS: production Swift config guarantees Steam compatibility flags and controlled setup, scopes non-Steam entries and deduplicates switches")
+        print("PASS: production Swift config guarantees Steam compatibility flags and no automatic installer, scopes non-Steam entries and deduplicates switches")
     }
 }
 ''')

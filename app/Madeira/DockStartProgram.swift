@@ -20,12 +20,12 @@ enum DockStartProgram {
 
     /// The program (relative to the install folder, "FalloutNV.exe") Steam's launch
     /// entry is swapped for; nil: Steam's own.
-    static func chosen(_ appID: Int, defaults: UserDefaults = .standard) -> String? {
+    static func chosen(_ appID: Int, defaults: ConfigPreferences = .standard) -> String? {
         let all = defaults.dictionary(forKey: key) as? [String: String]
         return all?[String(appID)]
     }
 
-    static func setChosen(_ appID: Int, _ program: String?, defaults: UserDefaults = .standard) {
+    static func setChosen(_ appID: Int, _ program: String?, defaults: ConfigPreferences = .standard) {
         var all = defaults.dictionary(forKey: key) as? [String: String] ?? [:]
         all[String(appID)] = program
         defaults.set(all, forKey: key)

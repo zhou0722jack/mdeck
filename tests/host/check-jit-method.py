@@ -204,7 +204,8 @@ gate = function(content, "private func jitReadyForLaunch(")
 require(gate.index("if StikJITHelper.ready { return true }") < gate.index("if inLibrary, let launch {")
         < gate.index("if StikJITHelper.flaggedWithoutDebugger {")
         and "launchAfterJIT = launch" in gate and "library.startingJIT = entry" in gate
-        and "if jitStatus != .testing { enableJIT() }" in gate,
+        and "enableJIT()" in gate and "jitRequest = steamPreparation.requestID" in gate
+        and "guard jitAttempt == attempt" in content,
         "Play without JIT enables it (a second Play while it runs only replaces the game)")
 ended = function(content, "private func launchAfterJITEnded(")
 require("launchAfterJIT = nil" in ended

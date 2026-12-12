@@ -16,7 +16,7 @@ import UIKit
 /// request, the background library writer, the glow renderer) follows the same setting. The list layouts are the original page either way.
 enum LibraryGridArm {
     static let key = "madeiraLibraryNewGrid"
-    static var enabled: Bool { UserDefaults.standard.object(forKey: key) as? Bool ?? false }
+    static var enabled: Bool { ConfigPreferences.standard.object(forKey: key) as? Bool ?? false }
     static let releaseMemory = Notification.Name("madeiraLibraryGridReleaseMemory")
     static func zoomable(setting: Bool, layout: String) -> Bool {
         setting && (layout == "cards" || layout == "compact")
@@ -95,7 +95,7 @@ enum LibraryGridStore: String, CaseIterable {
     /// What each shown section's height follows: its games (the search's and the installed or downloading ones), the sign-in,
     /// the loaded library, its collapsed and Not installed switches and the layout. A change is a new element, measured again.
     @MainActor static func signatures(search: String, layout: String) -> [LibraryGridStore: String] {
-        let defaults = UserDefaults.standard
+        let defaults = ConfigPreferences.standard
         func signature(signedIn: Bool, refreshing: Bool, loaded: Bool, mine: Int, all: Int, hide: String, shown: String) -> String {
             "\(signedIn) \(refreshing) \(loaded) \(mine) \(all - mine) \(search.isEmpty) \(layout) "
                 + "\(defaults.bool(forKey: hide)) \(defaults.object(forKey: shown) as? Bool ?? true)"
@@ -504,20 +504,20 @@ struct LibraryGridPage: View {
     @ObservedObject private var itch = ItchLibrary.shared
     @ObservedObject private var epic = EpicLibrary.shared
     @ObservedObject private var ea = EALibrary.shared
-    @AppStorage("madeiraLibraryHideGOG") private var hideGOG = false
-    @AppStorage("madeiraGOGShowUninstalled") private var showGOG = true
-    @AppStorage("madeiraLibraryHideItch") private var hideItch = false
-    @AppStorage("madeiraItchShowUninstalled") private var showItch = true
-    @AppStorage("madeiraLibraryHideEpic") private var hideEpic = false
-    @AppStorage("madeiraEpicShowUninstalled") private var showEpic = true
-    @AppStorage("madeiraLibraryHideEA") private var hideEA = false
-    @AppStorage("madeiraEAShowUninstalled") private var showEA = true
+    @ConfigStorage("madeiraLibraryHideGOG") private var hideGOG = false
+    @ConfigStorage("madeiraGOGShowUninstalled") private var showGOG = true
+    @ConfigStorage("madeiraLibraryHideItch") private var hideItch = false
+    @ConfigStorage("madeiraItchShowUninstalled") private var showItch = true
+    @ConfigStorage("madeiraLibraryHideEpic") private var hideEpic = false
+    @ConfigStorage("madeiraEpicShowUninstalled") private var showEpic = true
+    @ConfigStorage("madeiraLibraryHideEA") private var hideEA = false
+    @ConfigStorage("madeiraEAShowUninstalled") private var showEA = true
     @Environment(\.scenePhase) private var scenePhase
-    @AppStorage("madeiraLibraryHideInstalled") private var hideInstalled = false
-    @AppStorage("madeiraSteamShowUninstalled") private var showUninstalled = true
-    @AppStorage("madeiraLibraryCollapsedGroups") private var collapsedGroups = ""
-    @AppStorage(LibraryGridSize.key) private var position: Double = -1
-    @AppStorage(LibraryStoreTab.key) private var storeTab = LibraryStoreTab.all.rawValue
+    @ConfigStorage("madeiraLibraryHideInstalled") private var hideInstalled = false
+    @ConfigStorage("madeiraSteamShowUninstalled") private var showUninstalled = true
+    @ConfigStorage("madeiraLibraryCollapsedGroups") private var collapsedGroups = ""
+    @ConfigStorage(LibraryGridSize.key) private var position: Double = -1
+    @ConfigStorage(LibraryStoreTab.key) private var storeTab = LibraryStoreTab.all.rawValue
     @State private var steamSheet: SteamSheetID?
     @State private var showSignIn = false
 
@@ -623,8 +623,8 @@ private struct LibraryGridHeader: View {
     let collapse: String?
     @Binding var hideOthers: Bool
     @ObservedObject private var steam = SteamOwnedLibrary.shared
-    @AppStorage("madeiraLibraryHideInstalled") private var hideInstalled = false
-    @AppStorage("madeiraLibraryCollapsedGroups") private var collapsedGroups = ""
+    @ConfigStorage("madeiraLibraryHideInstalled") private var hideInstalled = false
+    @ConfigStorage("madeiraLibraryCollapsedGroups") private var collapsedGroups = ""
 
     var body: some View {
         LibrarySectionHeader(title: title, count: count, collapsed: binding) {
@@ -647,7 +647,7 @@ private struct LibraryGridHeader: View {
 
 private struct LibraryGridNotInstalledToggle: View {
     let count: Int
-    @AppStorage("madeiraSteamShowUninstalled") private var showUninstalled = true
+    @ConfigStorage("madeiraSteamShowUninstalled") private var showUninstalled = true
     var body: some View {
         Button {
             withAnimation(UIAccessibility.isReduceMotionEnabled ? nil : .easeInOut(duration: 0.2)) { showUninstalled.toggle() }

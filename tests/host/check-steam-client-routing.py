@@ -38,6 +38,9 @@ struct LibraryEntry: Codable {
     var steamUseGlobalSettings:Bool?; var steamSettingsPath:String?
     var windowsPath:String { "C:\\"+relativePath.replacingOccurrences(of:"/",with:"\\") }
     var resolution="1280x720"
+    var settingsBase:[String:String]?
+    func fields() throws -> [String:String] { ["resolution":resolution] }
+    func reloaded() throws -> LibraryEntry { self }
     // The production LibraryEntry copy routine is executed with all fields by
     // check-frontend.py. This route fixture needs its resolution surface only.
     mutating func inheritRuntimeSettings(from source:LibraryEntry){resolution=source.resolution}
@@ -57,7 +60,8 @@ final class LogStore{static let shared=LogStore();var messages:[String]=[];func 
     static let shared=DeckSteamLaunchPreparation()
     var awaitingClientImage = false
     func runtimeFailure(_ message:String,session:UUID){}
-    func clientPreparationProgress(_ message:String,fraction:Double){}
+    var requestID:UUID?
+    func clientPreparationProgress(_ message:String,fraction:Double,request:UUID?){}
 }
 var fixtureRunning:Int32=0
 var fixtureSeedCalls=0
@@ -84,9 +88,8 @@ func winios_steam_setup_reset(){}
         try fm.createDirectory(at:root,withIntermediateDirectories:true)
         defer{try? fm.removeItem(at:root)}
         LibraryModel.drive=root
-        let defaults=UserDefaults.standard
-        let keys=[SteamClient.bigPictureKey,SteamClient.argumentsKey,SteamClient.architectureKey,SteamClientRuntimeFailure.runKey]
-        let savedDefaults=keys.map{defaults.object(forKey:$0)}
+        let defaults=ConfigPreferences.standard
+        let keys=[SteamClient.bigPictureKey,SteamClient.argumentsKey,SteamClient.architectureKey]
         keys.forEach{defaults.removeObject(forKey:$0)}
         precondition(SteamClient.architecture == .x86)
         precondition(SteamClient.clientDirectory == SteamClient32Bootstrap.directory)
@@ -165,7 +168,6 @@ func winios_steam_setup_reset(){}
         precondition(registryFiles.filter{$0.hasSuffix(".bak")}.count==4)
         print("PASS: fresh prefix initialized before client registration; downloaded client retained; failed/stamped/unstamped/running prefixes protected; redirected drive never supplies registry location")
         LibraryModel.drive=root
-        defer{for (key,value) in zip(keys,savedDefaults){defaults.set(value,forKey:key)}}
         defaults.set("64",forKey:SteamClient.architectureKey)
         defaults.set(false,forKey:SteamClient.bigPictureKey)
         defaults.set(SteamClient.clientArguments,forKey:SteamClient.argumentsKey)
@@ -237,37 +239,23 @@ func winios_steam_setup_reset(){}
             try fm.createDirectory(at:directory,withIntermediateDirectories:true)
             try metadata.write(to:directory.appendingPathComponent("libraryfolders.vdf"))
         }
-        try SteamClient.stageInstallationLibraries()
-        try SteamClient.prepareInstallationDirectory()
-        let emptyTarget=try fm.contentsOfDirectory(atPath:folder.path)
-        precondition(emptyTarget.isEmpty)
-        let controllerFolder=root.appendingPathComponent("Madeira/Installers")
-        let backups=try fm.contentsOfDirectory(at:controllerFolder,includingPropertiesForKeys:nil).filter{$0.lastPathComponent.hasPrefix("SteamClient-metadata-")}
-        precondition(backups.count==1)
-        for section in ["config","steamapps"] {
-            let restored=try Data(contentsOf:backups[0].appendingPathComponent(section+"/libraryfolders.vdf"))
-            precondition(restored==metadata)
-            let staged=try Data(contentsOf:root.appendingPathComponent(SteamClient.stagedLibrariesPath(section)))
-            var stagedParser=try SteamKeyValues(staged)
-            let snapshot=try stagedParser.read()
-            precondition(snapshot["libraryfolders"]?["0"]?["keep"]?.string=="original")
-        }
-        // Unknown/game files must never be removed to make NSIS happy.
+        // A previous installer may have left only VDFs and game data.
         let preserved=folder.appendingPathComponent("steamapps/common/Fixture/game.bin")
         try fm.createDirectory(at:preserved.deletingLastPathComponent(),withIntermediateDirectories:true)
         let gameBytes=Data([9,8,7]);try gameBytes.write(to:preserved)
-        var refused=false
-        do { try SteamClient.prepareInstallationDirectory() } catch { refused=true }
-        precondition(refused)
+        try SteamClient.registerLibraries()
         let preservedBytes=try Data(contentsOf:preserved);precondition(preservedBytes==gameBytes)
-        try fm.removeItem(at:folder.appendingPathComponent("steamapps"))
         // Dock's separate client cannot satisfy the requested client path.
         let dock=root.appendingPathComponent("Program Files (x86)/Steam")
         try fm.createDirectory(at:dock,withIntermediateDirectories:true)
         try Data([1]).write(to:dock.appendingPathComponent("steam.exe"))
         precondition(!SteamClient.installed)
+        for path in ["Madeira/Installers/SteamSetup.exe","Madeira/Installers/SteamBootstrap.exe","Program Files/Steam Client/Steam.exe"] {
+            precondition(SteamClient.owns(LibraryEntry(title:"legacy",relativePath:path,bits:32)))
+        }
+        precondition(!SteamClient.owns(LibraryEntry(title:"other",relativePath:"Game/SteamSetup.exe",bits:32)))
         let missing=SteamClient.entry(install:!SteamClient.installed)
-        precondition(missing.id==SteamClient.installerID&&missing.relativePath==SteamClient.bootstrapPath&&missing.launchMode=="direct")
+        precondition(missing.id==SteamClient.clientID && missing.relativePath.hasSuffix("/Steam.exe") && missing.launchMode=="desktop" && missing.bits==64)
         // A directory named Steam.exe is not a client executable.
         let upper=folder.appendingPathComponent("Steam.exe")
         try fm.createDirectory(at:upper,withIntermediateDirectories:true)
@@ -302,13 +290,13 @@ func winios_steam_setup_reset(){}
         precondition(SteamClient.entry(install:false).resolution==shared.resolution)
         original.steamUseGlobalSettings=true
         LibraryModel.shared.entries=[original,shared]
-        try SteamClient.stageClientLaunch(SteamClient.entry(install:true,appID:570))
-        let desktopData=try Data(contentsOf:root.appendingPathComponent("Madeira/Installers/SteamDesktop.command"))
-        let desktopCommand=String(data:desktopData,encoding:.utf16LittleEndian)!
-        precondition(desktopCommand.hasPrefix("\"C:\\windows\\system32\\explorer.exe\" /desktop=shell,1600x900 cmd /c "))
-        precondition(desktopCommand.last=="\0")
-        let services=try String(contentsOf:root.appendingPathComponent("madeira-games/"+SteamClient.clientID.uuidString+".bat"),encoding:.utf8)
-        precondition(services.contains("services.exe")&&services.contains("Steam.exe")&&services.contains("-language schinese"))
+        let repaired=SteamClient.entry(install:true,appID:570)
+        precondition(repaired.id==SteamClient.clientID && repaired.bits==64 && repaired.startServices==true)
+        precondition(repaired.launchArguments.contains("cmd /c") && repaired.servicesScript!.contains("-applaunch 570"))
+        var legacy=repaired;legacy.id=SteamClient.installerID
+        SteamClient.normalizeLaunch(&legacy)
+        precondition(legacy.id==SteamClient.clientID && legacy.steamClientAppID==570)
+        do { try SteamClient.prepare(repaired);fatalError("unverified exe accepted") } catch {}
         let session=SteamTuningFixture();session.entries=[original,shared];session.begin(game)
         session.saveCurrentProfile();precondition(session.saves.isEmpty)
         session.desiredResolution="1024x768";session.saveCurrentProfile()
@@ -358,7 +346,8 @@ func winios_steam_setup_reset(){}
         let vdf=try Data(contentsOf:folder.appendingPathComponent("config/libraryfolders.vdf"))
         var parser=try SteamKeyValues(vdf)
         let registered=try parser.read()
-        precondition(registered["libraryfolders"]?.fields.count==2)
+        precondition(registered["libraryfolders"]?["0"]?["keep"]?.string=="original")
+        precondition((registered["libraryfolders"]?.fields.count ?? 0)>=2)
         // A native content download's production manifest is discovered by
         // mdeck, while the interactive client's actual VDF lists that library.
         let downloaded=root.appendingPathComponent(SteamRuntimeFiles.relativeRoot+"/steamapps")
@@ -379,33 +368,23 @@ func winios_steam_setup_reset(){}
         precondition(SteamClient.installed&&SteamClient.entry(install:false).relativePath.hasSuffix("/steam.exe"))
         var custom=present;custom.arguments="-console -language schinese"
         LibraryModel.shared.entries=[custom]
+        precondition(!SteamClient.entry(install:false).arguments.hasPrefix(custom.arguments))
+        defaults.set(custom.arguments,forKey:SteamClient.argumentsKey)
         precondition(SteamClient.entry(install:false).arguments.hasPrefix(custom.arguments))
+        defaults.removeObject(forKey:SteamClient.argumentsKey)
         try fm.removeItem(at:folder.appendingPathComponent("steam.exe"))
         let external=root.appendingPathComponent("outside.exe");try Data([1]).write(to:external)
         try fm.createSymbolicLink(at:upper,withDestinationURL:external)
         precondition(!SteamClient.installed);try fm.removeItem(at:upper)
-        let setup=root.appendingPathComponent("Madeira/Installers")
-        try fm.createDirectory(at:setup,withIntermediateDirectories:true)
-        let state=setup.appendingPathComponent("SteamBootstrap.state")
-        try Data("v1\nstage=installer\nerror=0\n".utf8).write(to:state)
-        precondition(SteamClient.preparationStatus()?.percent==63)
-        try Data("garbage".utf8).write(to:state)
-        precondition(SteamClient.preparationStatus()==nil)
-        SteamClient.cancelPreparation()
-        precondition(fm.fileExists(atPath:setup.appendingPathComponent("SteamBootstrap.cancel").path))
-        print("PASS: empty first-install target, Build 20 metadata backup, staged VDF preservation, game files protected; exact routing, flags, real VDF registration, status and cancellation")
+        precondition(!fm.fileExists(atPath:root.appendingPathComponent("Madeira/Installers/SteamSetup.exe").path))
+        print("PASS: first-install route, legacy entry, protected game, x64 direct Steam, settings, game args and VDF")
     }
 }
 '''
 with tempfile.TemporaryDirectory(prefix='mdeck-client-route-') as tmp:
     folder=Path(tmp)
     runtime=(ROOT/'app/Madeira/SteamRuntime.swift').read_text()
-    runtime_fixture='enum SteamRuntimeFiles { static let relativeRoot="Program Files (x86)/Steam"\nstatic let windowsRoot="C:\\\\Program Files (x86)\\\\Steam"\nnonisolated(unsafe) static var lastConflict:String?\n'
-    for signature in ['enum Failure:', 'struct UnpackLimits', 'static func validPath(', 'static func destination(', 'static func unpack(', 'static func stringValue(']:
-        runtime_fixture+=block(runtime,signature)+'\n'
-    registry_start=runtime.index('    static func registry(')
-    runtime_fixture+=runtime[registry_start:runtime.index('\n    }',registry_start)+6]+'\n'
-    runtime_fixture+='}\n'
+    runtime_fixture=runtime[:runtime.index('actor SteamRuntimeInstaller')]+'#endif\n'
     runtime_fixture+='enum SteamClient32Bootstrap { static let directory="Program Files/Steam Client32"\nstatic func ready(drive:URL)->Bool{false}\nstatic func prepare(drive:URL,progress:@escaping @Sendable (Int,Int) async -> Void)async throws{fatalError("32-bit preparation tested separately")}\n}\n'
     fixture=fixture.replace('// RUNTIME_UNPACKER',runtime_fixture)
     storage=(ROOT/'app/Madeira/ExternalStorage.swift').read_text()
@@ -433,6 +412,7 @@ extension LibraryEntry {
 '''+block(library,'    var servicesScriptPath:')+'\n'+block(library,'    var servicesScript:')+'\n'+block(library,'    private func launchCommand(parent:')+'\n}\n'
     session=r'''
 final class SteamTuningFixture {
+    var sessionSettingsBase:[String:String]?
     var activeEntry:LibraryEntry?;var current:UUID?;var entries:[LibraryEntry]=[]
     var initialSteamSessionProfile:Data?;var saves:[LibraryEntry]=[];var desiredResolution=""
     func sessionProfile(_ original:LibraryEntry)->LibraryEntry{var next=original;next.resolution=desiredResolution;return next}
@@ -440,11 +420,14 @@ final class SteamTuningFixture {
     func begin(_ entry:LibraryEntry){activeEntry=entry;current=entry.id;desiredResolution=entry.resolution;initialSteamSessionProfile=encodedSessionProfile(sessionProfile(entry))}
 '''+block(library,'    private func encodedSessionProfile(')+'\n'+block(library,'    func saveCurrentProfile()')+'\n}\n'
     (folder/'Client.swift').write_text(client+'\n'+status+'\n'+storage+'\n'+keyvalues+'\n'+discovery+'\n'+writer+'\n'+session+'\n'+launch)
-    (folder/'Check.swift').write_text(fixture)
+    settings=(ROOT/'app/Madeira/MadeiraConfig.swift').read_text().replace(
+        'FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first',
+        'URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()')
+    (folder/'Check.swift').write_text(fixture+'\n'+settings)
     bootstrap=ROOT/'app/Madeira/SteamClient64Bootstrap.swift'
     runtime_failure=ROOT/'app/Madeira/SteamClientRuntimeFailure.swift'
-    subprocess.run(['xcrun','swiftc','-parse-as-library',str(folder/'Client.swift'),str(bootstrap),str(runtime_failure),str(folder/'Check.swift'),'-o',str(folder/'check')],check=True)
+    subprocess.run(['xcrun','swiftc','-parse-as-library',str(folder/'Client.swift'),str(bootstrap),str(bootstrap.with_name("SteamCEFPoolPatch.swift")),str(runtime_failure),str(folder/'Check.swift'),'-o',str(folder/'check')],check=True)
     subprocess.run([str(folder/'check')],check=True)
     sdk=subprocess.check_output(['xcrun','--sdk','iphoneos','--show-sdk-path'],text=True).strip()
-    subprocess.run(['xcrun','swiftc','-typecheck','-sdk',sdk,'-target','arm64-apple-ios18.0',str(folder/'Client.swift'),str(bootstrap),str(runtime_failure),str(folder/'Check.swift')],check=True)
+    subprocess.run(['xcrun','swiftc','-typecheck','-sdk',sdk,'-target','arm64-apple-ios18.0',str(folder/'Client.swift'),str(bootstrap),str(bootstrap.with_name("SteamCEFPoolPatch.swift")),str(runtime_failure),str(folder/'Check.swift')],check=True)
 print('No Steam/installer execution or IPA build.')

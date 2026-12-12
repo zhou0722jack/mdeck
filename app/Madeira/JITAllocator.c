@@ -1135,9 +1135,8 @@ __attribute__((constructor(101), used)) static void madeira_early_va_claim(void)
  * layer for this launch, reporting instead of aborting, and routes NSLog to
  * stderr so the reports land in the Madeira log. It has to be in the
  * environment before the first MTLDevice exists, and the app makes one for its
- * CAMetalLayer long before madeira.cfg is otherwise read -- hence a
- * constructor. Expensive: diagnostic runs only. */
-__attribute__((constructor(102), used)) static void madeira_metal_validation_opt_in(void)
+ * CAMetalLayer. Called immediately after the main app installs its config. */
+void madeira_metal_validation_opt_in(void)
 {
     /* Metal API validation for this launch (debug layer, reports instead of aborts). */
     if (!madeira_cfg_bool("metal-validation", 0)) return;

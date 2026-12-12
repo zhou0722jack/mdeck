@@ -498,6 +498,7 @@ final class MetalBackedView: UIView {
             host.removeFromSuperview()
             w.addSubview(host)
         }
+        TouchControlsHost.attach()
         applyDisplayMode(reason: "attach")
         // S2 desktop mode: the winios compositor renders the wine virtual
         // desktop aspect-fit inside THIS placeholder's area, exactly like
@@ -1395,9 +1396,7 @@ extension MetalBackedView: UIKeyInput {
 ///     is depends on the GAME's own sensitivity and FOV, which we cannot see, so
 ///     it has to be calibrated by hand once. See the comment in touchesMoved.
 ///
-/// Stored as JSON in Documents/ rather than UserDefaults: that is the container
-/// we already know survives reinstall (verified), and it can be pulled and
-/// edited with the same devicectl command we use for the log.
+/// Pointer preferences are one JSON object under [ui] in madeira.cfg.
 final class InputSettings: ObservableObject {
     static let shared = InputSettings()
 
@@ -1416,7 +1415,7 @@ final class InputSettings: ObservableObject {
     @Published var sensMouse: Double = 1.0 { didSet { save() } }
     /// Drop AssistiveTouch's synthesised clicks while a hardware mouse is live
     /// (HardwareInput.shouldIgnore). `"ignoreTouchesWithMouse": false` in
-    /// madeira-input.json turns the filter off.
+    /// the input object turns the filter off.
     @Published var ignoreTouchesWithMouse = true { didSet { save() } }
     /// "Right stick controls mouse" (HardwareInput.swift, PadStickMouse). Off by
     /// default: a program that reads the controller already gets the stick.
@@ -1427,15 +1426,13 @@ final class InputSettings: ObservableObject {
     /// the defaults back over a file it had only half-read.
     private var loading = false
 
-    private static var url: URL {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("madeira-input.json")
-    }
 
-    private init() {
+    private init() { reload() }
+    func reload() {
         loading = true
-        if let d = try? Data(contentsOf: Self.url),
-           let j = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] {
+
+        let d = ConfigPreferences.standard.data("input") ?? Data("{}".utf8)
+        if let j = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] {
             relative = j["relative"] as? Bool   ?? false
             sensAbs  = j["sensAbs"]  as? Double ?? 2.0
             sensRel  = j["sensRel"]  as? Double ?? 2.0
@@ -1455,8 +1452,13 @@ final class InputSettings: ObservableObject {
                                 "sensMouse": sensMouse, "ignoreTouchesWithMouse": ignoreTouchesWithMouse,
                                 "padRightStickMouse": padRightStickMouse,
                                 "touchMode": touchMode]
-        guard let d = try? JSONSerialization.data(withJSONObject: j) else { return }
-        try? d.write(to: Self.url, options: .atomic)
+        SettingsFile.shared.edit { doc in
+            let raw = MadeiraConfig.parse(doc.text("ui"))["input"] ?? "{}"
+            guard let old = try JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any] else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            try doc.update("ui", [("input", ConfigPreferences.json(old.merging(j) { $1 }))])
+        }
     }
 }
 
@@ -1480,6 +1482,8 @@ struct ContentView: View {
     @State private var jitStatus: JITStatus = .unknown
     /// Play without JIT: the start that waits for Enable JIT (jitReadyForLaunch).
     @State private var launchAfterJIT: (() -> Void)?
+    @State private var jitRequest: UUID?
+    @State private var jitAttempt: UUID?
     @State private var entitlements: EntitlementStatus?
     @State private var debuggerAttached = StikJITHelper.ready
     @ObservedObject private var input = InputSettings.shared
@@ -1545,6 +1549,9 @@ struct ContentView: View {
                 Button("Later", role: .cancel) { library.jitNotice = nil }
             } message: { Text(library.jitNotice ?? "") }
             .sheet(isPresented: $jitCoordinator.showSetup) { JITSetupView() }
+            .onChange(of: jitCoordinator.showSetup) { _, _ in
+                TouchControlsHost.restore()
+            }
             .onChange(of: library.error) { _, message in
                 if let message { steamPreparation.fail(message) }
             }
@@ -1554,11 +1561,16 @@ struct ContentView: View {
             .onChange(of: library.jitNotice) { _, message in
                 if let message { steamPreparation.fail(message) }
             }
-            .onChange(of: library.current) { old, current in
-                if old != nil && current == nil { steamPreparation.sessionEnded(library.error) }
-            }
             .onChange(of: steamPreparation.presented) { _, visible in
-                if !visible { DeckSteamNativeFrames.end() }
+                if !visible {
+                    DeckSteamNativeFrames.end()
+                    if jitRequest != nil {
+                        launchAfterJIT = nil; jitRequest = nil; jitAttempt = nil
+                        library.startingJIT = nil
+                        jitStatus = StikJITHelper.ready ? .available : .unknown
+                    }
+                }
+                TouchControlsHost.restore()
             }
             // A Steam game's saves may not be the latest (cloudClear).
             .alert(library.cloudNotice?.title ?? L("Steam Cloud"), isPresented: Binding(get: { library.cloudNotice != nil },
@@ -1584,6 +1596,7 @@ struct ContentView: View {
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
                 library.refreshFlag()
                 if library.enabled && library.current == nil { MetalHostView.shared.isHidden = true }
+                TouchControlsHost.restore()
             }
             .onAppear {
                 jit_install_trap_handler()
@@ -1607,6 +1620,10 @@ struct ContentView: View {
             // now or, from a cold start, once the library is up.
             .onReceive(ShortcutRouter.shared.$pendingExe) { _ in launchPendingShortcut() }
             .onChange(of: library.enabled) { _, _ in launchPendingShortcut() }
+        }
+        .background(ControlsAnchor().allowsHitTesting(false))
+        .onReceive(NotificationCenter.default.publisher(for: UIScene.didActivateNotification)) { _ in
+            TouchControlsHost.restore()
         }
     }
 
@@ -1933,270 +1950,7 @@ struct ContentView: View {
                 .buttonStyle(.borderedProminent)
 
                 Button("Steam Testing") {
-                    // Steam S3 first boot: virtual desktop (Steam needs a
-                    // window manager) + services.exe (SCM → rpcss for Steam's
-                    // COM, the chain proven in the rpcss milestone) + steam.exe
-                    // itself, all launched by C:\steam-launch.bat (pushed to
-                    // the prefix). Batch avoids quote-escaping hell; combase's
-                    // 5s OpenSCManager retry covers the services-vs-steam race.
-                    // Steam install = CrossOver copy at C:\Program Files (x86)\
-                    // Steam (all boot binaries verified x86-64; steamwebhelper
-                    // /libcef = 209MB → watch pool: first webhelper may fit,
-                    // multiples need .text sharing). Flags: -no-cef-sandbox
-                    // (sandbox can't work in Wine), -cef-disable-gpu (software
-                    // render), -console (Steam's own log → our stderr). Steam
-                    // WILL try to self-update through our GnuTLS stack — that
-                    // attempt is itself an informative S0 re-test.
-                    let deskW = 1024, deskH = 768
-                    // ml589: find Steam and (re)write the launch batch. Returns
-                    // false — having logged why — when there is nothing to run.
-                    guard prepareSteamLaunch() else { return }
-                    // ml590 STEP 1 (one-run phase check, NOT a timing measurement):
-                    // arm the ml578 sock-wire probe. It answers exactly one
-                    // question — does today's ~1s CM failure reach the same TLS
-                    // phase ml578 did (ServerHello -> client Finished -> server
-                    // encrypted records), or does it die earlier?
-                    //
-                    // Its numbers are NOT trustworthy as timings: no monotonic
-                    // clock, a getpeername() before EVERY send/recv even after the
-                    // 12-line budget is spent, and synchronous dprintf() on a path
-                    // whose whole ping budget is 1000ms — it perturbs what it
-                    // measures, which is why ml579 gated it off. Step 2 replaces it
-                    // with a per-socket timeline (cached peer, generation counter,
-                    // one line at close) that can be trusted for timing.
-                    //
-                    // COLD LAUNCH REQUIRED: ios_sock_wire() latches this env into a
-                    // static on its FIRST call (socket.c:842), so if any earlier
-                    // Wine session in this app process already touched a socket the
-                    // flag is stuck off. Force-quit, launch, press this first.
-                    // ml591: the phase question is ANSWERED, so the per-event
-                    // probe goes back off — it distorts the very budget step 2
-                    // measures. [sock-tl] replaces it and needs no env var.
-                    unsetenv("MADEIRA_SOCK_WIRE")
-                    // ml594 A/B: post-login hang = FEX optimizer NONTERMINATION.
-                    // Chrome_InProcRendererThread (wtid 0208) sampled 9x at
-                    // 97-100% CPU (cpu=277 -> 918, run=1) inside
-                    // DeadFlagCalculationEliminination::ProcessBlock while EVERY
-                    // other thread sat at cpu=0 and Steam presented ZERO further
-                    // frames. One CompileBlock entered that pass and never came
-                    // back, and the thread holds a fexlock read ref, so it can
-                    // stall other FEX threads too. NOT a network/cryptnet/wineserver
-                    // wait — our new guards never fired.
-                    //
-                    // FEX_O0 disables the default x87 + dead-flag passes
-                    // (FEXCore/Source/Interface/IR/PassManager.cpp:70). Slower, but
-                    // if the hang disappears the pass is convicted and the next step
-                    // is disabling ONLY CreateDeadFlagCalculationEliminination().
-                    // ml596: FEX_O0 has NEVER ACTUALLY BEEN TESTED, and my earlier
-                    // comment here blaming it for an execute fault was WRONG.
-                    // ml595 died because the JIT pool never existed: all three
-                    // placement attempts returned 0x7000000000 (the forbidden guest
-                    // 64G window), we logged "continuing without it", and Wine then
-                    // ran with `pool not initialised` -- so LdrInitializeThunk stayed
-                    // at its PE address 0x71ffd77654 instead of being redirected into
-                    // the pool (a healthy run logs `redirected PC 0x71ffd77654 ->
-                    // 0x12078f654`). The execute fault was the guaranteed consequence
-                    // of launching without the execution substrate, and pool placement
-                    // happens HERE in Swift before FEX reads any env var -- FEX_O0
-                    // cannot influence it. (Caught by Sol.)
-                    //
-                    // Convict the dead-flag pass with a targeted FEX build that
-                    // disables ONLY CreateDeadFlagCalculationEliminination(); broad O0
-                    // also drops the x87 pass and proves less. unsetenv keeps a stale
-                    // value from a previous launch out of play.
-                    unsetenv("FEX_O0")
-                    // ml597 A/B: remove ONLY DeadFlagCalculationEliminination, the pass
-                    // the renderer thread was pinned inside during the ml594 hang.
-                    // Everything else in the pipeline (incl. x87) stays exactly as in a
-                    // known-good run, so a result here implicates or clears this one pass.
-                    // The [dfe-guard] bounds ship active in BOTH arms — if the pass is
-                    // exonerated and the hang recurs, they still name the failure mode.
-                    // ml598 ISOLATION RUN: gate OFF, same rebuilt FEX.
-                    // ml597 crashed with c000001d (ILLEGAL INSTRUCTION) after the
-                    // desktop came up, but that run changed TWO things at once: my
-                    // DFE gate AND ~107 lines of FEX source committed today that had
-                    // never been built — the shipped xtajit64.dll dated Aug 6 while
-                    // Core.cpp/IosJitAlias.cpp/TSOHandlerConfig.h and a net rewrite of
-                    // WinAPI/IO.cpp were newer. Any of those can produce a
-                    // miscompilation-shaped fault, so ml597 convicts nothing.
-                    //   crashes again -> the REBUILD is at fault, DFE still untested
-                    //   runs fine     -> disabling DFE is what breaks it
-                    unsetenv("MADEIRA_NO_DFE")
-                    // ml599: name the pass that corrupts the IR list.
-                    //
-                    // ml598 settled the mechanism: FEX hangs walking a block
-                    // BACKWARDS because the intrusive Previous chain never reaches
-                    // CodeBegin. Two passes make that assumption —
-                    // DeadFlagCalculationEliminination::ProcessBlock and
-                    // ConstrainedRAPass::Run — and the store-page freeze was the
-                    // second one (PC pinned inside libarm64ecfex.dll RVA
-                    // 0x100b0c-0x100cdc, all within ConstrainedRAPass::Run, for
-                    // minutes at ~100% CPU while frames stayed at 4,114).
-                    //
-                    // Both now validate the block BEFORE touching it and repair the
-                    // Previous chain from the forward chain when that is intact, so
-                    // the hang should be gone either way. This var adds the sweep
-                    // that reports WHICH pass first breaks the list, so the run also
-                    // produces the root cause and not just the containment.
-                    // ml601: SWEEP OFF. Two runs checked 118M and 47M blocks and found
-                    // corruption exactly once (block 260, ml599b) — the after-every-pass
-                    // sweep is not earning its cost, and it taxes every large compile.
-                    // The unconditional parts STAY ON regardless of this variable: the
-                    // cheap backward check at DFE and RA entry, the repair, and the
-                    // bounded-walk guards. Only the attribution sweep is disabled.
-                    // Set it again for a run that is specifically hunting the corrupter.
-                    unsetenv("MADEIRA_IR_TOPO")
-                    // ml623: TARGETED IR/RA CAPTURE for the ULTRAKILL Mono wall.
-                    //
-                    // FEX miscompiles ONE instruction in Mono's x86-64 emitter:
-                    //   mono-2.0-bdwgc.dll+0x4db25b   mov byte ptr [rcx+2], al
-                    // With RCX=0x7040140010 (valid, a fresh RWX code buffer) and AL=0x4c,
-                    // it emitted `movz w6,#0x44 ; orr x8,x8,x6 ; dmb ish ; strb w8,[x6,xzr]`
-                    // -- the address register still held the IMMEDIATE because the
-                    // `add x6, x0, #2` that BOTH sibling branches emit was never generated,
-                    // so the store landed on 0x44.
-                    //
-                    // This prints that instruction's IR after the frontend and after every
-                    // pass, plus the emitted host bytes. The last stage at which the address
-                    // computation still exists names the culprit: frontend/decoder, a named
-                    // pass, RA liveness, or the ARM emitter.
-                    //
-                    // Compile-time only, capped at 4 captures. Unset it for a normal run.
-                    setenv("MADEIRA_IRCAP_RVA", "0x4db25b", 1)
-                    setenv("MADEIRA_IRCAP_MODULE", "mono-2.0-bdwgc.dll", 1)
-                    setenv("MADEIRA_EXE", "explorer.exe", 1)
-                    setenv("MADEIRA_ARGS",
-                           "/desktop=shell,\(deskW)x\(deskH) cmd /c C:\\steam-launch.bat", 1)
-                    setenv("MADEIRA_DESKTOP", "1", 1)
-                    setenv("MADEIRA_SCREEN_W", String(deskW), 1)
-                    setenv("MADEIRA_SCREEN_H", String(deskH), 1)
-                    winios_display_mode_changed(Int32(deskW), Int32(deskH))
-                    // ml371: surfdump ground truth — the "frozen desktop"
-                    // question (fresh pixels never presented vs nothing
-                    // painting upstream) is undecidable from the log alone
-                    // because the [winios] present line caps at 12.
-                    // ml556: surface PNG dumping also off for the clean baseline —
-                    // it encodes a PNG on the present path. Restore "1" to re-enable.
-                    unsetenv("MADEIRA_DUMP_SURFACES")
-                    // ml493: bursts of N CONSECUTIVE frames per window. The
-                    // login window's black regions change every frame, which
-                    // the 2s-throttled first/latest dump can never show —
-                    // adjacent frames are the only way to measure what moves.
-                    setenv("MADEIRA_SURF_SEQ", "10", 1)
-                    // ml515: SRCWATCH RE-ENABLED, now hooked in the MACH
-                    // exception handler (where guest faults are actually
-                    // delivered) instead of segv_handler. It consumes its own
-                    // faults BEFORE every other classification and marks them
-                    // handled via the canonical thread_set_state path, so a
-                    // protection fault can no longer reach the guest as an AV.
-                    // ml514 hooked the wrong path: 0 faults, black window 2/2.
-                    /* ml530 (#78): srcwatch subject = the assembled steamui JS buffer, not the
-                     // render bitmap. "1" would mean the legacy render subject, and the
-                     // watch arms only ONCE — so with both call sites live, whichever ran
-                     // first would silently win and the other would never arm at all.
-                     //
-                     // Target: V8 reports `SyntaxError: Invalid or unexpected token` on
-                     // steamui JS that our file reads deliver byte-perfect (ml489: 73/73
-                     // MATCH, the failing file 100% verified through NtReadFile). That is
-                     // the DOMINANT Steam variance — 27 of 45 attempts stall right after
-                     // BrowserReady because the UI script never parses — and the same
-                     // corrupter family as the render glitch, so it buys both. */
-                    /* ml533: back to the RENDER subject — the js subject is structurally
-                    // blocked (the failing steamui files are read through a reused 64KB
-                    // chunk buffer, so no assembled buffer exists in our view). The render
-                    // watch now names the CALLER via the guest return address at [RSP],
-                    // which is what the block-granular RIP could never do. */
-                    // ml556 CLEAN-BASELINE TEST: srcwatch OFF.
-                    //
-                    // It write-protects the render bitmap and takes a Mach fault
-                    // per page ON THE RENDER HOT PATH, and the correlation across
-                    // this session is stark:
-                    //     attributions 1824/2370/426/2721 -> run dies at 36-52 s
-                    //     attributions 0/0/0              -> run reaches 94-106 s
-                    // Runs carrying our instrumentation die in roughly half the
-                    // time. Before attributing the crash to Steam or to FEX we owe
-                    // ourselves the one-variable control: does it still crash with
-                    // the probe off? Re-enable by restoring "render".
-                    // ml574: arm the dead-release detector in wineserver.
-                    // O(n) walk of object_list on every release_object — slow by
-                    // design, diagnostic only. Set to "0" to disarm.
-                    // ml579: DISABLED. It walks the global wineserver object list on
-                    // EVERY release_object() — O(n) in the single-threaded server. It
-                    // already caught the free_async_queue over-release (ml574) and that
-                    // fix is shipped; leaving the detector armed just starves the server,
-                    // and Steam allows each CM ping only 1000 ms. Set to "1" to re-arm.
-                    setenv("MADEIRA_DEAD_RELEASE", "0", 1)
-                    setenv("MADEIRA_SRCWATCH", "off", 1)
-                    // ml548: restrict srcwatch to the row band where displacement
-                    // was actually MEASURED, so the 400-attribution budget is not
-                    // spent on the full-frame clear (which touches every page
-                    // first and made the content painters invisible in ml517).
-                    // Band from ml543 frame 009: the Steam logo core landed at
-                    // (96,188) instead of (350,188) — exactly -254 px, one tile
-                    // pitch — so rows 150..230 bracket the displaced element.
-                    // ml550: was "150,230" — chosen for the SPLASH logo. On a
-                    // login-window run that band produced ZERO attributions
-                    // (426 on the splash run), because nothing painted there.
-                    // Widen to most of the surface so the watch follows whatever
-                    // the frame actually draws; the per-page budget still bounds
-                    // the fault cost.
-                    setenv("MADEIRA_SRCWATCH_ROWS", "0,400", 1)
-                    // ml527 (#82 RETEST, ONE VARIABLE): run V8 with its JIT on.
-                    //
-                    // ml526's phase timeline made the case concrete — of ~39s to
-                    // the login window, the single biggest block is 13.0s of
-                    // BrowserReady -> GetDesiredSteamUIWindows, i.e. Steam's UI
-                    // JavaScript booting, and interpreted V8 costs 5-20x there.
-                    //
-                    // #82 convicted jitless-off because both trial runs parked
-                    // CrBrowserMain shortly after BrowserReady (ml474b +104s,
-                    // ml475 +4s). ⚠️ Both ran with StikDebug attached and
-                    // spinning, when every trap was a round-trip to a starved
-                    // debugger — the overhead that made webhelper bring-up 89s
-                    // instead of 9s (b439be6). V8's JIT emits runtime x86, the
-                    // heaviest trap/compile workload in the process, so it is
-                    // exactly what that overhead punished worst. The verdict may
-                    // not survive early detach.
-                    //
-                    // ⛔ VERDICT (ml527, 2 runs): #82 SURVIVES early detach — jitless
-                    // stays ON. Both jitless-off runs died in the SAME window ml474b
-                    // and ml475 died in: right after BrowserReady, before
-                    // GetDesiredSteamUIWindows was ever reached (13:20:19 and
-                    // 13:22:45), so 4/4 across two completely different debugger
-                    // regimes. The failure MODE changed — a c0000005 ->
-                    // chrome_elf.dll+0xd4153 -> ffff7001 Crashpad termination rather
-                    // than #82's park in NtWaitForAlertByThreadId — but the window is
-                    // identical, and jitless-ON reaches the login window repeatedly
-                    // through that same window.
-                    //
-                    // No consolation prize either: BrowserReady took 12s and 10s with
-                    // the JIT on vs 8-11s (median 9s) with it off, because V8's JIT
-                    // emits runtime x86 that FEX must then compile. So the debugger
-                    // overhead was NOT what convicted jitless-off, and the 13s of
-                    // Steam UI JavaScript stays unmeasured — neither run survived to
-                    // reach it.
-                    //
-                    // Flip to "0" only alongside a fix for the post-BrowserReady death.
-                    setenv("MADEIRA_JITLESS", "1", 1)
-                    // ml514 note (kept for the record): The ml514 watch
-                    // armed correctly (76 pages protected) but logged ZERO
-                    // faults and produced an all-black window on two runs: the
-                    // hook went in the BSD segv_handler, while guest faults in
-                    // this port are handled IN-MACH by the exception server, so
-                    // the protection fault was delivered to the guest as an AV
-                    // and killed Chromium's paint. A probe must never break the
-                    // path it measures. To revive it, hook the Mach exception
-                    // server (where ios_emulate_unaligned_guest_access already
-                    // runs), not segv_handler, and re-enable this env var.
-                    // ml502 sentinel: DELIBERATELY NOT ENABLED. It stamps
-                    // magenta into currently-black pixels, and on windows
-                    // Chromium does not fully rewrite it SURVIVES and reaches
-                    // the screen (console 0x200bc hit untouched=177891 in one
-                    // round). It answered its question in ml503/ml504 —
-                    // untouched=0 on the login window proved Chromium writes
-                    // every pixel — so it must not ship enabled. Re-enable
-                    // with MADEIRA_SURF_SENTINEL=1 if the question returns.
-                    runWineFullSequence()
+                    launchLibraryEntry(SteamClient.entry(install: !SteamClient.installed))
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.green)
@@ -2636,7 +2390,17 @@ struct ContentView: View {
         jitStatus = .testing
         logStore.log("Requesting JIT with \(jitCoordinator.resolvedMethod.title)...")
 
+        let attempt = UUID()
+        jitAttempt = attempt
         AppEntryJIT.shared.enable { result in
+            guard jitAttempt == attempt else { return }
+            jitAttempt = nil
+            if let request = jitRequest, !steamPreparation.permitsLaunch(request) {
+                launchAfterJIT = nil; jitRequest = nil; library.startingJIT = nil
+                jitStatus = StikJITHelper.ready ? .available : .unknown
+                return
+            }
+            TouchControlsHost.restore()
             switch result {
             case .success:
                 jitStatus = .available
@@ -2666,6 +2430,7 @@ struct ContentView: View {
     private func launchAfterJITEnded(started: Bool) {
         guard let launch = launchAfterJIT else { return }
         launchAfterJIT = nil
+        jitRequest = nil
         library.startingJIT = nil
         if !started, steamPreparation.phase == .starting {
             steamPreparation.fail(steamPreparation.kind == .steam
@@ -2693,8 +2458,11 @@ struct ContentView: View {
         if inLibrary, let launch {
             logStore.log("[jit-on-play] JIT is not on: enabling it, then starting the game")
             launchAfterJIT = launch
+            jitRequest = steamPreparation.requestID
             library.startingJIT = entry
-            if jitStatus != .testing { enableJIT() }   // a second Play while it runs only replaces the game
+            // AppEntryJIT coalesces pending attachments. A new launch gets a
+            // fresh callback even when an earlier launch was cancelled.
+            enableJIT()
             return false
         }
         if StikJITHelper.flaggedWithoutDebugger {
@@ -2804,6 +2572,14 @@ struct ContentView: View {
             return
         }
         if SteamClient.owns(entry) {
+            guard library.current == nil, wine_process_is_running() == 0, wineserver_is_running() == 0 else {
+                library.error = L("A session is already running.")
+                return
+            }
+            if LibraryModel.sessionsThisRun > 0, MadeiraConfig.flag("MADEIRA_ONE_SESSION_PER_RUN") {
+                library.restartNotice = LibraryModel.restartMessage
+                return
+            }
             library.error = nil
             if !library.entries.contains(where: { $0.id == SteamClient.clientID }) {
                 library.save(SteamClient.settingsEntry)
@@ -2821,8 +2597,11 @@ struct ContentView: View {
                 library.jitNotice = nil
                 // Components can take minutes; inspect the exact client folder
                 // after they finish, not before starting their downloads.
-                let resolved = SteamClient.entry(install: !SteamClient.installed, appID: entry.steamClientAppID)
-                steamPreparation.resolvedRoute(installer: resolved.id == SteamClient.installerID)
+                guard selectedArchitecture == SteamClient.architecture, SteamClient.installed else {
+                    steamPreparation.fail(L("Steam architecture changed. Start Steam again."))
+                    return
+                }
+                let resolved = SteamClient.entry(install: false, appID: entry.steamClientAppID)
                 launchPreparedLibraryEntry(resolved, steamRequest: request)
                 if let message = library.error ?? library.restartNotice ?? library.jitNotice {
                     steamPreparation.fail(message)
@@ -2853,13 +2632,8 @@ struct ContentView: View {
     }
 
     private func launchPreparedLibraryEntry(_ entry: LibraryEntry, steamRequest: UUID? = nil) {
-        // madeira-bcd: a game seen for the first time starts with Madeira's recommended
-        // settings (GameRecommendationsApply.swift).
         var entry = entry
-        // Repair saved installer routes before recommendation/JIT checks.
-        SteamClient.normalizeLaunch(&entry)
-        let isNew = !library.entries.contains { $0.id == entry.id }
-        if GameRecommendations.prepare(&entry, new: isNew && !SteamClient.owns(entry)) { library.save(entry) }
+        if !SteamClient.owns(entry), entry.settingsBase != nil, let fresh = try? entry.reloaded() { entry = fresh }
         SteamClient.normalizeLaunch(&entry)
         // A resumed/retried game request must pass the same component and
         // interactive-client route as the initial library button.
@@ -2982,8 +2756,10 @@ struct ContentView: View {
            var game = library.entries.first(where: { $0.steamAppID == appID }) {
             game.lastPlayed = Date(); library.save(game)
         }
-        library.begin(entry, remember: entry.steamClientAppID == nil)
-        if steamPreparation.sessionStarted(entry.id), SteamClient.owns(entry) { DeckSteamNativeFrames.begin() }
+        library.begin(entry, remember: entry.steamClientAppID == nil, request: steamRequest)
+        if let steamRequest, steamPreparation.sessionStarted(entry.id, request: steamRequest),
+           SteamClient.owns(entry) { DeckSteamNativeFrames.begin() }
+        TouchControlsHost.attach()
         runWineFullSequence(profile: entry)
     }
 
@@ -2994,8 +2770,9 @@ struct ContentView: View {
     static func reassertBCDSwitches(_ entry: LibraryEntry) {
         let path = entry.settingsWindowsPath
         var on: [String] = []
-        if LibraryPrefs.avx(path) { setenv("MADEIRA_FEX_AVX", "1", 1); on.append("avx") }
-        if LibraryPrefs.wineVCRT(path) { setenv("MADEIRA_WINE_VCRT", "1", 1); on.append("wine-vcrt") }
+        let steam = entry.steamClientAppID != nil || entry.steamAppID != nil
+        if LibraryPrefs.avx(path, steam: steam) { setenv("MADEIRA_FEX_AVX", "1", 1); on.append("avx") }
+        if LibraryPrefs.wineVCRT(path, steam: steam) { setenv("MADEIRA_WINE_VCRT", "1", 1); on.append("wine-vcrt") }
         let gpu = BCDLaunch.resolvedGPU(for: entry)
         let card = gpu.card
         if gpu.nvidia, card == nil {
@@ -3027,9 +2804,7 @@ struct ContentView: View {
     private func exportBCDDesktopProfile(_ entry: LibraryEntry) {
         guard entry.desktop == true else { return }
         let file = GameProfile(windowsPath: entry.windowsPath)
-        guard file.hasSettings, let url = file.url else { return }
-        setenv("MADEIRA_CFG_GAME", url.path, 1)
-        logStore.log("[bcd] Desktop: its own settings file \(url.lastPathComponent)")
+        MadeiraConfig.stage(profile: file.text)
     }
 
     /// Full sequence: allocate JIT pool, start wineserver, start Wine.
@@ -3056,18 +2831,15 @@ struct ContentView: View {
         ItchLibrary.shared.sessionChanged(active: true)
         EpicLibrary.shared.sessionChanged(active: true)
         EALibrary.shared.sessionChanged(active: true)
-        /* ml1095: one config file. Written once from any legacy madeira-*.txt. */
-        MadeiraConfig.migrateLegacy { self.logStore.log($0) }
-        MadeiraConfig.deleteLegacyFiles { self.logStore.log($0) }   /* ml1096: the old files go once the cfg exists */
         /* ml2100: XInput (default) or the HID controller; before the wineserver starts. */
         GamepadInput.shared.beginPadSession()
         /* ml1990: player 1 exists before the game enumerates XInput. */
         GamepadInput.shared.reserveSessionSlot(touchControls: TouchControlsModel.shared.offersControllerInput)
         if MadeiraConfig.present {
             let cfg = MadeiraConfig.all().sorted { $0.key < $1.key }
-            logStore.log("madeira.cfg: " + (cfg.isEmpty ? "(empty)" : cfg.map { "\($0.key)=\($0.value)" }.joined(separator: " ")))
+            logStore.log("madeira.cfg: \(cfg.count) global keys")
         } else {
-            logStore.log("madeira.cfg absent: legacy madeira-*.txt files apply")
+            logStore.log("madeira.cfg absent: using built-in defaults")
         }
 
         logStore.log("Running full Wine sequence...")
@@ -3112,7 +2884,7 @@ struct ContentView: View {
                                  dropped.sorted().joined(separator: ", ") + " (MADEIRA_DOCK_INSTALL_LAYOUT=0 keeps them)")
                 }
             } else {
-                MadeiraConfig.setSteamBaseProfileURL(nil)
+                MadeiraConfig.stage()
                 _ = try? MadeiraConfig.applyGame(nil)   // no library game: no game's own lines
             }
 
@@ -3241,9 +3013,9 @@ struct ContentView: View {
             // comparison needs one rebuild, not two. The previous gate read
             // container paths that can never exist, so it silently forced
             // ENABLED and no A/B was actually possible.
-            if let txt = MadeiraConfig.get("wx") {
+            if let txt = MadeiraConfig.runtime("wx") {
                 let v = txt.trimmingCharacters(in: .whitespacesAndNewlines)
-                setenv("MADEIRA_WX", v, 1)
+                madeira_config_export("MADEIRA_WX", v)
                 logStore.log("W^X override: MADEIRA_WX=\(v) via madeira.cfg wx")
             }
 
@@ -3256,10 +3028,10 @@ struct ContentView: View {
             // Worth arming here: the dominant fault site emits SWPAL, which is exactly
             // what FEX generates for a guest XCHG, and the patching XCHGs sit inside
             // libmono -- so the bridge's "RIP must lie inside Mono" test should pass.
-            if let txt = MadeiraConfig.get("mono-bridge") {
+            if let txt = MadeiraConfig.runtime("mono-bridge") {
                 let v = txt.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !v.isEmpty {
-                    setenv("MADEIRA_WINEMONO_BRIDGE", v, 1)
+                    madeira_config_export("MADEIRA_WINEMONO_BRIDGE", v)
                     logStore.log("Mono bridge: MADEIRA_WINEMONO_BRIDGE=\(v) via madeira.cfg mono-bridge")
                 }
             }
@@ -3269,10 +3041,10 @@ struct ContentView: View {
             // using its saved Wine syscall frame (TEB+0x378) instead of the Mach-O
             // registers it happens to be executing. Off by default; native code reads
             // only the environment variable.
-            if let txt = MadeiraConfig.get("ctx-frame") {
+            if let txt = MadeiraConfig.runtime("ctx-frame") {
                 let v = txt.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !v.isEmpty {
-                    setenv("MADEIRA_CTX_FRAME", v, 1)
+                    madeira_config_export("MADEIRA_CTX_FRAME", v)
                     logStore.log("Context source: MADEIRA_CTX_FRAME=\(v) via madeira.cfg ctx-frame")
                 }
             }
@@ -3373,10 +3145,10 @@ struct ContentView: View {
             // d3d9 (shipped as d3d9-wined3d.dll) on wined3d's OpenGL renderer, i.e.
             // opengl32 and the winios WGL driver on Zink/MoltenVK (gl-backend = zink).
             // WineProcessBridge.m re-points the session's d3d9.dll links to it.
-            if let txt = MadeiraConfig.get("d3d9") {
+            if let txt = MadeiraConfig.runtime("d3d9") {
                 let v = txt.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !v.isEmpty {
-                    setenv("MADEIRA_D3D9", v, 1)
+                    madeira_config_export("MADEIRA_D3D9", v)
                     logStore.log("D3D9 frontend: MADEIRA_D3D9=\(v) via madeira.cfg d3d9")
                 }
             }
@@ -3389,10 +3161,10 @@ struct ContentView: View {
             // leaves VideoContext. File EOF is not decoder EOS, and a call
             // count cannot tell "tf_eos returns false forever" from "it returns
             // true and the managed side ignores it". Only the return value can.
-            if let txt = MadeiraConfig.get("tf-trace") {
+            if let txt = MadeiraConfig.runtime("tf-trace") {
                 let v = txt.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !v.isEmpty {
-                    setenv("MADEIRA_TF_TRACE", v, 1)
+                    madeira_config_export("MADEIRA_TF_TRACE", v)
                     logStore.log("Theorafile tracer: MADEIRA_TF_TRACE=\(v) via madeira.cfg tf-trace")
                 }
             }
@@ -3404,10 +3176,10 @@ struct ContentView: View {
             // every time-gated transition in a managed game waits forever while the
             // renderer keeps drawing. Opt-in only because the old code claimed the
             // write faulted; this should become unconditional once proven.
-            if let txt = MadeiraConfig.get("usd-time") {
+            if let txt = MadeiraConfig.runtime("usd-time") {
                 let v = txt.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !v.isEmpty {
-                    setenv("MADEIRA_USD_TIME", v, 1)
+                    madeira_config_export("MADEIRA_USD_TIME", v)
                     logStore.log("Shared-data clock: MADEIRA_USD_TIME=\(v) via madeira.cfg usd-time")
                 }
             }
@@ -3445,10 +3217,10 @@ struct ContentView: View {
             // mid-JIT-block, and that path has never been exercised under FEX. It may
             // trade a deadlock for a worse failure. If it does get in-game, that is NOT
             // evidence for any particular theory of the deadlock.
-            if let txt = MadeiraConfig.get("mono-suspend") {
+            if let txt = MadeiraConfig.runtime("mono-suspend") {
                 let v = txt.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !v.isEmpty {
-                    setenv("MONO_THREADS_SUSPEND", v, 1)
+                    madeira_config_export("MONO_THREADS_SUSPEND", v)
                     logStore.log("Mono suspend policy: MONO_THREADS_SUSPEND=\(v) via madeira.cfg mono-suspend")
                 }
             }
@@ -3465,10 +3237,10 @@ struct ContentView: View {
             // "churn:N", "ramp:N" or "random:N". Deliberately a SEPARATE file
             // from madeira-arena.txt: a test that only runs when the feature is
             // enabled cannot be used to decide whether to enable it.
-            if let txt = MadeiraConfig.get("arena-test") {
+            if let txt = MadeiraConfig.runtime("arena-test") {
                 let v = txt.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !v.isEmpty {
-                    setenv("MADEIRA_ARENA_TEST", v, 1)
+                    madeira_config_export("MADEIRA_ARENA_TEST", v)
                     logStore.log("arena carver self-test: \(v)", level: .success)
                 }
             }
@@ -3480,10 +3252,10 @@ struct ContentView: View {
             // half occurs at all -- an untested cleanup path is an assumption,
             // so this makes both reproducible on demand. Absent the file
             // nothing is injected.
-            if let txt = MadeiraConfig.get("fexfail") {
+            if let txt = MadeiraConfig.runtime("fexfail") {
                 let v = txt.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !v.isEmpty {
-                    setenv("MADEIRA_FEX_FAIL_CALLRET", v, 1)
+                    madeira_config_export("MADEIRA_FEX_FAIL_CALLRET", v)
                     logStore.log("call-ret failure injection: \(v) via madeira.cfg fexfail", level: .error)
                 }
             }
@@ -3494,12 +3266,12 @@ struct ContentView: View {
             // process: flipping it later would leave handles from two address
             // spaces alive at the same time, which is precisely what the handle
             // tag exists to make impossible.
-            if let txt = MadeiraConfig.get("remote") {
+            if let txt = MadeiraConfig.runtime("remote") {
                 let parts = txt.trimmingCharacters(in: .whitespacesAndNewlines)
                                 .split(separator: " ", maxSplits: 1).map(String.init)
                 if parts.count == 2 {
-                    setenv("DXMT_REMOTE_METAL", parts[0], 1)
-                    setenv("RMETAL_TOKEN", parts[1], 1)
+                    madeira_config_export("DXMT_REMOTE_METAL", parts[0])
+                    madeira_config_export("RMETAL_TOKEN", parts[1])
                     logStore.log("remote Metal: host=\(parts[0]) via madeira.cfg remote", level: .success)
                 } else if !parts.isEmpty {
                     logStore.log("madeira.cfg remote needs '<host-ip> <token>'", level: .error)
@@ -3515,7 +3287,7 @@ struct ContentView: View {
             // declines to run is indistinguishable from one that never executed,
             // which cost a device run to work out.
             if let d = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
-                let raw = MadeiraConfig.get("d3d12")   /* ml1095 */
+                let raw = MadeiraConfig.runtime("d3d12")   /* ml1095 */
                 let val = raw ?? ""
                 if val == "1" {
                     let dir = Bundle.main.bundlePath + "/d3d12"
@@ -3543,9 +3315,9 @@ struct ContentView: View {
             // baseline: with the file absent the process behaves exactly as
             // ml820 did. Round-trip COUNT is the cost being attacked -- one
             // gameplay frame spent 369 ms of 524 ms on 2,197 serialized calls.
-            if let txt = MadeiraConfig.get("remote-batch"),
+            if let txt = MadeiraConfig.runtime("remote-batch"),
                txt.trimmingCharacters(in: .whitespacesAndNewlines) == "1" {
-                setenv("DXMT_REMOTE_BATCH", "1", 1)
+                madeira_config_export("DXMT_REMOTE_BATCH", "1")
                 logStore.log("remote Metal: message coalescing ON via madeira.cfg remote-batch", level: .success)
             }
 
@@ -3556,9 +3328,9 @@ struct ContentView: View {
             // batch carries GUEST handles -- raw pointer casts, meaningless on
             // another machine -- so every handle producer and consumer has to
             // be redirected together.
-            if let txt = MadeiraConfig.get("apicensus") {
+            if let txt = MadeiraConfig.runtime("apicensus") {
                 let v = txt.trimmingCharacters(in: .whitespacesAndNewlines)
-                setenv("DXMT_API_CENSUS", v, 1)
+                madeira_config_export("DXMT_API_CENSUS", v)
                 logStore.log("API census: DXMT_API_CENSUS=\(v) via madeira.cfg apicensus")
             }
 
@@ -3569,9 +3341,9 @@ struct ContentView: View {
             // check that matters is packed counts equalling census counts: a
             // silently skipped command would otherwise surface as a subtly wrong
             // frame on another machine.
-            if let txt = MadeiraConfig.get("shadow") {
+            if let txt = MadeiraConfig.runtime("shadow") {
                 let v = txt.trimmingCharacters(in: .whitespacesAndNewlines)
-                setenv("DXMT_SHADOW_PACK", v, 1)
+                madeira_config_export("DXMT_SHADOW_PACK", v)
                 logStore.log("shadow pack: DXMT_SHADOW_PACK=\(v) via madeira.cfg shadow")
             }
 
@@ -3581,9 +3353,9 @@ struct ContentView: View {
             // before serialising wmtcmd_* for the remote Metal transport --
             // building a schema for all 59 on speculation would be weeks of
             // work for commands no title may ever issue.
-            if let txt = MadeiraConfig.get("census") {
+            if let txt = MadeiraConfig.runtime("census") {
                 let v = txt.trimmingCharacters(in: .whitespacesAndNewlines)
-                setenv("DXMT_CMD_CENSUS", v, 1)
+                madeira_config_export("DXMT_CMD_CENSUS", v)
                 logStore.log("wmtcmd census: DXMT_CMD_CENSUS=\(v) via madeira.cfg census")
             }
 
@@ -3594,9 +3366,9 @@ struct ContentView: View {
             // x64 before the first window. Proven correct on the research VM
             // (8GB held, 0 of 123 guest images inside it) -- turn on only once
             // FEX consumes WINE_IOS_FEX_ARENA_BASE/SIZE instead of choosing.
-            if let txt = MadeiraConfig.get("arena") {
+            if let txt = MadeiraConfig.runtime("arena") {
                 let v = txt.trimmingCharacters(in: .whitespacesAndNewlines)
-                setenv("MADEIRA_FEX_ARENA", v, 1)
+                madeira_config_export("MADEIRA_FEX_ARENA", v)
                 logStore.log("FEX arena placeholder: MADEIRA_FEX_ARENA=\(v) via madeira.cfg arena")
             }
 
@@ -3611,7 +3383,7 @@ struct ContentView: View {
             // machines can. Runs here because it needs the real container, the
             // real sandbox and a live cs_wx_enabled map -- a standalone binary
             // over SSH already answered this wrongly once.
-            if let txt = MadeiraConfig.get("wxprobe"),
+            if let txt = MadeiraConfig.runtime("wxprobe"),
                txt.trimmingCharacters(in: .whitespacesAndNewlines) == "1" {
                 logStore.log("W^X probe armed via madeira.cfg wxprobe", level: .success)
                 jit_wx_probe()
@@ -4029,61 +3801,7 @@ struct ContentView: View {
         }
     }
 
-    /// ml589: locate an installed Steam inside the prefix and (re)generate
-    /// C:\steam-launch.bat to match. Returns false, having logged the reason,
-    /// when there is nothing runnable.
-    ///
-    /// Generating the batch here fixes a gap that only showed on FRESH prefixes:
-    /// steam-launch.bat was never part of prefix-template.tar.gz, it had only
-    /// ever been hand-pushed to the dev device, so a new install ran
-    /// `cmd /c C:\steam-launch.bat` against a file that did not exist.
-    ///
-    /// The generated batch launches steam.exe DIRECTLY rather than through
-    /// start.exe. That wrapper's teardown is what killed services.exe's RPC
-    /// listener in every broken run (ml579/580/584/585) and took the Start menu
-    /// with it; launching directly also keeps cmd+conhost alive for the session.
-    private func prepareSteamLaunch() -> Bool {
-        let fm = FileManager.default
-        let prefix = fm.urls(for: .documentDirectory, in: .userDomainMask).first!
-            .appendingPathComponent("wine").path
-
-        // (windows dir, unix dir) — Steam installs to Program Files (x86) by
-        // default, but honour a 64-bit-tree install too.
-        let candidates = [
-            ("C:\\Program Files (x86)\\Steam", "\(prefix)/drive_c/Program Files (x86)/Steam"),
-            ("C:\\Program Files\\Steam",       "\(prefix)/drive_c/Program Files/Steam"),
-        ]
-
-        guard let (winDir, _) = candidates.first(where: {
-            fm.fileExists(atPath: "\($0.1)/steam.exe")
-        }) else {
-            logStore.log("Steam is not installed in this prefix.", level: .error)
-            logStore.log("  Searched: Program Files (x86)\\Steam and Program Files\\Steam", level: .info)
-            logStore.log("  Valve's SteamSetup.exe cannot be used to install it here: the", level: .info)
-            logStore.log("  installer AND the Steam.exe it lays down are 32-bit x86, and this", level: .info)
-            logStore.log("  build runs x86-64 only (ARM64EC + FEX, no 32-bit emulator).", level: .info)
-            logStore.log("  Copy an existing 64-bit Steam folder into the prefix instead.", level: .info)
-            return false
-        }
-
-        let bat = """
-        @echo off\r
-        rem Generated by Madeira (ml589) — do not hand-edit; rewritten every launch.\r
-        start "" "C:\\windows\\system32\\services.exe"\r
-        cd /d "\(winDir)"\r
-        "\(winDir)\\steam.exe" -no-cef-sandbox -cef-disable-gpu -console -nocrashmonitor -cef-disable-features=SegmentationPlatform,OptimizationTargetPrediction,OptimizationHints\r
-        """
-
-        let batPath = "\(prefix)/drive_c/steam-launch.bat"
-        do {
-            try bat.write(toFile: batPath, atomically: true, encoding: .utf8)
-        } catch {
-            logStore.log("Could not write steam-launch.bat: \(error.localizedDescription)", level: .error)
-            return false
-        }
-        logStore.log("Steam found at \(winDir)", level: .success)
-        return true
-    }
+    // Steam Testing uses the same native preflight as library and Deck launches.
 
     /// ml1127: `desktop-size = WxH` from madeira.cfg, or `def` when absent or out of range.
     /// ml1157: the desktop resolution menu. Saves `desktop-size` to madeira.cfg;
@@ -4482,24 +4200,22 @@ final class TouchControlsModel: ObservableObject {
     static func size(_ c: TouchControl) -> CGSize { c.action.controlSize(diameter: diameter(c)) }
 
     private var loading = false
-    private static var url: URL {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("madeira-controls.json")
-    }
 
     /// `layout` is optional so files written before it existed still decode.
     private struct Saved: Codable { var controls: [TouchControl]; var visible: Bool; var layout: String?; var haptics: Bool? }
 
-    private init() {
+    private init() { reload() }
+    func reload() {
         loading = true
-        if let d = try? Data(contentsOf: Self.url),
+        controls = []; visible = true; layoutID = nil; hapticsEnabled = true
+        if let d = ConfigPreferences.standard.data("controls"),
            let s = try? JSONDecoder().decode(Saved.self, from: d) {
             controls = s.controls
             visible  = s.visible
             layoutID = s.layout
             hapticsEnabled = s.haptics ?? true
         }
-        needsDefaultLayout = !FileManager.default.fileExists(atPath: Self.url.path)
+        needsDefaultLayout = ConfigPreferences.standard.data("controls") == nil
         loading = false
     }
 
@@ -4507,7 +4223,8 @@ final class TouchControlsModel: ObservableObject {
         guard !loading else { return }
         guard let d = try? JSONEncoder().encode(Saved(controls: controls, visible: visible, layout: layoutID, haptics: hapticsEnabled))
         else { return }
-        try? d.write(to: Self.url, options: .atomic)
+        guard LibraryModel.shared.current == nil else { return }
+        SettingsFile.shared.update("ui", [("controls", String(decoding: d, as: UTF8.self))])
     }
 
     /// ml1990: touch controls will feed player 1 this session (visible
@@ -4560,11 +4277,14 @@ final class TouchControlsModel: ObservableObject {
 /// lands on the hosting root view means empty space, and empty space belongs to
 /// the game underneath — mouse-look must keep working between the buttons.
 final class ControlsWindow: UIWindow {
+    override var canBecomeKey: Bool { false }
+
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         let m = TouchControlsModel.shared
+        if JITCoordinator.shared.showSetup { return nil }
         if DeckSteamLaunchPreparation.shared.presented {
             // Pairing/setup must remain usable while a Steam request waits for JIT.
-            return JITCoordinator.shared.showSetup ? nil : super.hitTest(point, with: event)
+            return super.hitTest(point, with: event)
         }
         // Edit mode owns the whole screen: drags and the scale pinch must not
         // leak through and swing the camera while you are arranging buttons.
@@ -4598,33 +4318,94 @@ final class ControlsWindow: UIWindow {
     }
 }
 
-enum TouchControlsHost {
+/// Follow the actual content window while Steam is being downloaded, even
+/// before SwiftUI mounts the Metal view. UIKit re-lays this out on resizing.
+private struct ControlsAnchor: UIViewRepresentable {
+    final class Anchor: UIView {
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if let window { TouchControlsHost.bind(window) }
+        }
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            if let window { TouchControlsHost.bind(window) }
+        }
+    }
+    func makeUIView(context: Context) -> Anchor { Anchor() }
+    func updateUIView(_ uiView: Anchor, context: Context) {}
+}
+
+@MainActor enum TouchControlsHost {
     private static var window: ControlsWindow?
+    private static weak var anchor: UIWindow?
+    private static var notes = 0
+    static var safeArea: UIEdgeInsets { window?.safeAreaInsets ?? .zero }
+    static var statusBarHeight: CGFloat { window?.windowScene?.statusBarManager?.statusBarFrame.height ?? 0 }
+
+    static func bind(_ content: UIWindow) {
+        guard content.windowScene != nil, !(content is ControlsWindow) else { return }
+        anchor = content
+        restore()
+    }
+
+    static func restore() {
+        if window != nil || LibraryModel.shared.current != nil || DeckSteamLaunchPreparation.shared.presented {
+            attach()
+        }
+    }
+
+    static func note(_ event: String) {
+        guard notes < 24 else { return }
+        notes += 1
+        let model = LibraryModel.shared
+        let visible = window.map { !$0.isHidden && $0.alpha > 0 && $0.isUserInteractionEnabled } ?? false
+        let hit = window?.bounds.intersects(model.menuButtonRect) == true
+        LogStore.shared.log("[session-hud] event=\(event) visible=\(visible) starting=\(model.startingScreen) menuHit=\(hit) covered=\(DeckSteamLaunchPreparation.shared.presented) jitSetup=\(JITCoordinator.shared.showSetup)")
+    }
 
     static func attach() {
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        guard let scene = scenes.first(where: { $0.activationState == .foregroundActive })
-                        ?? scenes.first else { return }
+        let surface = MetalBackedView.keyboardTarget?.window
+        let preferSurface = surface?.isHidden == false && surface?.windowScene != nil &&
+            surface?.windowScene?.activationState != .unattached &&
+            (surface?.windowScene?.activationState == .foregroundActive || anchor?.windowScene?.activationState != .foregroundActive)
+        let host = preferSurface ? surface : anchor
+        guard let scene = host?.windowScene, scene.activationState != .unattached,
+              !scene.coordinateSpace.bounds.isEmpty else { return }
+        let moved = window?.windowScene !== scene
+        if moved || window?.rootViewController == nil {
+            window?.isHidden = true
+            window?.rootViewController = nil
+            window = nil
+        }
         if window == nil {
             // ml644: orientationDidChangeNotification is NOT posted unless
             // generation has been switched on, so without this the overlay would
             // keep a portrait-sized frame after the first rotation.
-            UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+            if !UIDevice.current.isGeneratingDeviceOrientationNotifications {
+                UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+            }
             let w = ControlsWindow(windowScene: scene)
             // Above the joystick pad's +100. A higher windowLevel is the only
             // ordering nothing inside the app window can undo.
-            w.windowLevel = .normal + 101
             w.backgroundColor = .clear
-            w.isHidden = false        // deliberately never made key
+            window = w
             let host = UIHostingController(rootView: TouchControlsOverlay())
             host.view.backgroundColor = .clear
             w.rootViewController = host
             PointerLock.register(host)
-            window = w
         }
-        window?.frame = scene.coordinateSpace.bounds
-        fputs("[controls] ml644 overlay attached frame=\(window?.frame ?? .zero) " +
-              "controls=\(TouchControlsModel.shared.controls.count)\n", stderr)
+        guard let window else { return }
+        let bounds = scene.coordinateSpace.bounds
+        let repair = window.isHidden || window.alpha != 1 || !window.isUserInteractionEnabled
+        let resized = window.frame != bounds
+        if resized { window.frame = bounds }
+        if window.windowLevel != .normal + 101 { window.windowLevel = .normal + 101 }
+        if repair {
+            window.alpha = 1
+            window.isUserInteractionEnabled = true
+            window.isHidden = false
+        }
+        if moved || resized || repair { note(moved ? "attach" : resized ? "resize" : "restore") }
     }
 }
 
@@ -4647,7 +4428,7 @@ struct TouchControlsOverlay: View {
             ZStack(alignment: .top) {
                 if steamLoading.presented && !steamJIT.showSetup {
                     DeckSteamPreparationView()
-                } else if !steamLoading.presented {
+                } else if !steamLoading.presented && !steamJIT.showSetup {
                     // The library between sessions (the window came up for a start that did not
                     // happen) draws nothing over the library's own screens.
                     if landscape && !(library.enabled && !session && !m.editing) {
@@ -4931,7 +4712,7 @@ struct TouchControlButton: View {
     let control: TouchControl
     let screen: CGSize
     @ObservedObject private var m = TouchControlsModel.shared
-    @AppStorage(TouchControlStyle.key) private var style = "glass"
+    @ConfigStorage(TouchControlStyle.key) private var style = "glass"
     @State private var isDown = false
     @State private var dragBase: CGPoint?
     @State private var stickDir: Int = -1

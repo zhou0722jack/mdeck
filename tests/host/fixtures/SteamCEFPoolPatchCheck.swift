@@ -1,5 +1,18 @@
 import Foundation
 import Darwin
+#if os(iOS)
+enum SteamClientRuntimeFailure { static func matchesActiveRun(_ run: String) -> Bool { false } }
+enum SteamClient { static func owns(_ entry: Int) -> Bool { false } }
+@MainActor final class LibraryModel {
+    static let shared = LibraryModel()
+    var current: UUID?
+    var activeEntry: Int?
+}
+@MainActor final class DeckSteamLaunchPreparation {
+    static let shared = DeckSteamLaunchPreparation()
+    func runtimeFailure(_ message: String, session: UUID) {}
+}
+#endif
 
 func wine_process_is_running() -> Int32 { 0 }
 func wineserver_is_running() -> Int32 { 0 }

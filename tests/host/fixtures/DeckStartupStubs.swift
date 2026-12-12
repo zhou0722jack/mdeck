@@ -46,6 +46,7 @@ struct DeckLocalCoverEntry { var coverFile: String? }
     var error: String?
     var restartNotice: String?
     var jitNotice: String?
+    func revealSession(request: UUID, session: UUID, manual: Bool) -> Bool { current == session }
     func requestQuit() {}
 }
 @MainActor final class LogStore {

@@ -465,8 +465,39 @@ static void cleanup_legacy_fex_block_cache_dir(NSString *prefix)
     }
 }
 
+// One Wine session at a time. Save each variable before its first override,
+// including unknown env.* keys; restore after the game, not after each layer.
+static NSMutableDictionary<NSString *, id> *config_environment;
+static int export_config_variable(NSString *name, NSString *value)
+{
+    if (!config_environment) config_environment = [NSMutableDictionary new];
+    if (!config_environment[name]) {
+        const char *prior = getenv(name.UTF8String);
+        config_environment[name] = prior ? [NSString stringWithUTF8String:prior] : NSNull.null;
+    }
+    return setenv(name.UTF8String, value.UTF8String, 1);
+}
+
+void madeira_config_export(const char *name, const char *value)
+{
+    export_config_variable([NSString stringWithUTF8String:name], [NSString stringWithUTF8String:value]);
+}
+
+void madeira_config_end(void)
+{
+    for (NSString *name in config_environment) {
+        id prior = config_environment[name];
+        if (prior == NSNull.null) unsetenv(name.UTF8String);
+        else setenv(name.UTF8String, [prior UTF8String], 1);
+    }
+    config_environment = nil;
+    unsetenv("MADEIRA_CFG_GAME");
+}
+
 static int madeira_env_is_locked(const char *name)
 {
+    if (name && (!strcmp(name, "MADEIRA_CFG_GAME") || !strcmp(name, "MADEIRA_DOCS_DIR") ||
+                 !strcmp(name, "MADEIRA_ENV_LOCKED") || !strcmp(name, "CFFIXED_USER_HOME"))) return 1;
     const char *locked = getenv("MADEIRA_ENV_LOCKED");
     if (!locked || !*locked || !name || !*name) return 0;
     size_t n = strlen(name);
@@ -501,9 +532,12 @@ static const char *madeira_docs_dir_early(void)
     }
     return "set";
 }
-__attribute__((constructor)) static void madeira_docs_dir_ctor(void)
+extern void madeira_metal_validation_opt_in(void);
+void madeira_config_ready(void)
 {
+    unsetenv("MADEIRA_CFG_GAME");
     g_madeira_docs_early = madeira_docs_dir_early();
+    madeira_metal_validation_opt_in();
 }
 
 /* The profile's AppData\LocalLow folder.
@@ -1998,14 +2032,14 @@ static void *wine_process_thread(void *arg) {
                 inherited_load_pass = graphics_export_entry("MADEIRA_VRR_LOAD_PASS", -1);
                 const char *vrr_source = vrr_entry ? "entry" : (inherited_vrr ? "env" : "default");
                 const char *fg_source = fg_entry ? "entry" : (inherited_fg ? "env" : "default");
-                /* ml1095: "env.NAME = value" lines of madeira.cfg; the legacy
-                 * madeira-env.txt (KEY=VALUE lines) only when madeira.cfg is absent. */
+                /* Only the flat global preamble is allowed to export variables. */
                 NSString *text = nil;
                 if (madeira_cfg_present()) {
                     NSMutableString *acc = [NSMutableString string];
                     NSString *cfg = [NSString stringWithContentsOfFile:[docs stringByAppendingPathComponent:@MADEIRA_CFG_FILE] encoding:NSUTF8StringEncoding error:nil];
                     for (NSString *raw in [cfg componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
                         NSString *line = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+                        if ([line hasPrefix:@"["]) break;
                         NSRange eq = [line rangeOfString:@"="];
                         if (![line hasPrefix:@"env."] || eq.location == NSNotFound) continue;
                         NSString *k = [[line substringWithRange:NSMakeRange(4, eq.location - 4)] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
@@ -2013,8 +2047,6 @@ static void *wine_process_thread(void *arg) {
                         if (k.length) [acc appendFormat:@"%@=%@\n", k, v];
                     }
                     text = acc;
-                } else {
-                    text = [NSString stringWithContentsOfFile:[docs stringByAppendingPathComponent:@"madeira-env.txt"] encoding:NSUTF8StringEncoding error:nil];
                 }
                 /* iOS-Madeira ml1184: a library game's own settings (LibraryEntry.applyEnvironment,
                  * which ran before this on the launch worker) win over the same key in
@@ -2065,7 +2097,7 @@ static void *wine_process_thread(void *arg) {
                                 "the config value is ignored\n", k.UTF8String);
                         continue;
                     }
-                    if (setenv(k.UTF8String, v.UTF8String, 1) == 0) {
+                    if (export_config_variable(k, v) == 0) {
                         if (!strcmp(k.UTF8String, vrr_key)) vrr_source = "global-cfg";
                         if (!strcmp(k.UTF8String, fg_key)) fg_source = "global-cfg";
                     }
@@ -2083,6 +2115,7 @@ static void *wine_process_thread(void *arg) {
                     : nil;
                 for (NSString *raw in [gameText componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
                     NSString *line = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+                    if ([line hasPrefix:@"["]) break;
                     NSRange eq = [line rangeOfString:@"="];
                     if (![line hasPrefix:@"env."] || eq.location == NSNotFound) continue;
                     NSString *k = [[line substringWithRange:NSMakeRange(4, eq.location - 4)] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
@@ -2098,7 +2131,7 @@ static void *wine_process_thread(void *arg) {
                                 "the config value is ignored\n", k.UTF8String);
                         continue;
                     }
-                    if (setenv(k.UTF8String, v.UTF8String, 1) == 0) {
+                    if (export_config_variable(k, v) == 0) {
                         if (!strcmp(k.UTF8String, vrr_key)) vrr_source = graphics_profile_source(g_graphics_launch.vrr_profile_source);
                         if (!strcmp(k.UTF8String, fg_key)) fg_source = graphics_profile_source(g_graphics_launch.fg_profile_source);
                     }
@@ -2229,10 +2262,8 @@ static void *wine_process_thread(void *arg) {
              * an unread pipe fills at 64 KB and blocks the guest -- so only a
              * front end that drains it should ask. Documents/madeira-stdout.txt
              * still works. */
-            NSString *flag = [docs3 stringByAppendingPathComponent:@"madeira-stdout.txt"];
             const char *stdout_opt = getenv( "MADEIRA_STDOUT_PIPE" );
-            if ([[NSFileManager defaultManager] fileExistsAtPath:flag] ||
-                (stdout_opt && stdout_opt[0] == '1')) {
+            if (stdout_opt && stdout_opt[0] == '1') {
                 int fds[2];
                 if (pipe(fds) != 0) {
                     dprintf(STDERR_FILENO, "[stdout-pipe] pipe() failed errno=%d\n", errno);
@@ -2270,7 +2301,7 @@ static void *wine_process_thread(void *arg) {
             NSData *seed = [NSData dataWithContentsOfFile:
                             [docs2 stringByAppendingPathComponent:@"madeira-stdin.txt"]];
             const char *stdin_opt = getenv( "MADEIRA_STDIN_PIPE" );
-            if (seed || (stdin_opt && stdin_opt[0] == '1')) {
+            if (stdin_opt && stdin_opt[0] == '1') {
                 int fds[2];
                 if (pipe(fds) != 0) {
                     dprintf(STDERR_FILENO, "[stdin-pipe] pipe() failed errno=%d\n", errno);
@@ -2307,12 +2338,6 @@ static void *wine_process_thread(void *arg) {
             // Separate knob: ask the guest to build a console anyway. Read here
             // rather than in ContentView because this runs in the same process
             // before __wine_main, so setenv is visible to env_ios.c.
-            if ([[NSFileManager defaultManager] fileExistsAtPath:
-                 [docs2 stringByAppendingPathComponent:@"madeira-console.txt"]]) {
-                setenv("MADEIRA_FORCE_CONSOLE", "1", 1);
-                dprintf(STDERR_FILENO,
-                        "[force-console] MADEIRA_FORCE_CONSOLE=1 via madeira-console.txt\n");
-            }
         }
 
         // Pick which exe to run (env var override, default = cube.exe).
@@ -2960,6 +2985,7 @@ static void *wine_process_thread(void *arg) {
         }
 
         ios_steam_hotspot_configure(0);
+        madeira_config_end();
         ios_steam_compile_log_configure(0);
         winios_allocation_stats_configure(0);
         winios_surface_stats_configure(0);

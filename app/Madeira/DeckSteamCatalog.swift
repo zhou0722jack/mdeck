@@ -54,11 +54,11 @@ struct DeckSteamCatalog: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduced
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @AppStorage("mdeck.steam.catalog.layout") private var layout = "cards"
-    @AppStorage("mdeck.steam.catalog.level") private var level = 2
-    @AppStorage("mdeck.steam.catalog.title") private var showTitle = true
-    @AppStorage("mdeck.steam.catalog.size") private var showSize = true
-    @AppStorage("mdeck.steam.catalog.sort") private var sort = "played"
+    @ConfigStorage("mdeck.steam.catalog.layout") private var layout = "cards"
+    @ConfigStorage("mdeck.steam.catalog.level") private var level = 2
+    @ConfigStorage("mdeck.steam.catalog.title") private var showTitle = true
+    @ConfigStorage("mdeck.steam.catalog.size") private var showSize = true
+    @ConfigStorage("mdeck.steam.catalog.sort") private var sort = "played"
     @State private var filter: DeckSteamCatalogRules.Filter = .all
     @State private var search = ""
     @State private var selected: Int?
@@ -1256,10 +1256,10 @@ private struct DeckSteamTileStyle: ButtonStyle {
 }
 
 struct DeckSteamCatalogDisplaySettings: View {
-    @AppStorage("mdeck.steam.catalog.layout") private var layout = "cards"
-    @AppStorage("mdeck.steam.catalog.level") private var level = 2
-    @AppStorage("mdeck.steam.catalog.title") private var showTitle = true
-    @AppStorage("mdeck.steam.catalog.size") private var showSize = true
+    @ConfigStorage("mdeck.steam.catalog.layout") private var layout = "cards"
+    @ConfigStorage("mdeck.steam.catalog.level") private var level = 2
+    @ConfigStorage("mdeck.steam.catalog.title") private var showTitle = true
+    @ConfigStorage("mdeck.steam.catalog.size") private var showSize = true
     var body: some View {
         Section {
             Picker("Library layout", selection: $layout) {

@@ -18,6 +18,7 @@ struct SteamAppInfo {
     var depots: [DepotInfo] = []
     var buildID: UInt32 = 0
     var freeToDownload = false
+    var isFreeApp = false
     /// Apps owning depots this app installs through `depotfromapp`, so the
     /// install record names them the way Valve's client does.
     var sharedOwners: [UInt32: SharedOwner] = [:]
@@ -371,6 +372,7 @@ struct SteamAppInfo {
             info.type = AppType(pics: common["type"] as? String ?? "")
             info.oslist = common["oslist"] as? String ?? ""
             info.freeToDownload = (common["freetodownload"] as? String) == "1"
+            info.isFreeApp = (common["isfreeapp"] as? String) == "1"
             info.workshopVisible = (common["workshop_visible"] as? String) == "1"
             // Artwork names, English first, else any language.
             func asset(_ node: Any?) -> String? {
@@ -676,14 +678,13 @@ enum SteamLanguage {
     private static let gameChoicesKey = "steam-game-languages"
 
     static func gameChoice(_ appID: UInt32) -> String? {
-        let value = (UserDefaults.standard.dictionary(forKey: gameChoicesKey) as? [String: String])?[String(appID)]
+        let value = ConfigPreferences(scope: "steam.\(appID).store").string(forKey: gameChoicesKey)
         return value.flatMap { code in all.contains { $0.code == code } ? code : nil }
     }
 
     static func chooseForGame(_ appID: UInt32, _ code: String?) {
-        var choices = UserDefaults.standard.dictionary(forKey: gameChoicesKey) as? [String: String] ?? [:]
-        choices[String(appID)] = code
-        UserDefaults.standard.set(choices, forKey: gameChoicesKey)
+        let prefs = ConfigPreferences(scope: "steam.\(appID).store")
+        if let code { prefs.set(code, forKey: gameChoicesKey) } else { prefs.removeObject(forKey: gameChoicesKey) }
         SteamLog.event("[steam-language] app=\(appID) choice=\(code ?? "setting") download=\(download(for: appID))")
     }
 
@@ -730,16 +731,18 @@ enum SteamDLC {
 
     /// The DLC the player turned off for a game.
     static func off(_ appID: Int) -> Set<Int> {
-        let value = (UserDefaults.standard.dictionary(forKey: offKey) as? [String: [Int]])?[String(appID)] ?? []
+        let value = ConfigPreferences(scope: "steam.\(appID).store").array(forKey: offKey) as? [Int] ?? []
         return Set(value.prefix(1024))
     }
 
     static func setOn(_ dlcID: Int, _ on: Bool, for appID: Int) {
-        var all = UserDefaults.standard.dictionary(forKey: offKey) as? [String: [Int]] ?? [:]
-        var set = Set(all[String(appID)] ?? [])
-        if on { set.remove(dlcID) } else { set.insert(dlcID) }
-        all[String(appID)] = set.isEmpty ? nil : set.sorted()
-        UserDefaults.standard.set(all, forKey: offKey)
+        let scope = "steam.\(appID).store"
+        SettingsFile.shared.edit { doc in
+            let raw = MadeiraConfig.parse(doc.text(scope))[offKey] ?? "[]"
+            var set = Set(try JSONDecoder().decode([Int].self, from: Data(raw.utf8)))
+            if on { set.remove(dlcID) } else { set.insert(dlcID) }
+            try doc.update(scope, [(offKey, set.isEmpty ? nil : ConfigPreferences.json(set.sorted()))])
+        }
         SteamLog.event("[steam-dlc] app=\(appID) dlc=\(dlcID) on=\(on ? 1 : 0)")
     }
 
@@ -765,15 +768,15 @@ enum SteamBranch {
 
     /// The branch the game's downloads take.
     static func chosen(_ appID: Int) -> String {
-        let value = (UserDefaults.standard.dictionary(forKey: chosenKey) as? [String: String])?[String(appID)]
+        let value = ConfigPreferences(scope: "steam.\(appID).store").string(forKey: chosenKey)
         return value.flatMap { SteamAppInfo.validBranchName($0) ? $0 : nil } ?? SteamAppInfo.publicBranch
     }
 
     static func choose(_ branch: String, for appID: Int) {
         guard SteamAppInfo.validBranchName(branch) else { return }
-        var all = UserDefaults.standard.dictionary(forKey: chosenKey) as? [String: String] ?? [:]
-        all[String(appID)] = branch == SteamAppInfo.publicBranch ? nil : branch
-        UserDefaults.standard.set(all, forKey: chosenKey)
+        let prefs = ConfigPreferences(scope: "steam.\(appID).store")
+        if branch == SteamAppInfo.publicBranch { prefs.removeObject(forKey: chosenKey) }
+        else { prefs.set(branch, forKey: chosenKey) }
         SteamLog.event("[steam-branch] app=\(appID) choice=\(branch)")
     }
 

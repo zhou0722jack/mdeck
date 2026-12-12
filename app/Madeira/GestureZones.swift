@@ -40,19 +40,18 @@ final class GestureZonesModel: ObservableObject {
     @Published var selected: UUID?
 
     private var loading = false
-    private static var url: URL {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("madeira-gesture-zones.json")
-    }
-    private init() {
+    private init() { reload() }
+    func reload() {
         loading = true
-        if let d = try? Data(contentsOf: Self.url),
+        saveWork?.cancel(); zones = []
+        if let d = ConfigPreferences.standard.data("zones"),
            let z = try? JSONDecoder().decode([GestureZone].self, from: d) { zones = z }
         loading = false
     }
     private func save() {
         guard !loading, let d = try? JSONEncoder().encode(zones) else { return }
-        try? d.write(to: Self.url, options: .atomic)
+        guard LibraryModel.shared.current == nil else { return }
+        SettingsFile.shared.update("ui", [("zones", String(decoding: d, as: UTF8.self))])
     }
 
     func index(of id: UUID?) -> Int? { id.flatMap { id in zones.firstIndex { $0.id == id } } }

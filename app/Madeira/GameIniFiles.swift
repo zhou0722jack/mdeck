@@ -129,24 +129,24 @@ enum GameIniFiles {
     static let listKey = "madeira.library.iniFiles"
     static let savedKey = "madeira.library.iniSaved"
 
-    static func files(_ windowsPath: String, defaults: UserDefaults = .standard) -> [String] {
+    static func files(_ windowsPath: String, defaults: ConfigPreferences = .standard) -> [String] {
         (defaults.dictionary(forKey: listKey) as? [String: [String]])?[windowsPath.lowercased()] ?? []
     }
 
-    static func setFiles(_ files: [String], for windowsPath: String, defaults: UserDefaults = .standard) {
+    static func setFiles(_ files: [String], for windowsPath: String, defaults: ConfigPreferences = .standard) {
         var all = (defaults.dictionary(forKey: listKey) as? [String: [String]]) ?? [:]
         all[windowsPath.lowercased()] = files.isEmpty ? nil : files
         defaults.set(all, forKey: listKey)
     }
 
-    static func add(_ file: String, for windowsPath: String, defaults: UserDefaults = .standard) {
+    static func add(_ file: String, for windowsPath: String, defaults: ConfigPreferences = .standard) {
         var list = files(windowsPath, defaults: defaults)
         guard !list.contains(where: { $0.caseInsensitiveCompare(file) == .orderedSame }) else { return }
         list.append(file)
         setFiles(list, for: windowsPath, defaults: defaults)
     }
 
-    static func remove(_ file: String, for windowsPath: String, defaults: UserDefaults = .standard) {
+    static func remove(_ file: String, for windowsPath: String, defaults: ConfigPreferences = .standard) {
         setFiles(files(windowsPath, defaults: defaults).filter { $0 != file }, for: windowsPath, defaults: defaults)
     }
 

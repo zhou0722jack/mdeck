@@ -115,6 +115,7 @@ with tempfile.TemporaryDirectory() as tmp:
     (tmp / 'stubs.swift').write_text(stubs)
     (tmp / 'checks.swift').write_text(checks)
     sources = [tmp / 'session.swift', tmp / 'stubs.swift', tmp / 'checks.swift',
+               steam.parent / 'Localization.swift', steam.parent / 'MadeiraConfig.swift',
                steam / 'Proto/SteamProtoMessages.swift', steam / 'Core/SteamError.swift', steam / 'Core/SteamProtocol.swift',
                steam / 'Core/SteamMessageCodec.swift', steam / 'Core/SteamCMSession.swift', steam / 'Core/LicenseListBox.swift',
                steam / 'Content/SteamLANPeer.swift', tmp / 'lan-stub.swift']

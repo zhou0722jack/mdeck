@@ -323,6 +323,7 @@ final class SteamOwnedLibrary: ObservableObject {
     private var resumeAfterBackgroundIDs = Set<Int>()
 
     private let session = SteamSession()
+    var downloadCell: UInt32 { session.cellID }
     /// The app's connection is closed while a game session (or Madeira Dock) holds the account.
     private lazy var gate = SteamConnectionGate(close: { [session] in await session.suspend() },
                                                 reopen: { [session] in session.resume() })

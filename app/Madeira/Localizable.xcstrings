@@ -18048,6 +18048,105 @@
         }
       }
     },
+    "Checking 64-bit Steam files…": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在检查 64 位 Steam 文件…"
+          }
+        }
+      }
+    },
+    "Downloading 64-bit Steam (%@ of %@)…": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在下载 64 位 Steam（%@/%@）…"
+          }
+        }
+      }
+    },
+    "Verifying and unpacking Steam…": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在校验并解压 Steam…"
+          }
+        }
+      }
+    },
+    "Verifying Steam WebHelper and CEF…": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在校验 Steam WebHelper 和 CEF…"
+          }
+        }
+      }
+    },
+    "Installing verified 64-bit Steam…": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在安装已校验的 64 位 Steam…"
+          }
+        }
+      }
+    },
+    "Install or repair Steam": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "安装或修复 Steam"
+          }
+        }
+      }
+    },
+    "Steam is verified before launch. Missing 64-bit components are downloaded from Valve.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "启动前会校验 Steam，并从 Valve 下载缺少的 64 位组件。"
+          }
+        }
+      }
+    },
+    "This folder is separate from Madeira Dock's pinned Steam components.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此文件夹与 Madeira Dock 使用的 Steam 组件相互独立。"
+          }
+        }
+      }
+    },
+    "Starting Steam uses the same JIT setup as a game. In external script mode, run Madeira's script in StikDebug first. Steam compatibility on this device still needs testing.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "启动 Steam 和游戏使用相同的 JIT 设置。使用外部脚本时，请先在 StikDebug 运行 Madeira 脚本。Steam 在此设备上的兼容性仍需测试。"
+          }
+        }
+      }
+    },
     "Downloading 32-bit Steam (%@ of %@)…": {
       "extractionState": "manual",
       "localizations": {

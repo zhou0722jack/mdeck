@@ -241,7 +241,7 @@ else:
         (tmp / 'checks.swift').write_text(checks)
         exe = tmp / 'check'
         build = subprocess.run([SWIFTC, '-parse-as-library', '-swift-version', '5', '-sanitize=address', '-o', str(exe),
-                                str(tmp / 'checks.swift'), str(app / 'SteamWorkshopFiles.swift'),
+                                str(tmp / 'checks.swift'), str(app / 'SteamWorkshopFiles.swift'), str(app / 'Localization.swift'),
                                 str(app / 'SwiftSteam/Proto/SteamProtoMessages.swift'), str(app / 'SwiftSteam/Core/SteamError.swift'),
                                 str(app / 'SteamKeyValues.swift'), str(app / 'SteamInstall.swift'), str(app / 'ExternalStorage.swift')],
                                capture_output=True, text=True)

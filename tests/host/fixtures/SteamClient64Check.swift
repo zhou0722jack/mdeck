@@ -1,91 +1,144 @@
 import Foundation
-import CryptoKit
+import Darwin
 
-func wine_process_is_running() -> Int32 { 0 }
+var running: Int32 = 0
+func wine_process_is_running() -> Int32 { running }
 func wineserver_is_running() -> Int32 { 0 }
-func madeira_seed_prefix_if_needed(_ path: String) {}
+func madeira_seed_prefix_if_needed(_ path: String) { fatalError() }
 
 @main struct Check {
-    static func digest(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
-    static func rejected(_ action: () throws -> Void) {
-        do { try action(); preconditionFailure("invalid migration accepted") } catch {}
-    }
-    static func expect(_ condition: @autoclosure () throws -> Bool) rethrows {
-        let result = try condition(); precondition(result)
-    }
+    enum Injected: Error { case failed }
+    typealias Client = SteamClient64Bootstrap
     static func main() async throws {
-        let fm = FileManager.default, folder = URL(fileURLWithPath: CommandLine.arguments[1])
-        let metadata = try JSONSerialization.jsonObject(with: Data(contentsOf: folder.appendingPathComponent("release.json"))) as! [String: Any]
-        let imageRelease = SteamClient64Bootstrap.Release(file: "fixture.zip", archiveBytes: metadata["archiveBytes"] as! Int,
-            archiveSHA256: metadata["archiveSHA256"] as! String, imageBytes: metadata["imageBytes"] as! Int,
-            imageSHA256: metadata["imageSHA256"] as! String)
-        let archive = try Data(contentsOf: folder.appendingPathComponent("good.zip"))
-        let old = try Data(contentsOf: folder.appendingPathComponent("old.exe"))
-        let root = folder.appendingPathComponent("drive")
-        try fm.createDirectory(at: root, withIntermediateDirectories: true)
-        let image = try SteamClient64Bootstrap.image(from: archive, release: imageRelease)
-        precondition(SteamClient64Bootstrap.is64BitImage(image) && !SteamClient64Bootstrap.is64BitImage(old))
-        rejected { var corrupt = archive; corrupt[0] ^= 1; _ = try SteamClient64Bootstrap.image(from: corrupt, release: imageRelease) }
-        for name in ["bad-arch.zip", "wrong-name.zip"] {
-            let bad = try Data(contentsOf: folder.appendingPathComponent(name))
-            var invalid = imageRelease; invalid.archiveBytes = bad.count; invalid.archiveSHA256 = digest(bad)
-            if name == "bad-arch.zip" { invalid.imageSHA256 = digest(old) }
-            rejected { _ = try SteamClient64Bootstrap.image(from: bad, release: invalid) }
+        let fm = FileManager.default
+        let args = CommandLine.arguments
+        let base = URL(fileURLWithPath: args[1]).resolvingSymlinksInPath()
+        let resources = URL(fileURLWithPath: args[2])
+        let drive = base.appendingPathComponent("drive_c")
+        try fm.createDirectory(at: drive, withIntermediateDirectories: true)
+        let root = try Client.clientFolder(drive)
+        let pins = try Client.index(resources.appendingPathComponent("SteamWin64.tsv"))
+        let progress: Client.Progress = { text, value in
+            precondition((0...1).contains(value))
+            if value >= 0.12 { print(text, value); fflush(stdout) }
         }
-        try SteamClient64Bootstrap.stage(archive: archive, drive: root, release: imageRelease)
-        let clientFolder = root.appendingPathComponent("Program Files/Steam Client")
-        try fm.createDirectory(at: clientFolder, withIntermediateDirectories: true)
-        let executable = clientFolder.appendingPathComponent("Steam.exe")
-        try old.write(to: executable)
-        let preserved = ["config/loginusers.vdf", "userdata/fixture/config.bin", "steamapps/common/Fixture/game.bin", "package/fixture.installed"]
-        for name in preserved {
-            let url = clientFolder.appendingPathComponent(name)
-            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try Data("synthetic preserved fixture".utf8).write(to: url)
-        }
-        try SteamClient64Bootstrap.activate(drive: root, executable: executable, release: imageRelease)
-        let migrated = try Data(contentsOf: executable)
-        try expect(migrated == image && SteamClient64Bootstrap.is64BitExecutable(at: executable))
-        let installers = root.appendingPathComponent("Madeira/Installers")
-        let backups = try fm.contentsOfDirectory(at: installers, includingPropertiesForKeys: nil).filter { $0.lastPathComponent.hasPrefix("Steam-before-win64-") }
-        try expect(backups.count == 1 && Data(contentsOf: backups[0]) == old)
-        for name in preserved { try expect(Data(contentsOf: clientFolder.appendingPathComponent(name)) == Data("synthetic preserved fixture".utf8)) }
-        // A newer 64-bit installation never gets replaced by the pinned seed.
-        try fm.removeItem(at: SteamClient64Bootstrap.stagedURL(drive: root))
-        try SteamClient64Bootstrap.activate(drive: root, executable: executable, release: imageRelease)
-        try expect(Data(contentsOf: executable) == image)
-        // Missing/corrupted staging leaves the old executable untouched.
-        try old.write(to: executable)
-        rejected { try SteamClient64Bootstrap.activate(drive: root, executable: executable, release: imageRelease) }
-        try expect(Data(contentsOf: executable) == old)
-        let outside = folder.appendingPathComponent("outside.exe"); try old.write(to: outside)
-        try fm.removeItem(at: executable); try fm.createSymbolicLink(at: executable, withDestinationURL: outside)
-        rejected { try SteamClient64Bootstrap.activate(drive: root, executable: executable, release: imageRelease) }
-        try expect(Data(contentsOf: outside) == old)
-        let cancelledRoot = folder.appendingPathComponent("cancelled")
-        let cancelled = Task {
-            withUnsafeCurrentTask { $0?.cancel() }
+        let bad = base.appendingPathComponent("bad.zip")
+        try Data([0]).write(to: bad)
+        for length in [1, 2] {
             do {
-                try SteamClient64Bootstrap.stage(archive: archive, drive: cancelledRoot, release: imageRelease)
-                preconditionFailure("cancelled download committed")
-            } catch is CancellationError {} catch { preconditionFailure("unexpected cancellation result") }
+                try Client.verify(bad, package: .init(file: "fake", bytes: length, sha256: String(repeating: "0", count: 64)))
+                fatalError()
+            } catch SteamRuntimeFiles.Failure.invalidPackage {}
         }
-        await cancelled.value
-        precondition(!fm.fileExists(atPath: cancelledRoot.path))
-        print("PASS: pinned hashes and x86_64/PE32+ checks; atomic migration, original executable backup, game/account preservation, no downgrade, bad input/symlink/cancellation rejection")
-        if let path = CommandLine.arguments.dropFirst(2).first(where: { !$0.hasPrefix("--") }) {
-            let official = try Data(contentsOf: URL(fileURLWithPath: path))
-            let verified = try SteamClient64Bootstrap.image(from: official)
-            precondition(SteamClient64Bootstrap.is64BitImage(verified))
-            print("PASS: actual Valve Win64 archive unpacks and matches pinned image hash and x86_64 architecture")
+        running = 1
+        do {
+            _ = try await Client.prepare(drive: drive, resources: resources, progress: progress)
+            fatalError()
+        } catch SteamRuntimeFiles.Failure.activeSession {}
+        running = 0
+        if args.last != "--interrupt" {
+            try fm.createSymbolicLink(at: drive.appendingPathComponent("Program Files"), withDestinationURL: base)
+            do { _ = try Client.clientFolder(drive); fatalError() } catch SteamRuntimeFiles.Failure.conflict {}
+            try fm.removeItem(at: drive.appendingPathComponent("Program Files"))
         }
-        if CommandLine.arguments.contains("--download-official") {
-            let downloadRoot = folder.appendingPathComponent("official-download")
-            try await SteamClient64Bootstrap.stage(drive: downloadRoot)
-            let downloaded = try SteamClient64Bootstrap.stagedImage(drive: downloadRoot)
-            precondition(SteamClient64Bootstrap.is64BitImage(downloaded))
-            try await SteamClient64Bootstrap.stage(drive: downloadRoot)
-            print("PASS: production URLSession fetch, HTTPS origin, pinned hashes, x86_64 image staging and cached reuse against Valve CDN")
+        let cancelled = Task {
+            try await Client.prepare(drive: drive, resources: resources, progress: progress, download: { _,_,_ in fatalError() })
         }
+        cancelled.cancel()
+        do { _ = try await cancelled.value; fatalError() } catch is CancellationError {}
+        if args.last != "--interrupt" {
+            var failed = 0
+            do {
+                _ = try await Client.prepare(drive: drive, resources: resources, progress: progress, download: { _,_,_ in
+                    failed += 1
+                    throw Injected.failed
+                })
+                fatalError()
+        } catch Injected.failed {}
+        precondition(failed == 2 && !fm.fileExists(atPath: root.path))
+        print("PASS length, digest, active session, link, cancellation, failed download and retry")
+        }
+        guard args.count > 3 else { return }
+        let live = args.contains("--download-official")
+        let archives = URL(fileURLWithPath: args[3])
+        var downloads = [String]()
+        func download(_ package: Client.Package, _ session: URLSession, _ to: URL) async throws {
+            downloads.append(package.file)
+            if live { try await Client.fetch(package, session: session, to: to) }
+            else { try fm.copyItem(at: archives.appendingPathComponent(package.file), to: to) }
+        }
+        if args.last == "--interrupt" {
+            _ = try await Client.prepare(drive: drive, resources: resources, progress: progress, download: download,
+                                         afterWrite: { if $0 == 1 { _exit(77) } })
+            fatalError("expected interrupted publication")
+        }
+        let start = Date()
+        let state = try await Client.prepare(drive: drive, resources: resources, progress: progress, download: download)
+        precondition(Set(downloads).count == 18 && state.matches(drive))
+        let elapsed = Date().timeIntervalSince(start)
+        for (key, pin) in pins {
+            let hash = try SteamCEFPoolPatch.digest(root.appendingPathComponent(key))
+            precondition(pin.digest == hash, key)
+        }
+        print("PASS all 6630 pins installed, paired patched CEF and x64 images, seconds", elapsed)
+        if live { return }
+        downloads.removeAll()
+        let again = Date()
+        _ = try await Client.prepare(drive: drive, resources: resources, progress: progress, download: download)
+        precondition(downloads.isEmpty)
+        print("PASS repeat launch, no downloads, seconds", Date().timeIntervalSince(again))
+        let keep = ["steamapps/common/sample/save", "steamapps/libraryfolders.vdf", "userdata/1/save",
+                    "config/loginusers.vdf", "ssfn42", "steam.cfg", "custom/prefs", "package/beta"]
+        for name in keep {
+            let url = root.appendingPathComponent(name)
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(name.utf8).write(to: url)
+        }
+        let old = root.appendingPathComponent("Steam.exe")
+        try fm.removeItem(at: root.appendingPathComponent("steam.exe"))
+        try fm.copyItem(at: root.appendingPathComponent("steamclient.dll"), to: old)
+        let oldHash = try SteamCEFPoolPatch.digest(old)
+        let ui = root.appendingPathComponent("steamui/index.html")
+        try Data([1,2,3]).write(to: ui)
+        precondition(!state.matches(drive))
+        do {
+            _ = try await Client.prepare(drive: drive, resources: resources, progress: progress, download: download,
+                                         afterWrite: { if $0 == 2 { throw Injected.failed } })
+            fatalError()
+        } catch Injected.failed {}
+        let restored = try Data(contentsOf: ui), restoredHash = try SteamCEFPoolPatch.digest(old)
+        precondition(restored == Data([1,2,3]) && oldHash == restoredHash && downloads.count == 2)
+        _ = try await Client.prepare(drive: drive, resources: resources, progress: progress, download: download)
+        let newHash = try SteamCEFPoolPatch.digest(old)
+        precondition(downloads.count == 2 && newHash == pins["steam.exe"]!.digest)
+        print("PASS mixed-case x86 upgrade, corrupt resource, rollback and cache reuse")
+        try Data([1,2]).write(to: ui)
+        try Data([3]).write(to: old)
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: args[0])
+        child.arguments = Array(args.dropFirst()) + ["--interrupt"]
+        try child.run()
+        child.waitUntilExit()
+        precondition(child.terminationStatus == 77)
+        let recovered = try await Client.prepare(drive: drive, resources: resources, progress: progress, download: download)
+        precondition(recovered.matches(drive) && downloads.count == 2)
+        let work = drive.appendingPathComponent("Madeira/Installers/Win64-" + Client.version)
+        let debris = try fm.contentsOfDirectory(atPath: work.path).filter { $0.hasPrefix("stage-") || $0.contains(".zip.") }
+        precondition(debris.isEmpty)
+        print("PASS process-kill recovery, no repeated downloads, stale stage removed")
+        let dll = root.appendingPathComponent(Client.pair[0])
+        try fm.removeItem(at: dll)
+        try fm.copyItem(at: archives.appendingPathComponent("libcef.dll"), to: dll)
+        _ = try await Client.prepare(drive: drive, resources: resources, progress: progress, download: download)
+        precondition(downloads.count == 2)
+        try Data([0,1]).write(to: dll)
+        try fm.removeItem(at: root.appendingPathComponent(Client.cef + "steamwebhelper.exe"))
+        _ = try await Client.prepare(drive: drive, resources: resources, progress: progress, download: download)
+        precondition(downloads.count == 4)
+        for name in keep {
+            let data = try Data(contentsOf: root.appendingPathComponent(name))
+            precondition(data == Data(name.utf8))
+        }
+        print("PASS original restored, incompatible CEF and missing helper repaired, libraries and user files preserved")
     }
 }

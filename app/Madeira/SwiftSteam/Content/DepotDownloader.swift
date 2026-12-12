@@ -9,6 +9,9 @@
 import Foundation
 import zlib
 import CommonCrypto
+#if canImport(CryptoKit)
+import CryptoKit
+#endif
 
 /// Progress for one application install, across all of its depots.
 struct SteamDownloadProgress: Equatable, Sendable {
@@ -45,8 +48,8 @@ struct SteamDownloadProgress: Equatable, Sendable {
 ///
 /// Follows Steam's content protocol: the account's depot key and the
 /// manifest request code come from the CM connection, which issues them only
-/// to an account that owns the depot; manifests and chunks come from content
-/// servers over HTTPS. Nothing here alters the downloaded files.
+/// to an account that owns the depot. Manifests use HTTPS. Public encrypted
+/// chunks may also use restricted regional HTTP after separate CM consent.
 ///
 /// Behaviour:
 /// - All manifests are fetched first, so progress covers the whole install.
@@ -63,28 +66,30 @@ struct SteamDownloadProgress: Equatable, Sendable {
 @MainActor
 final class DepotDownloader {
     private let session: SteamCMSession
-    private var depotKeys: [UInt32: Data] = [:]
-    /// "depot|host" -> "?auth=…" fragment and when to ask again. The
+    private var depotKeys: [String: Data] = [:]
+    /// "account|app|depot|origin" -> "?auth=…" fragment and when to ask again. The
     /// downloader lives for the app run: a token is reused only until Steam's
     /// expiry, and a failed request only briefly, so Try again asks afresh.
     private var cdnAuthTokens: [String: (fragment: String, until: Date)] = [:]
-    private let maxConcurrentChunks = 8
-    private let attemptsPerChunk = 5
-    private let hostPoolSize = 6
+    private let attemptsPerChunk = SteamCDN.candidateLimit
 
     private nonisolated static let http: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 300
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.httpShouldSetCookies = false
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 120
         config.httpMaximumConnectionsPerHost = 8
-        return URLSession(configuration: config)
+        return URLSession(configuration: config, delegate: SteamCDNRedirectPolicy(), delegateQueue: nil)
     }()
 
-    /// Replaces the content server directory (host tests only): the servers
-    /// to fetch from, as `https://host` or `http://host:port` URLs.
+    #if !os(iOS)
+    /// Scripted host tests only. No production override of the Steam directory.
     var contentHosts: ((_ appID: UInt32) async throws -> [String])?
+    #endif
 
     init(session: SteamCMSession) {
         self.session = session
@@ -117,26 +122,26 @@ final class DepotDownloader {
         var state = SteamDownloadProgress()
         report(state)
 
-        depotCache = steamApps.appendingPathComponent("depotcache", isDirectory: true)
-        let hosts: [String]
-        if let provider = contentHosts { hosts = try await provider(app.appID) } else { hosts = try await contentServers(appID: app.appID) }
-        guard !hosts.isEmpty else { throw SteamError.chunkDownloadFailed(L("No content servers are available.")) }
+        let settings = SteamCDNSettings()
+        let run = ManifestRun(depotCache: steamApps.appendingPathComponent("depotcache", isDirectory: true), limit: settings.manifests)
+        defer { run.finish(app: app.appID) }
+        let redists = app.redistDepots()
+        let ownersToCheck = Set(depots.map { app.freeToDownload ? app.appID : ($0.fromApp ?? app.appID) } + redists.compactMap(\.fromApp))
+        async let directory = contentServers(apps: ownersToCheck, settings: settings)
 
         // 1. Keys, manifests and per-host authorization for every depot.
         state.step = .fileList
         report(state)
         let prepStarted = Date()
-        manifestStats = ManifestStats()
-        let health = ContentHostHealth()
-        let pool = Array(hosts.prefix(hostPoolSize))
-        var plans: [DepotPlan] = []
+        var requests: [ManifestRequest] = []
+        var seen = Set<UInt32>()
         var licenseSkipped: [UInt32] = []
         // The logged-on account, for the install record. Read while the session
         // is connected: it idles out during a long download.
         var accountID: UInt64 = 0
         for depot in depots {
             try Task.checkCancellation()
-            guard let gid = depot.manifestID(app.branch) else { continue }
+            guard let gid = depot.manifestID(app.branch), seen.insert(depot.depotID).inserted else { continue }
             let key: Data
             do {
                 key = try await depotKey(depotID: depot.depotID, appID: app.appID)
@@ -158,22 +163,23 @@ final class DepotDownloader {
             if session.steamID != 0 { accountID = session.steamID }
             let contentAppID = !app.freeToDownload ? (depot.fromApp ?? app.appID) : app.appID
             // A beta's own manifest is requested under its branch name.
-            let manifest = try await fetchManifest(depotID: depot.depotID, appID: contentAppID,
-                                                   manifestGID: gid, key: key, hosts: hosts,
-                                                   branch: depot.hasOwnManifest(app.branch) ? app.branch : nil)
-            let auth = await cdnAuthFragments(depotID: depot.depotID, appID: contentAppID, hosts: pool)
-            plans.append(DepotPlan(depotID: depot.depotID, manifestGID: gid, key: key, manifest: manifest,
-                                   hosts: pool, auth: auth,
-                                   declaredSize: depot.publicSizeBytes, health: health, installURL: installURL))
+            requests.append(ManifestRequest(depot: depot, appID: contentAppID, gid: gid, key: key,
+                                            branch: depot.hasOwnManifest(app.branch) ? app.branch : nil,
+                                            installURL: installURL,
+                                            publicGame: settings.publicChunks && app.type == .game &&
+                                                (app.freeToDownload || app.isFreeApp) && app.branch == SteamAppInfo.publicBranch &&
+                                                depot.dlcAppID == nil && depot.fromApp == nil && gid == depot.publicManifestID))
         }
+        let pools = try await directory
+        var plans = try await planManifests(requests, pools: pools, run: run, limit: settings.manifests)
         // Redistributables the game names (Steamworks Common Redistributables):
         // into the owner's own folder, as Valve's client installs them. Optional:
         // a depot that cannot be planned is logged and left out.
         var redistDepots: [SteamAppInfo.DepotInfo] = []
-        for depot in app.redistDepots() {
+        for depot in redists {
             try Task.checkCancellation()
             guard let gid = depot.publicManifestID, let ownerID = depot.fromApp,
-                  let owner = app.sharedOwners[ownerID] else { continue }
+                  let owner = app.sharedOwners[ownerID], seen.insert(depot.depotID).inserted else { continue }
             let ownerFolder = SteamInstallFiles.safeFolderName(owner.installDir)
             guard !ownerFolder.isEmpty else { continue }
             let ownerURL = steamApps.appendingPathComponent("common", isDirectory: true)
@@ -182,20 +188,20 @@ final class DepotDownloader {
                 let key: Data
                 do { key = try await depotKey(depotID: depot.depotID, appID: ownerID) }
                 catch SteamError.depotKeyNotFound(_) { key = try await depotKey(depotID: depot.depotID, appID: app.appID) }
-                let manifest = try await fetchManifest(depotID: depot.depotID, appID: ownerID,
-                                                       manifestGID: gid, key: key, hosts: hosts)
-                let auth = await cdnAuthFragments(depotID: depot.depotID, appID: ownerID, hosts: pool)
+                let request = ManifestRequest(depot: depot, appID: ownerID, gid: gid, key: key, branch: nil, installURL: ownerURL)
+                let plan = try await planManifest(request, pools: pools, run: run)
                 try FileManager.default.createDirectory(at: ownerURL, withIntermediateDirectories: true)
-                plans.append(DepotPlan(depotID: depot.depotID, manifestGID: gid, key: key, manifest: manifest,
-                                       hosts: pool, auth: auth,
-                                       declaredSize: depot.publicSizeBytes, health: health, installURL: ownerURL))
+                plans.append(plan)
                 redistDepots.append(depot)
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
+                try Task.checkCancellation()
                 SteamLog.event("[steam-redist] skipped app=\(app.appID) depot=\(depot.depotID) owner=\(ownerID) reason=\(type(of: error))")
             }
         }
+        try Task.checkCancellation()
+        run.prepared(app: app.appID)
         if !redistDepots.isEmpty {
             SteamLog.event("[steam-redist] install app=\(app.appID) depots=\(redistDepots.map { String($0.depotID) }.joined(separator: ","))")
         }
@@ -215,12 +221,10 @@ final class DepotDownloader {
         state.step = .files
         report(state)
         let filesStarted = Date()
-        let prepared = try await Task.detached(priority: .userInitiated) {
-            try Self.prepare(plans: plans, journalDir: journalDir)
-        }.value
+        let prepared = try await Self.prepare(plans: plans, journalDir: journalDir)
         // Where the wait before a check or download goes (a repair of a large
         // game spent 20 s here with no sign on screen).
-        let stats = manifestStats
+        let stats = run.stats
         func ms(_ seconds: TimeInterval) -> Int { Int(seconds * 1000) }
         SteamLog.event("[steam-depot] prepared app=\(app.appID) depots=\(plans.count) total-ms=\(ms(Date().timeIntervalSince(prepStarted))) "
             + "manifests-ms=\(ms(stats.fetchSeconds)) manifest-cached=\(stats.cached)/\(stats.cached + stats.fetched) manifest-kb=\(stats.bytes >> 10) "
@@ -273,6 +277,7 @@ final class DepotDownloader {
             }
         }
         let started = Date()
+        run.health.beginTransfer()
         let resumedBytes = state.doneBytes
         var lastReport = Date.distantPast
         for (index, plan) in plans.enumerated() {
@@ -281,11 +286,11 @@ final class DepotDownloader {
             let work = work[index]
             let paths = prepared.paths[index]
             // A PC answers many requests on one connection at once.
-            let maximum = peer?.usable == true ? 16 : maxConcurrentChunks, attempts = attemptsPerChunk
+            let maximum = settings.chunks, attempts = attemptsPerChunk
             try await withThrowingTaskGroup(of: (UInt64, UInt64, Bool).self) { group in
                 var next = 0
                 func enqueue() {
-                    guard next < work.count else { return }
+                    guard !Task.isCancelled, next < work.count else { return }
                     let item = work[next]; next += 1
                     let chunk = plan.manifest.files[item.file].chunks[item.chunk]
                     let path = paths[item.file]
@@ -315,6 +320,7 @@ final class DepotDownloader {
             }
         }
 
+        try Task.checkCancellation()
         if state.reusedBytes > 0 {
             SteamLog.event("[steam-depot] checked app=\(app.appID) reused-bytes=\(state.reusedBytes) fetched-bytes=\(state.doneBytes &- resumedBytes)")
         }
@@ -372,6 +378,7 @@ final class DepotDownloader {
             SteamLog.event("[steam-shared-record] app=\(app.appID) shared=\(shared.count) owners-written=\(written) owners-skipped=\(skipped)")
         }
         try? FileManager.default.removeItem(at: journalDir)
+        run.completed = true
         SteamLog.event("[steam-depot] install complete app=\(app.appID) bytes=\(prepared.totalUncompressed) seconds=\(Int(Date().timeIntervalSince(started)))")
         return installURL
     }
@@ -384,18 +391,129 @@ final class DepotDownloader {
 
     // MARK: - Plan
 
+    private struct ManifestRequest {
+        let depot: SteamAppInfo.DepotInfo
+        let appID: UInt32
+        let gid: UInt64
+        let key: Data
+        let branch: String?
+        let installURL: URL
+        var publicGame = false
+    }
+
+    private func planManifest(_ request: ManifestRequest, pools: [UInt32: SteamCDN.Pool], run: ManifestRun) async throws -> DepotPlan {
+        try Task.checkCancellation()
+        guard let pool = pools[request.appID], !pool.hosts.isEmpty else {
+            throw SteamError.chunkDownloadFailed(L("No content servers are available."))
+        }
+        let hosts = pool.hosts
+        let id = request.depot.depotID
+        let manifest = try await fetchManifest(depotID: id, appID: request.appID, manifestGID: request.gid,
+                                               key: request.key, hosts: hosts, run: run, branch: request.branch,
+                                               alternate: pool.retryCell != nil)
+        try Task.checkCancellation()
+        let allow = request.publicGame && manifest.trustedForPublicChunks &&
+            !manifest.files.contains { $0.flags & DepotManifest.customExecutableFlag != 0 }
+        if !pool.edges.isEmpty && !allow {
+            run.health.fallback(request.publicGame ? "manifest-unverified" : "disabled-or-private")
+        }
+        let auth = await cdnAuthFragments(depotID: id, appID: request.appID, hosts: hosts,
+                                          candidates: allow ? pool.edges : [], health: run.health)
+        try Task.checkCancellation()
+        return DepotPlan(depotID: id, manifestGID: request.gid, key: request.key, manifest: manifest,
+                         hosts: hosts, auth: auth, declaredSize: request.depot.publicSizeBytes,
+                         health: run.health, installURL: request.installURL, appID: request.appID,
+                         alternate: pool.retryCell != nil)
+    }
+
+    /// Limit outstanding HTTP/CM work. Mount order (including overlapping paths)
+    /// is the input order, never the order in which servers finish.
+    private func planManifests(_ requests: [ManifestRequest], pools: [UInt32: SteamCDN.Pool], run: ManifestRun,
+                               limit: Int) async throws -> [DepotPlan] {
+        try await withThrowingTaskGroup(of: (Int, DepotPlan).self) { group in
+            var results = [DepotPlan?](repeating: nil, count: requests.count)
+            var next = 0
+            func enqueue() {
+                guard next < requests.count, !Task.isCancelled else { return }
+                let index = next
+                next += 1
+                group.addTask { @MainActor in
+                    (index, try await self.planManifest(requests[index], pools: pools, run: run))
+                }
+            }
+            for _ in 0..<limit { enqueue() }
+            for try await (index, plan) in group {
+                results[index] = plan
+                enqueue()
+            }
+            try Task.checkCancellation()
+            return results.compactMap { $0 }
+        }
+    }
+
+    /// A depot's short-lived permissions can expire mid-install. A burst of
+    /// simultaneous refusals must not generate one CM job per chunk.
+    final class ChunkAuthorization: @unchecked Sendable {
+        private let lock = NSLock()
+        private var values: [String: String]
+        private var requested: [String: Double] = [:]
+        private var publicEdges: [String: SteamCDN.PublicEdge]
+        private var sampledHTTPS = false
+        let refresh: @MainActor @Sendable (String) async throws -> String
+
+        init(_ initial: [String: String], edges: [SteamCDN.PublicEdge] = [],
+             refresh: @escaping @MainActor @Sendable (String) async throws -> String) {
+            values = initial
+            publicEdges = Dictionary(uniqueKeysWithValues: edges.map { ($0.origin, $0) })
+            self.refresh = refresh
+        }
+
+        func candidates() -> (secureFirst: Bool, edges: [String]) {
+            lock.lock(); defer { lock.unlock() }
+            // Give the secure route the first actual transfer, then compare
+            // eligible regional routes on real work, without duplicating bytes.
+            defer { sampledHTTPS = true }
+            return (!sampledHTTPS, publicEdges.keys.sorted())
+        }
+
+        func edge(_ origin: String) -> SteamCDN.PublicEdge? {
+            lock.lock(); defer { lock.unlock() }
+            return publicEdges[origin]
+        }
+
+        func disable(_ origin: String) {
+            lock.lock(); defer { lock.unlock() }
+            publicEdges.removeValue(forKey: origin)
+        }
+
+        subscript(host: String) -> String {
+            get { lock.lock(); defer { lock.unlock() }; return values[host] ?? "" }
+            set { lock.lock(); values[host] = newValue; lock.unlock() }
+        }
+
+        func claim(_ host: String, rejected: String) -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            let now = ProcessInfo.processInfo.systemUptime
+            guard values[host] == rejected, now >= requested[host, default: -60] + 60 else { return false }
+            requested[host] = now
+            return true
+        }
+    }
+
     struct DepotPlan: Sendable {
         let depotID: UInt32
         let manifestGID: UInt64
         let key: Data
         let manifest: DepotManifest
         let hosts: [String]
-        let auth: [String: String]
+        let auth: ChunkAuthorization
         let declaredSize: UInt64
         let health: ContentHostHealth
         /// The folder the depot's files go to: the game's, or for a
         /// redistributable its owner app's.
         let installURL: URL
+        var appID: UInt32 = 0
+        var alternate = false
     }
 
     struct WorkItem: Sendable {
@@ -416,7 +534,8 @@ final class DepotDownloader {
         var fileCount = 0
     }
 
-    private nonisolated static func prepare(plans: [DepotPlan], journalDir: URL) throws -> Prepared {
+    private nonisolated static func prepare(plans: [DepotPlan], journalDir: URL) async throws -> Prepared {
+        try Task.checkCancellation()
         let fm = FileManager.default
         var result = Prepared()
         var folded: [URL: [String: String]] = [:]   // per folder: lowercased relative dir -> first spelling
@@ -457,6 +576,7 @@ final class DepotDownloader {
             var pending: [WorkItem] = []
             paths.reserveCapacity(plan.manifest.files.count)
             for (fileIndex, file) in plan.manifest.files.enumerated() {
+                if fileIndex % 128 == 0 { try Task.checkCancellation() }
                 // A later depot lists this file too: its copy is the one installed.
                 if !file.isDirectory, file.flags & 0x200 == 0,
                    let owner = lastOwner[Self.overlapKey(file.filename, in: plan.installURL)], owner != planIndex {
@@ -651,33 +771,82 @@ final class DepotDownloader {
             }
         }
         var lastError: Error = SteamError.chunkDownloadFailed("No content server responded.")
-        for attempt in 0..<max(1, attempts) {
+        let candidates = plan.auth.candidates()
+        let edges = plan.manifest.trustedForPublicChunks && chunk.crc != 0 ? candidates.edges : []
+        var remaining = plan.health.order(plan.hosts + edges, seed: seed)
+        if candidates.secureFirst, !edges.isEmpty, let index = remaining.firstIndex(where: plan.hosts.contains) {
+            remaining.insert(remaining.remove(at: index), at: 0)
+        }
+        // Keep an HTTPS escape even if every public service refuses a request.
+        let limit = max(1, attempts)
+        if remaining.count > limit {
+            let secure = plan.hosts.contains(SteamCDN.fallback) ? SteamCDN.fallback : remaining.first(where: plan.hosts.contains)
+            remaining = Array(remaining.prefix(limit))
+            if let secure, !remaining.contains(secure) { remaining[limit - 1] = secure }
+        }
+        var refreshed = false
+        for attempt in 0..<limit {
             try Task.checkCancellation()
-            // Healthy servers first, starting from a per-chunk offset.
-            let order = plan.health.order(plan.hosts, seed: seed)
-            let host = order[attempt % order.count]
-            let url = "\(host)/depot/\(plan.depotID)/chunk/\(chunk.shaHex)\(plan.auth[host] ?? "")"
+            if remaining.isEmpty {
+                try await Task.sleep(nanoseconds: UInt64(attempt) * 300_000_000)
+                remaining = plan.health.order(plan.hosts, seed: seed)
+            }
+            guard !remaining.isEmpty else { break }
+            let host = remaining.removeFirst()
+            let isPublic = !plan.hosts.contains(host)
             let data: Data
+            var started = ProcessInfo.processInfo.systemUptime
+            let seconds: Double, bytes: Int
             do {
-                let encrypted = try await download(url)
+                let encrypted: Data
+                if isPublic {
+                    guard let edge = plan.auth.edge(host), plan.manifest.trustedForPublicChunks,
+                          plan.manifest.depotID == plan.depotID, plan.manifest.manifestGID == plan.manifestGID else { continue }
+                    encrypted = try await PublicChunkTransport.shared.fetch(edge, app: plan.appID, depot: plan.depotID, chunk: chunk)
+                    plan.health.received(encrypted.count)
+                } else {
+                    let pathPrefix = "\(host)/depot/\(plan.depotID)/chunk/\(chunk.shaHex)"
+                    let permission = plan.auth[host]
+                    do {
+                        encrypted = try await download(pathPrefix + permission, health: plan.health)
+                    } catch SteamError.contentHTTP(let status) where (status == 401 || status == 403) && !refreshed {
+                        refreshed = true
+                        if plan.auth.claim(host, rejected: permission) {
+                            plan.auth[host] = try await plan.auth.refresh(host)
+                        } else if plan.auth[host] == permission {
+                            throw SteamError.contentHTTP(status)
+                        }
+                        started = ProcessInfo.processInfo.systemUptime
+                        encrypted = try await download(pathPrefix + plan.auth[host], health: plan.health)
+                    }
+                }
+                seconds = ProcessInfo.processInfo.systemUptime - started
+                bytes = encrypted.count
+                try Task.checkCancellation()
+                guard chunk.sha.count == 20, bytes == Int(chunk.compressedSize), chunk.uncompressedSize > 0,
+                      chunk.uncompressedSize <= ContentDecryptor.maximumChunkBytes else { throw SteamError.checksumMismatch }
                 data = try ContentDecryptor.processChunk(encryptedData: encrypted, depotKey: plan.key,
-                                                             expectedCRC: chunk.crc,
-                                                             expectedSize: Int(chunk.uncompressedSize))
-                guard data.count == Int(chunk.uncompressedSize) else { throw SteamError.checksumMismatch }
+                                                         expectedCRC: chunk.crc, expectedSize: Int(chunk.uncompressedSize))
+                guard data.count == Int(chunk.uncompressedSize), sha1(data) == chunk.sha else { throw SteamError.checksumMismatch }
+                try Task.checkCancellation()
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
                 if Task.isCancelled { throw CancellationError() }
                 lastError = error
+                if isPublic {
+                    plan.auth.disable(host)
+                    remaining = remaining.filter(plan.hosts.contains)
+                    plan.health.fallback(Self.failureReason(error), host: host)
+                }
                 plan.health.recordFailure(host, reason: failureReason(error))
                 SteamLog.trace("chunk attempt \(attempt + 1) failed: \(failureReason(error))")
-                if attempt + 1 < attempts { try await Task.sleep(nanoseconds: UInt64(attempt + 1) * 400_000_000) }
                 continue
             }
             // A verified chunk proves the CDN worked. Local I/O failures must
             // propagate without re-downloading it or penalizing the server.
-            plan.health.recordSuccess(host)
             try write(data, to: path, offset: chunk.offset)
+            plan.health.recordSuccess(host, bytes: bytes, seconds: seconds, manifest: false, alternate: !isPublic && plan.alternate)
             return
         }
         throw lastError
@@ -844,8 +1013,10 @@ final class DepotDownloader {
     }
 
     private nonisolated static func failureReason(_ error: Error) -> String {
+        if case SteamError.transportFailed(_, let code) = error { return "transport\(code)" }
         if let url = error as? URLError { return "url\(url.code.rawValue)" }
-        if case SteamError.chunkDecodeFailed(let format) = error { return "decode-\(format)" }
+        if case SteamError.chunkDecodeFailed = error { return "decode" }
+        if case SteamError.decryptionFailed = error { return "decrypt" }
         if case SteamError.checksumMismatch = error { return "checksum" }
         if case SteamError.contentHTTP(let status) = error { return "http\(status)" }
         return "other"
@@ -865,10 +1036,27 @@ final class DepotDownloader {
         }
     }
 
-    private nonisolated static func download(_ urlString: String) async throws -> Data {
+    private nonisolated static func download(_ urlString: String, health: ContentHostHealth? = nil,
+                                             directory: Bool = false) async throws -> Data {
         guard let url = URL(string: urlString) else { throw SteamError.chunkDownloadFailed(L("Invalid content URL.")) }
-        let (data, response) = try await http.data(from: url)
-        guard let status = (response as? HTTPURLResponse)?.statusCode, (200...299).contains(status) else {
+        var trusted = url.scheme == "https" && url.port == nil && url.host.map { host in
+            directory ? host == "api.steampowered.com" : SteamCDN.canonical(host) == host
+        } == true
+        #if !os(iOS)
+        if url.scheme == "http" && url.host == "127.0.0.1" && !directory { trusted = true }
+        #endif
+        guard trusted, url.user == nil, url.password == nil, url.fragment == nil else { throw SteamError.invalidMessage }
+        try Task.checkCancellation()
+        let data: Data, response: URLResponse
+        do {
+            (data, response) = try await http.data(for: URLRequest(url: url, timeoutInterval: directory ? 5 : 12))
+        } catch {
+            try Task.checkCancellation()
+            throw SteamCMTransportPolicy.sanitized(error)
+        }
+        health?.received(data.count)
+        try Task.checkCancellation()
+        guard response.url == url, (response as? HTTPURLResponse)?.statusCode == 200 else {
             throw SteamError.contentHTTP((response as? HTTPURLResponse)?.statusCode ?? 0)
         }
         return data
@@ -878,7 +1066,80 @@ final class DepotDownloader {
 
     /// Time and bytes spent getting manifests during one install, for the log.
     struct ManifestStats { var cached = 0, fetched = 0, bytes = 0, fetchSeconds: TimeInterval = 0, parseSeconds: TimeInterval = 0 }
-    private var manifestStats = ManifestStats()
+    @MainActor private final class ManifestRun {
+        let depotCache: URL?
+        let health = ContentHostHealth()
+        let start = ProcessInfo.processInfo.systemUptime
+        var stats = ManifestStats()
+        var completed = false
+        var preparedLogged = false
+
+        let limit: Int
+        init(depotCache: URL?, limit: Int) { self.depotCache = depotCache; self.limit = limit }
+
+        func prepared(app: UInt32) {
+            preparedLogged = true
+            let elapsed = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
+            SteamLog.event("[steam-cdn] manifests app=\(app) wall-ms=\(elapsed) limit=\(limit) fetched=\(stats.fetched) cached=\(stats.cached) bytes=\(stats.bytes) fetch-sum-ms=\(Int(stats.fetchSeconds * 1000)) parse-sum-ms=\(Int(stats.parseSeconds * 1000))")
+        }
+
+        func finish(app: UInt32) {
+            let status = completed ? "complete" : (Task.isCancelled ? "paused" : "failed")
+            if !preparedLogged { prepared(app: app) }
+            SteamLog.event("[steam-cdn] transfer app=\(app) status=\(status) \(health.summary())")
+        }
+    }
+
+    /// Parsing can inflate a large archive. Only overlap its network wait with
+    /// another depot; serialize the allocation and cache rotation across installs.
+    private actor ManifestParser {
+        // Bind a cached TLS response to the key supplied by the CM. Old,
+        // unsealed caches remain usable over HTTPS only.
+        private func seal(_ data: Data, key: Data) -> Data? {
+            #if canImport(CryptoKit)
+            return Data(HMAC<SHA256>.authenticationCode(for: data, using: SymmetricKey(data: key)))
+            #else
+            return nil
+            #endif
+        }
+
+        func read(_ file: URL, depotID: UInt32, gid: UInt64, key: Data, depotCache: URL?) throws -> DepotManifest? {
+            try Task.checkCancellation()
+            guard let cached = try? Data(contentsOf: file) else { return nil }
+            let tag = try? Data(contentsOf: file.appendingPathExtension("mac"))
+            if let tag, seal(cached, key: key) != tag { return nil }
+            guard var manifest = try? DepotManifest.parse(depotID: depotID, manifestGID: gid, data: cached, depotKey: key),
+                  !manifest.files.isEmpty else { return nil }
+            manifest.trustedForPublicChunks = tag != nil && (try? DepotManifest.matchesIdentity(cached, depot: depotID, gid: gid)) == true
+            try Task.checkCancellation()
+            DepotDownloader.keepForValve(manifest, payload: cached, depotID: depotID, manifestGID: gid, depotCache: depotCache)
+            return manifest
+        }
+
+        func parse(_ raw: Data, depotID: UInt32, gid: UInt64, key: Data, depotCache: URL?, file: URL?) throws -> DepotManifest {
+            try Task.checkCancellation()
+            let (parsed, payload) = try DepotDownloader.parseManifestKeepingPayload(raw, depotID: depotID, manifestGID: gid, key: key)
+            var manifest = parsed
+            guard !manifest.files.isEmpty else { throw SteamError.invalidMessage }
+            manifest.trustedForPublicChunks = (try? DepotManifest.matchesIdentity(payload, depot: depotID, gid: gid)) == true
+            try Task.checkCancellation()
+            DepotDownloader.keepForValve(manifest, payload: payload, depotID: depotID, manifestGID: gid, depotCache: depotCache)
+            if let file {
+                let folder = file.deletingLastPathComponent(), fm = FileManager.default
+                try? fm.createDirectory(at: folder, withIntermediateDirectories: true)
+                if (try? payload.write(to: file, options: .atomic)) != nil {
+                    if let tag = seal(payload, key: key) { try? tag.write(to: file.appendingPathExtension("mac"), options: .atomic) }
+                    for name in (try? fm.contentsOfDirectory(atPath: folder.path)) ?? []
+                    where name.hasPrefix("\(depotID)_") && name != file.lastPathComponent && name.hasSuffix(".manifest") {
+                        try? fm.removeItem(at: folder.appendingPathComponent(name).appendingPathExtension("mac"))
+                        try? fm.removeItem(at: folder.appendingPathComponent(name))
+                    }
+                }
+            }
+            return manifest
+        }
+    }
+    private static let parser = ManifestParser()
 
     /// Manifests already fetched, by depot, manifest and depot key: a repair,
     /// a resumed install or a second check of the same build reads the file
@@ -895,35 +1156,26 @@ final class DepotDownloader {
     }
 
     private func fetchManifest(depotID: UInt32, appID: UInt32, manifestGID: UInt64,
-                               key: Data, hosts: [String], branch: String? = nil) async throws -> DepotManifest {
+                               key: Data, hosts: [String], run: ManifestRun, branch: String? = nil,
+                               alternate: Bool = false) async throws -> DepotManifest {
+        try Task.checkCancellation()
         let cacheFolder = manifestCacheFolder
         let cacheFile = cacheFolder?.appendingPathComponent(Self.manifestCacheName(depotID: depotID, manifestGID: manifestGID, key: key))
         if let cacheFile, FileManager.default.fileExists(atPath: cacheFile.path) {
             let parseStarted = Date()
-            let depotCache = depotCache
-            let manifest = await Task.detached(priority: .userInitiated) { () -> DepotManifest? in
-                guard let cached = try? Data(contentsOf: cacheFile),
-                      let manifest = try? DepotManifest.parse(depotID: depotID, manifestGID: manifestGID, data: cached, depotKey: key),
-                      !manifest.files.isEmpty else { return nil }
-                Self.keepForValve(manifest, payload: cached, depotID: depotID, manifestGID: manifestGID, depotCache: depotCache)
-                return manifest
-            }.value
+            let manifest = try await Self.parser.read(cacheFile, depotID: depotID, gid: manifestGID, key: key, depotCache: run.depotCache)
             if let manifest {
-                manifestStats.cached += 1
-                manifestStats.parseSeconds += Date().timeIntervalSince(parseStarted)
+                run.stats.cached += 1
+                run.stats.parseSeconds += Date().timeIntervalSince(parseStarted)
                 return manifest
             }
-            try? FileManager.default.removeItem(at: cacheFile)
         }
         let fetchStarted = Date()
         var requestCode = try await manifestRequestCode(depotID: depotID, appID: appID, manifestGID: manifestGID, branch: branch)
         var lastError: Error = SteamError.manifestFetchFailed("No content server returned the manifest.")
-        // The first servers, and Valve's fallback when it is not among them.
-        var servers = Array(hosts.prefix(6))
-        if let fallback = hosts.last, !servers.contains(fallback) { servers.append(fallback) }
+        let servers = run.health.order(hosts, seed: Int(depotID), manifest: true)
         // "host:status" for each refusal, for the log line when every server refuses.
         var refusals: [String] = []
-        var authorized = 0
         var refusedStatus = 0
         // A server that refuses (401/403) is asked again once with a fresh
         // authorization; when no server answers and some refused, the round is
@@ -932,9 +1184,9 @@ final class DepotDownloader {
         for round in 0..<2 {
             if round == 1 {
                 guard !refusals.isEmpty else { break }
-                SteamLog.event("[steam-depot] manifest refused app=\(appID) depot=\(depotID) code=\(requestCode == 0 ? "none" : "yes") tokens=\(authorized)/\(servers.count) refusals=\(refusals.joined(separator: ",")) retry=fresh-code")
+                SteamLog.event("[steam-depot] manifest refused app=\(appID) depot=\(depotID) refusals=\(refusals.joined(separator: ",")) retry=fresh-code")
                 requestCode = try await manifestRequestCode(depotID: depotID, appID: appID, manifestGID: manifestGID, branch: branch)
-                refusals = []; authorized = 0
+                refusals = []
             }
             for host in servers {
                 try Task.checkCancellation()
@@ -942,48 +1194,40 @@ final class DepotDownloader {
                 let code = requestCode == 0 ? "" : "/\(requestCode)"
                 do {
                     let raw: Data
+                    var started = ProcessInfo.processInfo.systemUptime
                     do {
                         raw = try await Self.download("\(host)/depot/\(depotID)/manifest/\(manifestGID)/5\(code)\(auth)")
                     } catch SteamError.contentHTTP(let status) where (status == 401 || status == 403) && round == 0 {
                         auth = await cdnAuthFragment(depotID: depotID, appID: appID, host: host, refresh: true)
+                        started = ProcessInfo.processInfo.systemUptime
                         raw = try await Self.download("\(host)/depot/\(depotID)/manifest/\(manifestGID)/5\(code)\(auth)")
                     }
-                    manifestStats.fetched += 1
-                    manifestStats.bytes += raw.count
-                    manifestStats.fetchSeconds += Date().timeIntervalSince(fetchStarted)
+                    let seconds = ProcessInfo.processInfo.systemUptime - started
                     let parseStarted = Date()
-                    let depotCache = depotCache
-                    let manifest = try await Task.detached(priority: .userInitiated) {
-                        let (manifest, payload) = try Self.parseManifestKeepingPayload(raw, depotID: depotID, manifestGID: manifestGID, key: key)
-                        Self.keepForValve(manifest, payload: payload, depotID: depotID, manifestGID: manifestGID, depotCache: depotCache)
-                        if let cacheFolder, let cacheFile {
-                            // One manifest per depot is kept: an older build's list is replaced.
-                            let fm = FileManager.default
-                            try? fm.createDirectory(at: cacheFolder, withIntermediateDirectories: true)
-                            for name in (try? fm.contentsOfDirectory(atPath: cacheFolder.path)) ?? [] where name.hasPrefix("\(depotID)_") {
-                                try? fm.removeItem(at: cacheFolder.appendingPathComponent(name))
-                            }
-                            try? payload.write(to: cacheFile, options: .atomic)
-                        }
-                        return manifest
-                    }.value
-                    manifestStats.parseSeconds += Date().timeIntervalSince(parseStarted)
+                    let manifest = try await Self.parser.parse(raw, depotID: depotID, gid: manifestGID, key: key,
+                                                               depotCache: run.depotCache, file: cacheFile)
+                    try Task.checkCancellation()
+                    run.stats.fetched += 1
+                    run.stats.bytes += raw.count
+                    run.stats.fetchSeconds += parseStarted.timeIntervalSince(fetchStarted)
+                    run.stats.parseSeconds += Date().timeIntervalSince(parseStarted)
+                    run.health.recordSuccess(host, bytes: raw.count, seconds: seconds, manifest: true, alternate: alternate)
                     return manifest
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
+                    try Task.checkCancellation()
                     lastError = error
                     if case SteamError.contentHTTP(let status) = error, status == 401 || status == 403 {
-                        refusals.append("\(URL(string: host)?.host ?? host):\(status)")
+                        refusals.append("\(SteamCDN.label(host)):\(status)")
                         refusedStatus = status
-                        if !auth.isEmpty { authorized += 1 }
                     }
-                    SteamLog.trace("manifest from a content server failed: \(error.localizedDescription)")
+                    run.health.recordFailure(host, reason: Self.failureReason(error))
                 }
             }
         }
         if !refusals.isEmpty {
-            SteamLog.event("[steam-depot] manifest refused app=\(appID) depot=\(depotID) code=\(requestCode == 0 ? "none" : "yes") tokens=\(authorized)/\(servers.count) refusals=\(refusals.joined(separator: ",")) retry=none")
+            SteamLog.event("[steam-depot] manifest refused app=\(appID) depot=\(depotID) refusals=\(refusals.joined(separator: ",")) retry=none")
             // Most servers refusing is a refusal, not a server outage.
             if refusals.count * 2 >= servers.count { throw SteamError.contentRefused(refusedStatus) }
         }
@@ -1019,9 +1263,6 @@ final class DepotDownloader {
         let inflated = (try? ContentDecryptor.decompressChunk(compressedData: decrypted, expectedSize: 0)) ?? decrypted
         return (try DepotManifest.parse(depotID: depotID, manifestGID: manifestGID, data: inflated, depotKey: key), inflated)
     }
-
-    /// steamapps/depotcache while an install runs.
-    private var depotCache: URL?
 
     /// Extract the single deflated entry from a manifest ZIP. No zip lib needed —
     /// parse the local file header and inflate the raw deflate stream.
@@ -1070,8 +1311,10 @@ final class DepotDownloader {
     // MARK: - Depot Key
 
     private func depotKey(depotID: UInt32, appID: UInt32) async throws -> Data {
-        if let cached = depotKeys[depotID] { return cached }
+        try Task.checkCancellation()
         try await session.ensureConnected()
+        let scope = "\(session.steamID)|\(appID)|\(depotID)"
+        if let cached = depotKeys[scope] { return cached }
 
         var request = CMsgClientGetDepotDecryptionKey()
         request.depotID = depotID
@@ -1087,18 +1330,19 @@ final class DepotDownloader {
         let keyResponse = try CMsgClientGetDepotDecryptionKeyResponse.deserialize(from: response.body)
         // Steam only issues keys for depots this account owns.
         guard EResult(rawValue: UInt32(keyResponse.eresult))?.isSuccess == true,
-              keyResponse.depotEncryptionKey.count == 32 else {
+              keyResponse.depotID == depotID, keyResponse.depotEncryptionKey.count == 32 else {
             SteamLog.event("[steam-depot] depot-key refused app=\(appID) depot=\(depotID) eresult=\(keyResponse.eresult)")
             throw SteamError.depotKeyNotFound(depotID)
         }
 
-        depotKeys[depotID] = keyResponse.depotEncryptionKey
+        depotKeys[scope] = keyResponse.depotEncryptionKey
         return keyResponse.depotEncryptionKey
     }
 
     // MARK: - Manifest Request Code
 
     private func manifestRequestCode(depotID: UInt32, appID: UInt32, manifestGID: UInt64, branch: String? = nil) async throws -> UInt64 {
+        try Task.checkCancellation()
         try await session.ensureConnected()
         var encoder = ProtobufEncoder()
         encoder.writeUInt32(fieldNumber: 1, value: appID)
@@ -1111,6 +1355,7 @@ final class DepotDownloader {
         // times. Without a code the content servers refuse the manifest (401).
         var eresult: Int32 = 0
         for attempt in 0..<3 {
+            try Task.checkCancellation()
             if attempt > 0 { try await Task.sleep(nanoseconds: UInt64(attempt) * 1_000_000_000) }
             let answer = try await session.callServiceMethodWithResult(
                 method: .getManifestRequestCode,
@@ -1123,7 +1368,7 @@ final class DepotDownloader {
                 if tag.fieldNumber == 1 {
                     // manifest_request_code is fixed64 on the wire
                     let code = tag.wireType == .fixed64 ? try decoder.readFixed64() : try decoder.readVarint()
-                    if code != 0 { return code }
+                    if eresult == 1, code != 0 { return code }
                     continue
                 }
                 try decoder.skip(wireType: tag.wireType)
@@ -1132,6 +1377,7 @@ final class DepotDownloader {
         }
         if eresult != 1 {
             SteamLog.event("[steam-depot] manifest-code refused app=\(appID) depot=\(depotID) eresult=\(eresult) tries=3")
+            throw SteamError.contentRefused(403)
         }
         return 0
     }
@@ -1147,85 +1393,97 @@ final class DepotDownloader {
     /// ("mandatory", "optional", "unavailable"), use_as_proxy, and an optional
     /// allowed_app_ids restriction.
     nonisolated static func serverEligibility(_ server: [String: Any], appID: UInt32) -> ServerEligibility {
-        if let https = (server["https_support"] as? String)?.lowercased(), https != "mandatory", https != "optional" {
-            return .noHTTPS
+        switch SteamCDN.rejection(server, appID: appID) {
+        case nil: return .usable
+        case .httpOnly: return .noHTTPS
+        default: return .other
         }
-        if (server["use_as_proxy"] as? Bool) == true || (server["use_as_proxy"] as? NSNumber)?.boolValue == true {
-            return .other
-        }
-        if let allowed = server["allowed_app_ids"] as? [Any], !allowed.isEmpty,
-           !allowed.contains(where: { ($0 as? NSNumber)?.uint32Value == appID || ($0 as? String) == String(appID) }) {
-            return .other
-        }
-        return .usable
     }
 
-    private func contentServers(appID: UInt32) async throws -> [String] {
-        var hosts: [String] = []
-        do {
-            guard let url = URL(string: "https://api.steampowered.com/IContentServerDirectoryService/GetServersForSteamPipe/v1/?cell_id=\(session.cellID)&max_servers=20") else {
-                throw SteamError.chunkDownloadFailed(L("Bad content directory URL"))
-            }
-            let (data, response) = try await Self.http.data(from: url)
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                throw SteamError.chunkDownloadFailed(LF("Content directory HTTP %@", String(describing: ((response as? HTTPURLResponse)?.statusCode ?? 0))))
-            }
-            guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let resp = json["response"] as? [String: Any],
-                  let servers = resp["servers"] as? [[String: Any]] else {
-                throw SteamError.chunkDownloadFailed(L("Content directory returned unexpected data"))
-            }
-            // In the directory's order. The directory marks some CDN servers
-            // https_support "unavailable"; requesting them over HTTPS fails the
-            // TLS handshake (NSURLError -1200). Such servers, proxy-only entries
-            // and servers restricted to other apps are skipped.
-            var skippedHTTP = 0, skippedOther = 0
-            for server in servers {
-                let host = (server["vhost"] as? String) ?? (server["host"] as? String) ?? ""
-                guard Self.usableContentHost(host) else { skippedOther += 1; continue }
-                switch Self.serverEligibility(server, appID: appID) {
-                case .usable: break
-                case .noHTTPS: skippedHTTP += 1; continue
-                case .other: skippedOther += 1; continue
-                }
-                let entry = "https://\(host)"
-                if !hosts.contains(entry) { hosts.append(entry) }
-            }
-            SteamLog.event("[steam-cdn] offered=\(servers.count) usable=\(hosts.count) skipped-no-https=\(skippedHTTP) skipped-other=\(skippedOther)")
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            SteamLog.trace("content directory failed: \(error.localizedDescription)")
+    private func contentServers(apps: Set<UInt32>, settings: SteamCDNSettings) async throws -> [UInt32: SteamCDN.Pool] {
+        try Task.checkCancellation()
+        try await session.ensureConnected()
+        #if !os(iOS)
+        if let contentHosts {
+            var pools: [UInt32: SteamCDN.Pool] = [:]
+            for app in apps { pools[app] = SteamCDN.Pool(hosts: try await contentHosts(app)) }
+            return pools
         }
-        let fallback = "https://steampipe.akamaized.net"
-        if !hosts.contains(fallback) { hosts.append(fallback) }
-        return hosts
+        #endif
+        SteamLog.event("[steam-cdn] mode=\(settings.cell == nil ? "auto" : "manual") chunks=\(settings.chunks) manifests=\(settings.manifests) public=\(settings.publicChunks)")
+        return try await SteamCDN.discover(apps: apps, automatic: session.cellID, manual: settings.cell) { cell in
+            try await Self.download(SteamCDN.directoryURL(cell), directory: true)
+        }
     }
 
     nonisolated static func usableContentHost(_ host: String) -> Bool {
-        guard host.contains("."), !host.contains(" "), !host.contains("/"), !host.contains("*"),
-              !host.contains("lancache"), !host.contains(":") else { return false }
-        return host.hasSuffix(".steamcontent.com") || host.hasSuffix(".akamaized.net") ||
-            host.hasSuffix(".steampipe.steamcontent.com") || host.hasSuffix(".steamstatic.com")
+        SteamCDN.canonical(host) != nil
     }
 
     /// The authorization fragments for every host of a depot's pool, asked
     /// for at once rather than one round trip after another.
-    private func cdnAuthFragments(depotID: UInt32, appID: UInt32, hosts: [String]) async -> [String: String] {
-        await withTaskGroup(of: (String, String).self) { group in
+    private func cdnAuthFragments(depotID: UInt32, appID: UInt32, hosts: [String],
+                                  candidates: [SteamCDN.PublicEdge] = [], health: ContentHostHealth? = nil) async -> ChunkAuthorization {
+        let account = session.steamID
+        let initial = await withTaskGroup(of: (String, String?).self) { group in
             for host in hosts {
                 group.addTask { @MainActor in (host, await self.cdnAuthFragment(depotID: depotID, appID: appID, host: host)) }
             }
+            for edge in candidates where edge.app == appID {
+                group.addTask { @MainActor in
+                    let allowed = await self.publicPermission(edge, depot: depotID, account: account)
+                    return (edge.origin, allowed ? "" : nil)
+                }
+            }
             var auth: [String: String] = [:]
-            for await (host, fragment) in group { auth[host] = fragment }
+            for await (host, fragment) in group {
+                if let fragment { auth[host] = fragment }
+                else { health?.fallback("token-required-or-unconfirmed", host: host) }
+            }
             return auth
         }
+        let edges = candidates.filter { initial[$0.origin] == "" && account == session.steamID }
+        return ChunkAuthorization(initial.filter { hosts.contains($0.key) }, edges: edges) { host in
+            try Task.checkCancellation()
+            guard hosts.contains(host) else { throw SteamError.invalidMessage }
+            try await self.session.ensureConnected()
+            guard self.session.steamID == account else { throw SteamError.disconnected }
+            return await self.cdnAuthFragment(depotID: depotID, appID: appID, host: host, refresh: true)
+        }
+    }
+
+    // A failed, refused or malformed CM reply is never a public grant. Do
+    // not send a token, even if removing the query might happen to work.
+    private func publicPermission(_ edge: SteamCDN.PublicEdge, depot: UInt32, account: UInt64) async -> Bool {
+        guard account != 0, account == session.steamID, !Task.isCancelled else { return false }
+        var encoder = ProtobufEncoder()
+        encoder.writeUInt32(fieldNumber: 1, value: depot)
+        encoder.writeString(fieldNumber: 2, value: edge.host)
+        encoder.writeUInt32(fieldNumber: 3, value: edge.app)
+        do {
+            let answer = try await session.callServiceMethodWithResult(method: .getCDNAuthToken, body: encoder.data, timeout: 4)
+            guard answer.eresult == 1, account == session.steamID, !Task.isCancelled else { return false }
+            var decoder = ProtobufDecoder(answer.body)
+            var empty = false
+            while let tag = try decoder.readTag() {
+                switch tag.fieldNumber {
+                case 1:
+                    guard !empty, tag.wireType == .lengthDelimited, try decoder.readBytes().isEmpty else { return false }
+                    empty = true
+                case 2:
+                    guard tag.wireType == .varint, try decoder.readVarint() == 0 else { return false }
+                default: return false
+                }
+            }
+            return empty
+        } catch { return false }
     }
 
     /// Drops every kept content-server authorization, so the next install
     /// asks Steam again (after the servers refused a download).
     func forgetAuthorization() {
         cdnAuthTokens.removeAll()
+        depotKeys.removeAll()
     }
 
     /// Unified-service GetCDNAuthToken → "?auth=…" query fragment for this
@@ -1233,7 +1491,8 @@ final class DepotDownloader {
     /// networks. Cached per depot and host until Steam's expiry (a failed
     /// request for a minute); `refresh` asks again whatever is cached.
     private func cdnAuthFragment(depotID: UInt32, appID: UInt32, host: String, refresh: Bool = false) async -> String {
-        let cacheKey = "\(depotID)|\(host)"
+        guard !Task.isCancelled else { return "" }
+        let cacheKey = "\(session.steamID)|\(appID)|\(depotID)|\(host)"
         if !refresh, let cached = cdnAuthTokens[cacheKey], cached.until > Date() { return cached.fragment }
 
         // host_name must be the bare hostname, not the https:// URL
@@ -1246,6 +1505,7 @@ final class DepotDownloader {
 
         do {
             try await session.ensureConnected()
+            try Task.checkCancellation()
             let answer = try await session.callServiceMethodWithResult(
                 method: .getCDNAuthToken,
                 body: encoder.data,
@@ -1261,7 +1521,9 @@ final class DepotDownloader {
                 default: try decoder.skip(wireType: tag.wireType)
                 }
             }
-            let fragment = token.isEmpty ? "" : (token.hasPrefix("?") || token.hasPrefix("&") ? token : "?auth=\(token)")
+            try Task.checkCancellation()
+            if answer.eresult != 1 { token = "" }
+            let fragment = token.isEmpty ? "" : (token.hasPrefix("?") ? token : token.hasPrefix("&") ? "?" + String(token.dropFirst()) : "?auth=\(token)")
             // A minute's margin before Steam's expiry; an hour when none is given;
             // a refused request (no token) is asked again after a minute.
             let now = Date()
@@ -1277,6 +1539,7 @@ final class DepotDownloader {
             cdnAuthTokens[cacheKey] = (fragment, until)
             return fragment
         } catch {
+            if Task.isCancelled { return "" }
             SteamLog.trace("content authorization request failed; continuing without a token")
             cdnAuthTokens[cacheKey] = ("", Date().addingTimeInterval(60))
             return ""
@@ -1284,39 +1547,127 @@ final class DepotDownloader {
     }
 }
 
-/// Per-install content-server health. Chunks start on different servers
-/// (spreading load) and servers that keep failing move to the back of every
-/// chunk's rotation, instead of each chunk rediscovering a bad server.
+/// Per-install samples, never persisted. Only validated content trains the
+/// estimator. No probe traffic: try unsampled directory entries on real work.
 final class ContentHostHealth: @unchecked Sendable {
+    private struct Sample {
+        var latency: Double
+        var rate: Double
+        var count = 1
+        var cost: Double { latency + 524288 / max(1, rate) }
+    }
+
     private let lock = NSLock()
     private var failures: [String: Int] = [:]
+    private var samples: [String: Sample] = [:]
+    private var manifests: [String: Sample] = [:]
     private var reported = 0
+    private var totalFailures = 0
+    private var transferred: UInt64 = 0
+    private var verified: UInt64 = 0
+    private var start: Double?
+    private var sequence = 0
+    private var lastReport: Double = 0
+    private var lastBytes: UInt64 = 0
+    private var byteTotals: [String: UInt64] = [:]
+    private var rejections: Set<String> = []
+    private static func scheme(_ host: String) -> String {
+        host.hasPrefix("http://") ? "http" : "https"
+    }
 
-    func order(_ hosts: [String], seed: Int) -> [String] {
+    func fallback(_ reason: String, host: String? = nil) {
+        let label = host.map(SteamCDN.label) ?? "none"
+        lock.lock()
+        let report = rejections.count < 8 && rejections.insert(label + reason).inserted
+        lock.unlock()
+        if report { SteamLog.event("[steam-cdn] fallback=https host=\(label) reason=\(reason)") }
+    }
+
+    func beginTransfer(at now: Double = ProcessInfo.processInfo.systemUptime) {
+        lock.lock(); defer { lock.unlock() }
+        start = now
+        lastReport = now
+    }
+
+    func received(_ count: Int) {
+        lock.lock(); defer { lock.unlock() }
+        transferred += UInt64(count)
+    }
+
+    func summary() -> String {
+        lock.lock(); defer { lock.unlock() }
+        let seconds = max(0.001, start.map { ProcessInfo.processInfo.systemUptime - $0 } ?? 0)
+        let hosts = byteTotals.keys.sorted().map { "\(Self.scheme($0))/\(SteamCDN.label($0)):\(byteTotals[$0]!)" }.joined(separator: ",")
+        let rate = verified >= 262144 && seconds >= 1 ? String(Int(Double(verified) / seconds)) : "warming"
+        return "received-bytes=\(transferred) verified-bytes=\(verified) ms=\(Int(seconds * 1000)) verified-bytes/s=\(rate) failures=\(totalFailures) bytes-by-host=\(hosts)"
+    }
+
+    func order(_ hosts: [String], seed: Int, manifest: Bool = false) -> [String] {
         guard !hosts.isEmpty else { return hosts }
+        lock.lock()
+        sequence &+= 1
+        let counts = failures, stats = manifest ? manifests : samples, explore = sequence % 32 == 0
+        lock.unlock()
         let rotated = (0..<hosts.count).map { hosts[($0 + seed) % hosts.count] }
-        lock.lock(); let counts = failures; lock.unlock()
+        func score(_ host: String) -> (Int, Int, Double) {
+            let reserve = host == SteamCDN.fallback && stats[host] == nil && hosts.contains { $0 != SteamCDN.fallback && $0.hasPrefix("https://") }
+            let cost = stats[host].map { $0.cost * (Self.scheme(host) == "http" ? 1.15 : 1.0) } ?? 0
+            return (counts[host, default: 0], reserve ? 1 : 0, explore ? 0 : cost)
+        }
         return rotated.enumerated()
-            .sorted { ((counts[$0.element] ?? 0), $0.offset) < ((counts[$1.element] ?? 0), $1.offset) }
+            .sorted { lhs, rhs in
+                let a = score(lhs.element), b = score(rhs.element)
+                return a == b ? lhs.offset < rhs.offset : a < b
+            }
             .map(\.element)
     }
 
     func recordFailure(_ host: String, reason: String) {
         lock.lock()
         failures[host, default: 0] += 1
-        let report = failures[host] == 3 && reported < 8
+        totalFailures += 1
+        let report = reported < 8
         if report { reported += 1 }
         lock.unlock()
         if report {
-            let server = host.replacingOccurrences(of: "https://", with: "")
-            DispatchQueue.main.async { SteamLog.event("[steam-cdn] host demoted host=\(server) reason=\(reason)") }
+            SteamLog.event("[steam-cdn] fallback=next host=\(SteamCDN.label(host)) protocol=\(Self.scheme(host)) reason=\(reason)")
         }
     }
 
-    func recordSuccess(_ host: String) {
+    func recordSuccess(_ host: String, bytes: Int, seconds: Double, manifest: Bool, alternate: Bool = false,
+                       at now: Double = ProcessInfo.processInfo.systemUptime) {
+        let duration = max(0.001, seconds), rate = Double(bytes) / duration
         lock.lock()
+        let previous = manifest ? manifests[host] : samples[host]
+        let first = manifest ? previous == nil : byteTotals[host] == nil
+        var sample = Sample(latency: duration, rate: rate)
+        if let previous {
+            sample.latency = 0.75 * previous.latency + 0.25 * duration
+            sample.rate = 0.75 * previous.rate + 0.25 * rate
+            sample.count = previous.count + 1
+        }
+        var interval: String?
+        if manifest { manifests[host] = sample }
+        else {
+            if bytes >= 1024 { samples[host] = sample }
+            verified += UInt64(bytes)
+            byteTotals[host, default: 0] += UInt64(bytes)
+            let elapsed = now - lastReport
+            if start != nil && elapsed >= 10 {
+                let delta = verified - lastBytes
+                let speed = delta >= 262144 ? String(Int(Double(delta) / elapsed)) : "warming"
+                interval = "window-ms=\(Int(elapsed * 1000)) window-bytes=\(delta) window-bytes/s=\(speed)"
+                lastReport = now
+                lastBytes = verified
+            }
+        }
         if let count = failures[host], count > 0 { failures[host] = count - 1 }
         lock.unlock()
+        if first {
+            let route = host == SteamCDN.fallback ? "akamai" : (alternate ? "directory" : "no")
+            SteamLog.event("[steam-cdn] selected=\(SteamCDN.label(host)) protocol=\(Self.scheme(host)) stage=\(manifest ? "manifest" : "chunk") fallback=\(route) bytes=\(bytes) ms=\(Int(duration * 1000))")
+        }
+        if let interval { SteamLog.event("[steam-cdn] transfer status=active \(interval) \(summary())") }
     }
 }
 
@@ -1401,18 +1752,23 @@ extension DepotDownloader {
         report(state)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: journalDir, withIntermediateDirectories: true)
-        let hosts: [String]
-        if let provider = contentHosts { hosts = try await provider(appID) } else { hosts = try await contentServers(appID: appID) }
+        let settings = SteamCDNSettings()
+        let run = ManifestRun(depotCache: nil, limit: 1)
+        defer { run.finish(app: appID) }
+        let routes = try await contentServers(apps: [appID], settings: settings)[appID]
+        let hosts = routes?.hosts ?? []
         guard !hosts.isEmpty else { throw SteamError.chunkDownloadFailed(L("No content servers are available.")) }
         let key = try await depotKey(depotID: appID, appID: appID)
-        let manifest = try await fetchManifest(depotID: appID, appID: appID, manifestGID: manifestGID, key: key, hosts: hosts)
-        let pool = Array(hosts.prefix(hostPoolSize))
+        let manifest = try await fetchManifest(depotID: appID, appID: appID, manifestGID: manifestGID, key: key,
+                                               hosts: hosts, run: run, alternate: routes?.retryCell != nil)
+        let pool = hosts
         let auth = await cdnAuthFragments(depotID: appID, appID: appID, hosts: pool)
+        try Task.checkCancellation()
+        run.prepared(app: appID)
         let plan = DepotPlan(depotID: appID, manifestGID: manifestGID, key: key, manifest: manifest, hosts: pool, auth: auth,
-                             declaredSize: manifest.totalUncompressedSize, health: ContentHostHealth(), installURL: folder)
-        let prepared = try await Task.detached(priority: .userInitiated) {
-            try Self.prepare(plans: [plan], journalDir: journalDir)
-        }.value
+                             declaredSize: manifest.totalUncompressedSize, health: run.health, installURL: folder,
+                             appID: appID, alternate: routes?.retryCell != nil)
+        let prepared = try await Self.prepare(plans: [plan], journalDir: journalDir)
         state.totalBytes = prepared.totalBytes
         state.doneBytes = prepared.doneBytes
         state.phase = .downloading
@@ -1427,11 +1783,12 @@ extension DepotDownloader {
         defer { journal.close() }
         let items = work[0], paths = prepared.paths[0], attempts = attemptsPerChunk
         let started = Date(), resumedBytes = state.doneBytes
+        run.health.beginTransfer()
         var lastReport = Date.distantPast
         try await withThrowingTaskGroup(of: (UInt64, UInt64).self) { group in
             var next = 0
             func enqueue() {
-                guard next < items.count else { return }
+                guard !Task.isCancelled, next < items.count else { return }
                 let item = items[next]; next += 1
                 let chunk = plan.manifest.files[item.file].chunks[item.chunk]
                 let path = paths[item.file]
@@ -1440,7 +1797,7 @@ extension DepotDownloader {
                     return (item.key, UInt64(chunk.compressedSize))
                 }
             }
-            for _ in 0..<min(maxConcurrentChunks, items.count) { enqueue() }
+            for _ in 0..<min(settings.chunks, items.count) { enqueue() }
             for try await (key, bytes) in group {
                 journal.append(key)
                 state.doneBytes += bytes
@@ -1454,9 +1811,11 @@ extension DepotDownloader {
                 enqueue()
             }
         }
+        try Task.checkCancellation()
         state.phase = .finishing
         report(state)
         try? FileManager.default.removeItem(at: journalDir)
+        run.completed = true
         SteamLog.event("[steam-workshop] download complete app=\(appID) item=\(itemID) bytes=\(prepared.totalUncompressed) seconds=\(Int(Date().timeIntervalSince(started)))")
         return prepared.totalUncompressed
     }

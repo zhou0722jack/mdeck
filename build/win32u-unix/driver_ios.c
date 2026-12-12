@@ -64,6 +64,14 @@ static inline int winios_lean_diag_drv(void)
     return v;
 }
 
+/* Snapshot the bounded UTF-16 caption on the owning Wine thread only.
+ * InternalGetWindowText reads the server copy without messaging the client. */
+void winios_drv_census_title( HWND hwnd, WCHAR *title, unsigned int capacity )
+{
+    int n = NtUserInternalGetWindowText( hwnd, title, capacity );
+    title[n > 0 && n < capacity ? n : 0] = 0;
+}
+
 extern BOOL winios_pCreateWindow( HWND hwnd ) __attribute__((weak));
 extern BOOL winios_pProcessEvents( DWORD mask ) __attribute__((weak));
 extern int winios_note_desktop_ready( void *hwnd ) __attribute__((weak));

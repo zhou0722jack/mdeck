@@ -53,8 +53,8 @@ struct ItchGamesSection: View {
     let open: (LibraryEntry) -> Void
     @ObservedObject private var itch = ItchLibrary.shared
     @ObservedObject private var library = LibraryModel.shared
-    @AppStorage("madeiraLibraryHideItch") private var hidden = false
-    @AppStorage("madeiraItchShowUninstalled") private var showUninstalled = true
+    @ConfigStorage("madeiraLibraryHideItch") private var hidden = false
+    @ConfigStorage("madeiraItchShowUninstalled") private var showUninstalled = true
     /// In the zoomable grid the section sits in a collection view cell: the grid's page attaches ItchSheets (LibraryGridPage.swift).
     var inGrid = false
     @ObservedObject private var sheets = LibraryStoreSheets.shared

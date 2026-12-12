@@ -9,7 +9,9 @@ ROOT = Path(__file__).resolve().parents[2]
 app = ROOT / "app/Madeira"
 source = (app / "SteamClient.swift").read_text()
 payload = (app / "BundledInstallers/SteamSetup.exe").read_bytes()
-expected = re.search(r'installerSHA256 = "([0-9a-f]{64})"', source)[1]
+expected = "7d3654531c32d941b8cae81c4137fc542172bfa9635f169cb392f245a0a12bcb"
+assert "SteamSetup" not in source and "SteamBootstrap" not in source
+assert "SteamClient64Bootstrap.prepare(" in source
 assert hashlib.sha256(payload).hexdigest() == expected, "Installer checksum mismatch"
 assert len(payload) == 2_380_800, "Review metadata when updating the bundled installer"
 assert payload[:2] == b"MZ", "Expected Windows executable"

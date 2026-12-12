@@ -206,12 +206,6 @@ enum SteamSignIn {
     static func flag(_ name: String, default fallback: Bool) -> Bool { getenv(name).map { String(cString: $0) != "0" } ?? fallback }
 }
 enum SteamLog { static func event(_ m: String) {}; static func trace(_ m: @autoclosure () -> String) {} }
-// SteamLanguage (SteamAppInfo.swift) reads and writes the madeira.cfg language key.
-enum MadeiraConfig {
-    static func get(_ key: String) -> String? { nil }
-    static func set(_ key: String, _ value: String?) {}
-    static func gameValue(_ key: String) -> String? { nil }
-}
 enum SteamRuntimeFiles {
     static let relativeRoot = "Program Files (x86)/Steam"
     static let windowsRoot = "C:\\Program Files (x86)\\Steam"
@@ -519,10 +513,13 @@ with tempfile.TemporaryDirectory(prefix='madeira-steam-games-') as tmp:
     (tmp / 'rules.swift').write_text('import Foundation\n' + rules)
     (tmp / 'owned.swift').write_text('import Foundation\n' + owned_game + '\n' + vdf)
     (tmp / 'checks.swift').write_text(checks)
+    (tmp / 'MadeiraConfig.swift').write_text((app / 'MadeiraConfig.swift').read_text().replace(
+        'FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first',
+        'URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()'))
     exe = tmp / 'check'
     build = subprocess.run([SWIFTC, '-parse-as-library', '-swift-version', '5', '-sanitize=address', '-o', str(exe),
                             str(tmp / 'stubs.swift'), str(tmp / 'dock.swift'), str(tmp / 'rules.swift'),
-                            str(tmp / 'checks.swift'), str(tmp / 'owned.swift'), str(app / 'SteamKeyValues.swift'),
+                            str(tmp / 'checks.swift'), str(tmp / 'MadeiraConfig.swift'), str(tmp / 'owned.swift'), str(app / 'SteamKeyValues.swift'),
                             str(app / 'SteamInstall.swift'), str(app / 'ExternalStorage.swift'), str(app / 'SwiftSteam/Library/SteamAppInfo.swift')],
                            capture_output=True, text=True)
     require(build.returncode == 0, 'production Steam games rules and Dock discovery compile on the host')

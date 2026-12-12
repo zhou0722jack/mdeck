@@ -18,6 +18,36 @@ struct DepotManifest {
     var totalUncompressedSize: UInt64
     var totalCompressedSize: UInt64
     var files: [FileEntry] = []
+    // Set only by the downloader after HTTPS or a verified private cache hit.
+    var trustedForPublicChunks = false
+
+    /// A raw protobuf or a legacy manifest may still be used with HTTPS.
+    /// Public transport also requires a modern envelope identifying this
+    /// exact PICS manifest, with a complete signature section and end marker.
+    static func matchesIdentity(_ data: Data, depot: UInt32, gid: UInt64) throws -> Bool {
+        func word(_ offset: Int) throws -> Int {
+            guard offset + 4 <= data.count else { throw SteamError.invalidMessage }
+            return data.withUnsafeBytes { Int(UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self))) }
+        }
+        guard try word(0) == 0x71F617D0 else { return false }
+        let metadata = try 8 + word(4)
+        guard metadata > 8, try word(metadata) == 0x1F4812BE else { return false }
+        let signature = try metadata + 8 + word(metadata + 4)
+        guard try word(signature) == 0x1B81B817 else { return false }
+        let end = try signature + 8 + word(signature + 4)
+        guard end > signature + 8, end + 4 == data.count, try word(end) == 0x32C415AB else { return false }
+        var decoder = ProtobufDecoder(data.subdata(in: metadata + 8..<signature))
+        var owner: UInt64?, version: UInt64?
+        while let tag = try decoder.readTag() {
+            switch tag.fieldNumber {
+            case 1 where tag.wireType == .varint && owner == nil: owner = try decoder.readVarint()
+            case 2 where tag.wireType == .varint && version == nil: version = try decoder.readVarint()
+            case 1, 2: return false
+            default: try decoder.skip(wireType: tag.wireType)
+            }
+        }
+        return owner == UInt64(depot) && version == gid && gid > 0
+    }
 
     struct FileEntry {
         let filename: String
@@ -58,9 +88,8 @@ struct DepotManifest {
         if data.first == 0x0A {
             payload = data
         } else {
-            let len = data.count >= 8
-                ? Int(data[4..<8].withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self)) })
-                : 0
+            guard data.count >= 8 else { throw SteamError.invalidMessage }
+            let len = Int(data[4..<8].withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self)) })
             let end = (len > 0 && 8 + len <= data.count) ? 8 + len : data.count
             payload = Data(data[8..<end])
         }
@@ -89,8 +118,8 @@ struct DepotManifest {
         //     Field 1: sha (bytes, 20)
         //     Field 2: crc (fixed32)
         //     Field 3: offset (uint64)
-        //     Field 4: cb_compressed (uint32)
-        //     Field 5: cb_original (uint32)
+        //     Field 4: cb_original (uint32)
+        //     Field 5: cb_compressed (uint32)
 
         var decoder = ProtobufDecoder(data)
         var totalUncompressed: UInt64 = 0

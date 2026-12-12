@@ -43,12 +43,12 @@ enum SteamLANSetting {
     /// (decided once, so clearing the address later does not turn it off).
     static var enabled: Bool {
         get {
-            if UserDefaults.standard.object(forKey: enabledKey) == nil {
-                UserDefaults.standard.set(!host.isEmpty, forKey: enabledKey)
+            if ConfigPreferences.standard.object(forKey: enabledKey) == nil {
+                ConfigPreferences.standard.set(!host.isEmpty, forKey: enabledKey)
             }
-            return UserDefaults.standard.bool(forKey: enabledKey)
+            return ConfigPreferences.standard.bool(forKey: enabledKey)
         }
-        set { UserDefaults.standard.set(newValue, forKey: enabledKey) }
+        set { ConfigPreferences.standard.set(newValue, forKey: enabledKey) }
     }
 
     static let lastHostKey = "madeira.steam.lanLastHost"
@@ -61,11 +61,11 @@ enum SteamLANSetting {
 
     /// A fixed PC address, "" to find the PC through Steam.
     static var host: String {
-        get { (UserDefaults.standard.string(forKey: hostKey) ?? "").trimmingCharacters(in: .whitespaces) }
+        get { (ConfigPreferences.standard.string(forKey: hostKey) ?? "").trimmingCharacters(in: .whitespaces) }
         set {
             let value = newValue.trimmingCharacters(in: .whitespaces)
-            if value.isEmpty { UserDefaults.standard.removeObject(forKey: hostKey) }
-            else { UserDefaults.standard.set(value, forKey: hostKey) }
+            if value.isEmpty { ConfigPreferences.standard.removeObject(forKey: hostKey) }
+            else { ConfigPreferences.standard.set(value, forKey: hostKey) }
         }
     }
 

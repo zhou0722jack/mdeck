@@ -51,12 +51,12 @@ check('accessibilityIdentifier("steam-home-performance-slider")' in library_src,
       "slider exposes accessibilityIdentifier")
 check('accessibilityIdentifier("steam-home-low-latency-toggle")' in library_src,
       "low-latency toggle exposes accessibilityIdentifier")
-check("MadeiraConfig.setSteamBaseProfileURL(nil)" in bcd_src
+check("MadeiraConfig.stage()" in bcd_src
       and "entry.steamClientAppID != nil" in bcd_src
       and "SteamClient.settingsWindowsExecutable" in bcd_src
-      and "MadeiraConfig.setSteamBaseProfileURL(baseURL)" in bcd_src,
+      and 'MadeiraConfig.stage(profile: profile.text, steam: SettingsFile.shared.text("steam"))' in bcd_src,
       "BCDLaunch.applyLibrary layers Steam client base profile beneath customized Steam games")
-check("MadeiraConfig.setSteamBaseProfileURL(nil)\n                _ = try? MadeiraConfig.applyGame(nil)" in content_src,
+check("MadeiraConfig.stage()\n                _ = try? MadeiraConfig.applyGame(nil)" in content_src,
       "ContentView clears Steam base profile URL on non-library launch")
 check("static func resolvedGPU(for entry: LibraryEntry) -> ResolvedGPU" in bcd_src
       and "entry.steamUseGlobalSettings == false" in bcd_src
@@ -245,7 +245,7 @@ expect(v3Map["env.MADEIRA_FEX_L1_HASH"] == "0"
 expect(!MadeiraConfig.installMdeckCpuDefaults(at: v3Cfg), "v3 -> v4 upgrade is idempotent")
 
 // Verify Build 130 Steam base profile inheritance & precedence in MadeiraConfig.applyGame(_:).
-let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+let appSupport = URL(fileURLWithPath: ProcessInfo.processInfo.environment["HOME"]!)
 let gameConfigsDir = appSupport.appendingPathComponent("GameConfigs", isDirectory: true)
 try! FileManager.default.createDirectory(at: gameConfigsDir, withIntermediateDirectories: true)
 let steamBaseFile = gameConfigsDir.appendingPathComponent("steam-base.cfg")
@@ -266,8 +266,7 @@ env.MADEIRA_VRR = 3
 """.write(to: gameOwnFile, atomically: true, encoding: .utf8)
 
 // Case A: Steam base + game entry lines + game's own GameProfile file -> GameProfile > entry lines > Steam base.
-setenv("MADEIRA_CFG_GAME", gameOwnFile.path, 1)
-MadeiraConfig.setSteamBaseProfileURL(steamBaseFile)
+MadeiraConfig.stage(profile: try! String(contentsOf: gameOwnFile, encoding: .utf8), steam: try! String(contentsOf: steamBaseFile, encoding: .utf8))
 let layeredA = try! MadeiraConfig.applyGame("metalfx-upscale = 1.5\nenv.MADEIRA_SRW_HANG_KILL_S = 60\n")
 expect(layeredA["pool-low"] == "1"
        && layeredA["page-fit"] == "1"
@@ -297,7 +296,7 @@ expect(MadeiraConfig.graphicsProfileSource("env.MADEIRA_VRR") == .none
 
 // Case C: Steam base alone (customized game has only picker lines, no GameProfile file).
 unsetenv("MADEIRA_CFG_GAME")
-MadeiraConfig.setSteamBaseProfileURL(steamBaseFile)
+MadeiraConfig.stage(steam: try! String(contentsOf: steamBaseFile, encoding: .utf8))
 let layeredC = try! MadeiraConfig.applyGame("metalfx-upscale = 1.25\n")
 expect(layeredC["pool-low"] == "1"
        && layeredC["env.MADEIRA_POOL_HEAD_RESERVE_MB"] == "48"
@@ -306,12 +305,11 @@ expect(layeredC["pool-low"] == "1"
        "applyGame inherits Steam base even when game has no own GameProfile file")
 
 // Case D: Same URL as MADEIRA_CFG_GAME (Steam.exe itself) takes fast path without duplicating file.
-setenv("MADEIRA_CFG_GAME", steamBaseFile.path, 1)
-MadeiraConfig.setSteamBaseProfileURL(steamBaseFile)
+MadeiraConfig.stage(profile: try! String(contentsOf: steamBaseFile, encoding: .utf8))
 let selfLaunch = try! MadeiraConfig.applyGame(nil)
 expect(selfLaunch["pool-low"] == "1"
-       && getenv("MADEIRA_CFG_GAME").map({ String(cString: $0) }) == steamBaseFile.path,
-       "applyGame leaves Steam's own GameProfile path untouched when base and profile are identical")
+       && getenv("MADEIRA_CFG_GAME").map({ String(cString: $0) }) == MadeiraConfig.gameURL?.path,
+       "Steam uses a temporary flattened profile")
 unsetenv("MADEIRA_CFG_GAME")
 
 // Verify maximum slider preset writes Build 109 safe CPU+DXMT speedup keys without injecting FEX_TSOENABLED=0.
@@ -333,16 +331,21 @@ exit(failed == 0 ? 0 : 1)
 
 with tempfile.TemporaryDirectory() as tmp:
     src = Path(tmp) / "test.swift"
-    src.write_text(swift_test, encoding="utf-8")
+    src.write_text(swift_test.replace('FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first',
+                                      'URL(fileURLWithPath: ProcessInfo.processInfo.environment["HOME"]! + "/Documents")'), encoding="utf-8")
     env = os.environ.copy()
     env["HOME"] = tmp
+    env["TMPDIR"] = tmp
     env.pop("MADEIRA_DOCS_DIR", None)
     env.pop("CFFIXED_USER_HOME", None)
     res = subprocess.run(["swift", str(src)], env=env)
     check(res.returncode == 0, "Swift runtime checks for SteamPerformancePreset")
 
 # 3. Compile & execute the real LibraryPrefs + GPUCards + BCDLaunch.resolvedGPU / applyExtras logic on host.
-prefs_block = extract_block(prefs_src, "enum LibraryPrefs {").replace("UserDefaults.standard", "testDefaults")
+prefs_block = extract_block(prefs_src, "enum LibraryPrefs {")
+cfg_block = config_src.replace('FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first',
+                               'URL(fileURLWithPath: ProcessInfo.processInfo.environment["MDECK_TEST_HOME"]! + "/Documents")')
+profile_block = (root / "app/Madeira/GameProfiles.swift").read_text()
 cards_body = cards_src.replace("import Foundation", "")
 resolved_struct = extract_block(bcd_src, "    struct ResolvedGPU: Equatable {")
 resolved_fn = extract_block(bcd_src, "    static func resolvedGPU(for entry: LibraryEntry) -> ResolvedGPU {")
@@ -357,19 +360,14 @@ import Metal
 
 func L(_ s: String) -> String {{ s }}
 
-let suiteName = "mdeck.test.steam-nvidia." + UUID().uuidString
-let testDefaults = UserDefaults(suiteName: suiteName)!
-defer {{ testDefaults.removePersistentDomain(forName: suiteName) }}
-
-struct GameProfile {{
-    var hasSettings = false
-    var url: URL? = nil
-}}
+{cfg_block}
+{profile_block}
 
 struct LibraryEntry {{
     var windowsPath: String
     var desktop: Bool? = nil
     var steamClientAppID: Int? = nil
+    var steamAppID: Int? = nil
     var steamUseGlobalSettings: Bool? = nil
     var steamSettingsPath: String? = nil
     var reportNVIDIA: Bool? = nil
@@ -555,7 +553,7 @@ exit(failed == 0 ? 0 : 1)
 with tempfile.TemporaryDirectory(prefix="mdeck-steam-nvidia-") as tmp:
     src = Path(tmp) / "test_gpu_inherit.swift"
     src.write_text(gpu_inherit_test, encoding="utf-8")
-    res = subprocess.run(["swift", str(src)])
+    res = subprocess.run(["swift", str(src)], env=dict(os.environ, MDECK_TEST_HOME=tmp))
     check(res.returncode == 0, "Swift runtime checks for Steam nvidia/GPU inheritance")
 
 sys.exit(0 if not failures else 1)

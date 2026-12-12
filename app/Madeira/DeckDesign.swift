@@ -44,24 +44,28 @@ extension EnvironmentValues {
 
 @MainActor final class DeckAppearance: ObservableObject {
     static let shared = DeckAppearance()
-    @Published var theme: String { didSet { UserDefaults.standard.set(theme, forKey: "deck.theme") } }
-    @Published var animations: Bool { didSet { UserDefaults.standard.set(animations, forKey: "deck.animations") } }
-    @Published var railLabels: Bool { didSet { UserDefaults.standard.set(railLabels, forKey: "deck.railLabels") } }
-    @Published var scale: Double { didSet { UserDefaults.standard.set(scale, forKey: "deck.scale") } }
-    @Published var rgbSpeed: Double { didSet { UserDefaults.standard.set(rgbSpeed, forKey: "deck.rgbSpeed") } }
-    @Published var gradientPrimary: Color { didSet { Self.saveColor(gradientPrimary, key: "deck.gradientPrimary") } }
-    @Published var gradientSecondary: Color { didSet { Self.saveColor(gradientSecondary, key: "deck.gradientSecondary") } }
+    @Published var theme: String { didSet { guard !loading else { return }; ConfigPreferences.standard.set(theme, forKey: "deck.theme") } }
+    @Published var animations: Bool { didSet { guard !loading else { return }; ConfigPreferences.standard.set(animations, forKey: "deck.animations") } }
+    @Published var railLabels: Bool { didSet { guard !loading else { return }; ConfigPreferences.standard.set(railLabels, forKey: "deck.railLabels") } }
+    @Published var scale: Double { didSet { guard !loading else { return }; ConfigPreferences.standard.set(scale, forKey: "deck.scale") } }
+    @Published var rgbSpeed: Double { didSet { guard !loading else { return }; ConfigPreferences.standard.set(rgbSpeed, forKey: "deck.rgbSpeed") } }
+    @Published var gradientPrimary: Color { didSet { guard !loading else { return }; Self.saveColor(gradientPrimary, key: "deck.gradientPrimary") } }
+    @Published var gradientSecondary: Color { didSet { guard !loading else { return }; Self.saveColor(gradientSecondary, key: "deck.gradientSecondary") } }
 
+    private var loading = false
     private init() {
-        let defaults = UserDefaults.standard
-        let migratedKey = "deck.theme.milkyDefaultV1"
-        if !defaults.bool(forKey: migratedKey) {
-            defaults.set(true, forKey: migratedKey)
-            let saved = defaults.string(forKey: "deck.theme")
-            if saved == nil || saved == "graphite" {
-                defaults.set("porcelain", forKey: "deck.theme")
-            }
-        }
+        let defaults = ConfigPreferences.standard
+        theme = defaults.string(forKey: "deck.theme") ?? "porcelain"
+        animations = defaults.object(forKey: "deck.animations") as? Bool ?? true
+        railLabels = defaults.object(forKey: "deck.railLabels") as? Bool ?? true
+        scale = defaults.object(forKey: "deck.scale") as? Double ?? 1
+        rgbSpeed = defaults.object(forKey: "deck.rgbSpeed") as? Double ?? 3
+        gradientPrimary = Self.readColor(key: "deck.gradientPrimary", fallback: [0.55, 0.36, 0.96])
+        gradientSecondary = Self.readColor(key: "deck.gradientSecondary", fallback: [0.13, 0.83, 0.93])
+    }
+    func reload() {
+        loading = true; defer { loading = false }
+        let defaults = ConfigPreferences.standard
         theme = defaults.string(forKey: "deck.theme") ?? "porcelain"
         animations = defaults.object(forKey: "deck.animations") as? Bool ?? true
         railLabels = defaults.object(forKey: "deck.railLabels") as? Bool ?? true
@@ -72,7 +76,7 @@ extension EnvironmentValues {
     }
 
     private static func readColor(key: String, fallback: [Double]) -> Color {
-        let values = UserDefaults.standard.array(forKey: key) as? [Double] ?? fallback
+        let values = ConfigPreferences.standard.array(forKey: key) as? [Double] ?? fallback
         guard values.count == 3 else { return Color(red: fallback[0], green: fallback[1], blue: fallback[2]) }
         return Color(red: values[0], green: values[1], blue: values[2])
     }
@@ -80,7 +84,7 @@ extension EnvironmentValues {
     private static func saveColor(_ color: Color, key: String) {
         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
         if UIColor(color).getRed(&r, green: &g, blue: &b, alpha: &a) {
-            UserDefaults.standard.set([Double(r), Double(g), Double(b)], forKey: key)
+            ConfigPreferences.standard.set([Double(r), Double(g), Double(b)], forKey: key)
         }
     }
 

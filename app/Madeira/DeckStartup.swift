@@ -5,13 +5,24 @@ import UIKit
 
 // MARK: - Startup policy
 
+enum HUDLayout {
+    static func axis(_ length: CGFloat, _ size: CGFloat, _ start: CGFloat, _ end: CGFloat,
+                     _ fraction: Double, _ drag: CGFloat) -> CGFloat {
+        guard length > size else { return max(0, length / 2) }
+        let margin = size / 2 + 8
+        let low = start + margin, high = length - end - margin
+        guard low <= high, fraction.isFinite, drag.isFinite else { return length / 2 }
+        return min(high, max(low, length * CGFloat(fraction) + drag))
+    }
+}
+
 enum DeckSetupComponent: String, CaseIterable, Identifiable {
     case mono, visualCPP, gecko
     var id: String { rawValue }
 }
 
 enum DeckStartupRules {
-    static let choiceKey = "deck.startup.jitChoice"
+    static let choiceKey = "madeiraJITMethod"
     static let completeKey = "deck.startup.componentsReady"
     static let movieKey = "deck.startup.movie"
     static let soundKey = "deck.startup.sound"
@@ -162,10 +173,10 @@ enum DeckStartupRules {
     static let shared = DeckStartupModel()
     enum Phase { case chooseJIT, ready }
     @Published private(set) var phase: Phase
-    private let defaults: UserDefaults
+    private let defaults: ConfigPreferences
     var blocking: Bool { phase != .ready }
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: ConfigPreferences = .standard) {
         self.defaults = defaults
         phase = DeckStartupRules.validChoice(defaults.string(forKey: DeckStartupRules.choiceKey)) ? .ready : .chooseJIT
     }
@@ -174,7 +185,6 @@ enum DeckStartupRules {
         guard phase == .chooseJIT, JITMethod.launcherChoices.contains(method) else { return }
         guard method != .builtIn || MadeiraBuiltInJIT.isAvailable else { return }
         JITCoordinator.shared.method = method
-        defaults.set(method.rawValue, forKey: DeckStartupRules.choiceKey)
         phase = .ready
     }
 }
@@ -185,6 +195,8 @@ struct DeckSteamFrame: Equatable {
     var height: Int
     var visible: Bool
     var drawn: Bool
+    var title = ""
+    var metal = false
 }
 
 enum DeckSteamFrameRules {
@@ -203,29 +215,35 @@ enum DeckSteamFrameRules {
     }
 
     static func accepts(_ frame: DeckSteamFrame, target: String, installer: Bool) -> Bool {
-        guard frame.visible, frame.drawn, frame.width >= 160, frame.height >= 100 else { return false }
+        guard frame.visible, frame.drawn, frame.width >= 160, frame.height >= 90 else { return false }
         let image = path(frame.image), expected = path(target)
-        guard !image.isEmpty, !expected.isEmpty else { return false }
-        if image == expected { return true }
-        guard !installer, let slash = expected.lastIndex(of: "\\") else { return false }
+        guard !image.isEmpty, !expected.isEmpty, !installer, let slash = expected.lastIndex(of: "\\") else { return false }
         let directory = String(expected[...slash])
-        return image.hasPrefix(directory) && !image.hasPrefix(directory + "steamapps\\")
-            && image.split(separator: "\\").last == "steamwebhelper.exe"
-    }
-
-    static func isInteractiveSteamDialog(_ frame: DeckSteamFrame, target: String) -> Bool {
-        guard accepts(frame, target: target, installer: false) else { return false }
-        let exe = path(frame.image).split(separator: "\\").last
-        if exe == "steamwebhelper.exe" { return frame.width >= 480 && frame.height >= 300 }
-        return frame.width >= 600 && frame.height >= 400
+        let folder = directory.hasSuffix("steam client32\\") ? "cef.win7" : "cef.win64"
+        let helper = image == directory + "bin\\cef\\" + folder + "\\steamwebhelper.exe"
+        guard helper || image == expected else { return false }
+        let text = frame.title.lowercased()
+        // Errors and verification prompts can be smaller than the login UI.
+        if ["error", "failed", "fatal", "sign in", "log in", "login", "steam guard", "confirmation",
+            "错误", "失败", "登录", "令牌", "确认", "验证码", "需要验证"].contains(where: text.contains) { return true }
+        if ["updat", "installing", "checking", "verifying", "downloading", "extracting", "bootstrap",
+            "更新", "安装", "检查", "正在验证", "下载", "解压", "%"].contains(where: text.contains) { return false }
+        return helper ? frame.width >= 440 && frame.height >= 280 : frame.width >= 600 && frame.height >= 400
     }
 
     static func acceptsExternalGameFrame(_ frame: DeckSteamFrame, steamTarget: String) -> Bool {
-        guard frame.visible, frame.drawn, frame.width >= 160, frame.height >= 100 else { return false }
+        guard frame.visible, frame.drawn || frame.metal, frame.width >= 160, frame.height >= 100 else { return false }
         let image = path(frame.image)
         guard !image.isEmpty, let last = image.split(separator: "\\").last else { return false }
         let exe = String(last)
-        return !exe.isEmpty && !steamAndSystemHelpers.contains(exe)
+        guard !exe.isEmpty, !steamAndSystemHelpers.contains(exe), !image.contains("\\windows\\"),
+              !image.contains("\\madeira\\installers\\") else { return false }
+        let client = path(steamTarget)
+        if let slash = client.lastIndex(of: "\\") {
+            let folder = String(client[...slash])
+            if image.hasPrefix(folder) && !image.hasPrefix(folder + "steamapps\\") { return false }
+        }
+        return true
     }
 }
 
@@ -273,7 +291,9 @@ struct DeckSteamSetupStatus {
 /// visible frame from this client's window. No movie-duration or global-frame
 /// counter can complete a request, and stale JIT completions cannot launch it.
 @MainActor final class DeckSteamLaunchPreparation: ObservableObject {
-    static let shared = DeckSteamLaunchPreparation()
+    static let shared = DeckSteamLaunchPreparation { request, session, manual in
+        LibraryModel.shared.revealSession(request: request, session: session, manual: manual)
+    }
     enum Phase: Equatable { case idle, components, starting, installing, waitingForFrame, revealing, failed }
     enum LaunchKind: Equatable { case steam, steamGame, game, desktop }
     @Published private(set) var presented = false
@@ -295,15 +315,15 @@ struct DeckSteamSetupStatus {
     private var launch: ((UUID) -> Void)?
     private var prepareClient: (@MainActor () async throws -> Void)?
     private var clientPreparationTask: Task<Void, Never>?
-    private var requestID: UUID?
+    private(set) var requestID: UUID?
+    private let revealSession: (UUID, UUID, Bool) -> Bool
     private var preparationStarted = false
     private var target = ""
     private var session: UUID?
     private var waitingSince = Date()
     private var waitingVisibleSince: Date?
     private var firstFrameSeenAt: Date?
-    private var steamGameSmallPopupSince: Date?
-    var revealID: UUID? { phase == .revealing ? requestID : nil }
+    private(set) var revealID: UUID?
     var canRetry: Bool { launch != nil && session == nil }
     var awaitingClientImage: Bool {
         presented && !closing && (phase == .starting || phase == .waitingForFrame)
@@ -314,10 +334,11 @@ struct DeckSteamSetupStatus {
     static let minimumVisibleWait: TimeInterval = 0.7
     static let revealDuration: TimeInterval = 0.45
     static let frameSlowAfter: TimeInterval = 120
-    static let steamGamePopupGrace: TimeInterval = 4.0
 
-    init(preparation: DeckComponentPreparation? = nil) {
+    init(preparation: DeckComponentPreparation? = nil,
+         revealSession: @escaping (UUID, UUID, Bool) -> Bool = { _, _, _ in true }) {
         self.preparation = preparation ?? .shared
+        self.revealSession = revealSession
     }
 
     func request(target: String, installer: Bool,
@@ -345,7 +366,6 @@ struct DeckSteamSetupStatus {
         session = nil
         waitingVisibleSince = nil
         firstFrameSeenAt = nil
-        steamGameSmallPopupSince = nil
         preparationStarted = false
         phase = .components
         presented = true
@@ -381,7 +401,6 @@ struct DeckSteamSetupStatus {
         slow = false
         closing = false
         setupMessage = nil; setupFraction = nil
-        steamGameSmallPopupSince = nil
         phase = .components
         prepare()
     }
@@ -419,8 +438,8 @@ struct DeckSteamSetupStatus {
         }
     }
 
-    func clientPreparationProgress(_ message: String, fraction: Double) {
-        guard presented, phase == .components, !closing else { return }
+    func clientPreparationProgress(_ message: String, fraction: Double, request: UUID?) {
+        guard presented, requestID == request, phase == .components, !closing else { return }
         setupMessage = message
         setupFraction = min(1, max(0, fraction))
     }
@@ -440,13 +459,12 @@ struct DeckSteamSetupStatus {
         self.installer = installer
     }
 
-    @discardableResult func sessionStarted(_ id: UUID, at date: Date = .now) -> Bool {
-        guard presented, phase == .starting else { return false }
+    @discardableResult func sessionStarted(_ id: UUID, request: UUID? = nil, at date: Date = .now) -> Bool {
+        guard presented, phase == .starting, request == nil || request == requestID else { return false }
         session = id
         waitingSince = date
         waitingVisibleSince = nil
         firstFrameSeenAt = nil
-        steamGameSmallPopupSince = nil
         phase = installer ? .installing : .waitingForFrame
         LogStore.shared.log(installer ? "[steam-loading] setup controller started; installer remains covered" : "[steam-loading] waiting for target window first frame")
         return true
@@ -461,7 +479,7 @@ struct DeckSteamSetupStatus {
         if status.stage == .waiting {
             installer = false
             setupMessage = nil; setupFraction = nil
-            waitingSince = date; waitingVisibleSince = nil; firstFrameSeenAt = nil; steamGameSmallPopupSince = nil
+            waitingSince = date; waitingVisibleSince = nil; firstFrameSeenAt = nil
             phase = .waitingForFrame
             LogStore.shared.log("[steam-loading] installer exited; client launched; waiting for Steam image")
         }
@@ -482,17 +500,17 @@ struct DeckSteamSetupStatus {
         if firstFrameSeenAt == nil { firstFrameSeenAt = date }
         guard let waitingVisibleSince, let firstFrameSeenAt,
               date.timeIntervalSince(max(waitingVisibleSince, firstFrameSeenAt)) >= Self.minimumVisibleWait else { return }
-        error = nil
-        phase = .revealing
-        LogStore.shared.log(logMessage)
+        beginReveal(manual: false, message: logMessage)
     }
 
     func observeDirectFrame(ready: Bool, at date: Date = .now) {
         guard presented, phase == .waitingForFrame else { return }
-        guard kind == .game || kind == .desktop || kind == .steamGame else { return }
+        guard kind == .game || kind == .desktop else { return }
         if ready {
             noteFrameSeenAndRevealIfReady(at: date, logMessage: "[steam-loading] target first frame received; revealing session beneath loading layer")
-        } else if (kind == .game || kind == .desktop), !slow, date.timeIntervalSince(waitingSince) >= Self.frameSlowAfter {
+        } else {
+            firstFrameSeenAt = nil
+            guard !slow, date.timeIntervalSince(waitingSince) >= Self.frameSlowAfter else { return }
             slow = true
             error = slowMessage
         }
@@ -500,43 +518,46 @@ struct DeckSteamSetupStatus {
 
     func observe(_ frames: [DeckSteamFrame], at date: Date = .now) {
         guard presented, phase == .waitingForFrame else { return }
-        let matched: Bool
-        if kind == .steamGame && !installer {
-            let immediate = frames.contains {
-                DeckSteamFrameRules.acceptsExternalGameFrame($0, steamTarget: target)
-                    || DeckSteamFrameRules.isInteractiveSteamDialog($0, target: target)
-            }
-            let smallSteamPopup = !immediate && frames.contains {
-                DeckSteamFrameRules.accepts($0, target: target, installer: false)
-            }
-            if smallSteamPopup {
-                if steamGameSmallPopupSince == nil { steamGameSmallPopupSince = date }
-                let graceElapsed = date.timeIntervalSince(steamGameSmallPopupSince!) >= Self.steamGamePopupGrace
-                matched = graceElapsed
-            } else {
-                steamGameSmallPopupSince = nil
-                matched = immediate
-            }
-        } else {
-            matched = frames.contains(where: { DeckSteamFrameRules.accepts($0, target: target, installer: installer) })
+        let matched = frames.contains {
+            DeckSteamFrameRules.accepts($0, target: target, installer: installer)
+                || (kind == .steamGame && DeckSteamFrameRules.acceptsExternalGameFrame($0, steamTarget: target))
         }
-
         if matched {
             noteFrameSeenAndRevealIfReady(at: date, logMessage: "[steam-loading] target first frame received; revealing Steam beneath loading layer")
-        } else if !slow && date.timeIntervalSince(waitingSince) >= Self.frameSlowAfter {
+        } else {
+            firstFrameSeenAt = nil
+            guard !slow, date.timeIntervalSince(waitingSince) >= Self.frameSlowAfter else { return }
             slow = true
             error = slowMessage
         }
     }
 
+    func showSession(request: UUID?) {
+        guard request == requestID, phase == .failed || (phase == .waitingForFrame && slow) else { return }
+        beginReveal(manual: true, message: "[steam-loading] user requested session view")
+    }
+
+    // The fade can finish before the next library poll. Settle the matching
+    // session synchronously, while the loading window still owns the screen.
+    private func beginReveal(manual: Bool, message: String) {
+        guard presented, !closing, let requestID, let session,
+              revealSession(requestID, session, manual) else { return }
+        error = nil
+        slow = false
+        revealID = UUID() // each fade, including a retry after an in-flight failure
+        phase = .revealing
+        LogStore.shared.log(message)
+    }
+
     func completeReveal(_ id: UUID) {
-        guard presented, revealID == id else { return }
+        guard presented, phase == .revealing, revealID == id, !closing else { return }
         LogStore.shared.log("[steam-loading] reveal fade completed; loading layer closed")
         finish()
     }
 
     func fail(_ message: String) {
         guard presented else { return }
+        revealID = nil
         clientPreparationTask?.cancel(); clientPreparationTask = nil
         error = message
         phase = .failed
@@ -567,8 +588,8 @@ struct DeckSteamSetupStatus {
         presented = true
     }
 
-    func sessionEnded(_ message: String?) {
-        guard presented, session != nil else { return }
+    func sessionEnded(_ message: String?, for id: UUID? = nil) {
+        guard presented, session != nil, id == nil || session == id else { return }
         if closing { finish(); return }
         session = nil
         let fallback = kind == .steam
@@ -591,12 +612,12 @@ struct DeckSteamSetupStatus {
         clientPreparationTask?.cancel(); clientPreparationTask = nil
         prepareClient = nil
         requestID = nil
+        revealID = nil
         launch = nil
         preparationStarted = false
         session = nil
         waitingVisibleSince = nil
         firstFrameSeenAt = nil
-        steamGameSmallPopupSince = nil
         phase = .idle
         kind = .steam
         title = nil
@@ -613,8 +634,8 @@ struct DeckStartupRoot<Content: View>: View {
     @ObservedObject private var startup = DeckStartupModel.shared
     @Environment(\.accessibilityReduceMotion) private var reduced
     @Environment(\.scenePhase) private var entryScenePhase
-    @AppStorage(DeckStartupRules.movieKey) private var movieEnabled = false
-    @AppStorage(DeckStartupRules.soundKey) private var soundEnabled = true
+    @ConfigStorage(DeckStartupRules.movieKey) private var movieEnabled = false
+    @ConfigStorage(DeckStartupRules.soundKey) private var soundEnabled = true
     @State private var movieFinished = true
     @ViewBuilder var content: () -> Content
 
@@ -891,6 +912,7 @@ private struct DeckDotWaveLaunchView<Details: View>: View {
                 ? L("Steam could not start. Check the log.")
                 : L("The session could not start. Check the log."))
         }
+        if let error, !error.isEmpty { return error }
         if let setupMessage, !setupMessage.isEmpty {
             return setupMessage
         }
@@ -1242,6 +1264,7 @@ struct DeckSteamPreparationView: View {
     @State private var expandProgress: CGFloat = 0
     @State private var capturedOrigin: CGRect = .zero
     var body: some View {
+        let actionRequest = launch.requestID
         GeometryReader { geo in
             let bounds = CGRect(origin: .zero, size: geo.size)
             let globalFrame = geo.frame(in: .global)
@@ -1268,7 +1291,7 @@ struct DeckSteamPreparationView: View {
 
             let progressFraction: Double? = launch.skipComponents ? nil : (
                 launch.phase == .installing ? launch.setupFraction :
-                    (launch.phase == .components && launch.setupMessage != nil ? nil : preparation.loadingFraction)
+                    (launch.phase == .components && launch.setupMessage != nil ? launch.setupFraction : preparation.loadingFraction)
             )
             DeckDotWaveLaunchView(phase: launch.phase, kind: launch.kind, title: launch.title,
                                   installer: launch.installer, error: launch.error,
@@ -1289,6 +1312,8 @@ struct DeckSteamPreparationView: View {
                         ShareLink(item: LogStore.shared.logURL) { Label("Share log", systemImage: "square.and.arrow.up") }
                             .buttonStyle(DeckButtonStyle())
                         if library.current != nil {
+                            Button("Show game view") { launch.showSession(request: actionRequest) }
+                                .buttonStyle(DeckButtonStyle()).disabled(launch.closing)
                             Button("Close session") { launch.closeRequested(); library.requestQuit() }
                                 .buttonStyle(DeckButtonStyle()).disabled(launch.closing)
                         } else if !preparation.running {
@@ -1300,8 +1325,11 @@ struct DeckSteamPreparationView: View {
                     } else {
                         failedActions.padding(.top, 22)
                     }
-                } else if launch.phase != .components || launch.skipComponents {
+                } else if launch.phase != .components || launch.skipComponents || !preparation.running {
                     let runningActions = HStack(spacing: 14) {
+                        if launch.slow {
+                            Button("Show game view") { launch.showSession(request: actionRequest) }.buttonStyle(DeckButtonStyle())
+                        }
                         ShareLink(item: LogStore.shared.logURL) { Label("Share log", systemImage: "square.and.arrow.up") }
                             .buttonStyle(DeckButtonStyle())
                         Button("Cancel") {
@@ -1337,8 +1365,8 @@ struct DeckSteamPreparationView: View {
                 }
             }
         }
-        .onChange(of: launch.phase, initial: true) { _, phase in
-            guard phase == .revealing, let id = launch.revealID else {
+        .onChange(of: launch.revealID, initial: true) { _, token in
+            guard let id = token else {
                 layerOpacity = 1
                 return
             }
@@ -1398,8 +1426,8 @@ struct DeckComponentSetupView: View {
 }
 
 struct DeckBootSettings: View {
-    @AppStorage(DeckStartupRules.movieKey) private var enabled = false
-    @AppStorage(DeckStartupRules.soundKey) private var sound = true
+    @ConfigStorage(DeckStartupRules.movieKey) private var enabled = false
+    @ConfigStorage(DeckStartupRules.soundKey) private var sound = true
     @State private var preview = false
     var body: some View {
         Section("Boot animation") {

@@ -62,8 +62,8 @@ struct GOGGamesSection: View {
     let open: (LibraryEntry) -> Void
     @ObservedObject private var gog = GOGLibrary.shared
     @ObservedObject private var library = LibraryModel.shared
-    @AppStorage("madeiraLibraryHideGOG") private var hidden = false
-    @AppStorage("madeiraGOGShowUninstalled") private var showUninstalled = true
+    @ConfigStorage("madeiraLibraryHideGOG") private var hidden = false
+    @ConfigStorage("madeiraGOGShowUninstalled") private var showUninstalled = true
     /// In the zoomable grid the section sits in a collection view cell: the grid's page attaches GOGSheets (LibraryGridPage.swift).
     var inGrid = false
     @ObservedObject private var sheets = LibraryStoreSheets.shared

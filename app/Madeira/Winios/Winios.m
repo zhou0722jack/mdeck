@@ -892,6 +892,11 @@ static void winios_census_note_frame(HWND hwnd, int x, int y, int w, int h, int 
     char image[WINIOS_CENSUS_IMAGE];
     winios_census_image(pid, image);
     int shown = visible && (style & WINIOS_WS_VISIBLE) && !(style & WINIOS_WS_MINIMIZE) && w > 0 && h > 0;
+    unsigned short title[96] = {0};
+    if (shown && strstr(image, "\\program files\\steam client")) {
+        extern void winios_drv_census_title(HWND, unsigned short *, unsigned int);
+        winios_drv_census_title(hwnd, title, 96);
+    }
     int born_minimized = 0;
 
     pthread_mutex_lock(&g_census_lock);
@@ -909,6 +914,7 @@ static void winios_census_note_frame(HWND hwnd, int x, int y, int w, int h, int 
         e->visible = (unsigned char)shown;
         e->caption = (style & WINIOS_WS_CAPTION) == WINIOS_WS_CAPTION;
         memcpy(e->image, image, sizeof(e->image));
+        memcpy(e->steam_title, title, sizeof(title));
         if (shown) e->shown_once = 1;
         else if ((style & WINIOS_WS_VISIBLE) && (style & WINIOS_WS_MINIMIZE) && !e->shown_once && !e->restore_sent &&
                  winios_restore_born_minimized_enabled()) {

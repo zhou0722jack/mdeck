@@ -147,7 +147,7 @@ swift += block(lib, 'enum LaunchArgumentText {') + '\n'
 swift += block(pad_assist, 'struct PadAssistSettings: Codable, Equatable, Sendable') + '\n'
 swift += block(lib, 'struct LibraryEntry: Codable, Identifiable') + '\n'
 swift += 'enum SteamClient {\n' + re.search(r'    static let installerID = .*', steam_client)[0] + '\n'
-swift += re.search(r'    static let bootstrapPath = .*', steam_client)[0] + '\n'
+swift += 'static func entry(install:Bool, appID:Int?)->LibraryEntry { var e = LibraryEntry(title:"Steam", relativePath:"Program Files/Steam Client/Steam.exe", bits:64);e.startServices=true;e.launchMode="desktop";return e }\n'
 swift += block(steam_client, '    static func normalizeLaunch(') + '\n}\n'
 swift += block(lib, 'enum SyncEngine: String, CaseIterable, Identifiable') + '\n'
 swift += '\n'.join(l for l in display.splitlines() if not l.startswith('import ')) + '\n'
@@ -210,11 +210,9 @@ installer.arguments = "/D=C:\\Program Files\\Steam Client"
 installer.resolution = "1280x720"
 SteamClient.normalizeLaunch(&installer)
 installer.configureLaunch()
-expect(installer.servicesScript == nil && !installer.runsInDesktop && installer.launchMode == "direct",
-       "saved Steam installer bypasses explorer and the services batch")
-expect(env("MADEIRA_EXE") == "C:\\Madeira\\Installers\\SteamBootstrap.exe" && installer.arguments.isEmpty &&
-       env("MADEIRA_DESKTOP") == "0",
-       "the session controller is the initial process and owns the installation-to-client handoff")
+expect(installer.servicesScript != nil && installer.runsInDesktop && installer.bits == 64 &&
+       installer.relativePath == "Program Files/Steam Client/Steam.exe" && installer.arguments.isEmpty,
+       "legacy installer becomes the regular Steam launch")
 var ordinaryServices = LibraryEntry(title: "Other", relativePath: "Other/setup.exe", bits: 32)
 ordinaryServices.startServices = true
 SteamClient.normalizeLaunch(&ordinaryServices)
@@ -651,11 +649,11 @@ component_gate = block(content, 'private func launchLibraryEntry(')
 check('SteamClient.owns(entry)' in component_gate and 'steamPreparation.request' in component_gate,
       'interactive Steam starts prepare components before the shared launch checks')
 launch_entry = block(content, 'private func launchPreparedLibraryEntry(')
-check(launch_entry.index('SteamClient.normalizeLaunch(&entry)') < launch_entry.index('GameRecommendations.prepare'),
-      'library starts normalize saved Steam installer profiles before recommendations and JIT continuation')
-check(launch_entry.count('SteamClient.normalizeLaunch(&entry)') == 2
-      and launch_entry.rindex('SteamClient.normalizeLaunch(&entry)') > launch_entry.index('GameRecommendations.prepare'),
-      'recommendations cannot put the installer back behind the desktop wrapper')
+check(launch_entry.index('entry.reloaded()') < launch_entry.index('SteamClient.normalizeLaunch(&entry)')
+      < launch_entry.index('startLibraryEntry(entry'),
+      'library starts normalize Steam profiles after cfg reload and before JIT continuation')
+check('GameRecommendations.prepare' not in launch_entry and 'GameRecommendations.reset' not in launch_entry,
+      'launch does not overwrite saved settings with recommendations')
 check('runWineFullSequence(profile: entry)' in content and 'profile.applyEnvironment()' in content,
       'library launches use the shared launch path with the profile applied')
 check('Button("Use New Interface")' in content, 'the developer interface can switch back to the library')
@@ -664,7 +662,7 @@ snap = bridge.find('game_set[i] = getenv(per_launch[i]) != NULL;')
 bat_add = lib[lib.index('if ["bat", "cmd"].contains(url.pathExtension.lowercased())'):]
 bat_add = bat_add[:bat_add.index('let h = try FileHandle(forReadingFrom: url)')]
 check('launchMode' not in bat_add, 'an added .bat/.cmd starts directly by default, like every entry (upstream has no other mode)')
-check(0 <= snap < loop and 'getenv(per_launch[i])' not in bridge[loop:bridge.index('setenv(k.UTF8String, v.UTF8String, 1)', loop)],
+check(0 <= snap < loop and 'getenv(per_launch[i])' not in bridge[loop:bridge.index('export_config_variable(k, v)', loop)],
       "ml1184: the per-launch keys a game set are noted before madeira.cfg's env lines run, so a later cfg line still wins")
 # ml1184: every switch a game's page exports is one of those keys, and is cleared when the session ends.
 per_launch = set(re.findall(r'"([A-Z0-9_]+)"', block(bridge, 'static const char *const per_launch[] =')))
@@ -697,10 +695,9 @@ check('ResolutionChoices.groups()' in detail and 'Section(group.title)' in detai
 check('ResolutionChoices.metalFX(in: groups)' in detail and 'entry.metalFXUpscale == 1.5 || entry.resolution == shape.value' in detail
       and 'entry.resolution != metalFX?.value' in detail,
       'game details: the MetalFX 1.5× screen shape while MetalFX 1.5× is chosen (or saved), not also as "saved"')
-reset = block(model, 'private func resetPhoneResolution(')
-check('resetPhoneResolution()' in block(model, 'private init()') and 'ResolutionChoices.fills(1408, 648)' in reset
-      and 'madeira.ml1172.resolution-reset' in reset and 'guard persist(next, wait: true) else { return }' in reset,
-      'ml1172: 1408x648 entries are reset once on a screen of another shape')
+check('resetPhoneResolution()' not in model and 'rows.map(LibraryEntry.fromMetadata)' in block(model, 'private init()')
+      and 'try $0.reloaded()' in block(model, 'func reloadSettings()'),
+      'a screen change must preserve resolution from cfg and ignore old library settings')
 check('ResolutionChoices.groups()' in block(content, 'private var resolutionPicker') and 'DesktopResolution' not in content,
       'ml1172: the developer Resolution menu shows the same choices')
 check('Picker("Aspect & scaling"' in detail and 'entry.display = $0' in detail, 'game details: Aspect & scaling')
@@ -762,7 +759,7 @@ check('let opacity = session && !m.editing ? library.opacity : 1' in overlay and
       'the Opacity slider fades the whole GlassEffectContainer, not each button inside it')
 # Button style: Glass or Solid (TouchControlStyle), in the in-game menu and Settings › Appearance.
 button = block(content, 'struct TouchControlButton: View')
-check('@AppStorage(TouchControlStyle.key) private var style = "glass"' in button
+check('@ConfigStorage(TouchControlStyle.key) private var style = "glass"' in button
       and button.count('solid: solid') == 7 and 'if g.solid {' in content
       and 'Picker("Button style", selection: $controlStyle)' in lib
       and 'Picker("Touch control buttons", selection: $controlStyle)' in (root / 'app/Madeira/SettingsPages.swift').read_text(),

@@ -52,8 +52,8 @@ assert 'isReady(component)' in startup and 'defaults.set(complete, forKey:' in s
 content = (app / 'ContentView.swift').read_text()
 gate = content[content.index('    private func launchLibraryEntry('):content.index('    private func launchPreparedLibraryEntry(')]
 assert 'SteamClient.owns(entry)' in gate and 'steamPreparation.request(target: SteamClient.windowsExecutable' in gate
-assert 'let resolved = SteamClient.entry(install: !SteamClient.installed, appID: entry.steamClientAppID)' in gate
-assert 'steamPreparation.resolvedRoute(installer:' in gate
+assert 'let resolved = SteamClient.entry(install: false, appID: entry.steamClientAppID)' in gate
+assert 'SteamClient.prepareSelectedClient(selectedArchitecture)' in gate and 'sessionsThisRun > 0' in gate
 assert 'launchPreparedLibraryEntry(resolved, steamRequest: request)' in gate and 'TouchControlsHost.attach()' in gate
 assert 'steamPreparation.permitsLaunch(steamRequest)' in content
 assert '.fullScreenCover(isPresented: Binding(get: { steamPreparation.presented }' not in content
@@ -104,7 +104,7 @@ import Foundation
             DeckSteamFrame(image: image ?? target, width: width, height: height, visible: visible, drawn: drawn)
         }
         var preparation = fresh()
-        let startup = DeckStartupModel(defaults: defaults)
+        let startup = DeckStartupModel()
         precondition(startup.phase == .chooseJIT)
         startup.choose(.automatic)
         precondition(startup.phase == .chooseJIT)
@@ -113,7 +113,7 @@ import Foundation
         precondition(startup.phase == .chooseJIT)
         startup.choose(.externalScript)
         precondition(startup.phase == .ready && StartupFixture.calls.isEmpty)
-        precondition(DeckStartupModel(defaults: defaults).phase == .ready)
+        precondition(DeckStartupModel().phase == .ready)
         print("PASS: first JIT choice and returning app opens do not download components")
 
         var launch = DeckSteamLaunchPreparation(preparation: preparation)
@@ -162,12 +162,12 @@ import Foundation
 
         precondition(DeckSteamFrameRules.accepts(frame("\\??\\C:\\PROGRAM FILES\\STEAM CLIENT\\STEAM.EXE"),
                                                target: target, installer: false))
-        precondition(DeckSteamFrameRules.accepts(frame("C:\\Program Files\\Steam Client\\bin\\cef\\steamwebhelper.exe"),
+        precondition(DeckSteamFrameRules.accepts(frame("C:\\Program Files\\Steam Client\\bin\\cef\\cef.win64\\steamwebhelper.exe"),
                                                target: target, installer: false))
         let setup = "C:\\Madeira\\Installers\\SteamSetup.exe"
-        precondition(DeckSteamFrameRules.accepts(frame(setup), target: setup, installer: true))
+        precondition(!DeckSteamFrameRules.accepts(frame(setup), target: setup, installer: true))
         precondition(!DeckSteamFrameRules.accepts(frame(), target: setup, installer: true))
-        print("PASS: NT/case normalization, same-client CEF ownership and a separately identified installer frame")
+        print("PASS: NT/case normalization, same-client CEF ownership and installer exclusion")
 
         preparation = fresh()
         StartupFixture.failures = [.gecko]
@@ -294,6 +294,8 @@ import Foundation
         launch.observe([frame(drawn: false)], at: fast.addingTimeInterval(11))
         precondition(launch.phase == .waitingForFrame)
         launch.observe([frame()], at: fast.addingTimeInterval(11))
+        precondition(launch.phase == .waitingForFrame)
+        launch.observe([frame()], at: fast.addingTimeInterval(12))
         precondition(launch.phase == .revealing && launch.presented)
         let staleReveal = launch.revealID!
         launch.sessionEnded("Steam exited during fade")
@@ -406,8 +408,15 @@ import Foundation
         precondition(launch.presented && launch.phase == .failed && launch.error != "Steam closed before its first frame appeared. Check the session log.")
         launch.returnToLibrary()
 
-        // 3. Silent Steam game launch: tiny Steam splash stays covered for 4s grace; clearing keeps waiting;
-        //    persistent popup >= 4s, large steamwebhelper dialog, game DXMT frame, and external game GDI window reveal.
+        // Updaters and small progress popups must never complete a Steam start.
+        var updating = frame(width: 900, height: 600)
+        updating.title = "正在更新 Steam"
+        precondition(!DeckSteamFrameRules.accepts(updating, target: target, installer: false))
+        var prompt = frame(width: 320, height: 130)
+        prompt.title = "Steam Guard"
+        precondition(DeckSteamFrameRules.accepts(prompt, target: target, installer: false))
+        prompt.title = "Steam 更新失败"
+        precondition(DeckSteamFrameRules.accepts(prompt, target: target, installer: false))
         WineMonoModel.available = true; WineGeckoModel.available = true; VCRedistModel.shared.complete = true
         launch.request(target: target, installer: false, kind: .steamGame, title: "Silent Steam Game") { _ in }
         launch.beginPreparation(); await wait(preparation)
@@ -421,9 +430,11 @@ import Foundation
         launch.observe([], at: fast.addingTimeInterval(3.6))
         launch.observe([smallSteam], at: fast.addingTimeInterval(4.5))
         precondition(launch.phase == .waitingForFrame)
-        // Persistent small Steam dialog >= 4s reveals after minimumVisibleWait to prevent softlock.
+        // Even a persistent progress window stays covered. Timeout permits manual inspection.
         launch.observe([smallSteam], at: fast.addingTimeInterval(8.6))
-        launch.observe([smallSteam], at: fast.addingTimeInterval(9.35))
+        launch.observe([smallSteam], at: fast.addingTimeInterval(121))
+        precondition(launch.phase == .waitingForFrame && launch.slow)
+        launch.showSession(request: launch.requestID)
         precondition(launch.phase == .revealing)
         launch.completeReveal(launch.revealID!)
 
@@ -432,19 +443,24 @@ import Foundation
         launch.beginPreparation(); await wait(preparation)
         precondition(launch.sessionStarted(UUID(), at: fast))
         launch.waitingStageShown(at: fast)
-        let largeDialog = frame("C:\\Program Files\\Steam Client\\bin\\cef\\steamwebhelper.exe", width: 720, height: 500)
+        let largeDialog = frame("C:\\Program Files\\Steam Client\\bin\\cef\\cef.win64\\steamwebhelper.exe", width: 720, height: 500)
         launch.observe([largeDialog], at: fast)
         launch.observe([largeDialog], at: fast.addingTimeInterval(0.75))
         precondition(launch.phase == .revealing)
         launch.completeReveal(launch.revealID!)
 
-        // Direct Metal frame on silent Steam game reveals immediately after minimumVisibleWait.
+        // Unowned presents cannot reveal. The visible game must own the Metal surface.
         launch.request(target: target, installer: false, kind: .steamGame, title: "Silent Steam Game") { _ in }
         launch.beginPreparation(); await wait(preparation)
         precondition(launch.sessionStarted(UUID(), at: fast))
         launch.waitingStageShown(at: fast)
         launch.observeDirectFrame(ready: true, at: fast)
         launch.observeDirectFrame(ready: true, at: fast.addingTimeInterval(0.75))
+        precondition(launch.phase == .waitingForFrame)
+        var metal = frame("C:\\Games\\actual.exe")
+        metal.metal = true
+        launch.observe([metal], at: fast.addingTimeInterval(1))
+        launch.observe([metal], at: fast.addingTimeInterval(2))
         precondition(launch.phase == .revealing)
         launch.completeReveal(launch.revealID!)
 
@@ -462,17 +478,72 @@ import Foundation
         precondition(launch.phase == .revealing)
         launch.completeReveal(launch.revealID!)
         print("PASS: direct game/desktop launches and silent Steam game reveal rules work")
+        let live = UUID()
+        var expected = UUID(), handoffs = [Bool]()
+        launch = DeckSteamLaunchPreparation(preparation: preparation) { request, session, manual in
+            guard request == expected && session == live else { return false }
+            handoffs.append(manual)
+            return true
+        }
+        for index in 0..<3 {
+            let old = expected
+            launch.request(target: target, installer: false, skipComponents: true) { expected = $0 }
+            launch.clientPreparationProgress("old", fraction: 0.95, request: old)
+            precondition(launch.setupMessage == nil)
+            launch.beginPreparation()
+            precondition(!launch.sessionStarted(live, request: old))
+            precondition(launch.sessionStarted(live, request: expected, at: fast))
+            launch.sessionEnded("stale", for: UUID())
+            launch.waitingStageShown(at: fast)
+            if index == 0 {
+                launch.observe([updating], at: fast.addingTimeInterval(140))
+                launch.showSession(request: old)
+                precondition(launch.phase == .waitingForFrame)
+                launch.showSession(request: expected)
+            } else if index == 1 {
+                launch.fail("browser")
+                launch.showSession(request: expected)
+            } else {
+                prompt.title = "Sign in to Steam"
+                launch.observe([prompt], at: fast)
+                launch.observe([updating], at: fast.addingTimeInterval(1))
+                launch.observe([prompt], at: fast.addingTimeInterval(2))
+                precondition(launch.phase == .waitingForFrame)
+                launch.observe([prompt], at: fast.addingTimeInterval(3))
+            }
+            precondition(launch.phase == .revealing && handoffs.last == (index != 2))
+            let oldFade = launch.revealID!
+            launch.runtimeFailure("interrupted", session: live)
+            launch.showSession(request: expected)
+            launch.completeReveal(oldFade)
+            precondition(launch.presented && launch.revealID != oldFade)
+            launch.completeReveal(launch.revealID!)
+            precondition(!launch.presented)
+        }
+        precondition(handoffs == [true, true, true, true, false, true])
+        for length: CGFloat in [150, 320, 744, 1024, 1366] {
+            for fraction: Double in [-9, 0.92, 1.9, .nan, .infinity] {
+                let center = HUDLayout.axis(length, 48, 18, 6, fraction, -6)
+                precondition(center >= 50 && center <= length - 38)
+            }
+        }
+        print("PASS: manual timeout, failure and login clear synchronously before fade, stale retries and callbacks isolated, HUD clamped on resize")
     }
 }
 '''
 with tempfile.TemporaryDirectory(prefix='mdeck-startup-check-') as directory:
     folder = Path(directory)
     production = folder / 'Production.swift'
-    production.write_text('import SwiftUI\n' + methods + '\n' + model)
+    config = (app / 'MadeiraConfig.swift').read_text().replace('FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first',
+        'URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()')
+    production.write_text('import SwiftUI\n' + config + '\n' + methods + '\n' + model)
+    dependencies = folder / 'Dependencies.swift'
+    dependencies.write_text(fixture.read_text().replace('enum MadeiraConfig { static func all() -> [String: String] { [:] } }', '')
+        .replace('var method: JITMethod = .externalScript', 'var method: JITMethod = .externalScript { didSet { ConfigPreferences.standard.set(method.rawValue, forKey: DeckStartupRules.choiceKey) } }'))
     harness = folder / 'Check.swift'
     harness.write_text(main)
     binary = folder / 'check'
-    subprocess.run(['xcrun', 'swiftc', '-parse-as-library', str(production), str(fixture), str(harness), '-o', str(binary)], check=True)
+    subprocess.run(['xcrun', 'swiftc', '-parse-as-library', str(production), str(dependencies), str(harness), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
     if args.typecheck_ios:
         method_file = folder / 'JITMethod.swift'
@@ -482,7 +553,8 @@ with tempfile.TemporaryDirectory(prefix='mdeck-startup-check-') as directory:
         sampler_file = folder / 'NativeFrames.swift'
         sampler_file.write_text('import SwiftUI\nimport UIKit\nimport ImageIO\n' + sampler)
         ios_fixture = folder / 'IOSDependencies.swift'
-        ios_fixture.write_text(fixture.read_text().replace('enum DeckSteamLocalCovers { @MainActor static func images() -> [Image] { [] } }', ''))
+        ui = (app / 'MadeiraApp.swift').read_text().split('@main\nstruct MadeiraApp')[0]
+        ios_fixture.write_text(dependencies.read_text().replace('enum DeckSteamLocalCovers { @MainActor static func images() -> [Image] { [] } }', '') + '\n' + ui + '\n' + config)
         bridge = folder / 'NativeBridge.h'
         bridge.write_text('#include "'+str(app / 'Winios/Winios.h')+'"\n#include "'+str(app / 'JITAllocator.h')+'"\n')
         subprocess.run(['xcrun', 'swiftc', '-typecheck', '-sdk', sdk, '-target', 'arm64-apple-ios18.0',

@@ -29,7 +29,7 @@ enum SteamCEFPoolPatch {
     }
     enum Outcome: String { case applied, alreadyApplied, unsupportedVersion }
     enum Failure: Error { case invalidResource, changedFile, invalidBackup, io(Int32) }
-    private struct FileIdentity: Equatable {
+    struct FileIdentity: Equatable {
         var device: Int32
         var inode: UInt64
         var size: Int64
@@ -267,7 +267,7 @@ func madeiraSteamCEFPrepare(_ unixName: UnsafePointer<CChar>?) -> Int32 {
         }
         if let result = try SteamCEFPoolPatch.prepare(helper: helper, drive: drive, resource: resource) {
             if result == .unsupportedVersion {
-                fputs("[steam-cef-patch] unsupported CEF version; keeping installed DLLs\n", stderr)
+                throw SteamCEFPoolPatch.Failure.changedFile
             } else {
                 fputs("[steam-cef-patch] \(result.rawValue); paired Win64 CEF 4 GiB pools\n", stderr)
                 return 1
@@ -276,6 +276,17 @@ func madeiraSteamCEFPrepare(_ unixName: UnsafePointer<CChar>?) -> Int32 {
         return 0
     } catch {
         fputs("[steam-cef-patch] replacement failed; web helper start stopped: \(error)\n", stderr)
+        #if os(iOS)
+        if let run = getenv("MADEIRA_STEAM_RUN_ID").map({ String(cString: $0) }) {
+            Task { @MainActor in
+                guard SteamClientRuntimeFailure.matchesActiveRun(run),
+                      let id = LibraryModel.shared.current,
+                      let entry = LibraryModel.shared.activeEntry, SteamClient.owns(entry) else { return }
+                let message = L("Steam WebHelper 文件不兼容。请关闭会话并重新打开应用，再次启动 Steam 以校验和修复。")
+                DeckSteamLaunchPreparation.shared.runtimeFailure(message, session: id)
+            }
+        }
+        #endif
         return -1
     }
 }

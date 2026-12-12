@@ -131,28 +131,19 @@ final class LibraryController: ObservableObject, @unchecked Sendable {
 }
 
 /// Which interface Madeira starts with: the library (the default) or the
-/// developer interface. The choice is made in either interface, stored in
-/// UserDefaults and read once per run, so a change applies at the next start.
-/// Without a stored choice, MADEIRA_FRONTEND=0/1 in madeira.cfg (env.) or in
-/// madeira-env.txt decides; MADEIRA_FRONTEND_DEFAULT_NEW=0 makes the developer
-/// interface the default.
+/// developer interface. Either interface writes the same global switch.
 enum FrontendChoice {
-    static let key = "madeiraFrontend"
     static let startup: (useNew: Bool, source: String) = {
-        if let stored = UserDefaults.standard.string(forKey: key), ["new", "old"].contains(stored) {
-            return (stored == "new", "setting")
-        }
         if let configured = MadeiraConfig.get("env.MADEIRA_FRONTEND") { return (configured != "0", "config") }
         if let value = getenv("MADEIRA_FRONTEND").map({ String(cString: $0) }) { return (value != "0", "environment") }
         return (MadeiraConfig.flag("MADEIRA_FRONTEND_DEFAULT_NEW"), "default")
     }()
     /// The interface the next start uses.
     static var preferNew: Bool {
-        guard let stored = UserDefaults.standard.string(forKey: key), ["new", "old"].contains(stored) else { return startup.useNew }
-        return stored == "new"
+        MadeiraConfig.get("env.MADEIRA_FRONTEND").map { $0 != "0" } ?? startup.useNew
     }
     static func choose(new useNew: Bool) {
-        UserDefaults.standard.set(useNew ? "new" : "old", forKey: key)
+        MadeiraConfig.set("env.MADEIRA_FRONTEND", useNew ? "1" : "0")
         LogStore.shared.log("[frontend] next-start choice=\(useNew ? "library" : "developer") source=setting")
     }
     private static var logged = false
@@ -167,6 +158,8 @@ enum FrontendChoice {
 /// Documents/madeira-library.json (version 1). New fields must be optional so
 /// older files keep decoding; unknown keys are ignored.
 struct LibraryEntry: Codable, Identifiable {
+    // In-memory edit base only; stripped from library metadata and shared setups.
+    var settingsBase: [String: String]?
     var id = UUID()
     var title: String
     /// The executable, relative to drive_c ("Games/Foo/foo.exe").
@@ -899,7 +892,7 @@ struct LibraryEntry: Codable, Identifiable {
         if avx == true { setenv("MADEIRA_FEX_AVX", "1", 1) } else { unsetenv("MADEIRA_FEX_AVX") }
         // WineProcessBridge applies graphics pickers with the other launch
         // configuration so it can restore the inherited environment at exit.
-        if autoCompanionEco == true { setenv("MADEIRA_PROC_AUTO_ECO", "1", 1) } else { unsetenv("MADEIRA_PROC_AUTO_ECO") }
+        if let autoCompanionEco { setenv("MADEIRA_PROC_AUTO_ECO", autoCompanionEco ? "1" : "0", 1) } else { unsetenv("MADEIRA_PROC_AUTO_ECO") }
         if let rules = processQoSRules?.trimmingCharacters(in: .whitespacesAndNewlines), !rules.isEmpty {
             setenv("MADEIRA_PROCESS_QOS", rules, 1)
         } else {
@@ -1010,6 +1003,85 @@ struct LibraryEntry: Codable, Identifiable {
     }
 }
 
+extension LibraryEntry {
+    static let settingFields: Set<String> = [
+        "arguments", "resolution", "display", "fpsMode", "reducedX87", "fullX87", "liveLogs", "performance",
+        "touchControls", "controls", "controlLayout", "zones", "overlayFields", "steamUseGlobalSettings",
+        "controlOpacity", "controlSize", "launchMode", "workingDirectory", "startServices", "controllerMode",
+        "controllerBinds", "padMouseVertical", "padAssist", "cpuCount", "anisotropyLimit", "steamStart",
+        "steamProgram", "steamProgramArguments", "steamProgramFolder", "steamProgramSource", "epicAntiCheatOff",
+        "fastSync", "semaphoreFastPath", "frameGeneration", "frameGenerationMode", "vrrMode", "autoCompanionEco",
+        "processQoSRules", "metalFXUpscale", "upscaleBackend", "fsrSharpness", "largeReservations"
+    ]
+    private static let transientFields: Set<String> = ["settingsBase", "steamSettingsPath", "steamClientAppID", "avx", "reportNVIDIA", "config"]
+    static func metadata(_ row: [String: Any]) -> [String: Any] {
+        row.filter { !settingFields.contains($0.key) && !transientFields.contains($0.key) }
+    }
+    private var settingsScope: String {
+        if SteamClient.owns(self) { return "steam.entry" }
+        if let steamAppID { return "steam.\(steamAppID).entry" }
+        return GameProfile(windowsPath: windowsPath).scope + ".entry"
+    }
+    fileprivate func fields() throws -> [String: String] {
+        let row = try JSONSerialization.jsonObject(with: JSONEncoder().encode(self)) as! [String: Any]
+        return row.filter { Self.settingFields.contains($0.key) }.compactMapValues(ConfigPreferences.json)
+    }
+    static func fromMetadata(_ raw: [String: Any]) throws -> LibraryEntry {
+        guard raw["id"] is String, raw["title"] is String, raw["relativePath"] is String, raw["bits"] is Int else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        let defaults = LibraryEntry(title: "", relativePath: "", bits: 0)
+        var row = try JSONSerialization.jsonObject(with: JSONEncoder().encode(defaults)) as! [String: Any]
+        row.merge(metadata(raw)) { $1 }
+        func decode() throws -> LibraryEntry {
+            try JSONDecoder().decode(LibraryEntry.self, from: JSONSerialization.data(withJSONObject: row))
+        }
+        let base = try decode()
+        let settings = SettingsFile.shared
+        let own = settings.values(base.settingsScope)
+        let local: Set<String> = ["steamUseGlobalSettings", "arguments", "workingDirectory", "steamStart", "launchMode", "startServices",
+                                  "steamProgram", "steamProgramArguments", "steamProgramFolder", "steamProgramSource"]
+        var values = settings.values("entry")
+        if base.steamAppID != nil {
+            values.merge(settings.values("steam.entry").filter { !local.contains($0.key) }) { $1 }
+        }
+        let follow = base.steamAppID != nil && own["steamUseGlobalSettings"] != "false" && own["steamStart"] != "\"game\""
+        values.merge(own.filter { !follow || local.contains($0.key) }) { $1 }
+        for (key, raw) in values where settingFields.contains(key) {
+            guard let value = try? JSONSerialization.jsonObject(with: Data(raw.utf8), options: .fragmentsAllowed) else { continue }
+            row[key] = value
+        }
+        var result: LibraryEntry
+        do { result = try decode() }
+        catch {
+            // A single malformed typed setting must not hide valid siblings.
+            let attempted = row
+            row = try JSONSerialization.jsonObject(with: JSONEncoder().encode(base)) as! [String: Any]
+            for key in settingFields where attempted[key] != nil {
+                let old = row[key]; row[key] = attempted[key]
+                if (try? decode()) == nil { row[key] = old }
+            }
+            result = try decode()
+        }
+        result.settingsBase = try result.fields()
+        return result
+    }
+    func reloaded() throws -> LibraryEntry {
+        try Self.fromMetadata(JSONSerialization.jsonObject(with: JSONEncoder().encode(self)) as! [String: Any])
+    }
+    func saveSettings() throws -> LibraryEntry {
+        let before = try settingsBase ?? LibraryEntry(title: "", relativePath: "", bits: 0).fields()
+        let after = try fields()
+        var updates: [(String, String?)] = []
+        for key in Self.settingFields.sorted() where before[key] != after[key] {
+            if SteamClient.owns(self) && ["arguments", "launchMode", "workingDirectory", "startServices"].contains(key) { continue }
+            updates.append((key, after[key] ?? "null"))
+        }
+        if !updates.isEmpty, !SettingsFile.shared.update(settingsScope, updates) { throw CocoaError(.fileWriteUnknown) }
+        return try reloaded()
+    }
+}
+
 /// Writes madeira-library.json off the main thread (encoding the whole library on main cost a frame per save, and a Steam refresh
 /// saves once per game). Snapshots coalesce (only the newest is written), and the app finishes the last write before it suspends.
 final class LibraryFileWriter: @unchecked Sendable {
@@ -1038,7 +1110,9 @@ final class LibraryFileWriter: @unchecked Sendable {
 
     static func encode(_ entries: [LibraryEntry], to file: URL) throws {
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(Document(version: 1, entries: entries)).write(to: file, options: .atomic)
+        let rows = try JSONSerialization.jsonObject(with: encoder.encode(entries)) as! [[String: Any]]
+        let doc: [String: Any] = ["version": 1, "entries": rows.map(LibraryEntry.metadata)]
+        try JSONSerialization.data(withJSONObject: doc, options: [.prettyPrinted, .sortedKeys]).write(to: file, options: .atomic)
     }
 
     func writeNow(_ entries: [LibraryEntry], to file: URL) throws {
@@ -1109,6 +1183,7 @@ final class LibraryModel: ObservableObject {
         if publicationLog.count > 32 { publicationLog.removeFirst(publicationLog.count - 32) }
     }
     @Published var current: UUID?
+    private var launchRequest: UUID?
     @Published var activeEntry: LibraryEntry?
     @Published var menu = false
     @Published var performance = false
@@ -1132,7 +1207,7 @@ final class LibraryModel: ObservableObject {
         frameGenerationLive = clamped != 0
         madeira_fg_set_live_enabled(Int32(clamped))
         fputs("[bcd] graphics runtime fg=\(clamped) fg_source=live\n", stderr)
-        activeEntry?.frameGeneration = clamped != 0 ? true : nil
+        activeEntry?.frameGeneration = clamped != 0
         activeEntry?.frameGenerationMode = LibraryEntry.frameGenerationModeKey(for: clamped)
         ProMotionIntent.apply(mode: ProMotionIntent.supportedMode(fpsMode))
         saveCurrentProfile()
@@ -1144,7 +1219,7 @@ final class LibraryModel: ObservableObject {
         vrrModeLive = clamped
         madeira_vrr_set_live_mode(Int32(clamped))
         fputs("[bcd] graphics runtime vrr=\(clamped) vrr_source=live\n", stderr)
-        activeEntry?.vrrMode = LibraryEntry.vrrModeKey(for: clamped)
+        activeEntry?.vrrMode = LibraryEntry.vrrModeKey(for: clamped) ?? "off"
         saveCurrentProfile()
     }
 
@@ -1215,6 +1290,8 @@ final class LibraryModel: ObservableObject {
     private var launchDismissLogged = false
     var menuButtonRect = CGRect.zero
     var performanceRect = CGRect.zero
+    fileprivate var menuOwner: UUID?
+    fileprivate var performanceOwner: UUID?
     /// The in-game menu and the starting screen take every touch.
     var blocksGameplayTouch: Bool { MainActor.assumeIsolated { DeckSteamLaunchPreparation.shared.presented } || preparing != nil || (current != nil && (menu || launching)) }
     private var timer: Timer?
@@ -1255,6 +1332,7 @@ final class LibraryModel: ObservableObject {
     private var savedLayout: String?
     private var savedZones: [GestureZone] = []
     private var initialSteamSessionProfile: Data?
+    private var sessionSettingsBase: [String: String]?
     private var savedVisible = true
     private var savedSize = 1.0
     /// The session's first frame makes the drawable's shape known (Aspect).
@@ -1266,48 +1344,22 @@ final class LibraryModel: ObservableObject {
         refreshFlag()
         if FileManager.default.fileExists(atPath: file.path) {
             do {
-                let doc = try JSONDecoder().decode(Document.self, from: Data(contentsOf: file))
-                guard doc.version == 1 else { throw LibraryError.message(L("This library uses a newer format.")) }
-                entries = doc.entries
+                guard let doc = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any],
+                      doc["version"] as? Int == 1, let rows = doc["entries"] as? [[String: Any]] else {
+                    throw LibraryError.message(L("This library uses a newer format."))
+                }
+                entries = try rows.map(LibraryEntry.fromMetadata)
             } catch {
                 readOnly = true
                 self.error = L("Library could not be opened. The original file was preserved. ") + error.localizedDescription
             }
         }
-        resetPhoneResolution()
-        applyRecommendations()
     }
 
-    /// madeira-bcd: games already in the library get Madeira's recommended settings
-    /// when they are due (GameRecommendationsApply.swift); the entries' own fields
-    /// are saved here.
-    private func applyRecommendations() {
-        guard !readOnly else { return }
-        var next = entries
-        var changed = false
-        for i in next.indices {
-            if GameRecommendations.prepare(&next[i]) { changed = true }
-        }
-        if changed { persist(next) }
-    }
-
-    /// ml1172: every new entry used to get 1408x648, a 19.5:9 phone's shape.
-    /// On a screen of another shape (an iPad: a third of it black in Fit)
-    /// those entries are reset once to this device's default. Nothing tells a
-    /// deliberate 1408x648 from the old default, so a game set to it on purpose
-    /// is reset too; on a 19.5:9 iPhone nothing changes.
-    private func resetPhoneResolution() {
-        let key = "madeira.ml1172.resolution-reset"
-        guard !readOnly, !UserDefaults.standard.bool(forKey: key) else { return }
-        let phone = "1408x648"
-        let reset = ResolutionChoices.fills(1408, 648) ? 0 : entries.filter { $0.resolution == phone }.count
-        if reset > 0 {
-            var next = entries
-            for i in next.indices where next[i].resolution == phone { next[i].resolution = ResolutionChoices.defaultValue }
-            guard persist(next, wait: true) else { return }   // try again at the next start
-        }
-        UserDefaults.standard.set(true, forKey: key)
-        LogStore.shared.log("[library] ml1172 resolution default \(ResolutionChoices.defaultValue); \(reset) entries reset from \(phone)")
+    func reloadSettings() {
+        guard current == nil else { return }
+        do { entries = try entries.map { try $0.reloaded() } }
+        catch { self.error = error.localizedDescription }
     }
 
     func refreshFlag() {
@@ -1329,16 +1381,17 @@ final class LibraryModel: ObservableObject {
             guard let original = entries.first(where: { $0.steamAppID == appID }) else { return }
             if original.steamUseGlobalSettings != false && entry.steamUseGlobalSettings != false { return }
             entry.id = original.id; entry.relativePath = original.relativePath
+            entry.settingsBase = sessionSettingsBase ?? original.settingsBase
             entry.steamAppID = appID; entry.steamClientAppID = nil
             entry.steamSettingsPath = nil
             entry.arguments = original.arguments; entry.launchMode = original.launchMode
             entry.startServices = original.startServices; entry.bits = original.bits
             entry.workingDirectory = original.workingDirectory; entry.lastPlayed = original.lastPlayed
         }
-        // madeira-bcd: a game seen for the first time gets Madeira's recommended settings
-        // (GameRecommendationsApply.swift): a finished Steam download, a new or saved entry.
-        let isNew = !next.contains { $0.id == entry.id || (entry.steamAppID != nil && $0.steamAppID == entry.steamAppID) }
-        GameRecommendations.prepare(&entry, new: isNew && entry.id != SteamClient.clientID)
+        if !metadata {
+            do { entry = try entry.saveSettings() }
+            catch { self.error = error.localizedDescription; return }
+        } else if let refreshed = try? entry.reloaded() { entry = refreshed }
         // A Steam game has one entry: a details page opened before its card first saved
         // one (refreshSteamMetadata) updates that entry.
         if let i = next.firstIndex(where: { $0.id == entry.id }) ??
@@ -1356,6 +1409,11 @@ final class LibraryModel: ObservableObject {
             }
             next[i] = entry
         } else { next.append(entry) }
+        if entry.id == SteamClient.clientID {
+            for i in next.indices where next[i].steamAppID != nil {
+                if let updated = try? next[i].reloaded() { next[i] = updated }
+            }
+        }
         persist(next, metadata: metadata ? [entry.id] : nil)
     }
     func remove(_ id: UUID) {
@@ -1374,7 +1432,7 @@ final class LibraryModel: ObservableObject {
         var entry = LibraryEntry(title: title ?? game.name, relativePath: folder, bits: 0)
         entry.steamAppID = game.id
         entry.folderBytes = SteamInstallFiles.sizeOnDisk(appID: game.id, steamApps: Self.drive.appendingPathComponent(game.library, isDirectory: true))
-        return entry
+        return (try? entry.reloaded()) ?? entry
     }
     /// A Steam download finished (SteamOwnedLibrary): the game gets its library
     /// entry, or an existing one keeps its title, artwork and settings.
@@ -1685,14 +1743,10 @@ final class LibraryModel: ObservableObject {
         var next = entries
         var changed = Set<UUID>()
         for (id, result) in waiting {
-            // save() prepares Madeira's recommended settings (madeira-bcd) for a game seen for the first time and
-            // for an existing entry; this path writes the library directly, so it asks for them too.
             guard let i = next.firstIndex(where: { $0.steamAppID == id }) else {
-                var fresh = result
-                GameRecommendations.prepare(&fresh, new: true)
+                let fresh = (try? result.reloaded()) ?? result
                 next.append(fresh); changed.insert(fresh.id); continue
             }
-            GameRecommendations.prepare(&next[i])
             if (next[i].metadataChecked ?? .distantPast) > (result.metadataChecked ?? .distantPast) { continue }
             next[i].relativePath = result.relativePath
             next[i].bits = result.bits; next[i].graphicsAPI = result.graphicsAPI; next[i].folderBytes = result.folderBytes
@@ -1855,11 +1909,13 @@ final class LibraryModel: ObservableObject {
         preparingSince = Date(); preparing = entry
         // The starting screen draws in the controls window (LibraryHUD), which otherwise
         // only comes up with the session's game view.
-        TouchControlsHost.attach()
-        let id = entry.id
+        MainActor.assumeIsolated { TouchControlsHost.attach() }
+        let id = entry.id, started = preparingSince
         // A start that neither begins nor reports an error lets the screen go.
         DispatchQueue.main.asyncAfter(deadline: .now() + 45) { [weak self] in
-            if let self, self.preparing?.id == id, self.current == nil { self.preparing = nil }
+            guard let self, self.preparingSince == started, self.preparing?.id == id, self.current == nil,
+                  !DeckSteamLaunchPreparation.shared.presented else { return }
+            self.preparing = nil
         }
     }
     /// A Steam game's saves may not be the latest (SteamOwnedLibrary.cloudHold):
@@ -1882,7 +1938,10 @@ final class LibraryModel: ObservableObject {
     /// `remember: false` runs a session that is not a library entry (a Madeira
     /// Dock start): it is neither added to the library nor stamped as played.
     /// `dock`: the game a Madeira Dock start launches (DockStartScreen).
-    func begin(_ entry: LibraryEntry, remember: Bool = true, dock: DockGame? = nil) {
+    func begin(_ entry: LibraryEntry, remember: Bool = true, dock: DockGame? = nil, request: UUID? = nil) {
+        launchRequest = request
+        menuButtonRect = .zero; performanceRect = .zero
+        menuOwner = nil; performanceOwner = nil
         wine_exit_status_reset()
         JITPoolMeter.reset(); smallPoolNoted = false
         quitRequested = false
@@ -1893,14 +1952,7 @@ final class LibraryModel: ObservableObject {
         launchSurface = winios_surface_present_count()
         MetalBackedView.presentCountAtLaunch = launchPresent; laidOutAfterFirstPresent = false
         preparing = nil; launching = true
-        var migratedHUD = Set(UserDefaults.standard.stringArray(forKey: OverlayStyle.hudV2MigratedKey) ?? [])
-        let hudEntryKey = entry.id.uuidString
-        let shouldMigrateHUD = entry.overlayFields != nil && !migratedHUD.contains(hudEntryKey)
-        overlayFields = OverlayStyle.resolvedFields(entry.overlayFields, migrateV2: shouldMigrateHUD)
-        if shouldMigrateHUD {
-            migratedHUD.insert(hudEntryKey)
-            UserDefaults.standard.set(Array(migratedHUD), forKey: OverlayStyle.hudV2MigratedKey)
-        }
+        overlayFields = OverlayStyle.resolvedFields(entry.overlayFields, migrateV2: false)
         displayMode = entry.displayMode
         MainActor.assumeIsolated { InteractionFrameRate.shared.end() }   // a game owns the panel's rate (ProMotionIntent)
         if LibraryGridArm.enabled { NotificationCenter.default.post(name: LibraryGridArm.releaseMemory, object: nil) }
@@ -1941,7 +1993,9 @@ final class LibraryModel: ObservableObject {
         applyControllerMode()
         padAssist = entry.padAssist
         GamepadInput.shared.setPadAssist(padAssist)
-        initialSteamSessionProfile = entry.steamClientAppID == nil ? nil : encodedSessionProfile(sessionProfile(entry))
+        let initial = sessionProfile(entry)
+        sessionSettingsBase = try? initial.fields()
+        initialSteamSessionProfile = entry.steamClientAppID == nil ? nil : encodedSessionProfile(initial)
         MetalHostView.shared.isHidden = false
         ProMotionIntent.apply(mode: entry.effectiveFPSMode)
         ThermalPacing.shared.begin()
@@ -1961,35 +2015,15 @@ final class LibraryModel: ObservableObject {
         }
         let steamHeld = MainActor.assumeIsolated { () -> Bool in
             let steamLoading = DeckSteamLaunchPreparation.shared
+            TouchControlsHost.restore()
             guard let entry = activeEntry, steamLoading.presented else { return false }
             if SteamClient.owns(entry) {
-                steamLoading.observeSetup(SteamClient.preparationStatus())
                 steamLoading.observe(DeckSteamNativeFrames.snapshot())
-                if entry.steamClientAppID != nil {
-                    steamLoading.observeDirectFrame(ready: madeira_frame_count() >= launchPresent + 3)
-                }
             } else {
                 let ready = entry.desktop == true
                     ? (winios_desktop_is_ready() != 0)
                     : (madeira_frame_count() >= launchPresent + 3 || winios_surface_present_count() > launchSurface)
                 steamLoading.observeDirectFrame(ready: ready)
-            }
-            if steamLoading.phase == .revealing && launching {
-                // Expose the actual Steam or game surface while the topmost loading
-                // layer is still present and fading, never after removing it.
-                if SteamClient.owns(entry) {
-                    showGameView(reason: "steam-target-first-frame")
-                } else {
-                    showGameView(reason: entry.desktop == true ? "desktop-ready-frame" : "launch-target-first-frame")
-                }
-            }
-            if !steamLoading.presented {
-                if SteamClient.owns(entry) {
-                    DeckSteamNativeFrames.end()
-                    showGameView(reason: "steam-target-first-frame")
-                } else {
-                    showGameView(reason: entry.desktop == true ? "desktop-ready-frame" : "launch-target-first-frame")
-                }
             }
             return true
         }
@@ -2056,6 +2090,18 @@ final class LibraryModel: ObservableObject {
         if offerJIT, let reason { jitNotice = reason }
         else { error = reason ?? L("The session could not start. Check the diagnostic log and JIT status.") }
     }
+    @MainActor func revealSession(request: UUID, session: UUID, manual: Bool) -> Bool {
+        guard current == session, let entry = activeEntry, entry.id == session,
+              preparing == nil || preparing?.id == session,
+              !launching || launchRequest == request else { return false }
+        if manual { showGameView(reason: "manual") }
+        else if SteamClient.owns(entry) { showGameView(reason: "steam-target-first-frame") }
+        else { showGameView(reason: entry.desktop == true ? "desktop-ready-frame" : "launch-target-first-frame") }
+        TouchControlsHost.attach()
+        TouchControlsHost.note(manual ? "manual" : "frame")
+        return true
+    }
+
     /// Both flags change in one transaction without animation: the animated
     /// removal of a scrolling view with live content could leave the starting
     /// screen up (and unresponsive) while the game was already presenting.
@@ -2066,7 +2112,12 @@ final class LibraryModel: ObservableObject {
         }
         LogStore.shared.setDisplayActive(liveLogs)
         var transaction = Transaction(); transaction.disablesAnimations = true
-        withTransaction(transaction) { launchLogs = false; launching = false }
+        withTransaction(transaction) {
+            if preparing?.id == current { preparing = nil }
+            if startingJIT == current { startingJIT = nil }
+            launchSlow = false; launchLogs = false; launching = false
+            if sessionMessage == "Starting…" { sessionMessage = "" }
+        }
     }
     func toggleLaunchLogs() {
         launchLogs.toggle()
@@ -2111,15 +2162,7 @@ final class LibraryModel: ObservableObject {
         LibraryKeyboard.hide()
         quitRequested = true
         if quitRequestedAt == nil { quitRequestedAt = Date() }
-        if activeEntry?.id == SteamClient.installerID, MainActor.assumeIsolated({
-            let loading = DeckSteamLaunchPreparation.shared
-            return loading.presented && loading.installer
-        }) {
-            SteamClient.cancelPreparation()
-            sessionMessage = L("Closing the Steam session…")
-            menu = false
-            return
-        }
+        // Steam follows the ordinary session exit path.
         // Ask the application to close (Alt+F4) through the normal input queue,
         // so it can save; the surface stays up until the native session ends.
         winios_post_key(0x12, 1); winios_post_key(0x73, 1)
@@ -2139,11 +2182,11 @@ final class LibraryModel: ObservableObject {
         entry.touchControls = controls.visible
         entry.fpsMode = fpsMode; entry.performance = performance
         if frameGenerationEdited {
-            entry.frameGeneration = frameGenerationModeLive != 0 ? true : nil
+            entry.frameGeneration = frameGenerationModeLive != 0
             entry.frameGenerationMode = LibraryEntry.frameGenerationModeKey(for: frameGenerationModeLive)
         }
-        if vrrEdited { entry.vrrMode = LibraryEntry.vrrModeKey(for: vrrModeLive) }
-        entry.autoCompanionEco = autoCompanionEcoLive ? true : nil
+        if vrrEdited { entry.vrrMode = LibraryEntry.vrrModeKey(for: vrrModeLive) ?? "off" }
+        if (entry.autoCompanionEco ?? false) != autoCompanionEcoLive { entry.autoCompanionEco = autoCompanionEcoLive }
         entry.overlayFields = overlayFields
         entry.controlOpacity = opacity; entry.controlSize = controls.sizeScale
         if GamepadInput.keyboardMouseAvailable { entry.controllerMode = controllerMode }
@@ -2164,21 +2207,33 @@ final class LibraryModel: ObservableObject {
             : current.flatMap { id in entries.first(where: { $0.id == id }) }
         guard let profile else { return }
         var entry = sessionProfile(profile)
+        var baseline = sessionSettingsBase
         if let appID = entry.steamClientAppID {
             // Opening/closing the menu must not turn inherited defaults into
             // a permanent copy. A real in-session edit becomes a game override.
             if entries.first(where: { $0.steamAppID == appID })?.steamUseGlobalSettings != false,
                encodedSessionProfile(entry) == initialSteamSessionProfile { return }
             entry.steamUseGlobalSettings = false
+            // The launch command is transient; it is never a player edit.
+            if let original = entries.first(where: { $0.steamAppID == appID }) {
+                for key in ["arguments", "launchMode", "workingDirectory", "startServices"] {
+                    baseline?[key] = original.settingsBase?[key]
+                }
+            }
         }
+        entry.settingsBase = baseline
+        sessionSettingsBase = baseline
         save(entry)
+        sessionSettingsBase = try? entry.fields()
     }
     private func finish() {
+        madeira_config_end()
         if sawProcess, let next = steamRunRequest() { restartNotice = next }
         else if sawProcess, let report = exitReport() { error = report }
         MainActor.assumeIsolated {
             if let entry = activeEntry {
-                DeckSteamLaunchPreparation.shared.sessionEnded(error)
+                DeckSteamLaunchPreparation.shared.sessionEnded(error, for: entry.id)
+                launchRequest = nil
                 if SteamClient.owns(entry) { DeckSteamNativeFrames.end() }
             }
         }
@@ -2680,7 +2735,7 @@ final class AmbientGlowSettings: ObservableObject {
     private var observer: NSObjectProtocol?
     private init() {
         var last = LibraryGridArm.enabled
-        observer = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
+        observer = NotificationCenter.default.addObserver(forName: SettingsFile.changed, object: nil, queue: .main) { [weak self] _ in
             let now = LibraryGridArm.enabled
             guard now != last else { return }
             last = now
@@ -3469,7 +3524,7 @@ struct LibraryGroupedGames<LocalCell: View>: View {
     @ObservedObject private var steamGames = SteamGamesModel.shared
     @ObservedObject private var steam = SteamOwnedLibrary.shared
     @Environment(\.scenePhase) private var scenePhase
-    @AppStorage("madeiraLibraryCollapsedGroups") private var collapsedGroups = ""
+    @ConfigStorage("madeiraLibraryCollapsedGroups") private var collapsedGroups = ""
     @State private var steamSheet: SteamSelection?
 
     private struct SteamSelection: Identifiable { let id: Int }
@@ -3644,9 +3699,13 @@ struct LibraryGroupedGames<LocalCell: View>: View {
         let count = Int(winios_window_census(&raw, Int32(raw.count)))
         return raw.prefix(max(0, min(count, raw.count))).map { window in
             let image = withUnsafeBytes(of: window.image) { bytes in String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self) }
+            let title = withUnsafeBytes(of: window.steam_title) { bytes in
+                String(decoding: bytes.bindMemory(to: UInt16.self).prefix { $0 != 0 }, as: UTF16.self)
+            }
             return DeckSteamFrame(image: image, width: Int(window.w), height: Int(window.h),
                                   visible: window.visible != 0,
-                                  drawn: winios_window_has_visible_frame(window.hwnd) != 0)
+                                  drawn: winios_window_has_visible_frame(window.hwnd) != 0,
+                                  title: title, metal: window.metal != 0)
         }
     }
 }
@@ -3658,7 +3717,7 @@ struct LibraryView: View {
     @State private var deckNavDirection = 1
     @State private var deckSetupDirection = 1
     @State private var deckHomeCovers: [Image] = []
-    @AppStorage(SteamClient.architectureKey) private var steamArchitecture = SteamClient.Architecture.x86.rawValue
+    @ConfigStorage(SteamClient.architectureKey) private var steamArchitecture = SteamClient.Architecture.x86.rawValue
     @ObservedObject private var steamLaunchPreparation = DeckSteamLaunchPreparation.shared
     @State private var deckSettingsPage: DeckSettingsRoute?
     @State private var deckWorkshop = false
@@ -3703,18 +3762,18 @@ struct LibraryView: View {
     @State private var restartNotice = false
     @State private var settingsSheet: SettingsSheet?
     @State private var settingsRefresh = 0
-    @AppStorage("madeiraLibraryLayout") private var layout = "cards"
+    @ConfigStorage("madeiraLibraryLayout") private var layout = "cards"
     /// The new grid (LibraryGridPage.swift): off by default, and its stored size (a position on the levels).
-    @AppStorage(LibraryGridArm.key) private var zoomableGrid = false
-    @AppStorage(GridZoomHapticPlayer.key) private var zoomHaptics = true
-    @AppStorage(LibraryGridSize.key) private var gridPosition: Double = -1
-    @AppStorage("madeiraLibrarySort") private var sort = "played"
-    @AppStorage("madeiraLibraryGroup") private var group = "platform"
-    @AppStorage("madeiraLibraryCollapsedGroups") private var collapsedGroups = ""
+    @ConfigStorage(LibraryGridArm.key) private var zoomableGrid = false
+    @ConfigStorage(GridZoomHapticPlayer.key) private var zoomHaptics = true
+    @ConfigStorage(LibraryGridSize.key) private var gridPosition: Double = -1
+    @ConfigStorage("madeiraLibrarySort") private var sort = "played"
+    @ConfigStorage("madeiraLibraryGroup") private var group = "platform"
+    @ConfigStorage("madeiraLibraryCollapsedGroups") private var collapsedGroups = ""
     // Collapsed state of the Other games section (MADEIRA_LIBRARY_COLLAPSE=0: no collapsing).
-    @AppStorage("madeiraLibraryHideOthers") private var hideOthers = false
+    @ConfigStorage("madeiraLibraryHideOthers") private var hideOthers = false
     // The store tab shown with Group by Platform (LibraryStoreTab).
-    @AppStorage(LibraryStoreTab.key) private var storeTab = LibraryStoreTab.all.rawValue
+    @ConfigStorage(LibraryStoreTab.key) private var storeTab = LibraryStoreTab.all.rawValue
     private var storeTabs: [LibraryStoreTab] {
         group == "platform" ? LibraryStoreTab.available(steam: SteamGamesSection.shown || SteamGamesSection.hasInstalled) : []
     }
@@ -3948,6 +4007,7 @@ struct LibraryView: View {
             if SigningRefresh.enabled, settingsShow("signing", "expires", "refresh", "Apple", "sign-in", "7 days") { SigningSettingsSection() }
             if settingsShow("diagnostics", "extended logging", "logging", "log", "analyze", "checkup", "health", "help", "Claude") {
                 Section {
+                    SteamConnectivityTest()
                     LogAnalyzerLink()
                     AddressSpaceScanLink()
                     // ClaudeHelp.swift: the fixes guide, logs and madeira.cfg to a chat.
@@ -5035,6 +5095,7 @@ private extension LibraryView {
             Group {
                 Section { LibraryStatus() }
                 Section("Diagnostics") {
+                    SteamConnectivityTest()
                     LogAnalyzerLink()
                     AddressSpaceScanLink()
                     ShareLink(item: LogStore.shared.logURL) { Label("Share log", systemImage: "square.and.arrow.up") }
@@ -5637,25 +5698,14 @@ private struct DeckSteamPerformanceCard: View {
     }
 
     private func applySelection(level nextLevel: SteamPerformanceLevel, lowLatency nextLowLatency: Bool) {
-        SteamPerformancePreset.applyGlobal(level: nextLevel, lowLatency: nextLowLatency)
-        let profile = GameProfile(windowsPath: SteamClient.settingsWindowsExecutable)
-        let cleaned = SteamPerformancePreset.cleanedProfileText(profile.text)
-        if cleaned != profile.text {
-            profile.text = cleaned
-        }
-        var entry = SteamClient.settingsEntry
         let targetFPS = nextLevel.preferredFPSMode(
             has30Cap: ProMotionIntent.has30Cap,
             has40Cap: ProMotionIntent.has40Cap
         )
-        let needsSave = entry.fpsMode != targetFPS
-            || entry.autoCompanionEco != true
-            || !library.entries.contains(where: { $0.id == SteamClient.clientID })
-        if needsSave {
-            entry.fpsMode = targetFPS
-            entry.autoCompanionEco = true
-            library.save(entry)
+        guard SteamPerformancePreset.applySelection(level: nextLevel, lowLatency: nextLowLatency, fps: targetFPS) else {
+            syncFromDisk(); library.error = L("Could not save madeira.cfg."); return
         }
+        library.reloadSettings()
         LogStore.shared.log(
             "[steam-perf] level=\(nextLevel.rawValue) fpsMode=\(targetFPS) lowLatency=\(nextLowLatency ? 1 : 0)"
         )
@@ -6135,37 +6185,13 @@ struct LibraryDetail: View {
     /// madeira-bcd: one storage for a game's own options -- where the fork keeps
     /// them and BCDLaunch exports them at every launch (library, Madeira Dock,
     /// Home Screen shortcuts): AVX, NVIDIA and Wine's C++ runtime in LibraryPrefs,
-    /// the game's config lines in its GameProfiles.swift file. This page's
-    /// controls read and write them; the entry fields upstream keeps for the
-    /// same options (avx, reportNVIDIA, config) are moved into them once.
+    /// the game's config lines in its own section of madeira.cfg.
     private func reloadBCD() {
-        bcd = BCDGameValues(windowsPath: entry.windowsPath)
+        bcd = BCDGameValues(windowsPath: entry.windowsPath, steam: entry.steamAppID != nil)
         bcd.unityIL2CPP = BCDLaunch.isUnityIL2CPP(entry)
     }
-    private func migrateEntryOptions() {
-        let path = entry.windowsPath
-        let file = GameProfile(windowsPath: path)
-        var moved: [String] = []
-        if entry.avx == true { LibraryPrefs.setAVX(true, for: path); moved.append("avx") }
-        if entry.reportNVIDIA == true { LibraryPrefs.setNvidia(true, for: path); moved.append("nvidia") }
-        if let config = entry.config, !config.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            // The entry's lines first, the file's after: a key both set keeps the file's value.
-            let old = file.text
-            file.text = config + (config.hasSuffix("\n") ? "" : "\n") + old
-            moved.append("config")
-        }
-        guard !moved.isEmpty else { return }
-        entry.avx = nil; entry.reportNVIDIA = nil; entry.config = nil
-        model.save(entry)
-        LogStore.shared.log("[bcd] \(entry.title): moved \(moved.joined(separator: ",")) into the game's own settings")
-    }
-    /// madeira-bcd: a game seen for the first time gets Madeira's recommended settings,
-    /// which this page then shows (GameRecommendationsApply.swift).
     private func prepareRecommendation() {
         recommended = GameRecommendations.recommendation(for: entry)
-        // A copy the library has not stored (a Steam game's first page) is a new entry.
-        let isNew = !model.entries.contains { $0.id == entry.id }
-        if GameRecommendations.prepare(&entry, new: isNew) { model.save(entry) }
     }
     /// Reset to Recommended: the recommendation's config and switches, written at once.
     private func resetToRecommended() {
@@ -6437,7 +6463,7 @@ struct LibraryDetail: View {
             Picker("Frame generation", selection: Binding(
                 get: { entry.effectiveFrameGenerationMode },
                 set: { mode in
-                    entry.frameGeneration = mode != 0 ? true : nil
+                    entry.frameGeneration = mode != 0
                     entry.frameGenerationMode = LibraryEntry.frameGenerationModeKey(for: mode)
                 }
             )) {
@@ -6470,7 +6496,7 @@ struct LibraryDetail: View {
             if madeira_vrr_is_supported() != 0 || vrrMode != 0 {
                 Picker("Dynamic rendering rate (VRR)", selection: Binding(
                     get: { entry.effectiveVRRMode },
-                    set: { entry.vrrMode = LibraryEntry.vrrModeKey(for: $0) }
+                    set: { entry.vrrMode = LibraryEntry.vrrModeKey(for: $0) ?? "off" }
                 )) {
                     Text("Off").tag(0)
                     Text("Smart Auto").tag(1)
@@ -6608,7 +6634,7 @@ struct LibraryDetail: View {
                 Text("Automatic").tag(0)
                 ForEach([1, 2, 4, 6], id: \.self) { Text("\($0)").tag($0) }
             }
-            Toggle(isOn: Binding(get: { entry.autoCompanionEco ?? false }, set: { entry.autoCompanionEco = $0 ? true : nil })) {
+            Toggle(isOn: Binding(get: { entry.autoCompanionEco ?? false }, set: { entry.autoCompanionEco = $0 })) {
                 compatLabel(L("Background processes on efficiency cores"),
                             L("Keeps the active game on performance cores and moves Steam, browser helpers and background services to efficiency cores."))
             }
@@ -6744,7 +6770,12 @@ struct LibraryDetail: View {
     @ViewBuilder private var advancedPage: some View {
         if !isSteamGlobal, entry.steamAppID != nil, !entry.startsSteamGameDirectly {
             Section {
-                Toggle("Use global Steam game settings", isOn: Binding(get: { entry.steamUseGlobalSettings != false }, set: { entry.steamUseGlobalSettings = $0 }))
+                Toggle("Use global Steam game settings", isOn: Binding(get: { entry.steamUseGlobalSettings != false }, set: { follow in
+                    entry.steamUseGlobalSettings = follow
+                    model.save(entry)
+                    if let saved = model.entries.first(where: { $0.steamAppID == entry.steamAppID }) { entry = saved }
+                    reloadBCD()
+                }))
             } footer: {
                 Text("Turn this off to edit this game's display, controls and compatibility settings. Its saved settings are kept while it follows the global profile.")
             }
@@ -6755,9 +6786,9 @@ struct LibraryDetail: View {
                     SteamCacheLookupSettings.enabled(global: MadeiraConfig.all(), profile: bcd.configText)
                 }, set: { enabled in
                     let file = GameProfile(windowsPath: entry.windowsPath)
-                    let text = SteamCacheLookupSettings.text(file.text, enabled: enabled)
-                    file.text = text
-                    guard file.text == text else {
+                    let previous = file.text
+                    let text = SteamCacheLookupSettings.text(previous, enabled: enabled)
+                    guard file.write(text, replacing: previous) else {
                         error = L("The cache lookup setting could not be saved."); return
                     }
                     reloadBCD()
@@ -6770,9 +6801,9 @@ struct LibraryDetail: View {
                     SteamDFEScratchSettings.enabled(global: MadeiraConfig.all(), profile: bcd.configText)
                 }, set: { enabled in
                     let file = GameProfile(windowsPath: entry.windowsPath)
-                    let text = SteamDFEScratchSettings.text(file.text, enabled: enabled)
-                    file.text = text
-                    guard file.text == text else {
+                    let previous = file.text
+                    let text = SteamDFEScratchSettings.text(previous, enabled: enabled)
+                    guard file.write(text, replacing: previous) else {
                         error = L("The DFE optimization setting could not be saved."); return
                     }
                     reloadBCD()
@@ -6785,9 +6816,9 @@ struct LibraryDetail: View {
                     SteamPreviousCodeSettings.enabled(global: MadeiraConfig.all(), profile: bcd.configText)
                 }, set: { enabled in
                     let file = GameProfile(windowsPath: entry.windowsPath)
-                    let text = SteamPreviousCodeSettings.text(file.text, enabled: enabled)
-                    file.text = text
-                    guard file.text == text else {
+                    let previous = file.text
+                    let text = SteamPreviousCodeSettings.text(previous, enabled: enabled)
+                    guard file.write(text, replacing: previous) else {
                         error = L("The generation reuse setting could not be saved."); return
                     }
                     reloadBCD()
@@ -6800,9 +6831,9 @@ struct LibraryDetail: View {
                     SteamDualCodeSegmentsSettings.enabled(global: MadeiraConfig.all(), profile: bcd.configText)
                 }, set: { enabled in
                     let file = GameProfile(windowsPath: entry.windowsPath)
-                    let text = SteamDualCodeSegmentsSettings.text(file.text, enabled: enabled)
-                    file.text = text
-                    guard file.text == text else {
+                    let previous = file.text
+                    let text = SteamDualCodeSegmentsSettings.text(previous, enabled: enabled)
+                    guard file.write(text, replacing: previous) else {
                         error = L("The dual code segments setting could not be saved."); return
                     }
                     reloadBCD()
@@ -6814,10 +6845,10 @@ struct LibraryDetail: View {
                                                           key: SteamDualCodeSegmentsSettings.ownerMigrationKey)
                 }, set: { enabled in
                     let file = GameProfile(windowsPath: entry.windowsPath)
-                    let text = SteamDualCodeSegmentsSettings.text(file.text, enabled: enabled,
+                    let previous = file.text
+                    let text = SteamDualCodeSegmentsSettings.text(previous, enabled: enabled,
                                                                 key: SteamDualCodeSegmentsSettings.ownerMigrationKey)
-                    file.text = text
-                    guard file.text == text else {
+                    guard file.write(text, replacing: previous) else {
                         error = L("The retired cache migration setting could not be saved."); return
                     }
                     reloadBCD()
@@ -6831,9 +6862,9 @@ struct LibraryDetail: View {
                     SteamCompileReasonSettings.enabled(global: MadeiraConfig.all(), profile: bcd.configText)
                 }, set: { enabled in
                     let file = GameProfile(windowsPath: entry.windowsPath)
-                    let text = SteamCompileReasonSettings.text(file.text, enabled: enabled)
-                    file.text = text
-                    guard file.text == text else {
+                    let previous = file.text
+                    let text = SteamCompileReasonSettings.text(previous, enabled: enabled)
+                    guard file.write(text, replacing: previous) else {
                         error = L("The compilation logging setting could not be saved."); return
                     }
                     reloadBCD()
@@ -6850,9 +6881,9 @@ struct LibraryDetail: View {
                     SteamSurfaceLogSettings.enabled(global: MadeiraConfig.all(), profile: bcd.configText)
                 }, set: { enabled in
                     let file = GameProfile(windowsPath: entry.windowsPath)
-                    let text = SteamSurfaceLogSettings.text(file.text, enabled: enabled)
-                    file.text = text
-                    guard file.text == text else {
+                    let previous = file.text
+                    let text = SteamSurfaceLogSettings.text(previous, enabled: enabled)
+                    guard file.write(text, replacing: previous) else {
                         error = L("The performance logging setting could not be saved."); return
                     }
                     reloadBCD()
@@ -6865,9 +6896,9 @@ struct LibraryDetail: View {
                     SteamAllocationLogSettings.enabled(global: MadeiraConfig.all(), profile: bcd.configText)
                 }, set: { enabled in
                     let file = GameProfile(windowsPath: entry.windowsPath)
-                    let text = SteamAllocationLogSettings.text(file.text, enabled: enabled)
-                    file.text = text
-                    guard file.text == text else {
+                    let previous = file.text
+                    let text = SteamAllocationLogSettings.text(previous, enabled: enabled)
+                    guard file.write(text, replacing: previous) else {
                         error = L("The performance logging setting could not be saved."); return
                     }
                     reloadBCD()
@@ -6880,9 +6911,9 @@ struct LibraryDetail: View {
                     SteamHotspotSettings.enabled(global: MadeiraConfig.all(), profile: bcd.configText)
                 }, set: { enabled in
                     let file = GameProfile(windowsPath: entry.windowsPath)
-                    let text = SteamHotspotSettings.text(file.text, enabled: enabled)
-                    file.text = text
-                    guard file.text == text else {
+                    let previous = file.text
+                    let text = SteamHotspotSettings.text(previous, enabled: enabled)
+                    guard file.write(text, replacing: previous) else {
                         error = L("The performance logging setting could not be saved."); return
                     }
                     reloadBCD()
@@ -6901,9 +6932,9 @@ struct LibraryDetail: View {
                     PerformanceLogSettings.enabled(global: MadeiraConfig.all(), profile: bcd.configText)
                 }, set: { enabled in
                     let file = GameProfile(windowsPath: entry.windowsPath)
-                    let text = PerformanceLogSettings.text(file.text, enabled: enabled)
-                    file.text = text
-                    guard file.text == text else {
+                    let previous = file.text
+                    let text = PerformanceLogSettings.text(previous, enabled: enabled)
+                    guard file.write(text, replacing: previous) else {
                         error = L("The performance logging setting could not be saved."); return
                     }
                     reloadBCD()
@@ -6917,14 +6948,12 @@ struct LibraryDetail: View {
         }
         Section {
             Toggle("Live logs", isOn: $entry.liveLogs)
-            // madeira-bcd: this game's config is its own GameProfiles.swift file
-            // (Application Support/GameConfigs/<hash>.cfg), the file every launch of
-            // the game exports as MADEIRA_CFG_GAME. Lines an entry saved in upstream's
-            // `config` field are moved into it when the page opens (migrateEntryOptions).
+            // Edit only the selected runtime section, never the entire document.
             NavigationLink {
                 LibraryGameConfigEditor(text: Binding(get: { bcd.configText }, set: { text in
-                    bcd.configText = text
-                    GameProfile(windowsPath: entry.windowsPath).text = text
+                    let file = GameProfile(windowsPath: entry.windowsPath)
+                    if !file.write(text, replacing: bcd.configText) { error = L("Configuration changed. Reload and try again.") }
+                    bcd.configText = file.text
                 }))
                 .onDisappear { reloadBCD() }
             } label: {
@@ -7078,6 +7107,9 @@ struct LibraryDetail: View {
                 deckDetailTabs
                 Form {
                     Group {
+                        if isSteamGlobal, deckSelectedPage == .display, SteamOwnedLibrary.enabled {
+                            Section("下载") { SteamCDNSettingsRows() }
+                        }
                         if let selection = deckSelectedPage { pageSections(selection) }
                         if let error { Section { Text(error).foregroundStyle(.red) } }
                         if let appID = entry.steamAppID, let download = SteamOwnedLibrary.shared.downloads[appID] {
@@ -7101,8 +7133,13 @@ struct LibraryDetail: View {
             .onAppear { if entry.steamAppID != nil { SteamGamesModel.shared.refresh() } }
             // madeira-bcd: the game's own switches and config file, and its recommended settings.
             .onAppear {
-                migrateEntryOptions()
                 if !isSteamGlobal { prepareRecommendation() }
+                reloadBCD()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+                guard model.current == nil else { return }
+                if isSteamGlobal { entry = SteamClient.settingsEntry }
+                else if let fresh = try? entry.reloaded() { entry = fresh }
                 reloadBCD()
             }
         }
@@ -7168,14 +7205,14 @@ struct BCDGameValues {
     var realSuspend: Bool? = nil, unityIL2CPP = false
     var configText = ""
     init() {}
-    init(windowsPath: String) {
-        avx = LibraryPrefs.avx(windowsPath)
+    init(windowsPath: String, steam: Bool = false) {
+        avx = LibraryPrefs.avx(windowsPath, steam: steam)
         nvidia = LibraryPrefs.nvidia(windowsPath)
         olderNvidia = LibraryPrefs.olderNvidia(windowsPath)
         gpuCard = LibraryPrefs.gpuCard(windowsPath) ?? ""
-        wineVCRT = LibraryPrefs.wineVCRT(windowsPath)
-        japanese = LibraryPrefs.japanese(windowsPath)
-        realSuspend = LibraryPrefs.realSuspend(windowsPath)
+        wineVCRT = LibraryPrefs.wineVCRT(windowsPath, steam: steam)
+        japanese = LibraryPrefs.japanese(windowsPath, steam: steam)
+        realSuspend = LibraryPrefs.realSuspend(windowsPath, steam: steam)
         configText = GameProfile(windowsPath: windowsPath).text
     }
 }
@@ -7764,11 +7801,13 @@ struct RuntimeMemorySyncSettings: View {
                 if changed { Text("Restart Madeira (close it from the app switcher) for these changes to apply.").foregroundStyle(.orange) }
             }
         }
-        .onChange(of: refresh) { _, _ in
-            poolMB = Self.intKey("pool"); vramMB = Self.intKey("vram-mb"); swapMB = Self.intKey("swap-mb"); donorPoolMB = Self.intKey("donor-pool-mb")
-            coverage = Self.currentCoverage(); wow64 = MadeiraConfig.get("swap-wow64") ?? ""; engine = SyncEngine.current
-            eco = MadeiraConfig.bool("eco", default: false)
-        }
+        .onChange(of: refresh) { _, _ in reloadMemory() }
+        .onReceive(NotificationCenter.default.publisher(for: SettingsFile.changed)) { _ in reloadMemory() }
+    }
+    private func reloadMemory() {
+        poolMB = Self.intKey("pool"); vramMB = Self.intKey("vram-mb"); swapMB = Self.intKey("swap-mb"); donorPoolMB = Self.intKey("donor-pool-mb")
+        coverage = Self.currentCoverage(); wow64 = MadeiraConfig.get("swap-wow64") ?? ""; engine = SyncEngine.current
+        eco = MadeiraConfig.bool("eco", default: false)
     }
 }
 
@@ -7954,7 +7993,7 @@ struct GraphicsSettings: View {
             }
 
             Button("Reset to defaults") {
-                for key in Self.keys.sorted() { MadeiraConfig.set(key, nil) }
+                MadeiraConfig.setMany(Self.keys.sorted().map { ($0, nil) })
                 LogStore.shared.log("[graphics-settings] reset: d3d9, d3d11, d3d12 and vulkan removed")
                 reload()
             }
@@ -7963,6 +8002,7 @@ struct GraphicsSettings: View {
             Text("These write d3d9 / d3d11 / d3d12 / vulkan into madeira.cfg; changes apply at the next session start. Per-game overrides go in the game's custom config lines (Advanced › This game's config).")
         }
         .onChange(of: refresh) { _, _ in reload() }
+        .onReceive(NotificationCenter.default.publisher(for: SettingsFile.changed)) { _ in reload() }
     }
 }
 
@@ -7990,14 +8030,14 @@ struct SessionMenuBackground: ViewModifier {
 
 /// The performance overlay's look (OverlayStyle), under its figures in the in-game menu.
 struct OverlayStyleSettings: View {
-    @AppStorage(OverlayStyle.layoutKey) private var layout = "grid"
-    @AppStorage(OverlayStyle.scaleKey) private var scale = 1.0
-    @AppStorage(OverlayStyle.backgroundKey) private var background = "glass"
-    @AppStorage(OverlayStyle.opacityKey) private var opacity = 1.0
-    @AppStorage(OverlayStyle.labelsKey) private var labels = true
-    @AppStorage(OverlayStyle.coloursKey) private var colours = false
-    @AppStorage(OverlayStyle.refreshKey) private var refresh = 1.0
-    @AppStorage(OverlayStyle.graphSecondsKey) private var graphSeconds = 4.0
+    @ConfigStorage(OverlayStyle.layoutKey) private var layout = "grid"
+    @ConfigStorage(OverlayStyle.scaleKey) private var scale = 1.0
+    @ConfigStorage(OverlayStyle.backgroundKey) private var background = "glass"
+    @ConfigStorage(OverlayStyle.opacityKey) private var opacity = 1.0
+    @ConfigStorage(OverlayStyle.labelsKey) private var labels = true
+    @ConfigStorage(OverlayStyle.coloursKey) private var colours = false
+    @ConfigStorage(OverlayStyle.refreshKey) private var refresh = 1.0
+    @ConfigStorage(OverlayStyle.graphSecondsKey) private var graphSeconds = 4.0
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Overlay style").font(.subheadline.weight(.semibold)).padding(.top, 4)
@@ -8039,27 +8079,38 @@ struct LibraryFloatingItem: View {
     let viewport: CGSize
     let insets: EdgeInsets
     @ObservedObject private var model = LibraryModel.shared
-    @AppStorage private var nx: Double
-    @AppStorage private var ny: Double
+    @ConfigStorage private var nx: Double
+    @ConfigStorage private var ny: Double
     @GestureState private var drag = CGSize.zero
     @State private var measured = CGSize(width: 48, height: 48)
     @State private var faded = false
     @State private var touched = 0
+    @State private var owner = UUID()
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(isMenu: Bool, viewport: CGSize, insets: EdgeInsets) {
         self.isMenu = isMenu; self.viewport = viewport; self.insets = insets
-        _nx = AppStorage(wrappedValue: isMenu ? 0.92 : 0.25, isMenu ? "madeiraLibraryMenuX" : "madeiraLibraryMetricsX")
-        _ny = AppStorage(wrappedValue: isMenu ? 0.12 : 0.08, isMenu ? "madeiraLibraryMenuY" : "madeiraLibraryMetricsY")
+        _nx = ConfigStorage(wrappedValue: isMenu ? 0.92 : 0.25, isMenu ? "madeiraLibraryMenuX" : "madeiraLibraryMetricsX")
+        _ny = ConfigStorage(wrappedValue: isMenu ? 0.12 : 0.08, isMenu ? "madeiraLibraryMenuY" : "madeiraLibraryMetricsY")
     }
     private func position(_ translation: CGSize) -> CGPoint {
-        let left = insets.leading + measured.width / 2 + 8
-        let top = insets.top + measured.height / 2 + 8
-        return CGPoint(x: min(max(left, viewport.width * nx + translation.width), max(left, viewport.width - insets.trailing - measured.width / 2 - 8)),
-                       y: min(max(top, viewport.height * ny + translation.height), max(top, viewport.height - insets.bottom - measured.height / 2 - 8)))
+        let safe = TouchControlsHost.safeArea
+        return CGPoint(x: HUDLayout.axis(viewport.width, measured.width, max(insets.leading, safe.left),
+                                         max(insets.trailing, safe.right), nx, translation.width),
+                       y: HUDLayout.axis(viewport.height, measured.height, max(insets.top, safe.top),
+                                         max(insets.bottom, safe.bottom), ny, translation.height))
     }
     private func record(_ rect: CGRect) {
-        if isMenu { model.menuButtonRect = rect } else { model.performanceRect = rect }
+        if isMenu {
+            guard !rect.isEmpty || model.menuOwner == owner else { return }
+            model.menuOwner = rect.isEmpty ? nil : owner
+            model.menuButtonRect = rect
+        } else {
+            guard !rect.isEmpty || model.performanceOwner == owner else { return }
+            model.performanceOwner = rect.isEmpty ? nil : owner
+            model.performanceRect = rect
+        }
     }
     var body: some View {
         let center = position(drag)
@@ -8069,7 +8120,7 @@ struct LibraryFloatingItem: View {
                 Button { touched += 1; model.showMenu() } label: {
                     Image(systemName: "line.3.horizontal").font(.title3.weight(.semibold)).frame(width: 48, height: 48)
                 }.buttonStyle(.plain).modifier(LibraryPillGlass())
-                    .opacity(faded && drag == .zero && !model.menu ? 0.3 : 1)
+                    .opacity(faded && drag == .zero && !model.menu ? 0.6 : 1)
                     .accessibilityLabel("Game menu").accessibilityHint("Drag to move")
             } else { LibraryMetrics().accessibilityHint("Drag to move") }
         }
@@ -8090,13 +8141,24 @@ struct LibraryFloatingItem: View {
                 nx = end.x / max(1, viewport.width); ny = end.y / max(1, viewport.height); touched += 1
             }
         })
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { record($0) }
         .position(center)
-        .onAppear { record(rect) }.onChange(of: rect) { _, value in record(value) }
+        .onAppear {
+            record(rect)
+            if isMenu { TouchControlsHost.note("menu") }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { touched += 1; faded = false }
+        }
         .onDisappear { record(.zero) }
         .task(id: touched) {
             guard isMenu else { return }
             faded = false
-            do { try await Task.sleep(for: .seconds(3)); withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.5)) { faded = true } } catch { }
+            do {
+                try await Task.sleep(for: .seconds(touched == 0 ? 15 : 8))
+                try Task.checkCancellation()
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.5)) { faded = true }
+            } catch { }
         }
     }
 }
@@ -8110,13 +8172,12 @@ struct LibraryHUD: View {
     /// be zero while the status bar is showing; the larger of the reported inset
     /// and the visible status bar's height is used.
     static func topInset(_ geo: GeometryProxy) -> CGFloat {
-        let bar = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-            .first { $0.activationState == .foregroundActive }?.statusBarManager?.statusBarFrame.height ?? 0
+        let bar = TouchControlsHost.statusBarHeight
         return max(geo.safeAreaInsets.top, bar)
     }
     @ObservedObject private var model = LibraryModel.shared
     @ObservedObject private var controls = TouchControlsModel.shared
-    @AppStorage(TouchControlStyle.key) private var controlStyle = "glass"
+    @ConfigStorage(TouchControlStyle.key) private var controlStyle = "glass"
     /// A Madeira Dock start: its status, failure and Show desktop (DockStartScreen).
     @ObservedObject private var dockStart = DockStartScreen.shared
     private let sessionTools = MadeiraConfig.flag("MADEIRA_SESSION_TOOLS")
@@ -9042,14 +9103,14 @@ struct FrameTimeGraph: View {
 
 struct LibraryMetrics: View {
     @ObservedObject private var model = LibraryModel.shared
-    @AppStorage(OverlayStyle.layoutKey) private var layout = "grid"
-    @AppStorage(OverlayStyle.scaleKey) private var scale = 1.0
-    @AppStorage(OverlayStyle.backgroundKey) private var background = "glass"
-    @AppStorage(OverlayStyle.opacityKey) private var opacity = 1.0
-    @AppStorage(OverlayStyle.labelsKey) private var labels = true
-    @AppStorage(OverlayStyle.coloursKey) private var colours = false
-    @AppStorage(OverlayStyle.refreshKey) private var refresh = 1.0
-    @AppStorage(OverlayStyle.graphSecondsKey) private var graphSeconds = 4.0
+    @ConfigStorage(OverlayStyle.layoutKey) private var layout = "grid"
+    @ConfigStorage(OverlayStyle.scaleKey) private var scale = 1.0
+    @ConfigStorage(OverlayStyle.backgroundKey) private var background = "glass"
+    @ConfigStorage(OverlayStyle.opacityKey) private var opacity = 1.0
+    @ConfigStorage(OverlayStyle.labelsKey) private var labels = true
+    @ConfigStorage(OverlayStyle.coloursKey) private var colours = false
+    @ConfigStorage(OverlayStyle.refreshKey) private var refresh = 1.0
+    @ConfigStorage(OverlayStyle.graphSecondsKey) private var graphSeconds = 4.0
     @State private var lastCount: UInt64 = 0
     @State private var lastFGHijacked: UInt64 = 0
     @State private var lastFGPresented: UInt64 = 0

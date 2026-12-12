@@ -124,6 +124,7 @@ struct AllSettingsView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
             .onAppear { values = MadeiraConfig.all() }
+            .onReceive(NotificationCenter.default.publisher(for: SettingsFile.changed)) { _ in values = MadeiraConfig.all() }
         }
     }
 }

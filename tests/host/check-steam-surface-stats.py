@@ -250,12 +250,13 @@ surface = source[source.index('int winios_surface_present('):source.index('stati
 assert surface.index('winios_surface_stats_enqueue') < surface.index('dispatch_async(dispatch_get_main_queue()')
 assert surface.count('winios_surface_stats_finish') == 4, 'allocation failure, no compositor, filtered game window, normal/image failure'
 assert 'winios_surface_stats_configure' not in source[source.index('void winios_window_census_enable('):source.index('int winios_window_census(')]
-assert bridge.index('unsetenv("MADEIRA_STEAM_SURFACE_STATS")') < bridge.index('setenv(k.UTF8String, v.UTF8String, 1);')
-assert bridge.index('winios_surface_stats_configure(e && *e && strcmp(e, "0"));') > bridge.index('dup2(logfd, STDERR_FILENO);')
-assert len(re.findall(r'winios_surface_stats_configure\(0\);\s+g_wine_running = 0;', bridge)) == 2, 'normal and rejected-argument exits stop sampling'
-assert len(re.findall(r'winios_allocation_stats_configure\(0\);\s+winios_surface_stats_configure\(0\);\s+g_wine_running = 0;', bridge)) == 2
-assert bridge.index('unsetenv("MADEIRA_STEAM_ALLOC_STATS")') < bridge.index('setenv(k.UTF8String, v.UTF8String, 1);')
-assert bridge.index('e = getenv("MADEIRA_STEAM_ALLOC_STATS");') > bridge.index('dup2(logfd, STDERR_FILENO);')
+assert 'return setenv(name.UTF8String, value.UTF8String, 1);' in bridge
+assert bridge.index('unsetenv("MADEIRA_STEAM_SURFACE_STATS")') < bridge.index('export_config_variable(k, v)')
+assert bridge.index('winios_surface_stats_configure(e && *e && strcmp(e, "0"));') > bridge.index('dup2(logfd, STDERR_FILENO) >= 0')
+assert len(re.findall(r'winios_surface_stats_configure\(0\);(?:(?!g_wine_running|stats_configure)[\s\S])*?g_wine_running = 0;', bridge)) == 2, 'normal and rejected-argument exits stop sampling'
+assert len(re.findall(r'winios_allocation_stats_configure\(0\);\s+winios_surface_stats_configure\(0\);(?:(?!g_wine_running|stats_configure)[\s\S])*?g_wine_running = 0;', bridge)) == 2
+assert bridge.index('unsetenv("MADEIRA_STEAM_ALLOC_STATS")') < bridge.index('export_config_variable(k, v)')
+assert bridge.index('e = getenv("MADEIRA_STEAM_ALLOC_STATS");') > bridge.index('dup2(logfd, STDERR_FILENO) >= 0')
 assert 'winios_allocation_stats_configure(e && *e && strcmp(e, "0"));' in bridge
 assert 'check-steam-surface-stats.py' in json.loads((root / 'tools/build/ci-check-groups.json').read_text())['runtime']
 print('PASS integration: independent lifecycle, all surface exits accounted for, environment precedence and checks-only workflow')

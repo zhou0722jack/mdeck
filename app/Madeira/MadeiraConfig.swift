@@ -386,6 +386,15 @@ enum SteamPerformancePreset {
         return lines.isEmpty ? "" : lines.joined(separator: "\n") + "\n"
     }
 
+    static func applySelection(level: SteamPerformanceLevel, lowLatency: Bool, fps: Int) -> Bool {
+        SettingsFile.shared.edit { document in
+            let global = MadeiraConfig.parse(document.text("global"))
+            try document.update("global", configUpdates(for: level, lowLatency: lowLatency, existingGlobal: global))
+            try document.replace("steam", cleanedProfileText(document.text("steam")))
+            try document.update("steam.entry", [("fpsMode", String(fps)), ("autoCompanionEco", "true")])
+        }
+    }
+
     @discardableResult
     static func applyGlobal(
         level: SteamPerformanceLevel,
@@ -407,25 +416,10 @@ enum SteamPerformancePreset {
     }
 }
 
-/// ml1095: ONE configuration file for every runtime switch: Documents/madeira.cfg
-///
-///     # comments start with #
-///     key = value        (whitespace trimmed; the value runs to the end of the
-///                         line, so it may contain '='; the last line wins)
-///
-/// Keys are the old per-file names without "madeira-" and ".txt"
-/// (swap-mb, vram-mb, pool, totalphys, wx, ...). Environment exports are
-/// "env.NAME = value". DXMT options are one line, "dxmt = a=b;c=d".
-///
-/// The native side reads the same file through build/madeira_cfg.h with the
-/// same rules. When madeira.cfg is ABSENT the legacy one-value-per-file layout
-/// still works; when it is PRESENT the legacy files are ignored, so the one
-/// file is the single source of truth. `migrateLegacy()` writes madeira.cfg
-/// from whatever legacy files exist, once, so they can then be deleted.
 enum MadeiraConfig {
     static let fileName = "madeira.cfg"
 
-    /// Explicit user sampling choices remain untouched on upgrades.
+    #if !os(iOS) // Historical standalone fixtures only; the app installs one complete document.
     @discardableResult
     static func installPerformanceLogDefaults(at destination: URL? = MadeiraConfig.url) -> Bool {
         guard let destination else { return false }
@@ -444,8 +438,7 @@ enum MadeiraConfig {
         }
     }
 
-    /// The user's selected mdeck defaults. A marker in the config makes the
-    /// upgrade run once; later changes in Settings remain the user's choices.
+    #endif
     private static let runtimeDefaultsMarker = "# mdeck runtime defaults v1"
     private static let runtimeDefaults: [(String, String?)] = [
         ("pool", "1152"), ("vram-mb", nil), ("swap-mb", "4096"),
@@ -455,10 +448,10 @@ enum MadeiraConfig {
         ("swap-mode", nil), ("swap-min-mb", nil), ("swap-min-kb", nil), ("env.MADEIRA_SWAP_MIN_KB", nil),
     ]
 
+    #if !os(iOS)
     @discardableResult
     static func installMdeckRuntimeDefaults(at destination: URL? = MadeiraConfig.url) -> Bool {
         guard let destination else { return false }
-        if destination == url, !present { migrateLegacy(log: { fputs("[runtime-defaults] \($0)\n", stderr) }) }
         let fm = FileManager.default
         do {
             let previous = fm.fileExists(atPath: destination.path)
@@ -489,6 +482,7 @@ enum MadeiraConfig {
         }
     }
 
+    #endif
     /// Build 109–130 safe CPU + FEX + DXMT GPU fast-path defaults seeded once into madeira.cfg.
     /// Keeps FEX TSO enabled by default (disabling TSO deadlocked Unity/Mono
     /// worker threads in device testing) and migrates any v1 `FEX_TSOENABLED = 0`
@@ -522,6 +516,7 @@ enum MadeiraConfig {
         ("env.MADEIRA_CTX_CPU_AREA", "2"),
     ]
 
+    #if !os(iOS)
     @discardableResult
     static func installMdeckCpuDefaults(at destination: URL? = MadeiraConfig.url) -> Bool {
         guard let destination else { return false }
@@ -561,13 +556,14 @@ enum MadeiraConfig {
         }
     }
 
+    #endif
     /// Every switch that used to live in its own Documents/madeira-<key>.txt.
     static let legacyKeys = [
         "swap-mb", "swap-canary", "vram-mb", "pool", "totalphys", "inproc-sync", "wx",
         "mono-bridge", "ctx-frame", "tf-trace", "usd-time", "real-suspend", "mono-suspend",
         "arena", "arena-mb", "arena-test", "fexfail", "remote", "remote-batch", "d3d12",
         "apicensus", "shadow", "census", "wxprobe", "args", "valley-args",
-        "jumbo-mb", "jumbo-keep-mb", "iat-noexec", "vmwatch", "no-local-read", "vsps-fill",
+        "jumbo-mb", "jumbo-keep-mb", "iat-noexec", "vmwatch", "no-local-read", "vsps-fill", "stdout", "console",
     ]
 
     static var documents: URL? {
@@ -576,55 +572,16 @@ enum MadeiraConfig {
     static var url: URL? { documents?.appendingPathComponent(fileName) }
     static var present: Bool { url.map { FileManager.default.fileExists(atPath: $0.path) } ?? false }
 
-    /// All key/value pairs of madeira.cfg (empty when the file is absent).
-    ///
-    /// Cached: the library reads switches while it builds a page, which is the main thread in the middle
-    /// of a scroll, and reading and parsing the file each time cost frames. Each call stats the file (a change by
-    /// anyone is seen at once) and parses it again only when its modification time or size moved.
-    static func all() -> [String: String] {
-        guard let u = url else { return [:] }
-        var info = stat()
-        #if os(Linux)   // the host checks compile this file on Linux, where stat has st_mtim
-        let stamp: String = stat(u.path, &info) == 0 ? "\(info.st_mtim.tv_sec).\(info.st_mtim.tv_nsec).\(info.st_size)" : ""
-        #else
-        let stamp: String = stat(u.path, &info) == 0 ? "\(info.st_mtimespec.tv_sec).\(info.st_mtimespec.tv_nsec).\(info.st_size)" : ""
-        #endif
-        cache.lock.lock()
-        defer { cache.lock.unlock() }
-        if let hit = cache.value, cache.stamp == stamp { return hit }
-        let parsed = stamp.isEmpty ? [:] : ((try? String(contentsOf: u, encoding: .utf8)).map(parse) ?? [:])
-        cache.value = parsed; cache.stamp = stamp; cache.exists = !stamp.isEmpty
-        return parsed
-    }
+    static func all() -> [String: String] { SettingsFile.shared.values("global") }
 
     private final class Cache: @unchecked Sendable {
         let lock = NSLock()
-        var value: [String: String]?
-        var stamp = ""
-        var exists = false
-        var steamBaseProfileURL: URL?
+        var profile = ""
+        var steamBase = ""
         var graphicsProfileSources = [String: GraphicsProfileSource]()
     }
     private static let cache = Cache()
-    /// `present`, from the same cache as `all()`: no file system call per read.
-    private static var presentCached: Bool { _ = all(); cache.lock.lock(); defer { cache.lock.unlock() }; return cache.exists }
-    private static func invalidate() { cache.lock.lock(); cache.value = nil; cache.lock.unlock() }
-
-    /// Optional Steam client base GameProfile URL layered beneath a customized Steam
-    /// game's own settings in `applyGame(_:)`. Consumed once per launch so it never leaks.
-    static func setSteamBaseProfileURL(_ url: URL?) {
-        cache.lock.lock()
-        cache.steamBaseProfileURL = url
-        cache.lock.unlock()
-    }
-
-    private static func takeSteamBaseProfileURL() -> URL? {
-        cache.lock.lock()
-        defer { cache.lock.unlock() }
-        let url = cache.steamBaseProfileURL
-        cache.steamBaseProfileURL = nil
-        return url
-    }
+    private static func invalidate() { SettingsFile.shared.invalidate() }
 
     enum GraphicsProfileSource: Int32 {
         // Values match MadeiraGraphicsProfileSource in WineProcessBridge.h.
@@ -642,6 +599,7 @@ enum MadeiraConfig {
         var out: [String: String] = [:]
         for raw in text.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r\n" }) {
             let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("[") { break }
             if line.isEmpty || line.hasPrefix("#") { continue }
             guard let eq = line.firstIndex(of: "=") else { continue }
             let k = line[..<eq].trimmingCharacters(in: .whitespaces)
@@ -651,137 +609,54 @@ enum MadeiraConfig {
         return out
     }
 
-    /// The value for `key`, trimmed, or nil when unset. Falls back to the legacy
-    /// file ONLY when madeira.cfg does not exist.
-    static func get(_ key: String) -> String? {
-        if presentCached { return all()[key] }
-        guard let d = documents,
-              let txt = try? String(contentsOf: d.appendingPathComponent("madeira-\(key).txt"), encoding: .utf8)
-        else { return nil }
-        return txt.trimmingCharacters(in: .whitespacesAndNewlines)
+    static func get(_ key: String) -> String? { all()[key] }
+    static func runtime(_ key: String) -> String? { gameValue(key) ?? get(key) }
+
+    static func defaults(steam: String) -> String {
+        var lines = ["# Madeira | key = value; last value wins. Global keys precede the first section.", runtimeDefaultsMarker]
+        for (key, value) in runtimeDefaults { if let value { lines.append("\(key) = \(value)") } }
+        lines.append(cpuDefaultsMarker)
+        for (key, value) in cpuDefaults + cpuDefaultsSeedIfAbsent { lines.append("\(key) = \(value)") }
+        return PerformanceLogSettings.text(lines.joined(separator: "\n"), enabled: false)
+            + "\n[steam]\n" + steam + "\n[entry]\n# JSON values, e.g. fpsMode = 1\n[ui]\n"
     }
 
-    /// A library game's own lines (Game details › This game's config): written to
-    /// Application Support for each launch and named by MADEIRA_CFG_GAME, which
-    /// build/madeira_cfg.h reads after madeira.cfg so a key there wins, and whose
-    /// env.NAME lines WineProcessBridge.m exports after madeira.cfg's.
+    static func stage(profile: String = "", steam: String = "") {
+        unsetenv("MADEIRA_CFG_GAME")
+        cache.lock.lock(); defer { cache.lock.unlock() }
+        cache.profile = profile; cache.steamBase = steam
+        cache.graphicsProfileSources = [:]
+    }
+
     static var gameURL: URL? {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
-            .appendingPathComponent("madeira-game.cfg")
+        FileManager.default.temporaryDirectory.appendingPathComponent("madeira-\(ProcessInfo.processInfo.processIdentifier).cfg")
     }
 
-    /// `key` from the running game's own lines, or nil (also when empty). The
-    /// native reader lets it win on its own; Swift readers that merge (dxmt) ask.
-    /// madeira-bcd: whichever file MADEIRA_CFG_GAME names -- a game's own
-    /// GameProfiles.swift file, or the merged madeira-game.cfg (applyGame) --
-    /// with the same parser GameProfile uses.
     static func gameValue(_ key: String) -> String? {
-        guard let p = getenv("MADEIRA_CFG_GAME"), case let path = String(cString: p), !path.isEmpty,
-              let text = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
-        return parse(text)[key].flatMap { $0.isEmpty ? nil : $0 }
+        cache.lock.lock(); defer { cache.lock.unlock() }
+        guard let p = getenv("MADEIRA_CFG_GAME") else {
+            return parse(cache.profile)[key] ?? parse(cache.steamBase)[key]
+        }
+        guard let text = try? String(contentsOfFile: String(cString: p), encoding: .utf8) else { return nil }
+        return parse(text)[key]
     }
 
-    /// Makes `text` the running game's lines: written and exported as
-    /// MADEIRA_CFG_GAME when it sets anything, otherwise the variable is unset
-    /// and the file removed, so a previous game's lines never apply. Returns the
-    /// pairs it applied; throws (with the variable unset) when the file cannot
-    /// be written.
-    ///
-    /// madeira-bcd: a game's own GameProfiles.swift file (Application
-    /// Support/GameConfigs/<hash>.cfg) is exported as MADEIRA_CFG_GAME by
-    /// BCDLaunch.applyExtras on the main thread before this runs on the launch
-    /// worker. That file stays the game's file: with no lines of the entry's own
-    /// it is left exported exactly as it was (the owner's per-game profiles run
-    /// unchanged); with some, both are written to madeira-game.cfg, the entry's
-    /// lines first and the game's file after them, so a key the game's file sets
-    /// wins. A launch without a game file (applyExtras unset the variable) is
-    /// upstream's behaviour unchanged.
     @discardableResult
     static func applyGame(_ text: String?) throws -> [String: String] {
-        let steamBaseURL = takeSteamBaseProfileURL()
-        let profileURL = bcdProfileURL()
+        cache.lock.lock(); defer { cache.lock.unlock() }
         unsetenv("MADEIRA_CFG_GAME")
-        let pairs = parse(text ?? "")
-        var graphicsSources = [String: GraphicsProfileSource]()
-        defer {
-            cache.lock.lock()
-            cache.graphicsProfileSources = getenv("MADEIRA_CFG_GAME") != nil ? graphicsSources : [:]
-            cache.lock.unlock()
-        }
+        defer { cache.profile = ""; cache.steamBase = "" }
+        let game = parse(text ?? "").merging(parse(cache.profile)) { $1 }
+        let steam = parse(cache.steamBase)
+        let pairs = steam.merging(game) { $1 }
+        cache.graphicsProfileSources = [:]
         guard let u = gameURL else { return [:] }
-
-        let effectiveSteamBaseURL: URL? = {
-            guard let s = steamBaseURL, FileManager.default.fileExists(atPath: s.path) else { return nil }
-            if let p = profileURL, s.standardizedFileURL.path == p.standardizedFileURL.path { return nil }
-            return s
-        }()
-        let steamBaseText = effectiveSteamBaseURL.flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""
-        let steamBasePairs = parse(steamBaseText)
-        let profileText = profileURL.flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""
-        let profilePairs = parse(profileText)
-        for key in ["env.MADEIRA_VRR", "env.MADEIRA_FRAMEGEN"] {
-            if profilePairs[key] != nil || pairs[key] != nil { graphicsSources[key] = .game }
-            else if steamBasePairs[key] != nil { graphicsSources[key] = .steamBase }
-        }
-
-        if steamBasePairs.isEmpty {
-            if let profileURL {
-                if pairs.isEmpty || text == nil {
-                    try? FileManager.default.removeItem(at: u)
-                    if !profilePairs.isEmpty { setenv("MADEIRA_CFG_GAME", profileURL.path, 1) }
-                    return profilePairs
-                }
-                if let text {
-                    let merged = (text.hasSuffix("\n") ? text : text + "\n")
-                        + "# madeira-bcd: the game's own file (\(profileURL.lastPathComponent)), after the lines above so it wins\n"
-                        + profileText
-                    try FileManager.default.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    try (merged.hasSuffix("\n") ? merged : merged + "\n").write(to: u, atomically: true, encoding: .utf8)
-                    setenv("MADEIRA_CFG_GAME", u.path, 1)
-                    return pairs.merging(profilePairs) { $1 }
-                }
-            }
-            guard !pairs.isEmpty, let text else {
-                try? FileManager.default.removeItem(at: u)
-                return [:]
-            }
-            try FileManager.default.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try (text.hasSuffix("\n") ? text : text + "\n").write(to: u, atomically: true, encoding: .utf8)
-            setenv("MADEIRA_CFG_GAME", u.path, 1)
-            return pairs
-        }
-
-        // Steam client base profile layered underneath the customized game's own
-        // picker lines and GameProfile file, so the game overrides only what it sets.
-        var sections: [String] = []
-        sections.append("# madeira-bcd: inherited Steam client base profile (\(effectiveSteamBaseURL?.lastPathComponent ?? "steam"))\n" + steamBaseText)
-        if !pairs.isEmpty, let text {
-            sections.append("# madeira-bcd: game entry lines (win over Steam base)\n" + text)
-        }
-        if !profilePairs.isEmpty, let profileURL {
-            sections.append("# madeira-bcd: the game's own file (\(profileURL.lastPathComponent)), after the lines above so it wins\n" + profileText)
-        }
-        let merged = sections.map { $0.hasSuffix("\n") ? $0 : $0 + "\n" }.joined()
-        try FileManager.default.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try merged.write(to: u, atomically: true, encoding: .utf8)
+        if pairs.isEmpty { try? FileManager.default.removeItem(at: u); return [:] }
+        let flat = pairs.keys.sorted().map { "\($0) = \(pairs[$0]!)\n" }.joined()
+        try flat.write(to: u, atomically: true, encoding: .utf8)
         setenv("MADEIRA_CFG_GAME", u.path, 1)
-        return steamBasePairs.merging(pairs) { $1 }.merging(profilePairs) { $1 }
-    }
-
-    /// madeira-bcd: the GameProfiles.swift file MADEIRA_CFG_GAME names right now
-    /// (a file directly inside Application Support/GameConfigs), else nil --
-    /// also for upstream's own madeira-game.cfg.
-    private static func bcdProfileURL() -> URL? {
-        // GameProfile.directory's folder, named here so this file compiles on its own
-        // (the onboarding, runtime-settings and early-config host checks build it alone).
-        guard let p = getenv("MADEIRA_CFG_GAME"), case let path = String(cString: p), !path.isEmpty,
-              let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-        else { return nil }
-        let dir = base.appendingPathComponent("GameConfigs", isDirectory: true)
-        let url = URL(fileURLWithPath: path)
-        guard url.deletingLastPathComponent().standardizedFileURL.path == dir.standardizedFileURL.path,
-              FileManager.default.fileExists(atPath: url.path) else { return nil }
-        return url
+        for key in pairs.keys { cache.graphicsProfileSources[key] = game[key] == nil ? .steamBase : .game }
+        return pairs
     }
 
     static func bool(_ key: String, default dflt: Bool = false) -> Bool {
@@ -789,11 +664,6 @@ enum MadeiraConfig {
         return ["1", "on", "true", "yes"].contains(v)
     }
 
-    /// Set or remove one key in madeira.cfg (Settings). Comments and every
-    /// other line are kept; earlier lines for the key are dropped and the new
-    /// value is appended; a nil value removes the key. Without madeira.cfg the
-    /// legacy files are migrated first, so writing one key never hides the
-    /// switches that still live in madeira-*.txt files.
     @discardableResult
     static func set(_ key: String, _ value: String?) -> Bool {
         setMany([(key, value)], at: url)
@@ -805,103 +675,199 @@ enum MadeiraConfig {
     @discardableResult
     static func setMany(_ updates: [(String, String?)], at destination: URL? = MadeiraConfig.url) -> Bool {
         guard let u = destination else { return false }
-        let isDefault = (u == url)
-        if isDefault && !present { migrateLegacy(log: { _ in }) }
-        let text = (try? String(contentsOf: u, encoding: .utf8)) ?? ""
-        var lines = text.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r\n" }).map(String.init)
-        if lines.last == "" { lines.removeLast() }
-        let keys = Set(updates.map(\.0))
-        lines.removeAll { line in
-            let t = line.trimmingCharacters(in: .whitespaces)
-            guard !t.hasPrefix("#"), let eq = t.firstIndex(of: "=") else { return false }
-            return keys.contains(t[..<eq].trimmingCharacters(in: .whitespaces))
-        }
-        // Keep the last value if a caller repeats a key in `updates`.
-        var seen = Set<String>()
-        var deduped: [(String, String?)] = []
-        for item in updates.reversed() where seen.insert(item.0).inserted {
-            deduped.append(item)
-        }
-        for (key, value) in deduped.reversed() {
-            if let value { lines.append("\(key) = \(value)") }
-        }
-        let out = lines.joined(separator: "\n") + (lines.isEmpty ? "" : "\n")
-        defer { if isDefault { invalidate() } }
-        do {
-            try FileManager.default.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try out.write(to: u, atomically: true, encoding: .utf8)
-            return true
-        } catch {
-            return false
-        }
+        let file = u == url ? SettingsFile.shared : SettingsFile(u)
+        return file.update("global", updates)
     }
 
     /// An app-side switch spelled like the native ones: `env.NAME = value` in
     /// madeira.cfg, else the process environment, else `fallback`. Any value
     /// other than "0" means on.
     static func flag(_ name: String, fallback: Bool = true) -> Bool {
-        if presentCached, let v = all()["env." + name] { return v != "0" }
+        if let v = all()["env." + name] { return v != "0" }
         return getenv(name).map { String(cString: $0) != "0" } ?? fallback
     }
 
-    /// One-time migration: with no madeira.cfg and at least one legacy file,
-    /// write madeira.cfg from them. Legacy files are left in place (ignored from
-    /// now on) so nothing is destroyed; the log names them so they can be deleted.
-    /// Returns the keys that were migrated.
-    @discardableResult
-    static func migrateLegacy(log: (String) -> Void) -> [String] {
-        guard let d = documents, let u = url, !present else { return [] }
-        var lines = ["# Madeira configuration (ml1095): one file for every switch.",
-                     "# key = value; lines starting with # are comments; the last line wins.",
-                     "# Keys are the old file names without 'madeira-' and '.txt'.",
-                     "# Environment exports: env.NAME = value. DXMT options: dxmt = a=b;c=d.",
-                     ""]
-        var migrated: [String] = []
-        for key in legacyKeys {
-            guard let txt = try? String(contentsOf: d.appendingPathComponent("madeira-\(key).txt"), encoding: .utf8) else { continue }
-            let v = txt.trimmingCharacters(in: .whitespacesAndNewlines)
-            lines.append("\(key) = \(v)")
-            migrated.append(key)
+}
+
+/// A section is never handed to Wine directly. Repeated sections concatenate;
+/// unknown lines survive an edit, including comments inside the edited section.
+struct SettingsDocument {
+    private var order = ["global"]
+    private var sections = [String: [String]]()
+    init(_ text: String) {
+        var name = "global"
+        var lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        if lines.last == "" { lines.removeLast() }
+        for raw in lines {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("[") {
+                name = String(line.dropFirst().dropLast(line.hasSuffix("]") ? 1 : 0))
+                if name == "global" { name = "reserved.global" }
+                if !order.contains(name) { order.append(name) }
+            } else { sections[name, default: []].append(raw) }
         }
-        if let txt = try? String(contentsOf: d.appendingPathComponent("madeira-dxmt.txt"), encoding: .utf8) {
-            let parts = txt.split(whereSeparator: { $0 == "\n" || $0 == "\r\n" })
-                .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty && !$0.hasPrefix("#") }
-            if !parts.isEmpty { lines.append("dxmt = " + parts.joined(separator: ";")); migrated.append("dxmt") }
+    }
+    func text(_ scope: String) -> String {
+        guard let lines = sections[scope], !lines.isEmpty else { return "" }
+        return lines.joined(separator: "\n") + "\n"
+    }
+    var serialized: String { order.map { ($0 == "global" ? "" : "[\($0)]\n") + text($0) }.joined() }
+    mutating func replace(_ scope: String, _ text: String) throws {
+        guard !text.contains("\0"), !text.split(whereSeparator: \.isNewline).contains(where: {
+            $0.trimmingCharacters(in: .whitespaces).hasPrefix("[")
+        }) else { throw CocoaError(.fileWriteInapplicableStringEncoding) }
+        if !order.contains(scope) { order.append(scope) }
+        sections[scope] = SettingsDocument(text).sections["global"]
+    }
+    mutating func update(_ scope: String, _ updates: [(String, String?)]) throws {
+        let keys = Set(updates.map(\.0))
+        guard keys.allSatisfy({ !$0.isEmpty && !$0.hasPrefix("#") && !$0.contains("=") && !$0.contains(where: \.isNewline) }) else {
+            throw CocoaError(.fileWriteInapplicableStringEncoding)
         }
-        if let txt = try? String(contentsOf: d.appendingPathComponent("madeira-env.txt"), encoding: .utf8) {
-            for raw in txt.split(whereSeparator: { $0 == "\n" || $0 == "\r\n" }) {
-                let line = raw.trimmingCharacters(in: .whitespaces)
-                guard !line.isEmpty, !line.hasPrefix("#"), let eq = line.firstIndex(of: "="), eq != line.startIndex else { continue }
-                lines.append("env.\(line[..<eq]) = \(line[line.index(after: eq)...])")
-            }
-            migrated.append("env")
+        var lines = (sections[scope] ?? []).filter { line in
+            guard let eq = line.firstIndex(of: "=") else { return true }
+            return !keys.contains(line[..<eq].trimmingCharacters(in: .whitespaces))
         }
-        guard !migrated.isEmpty else { return [] }
-        defer { invalidate() }
+        var seen = Set<String>()
+        for (key, value) in updates.reversed().filter({ seen.insert($0.0).inserted }).reversed() {
+            guard let value else { continue }
+            guard !value.contains(where: \.isNewline) else { throw CocoaError(.fileWriteInapplicableStringEncoding) }
+            lines.append("\(key) = \(value)")
+        }
+        try replace(scope, lines.isEmpty ? "" : lines.joined(separator: "\n") + "\n")
+    }
+}
+
+struct ConfigPreferences {
+    static let standard = ConfigPreferences(scope: "ui")
+    let scope: String
+    static func json(_ value: Any) -> String? {
+        guard let data = try? JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed, .sortedKeys, .withoutEscapingSlashes]) else { return nil }
+        return String(decoding: data, as: UTF8.self)
+    }
+    func data(_ key: String) -> Data? { SettingsFile.shared.values(scope)[key].map { Data($0.utf8) } }
+    func object(forKey key: String) -> Any? {
+        guard let d = data(key) else { return nil }
+        return (try? JSONSerialization.jsonObject(with: d, options: .fragmentsAllowed)) ?? String(decoding: d, as: UTF8.self)
+    }
+    func string(forKey key: String) -> String? { object(forKey: key) as? String }
+    func bool(forKey key: String) -> Bool { object(forKey: key) as? Bool ?? false }
+    func array(forKey key: String) -> [Any]? { object(forKey: key) as? [Any] }
+    func dictionary(forKey key: String) -> [String: Any]? { object(forKey: key) as? [String: Any] }
+    func set(_ value: Any, forKey key: String) {
+        if let raw = Self.json(value) { SettingsFile.shared.update(scope, [(key, raw)]) }
+    }
+    func removeObject(forKey key: String) { SettingsFile.shared.update(scope, [(key, nil)]) }
+}
+
+final class SettingsFile: @unchecked Sendable {
+    static let shared = SettingsFile(MadeiraConfig.url!)
+    static let changed = Notification.Name("MadeiraConfigChanged")
+    private let url: URL
+    private let lock = NSLock()
+    private var cached = SettingsDocument("")
+    private var parsed = [String: [String: String]]()
+    private var stamp: String?
+    private var blocked = false
+    init(_ url: URL) { self.url = url }
+    private var revision: String {
+        var s = stat()
+        guard stat(url.path, &s) == 0 else { return "" }
+        #if os(Linux)
+        let t = s.st_ctim
+        #else
+        let t = s.st_ctimespec
+        #endif
+        return "\(s.st_ino):\(t.tv_sec):\(t.tv_nsec):\(s.st_size)"
+    }
+    func invalidate() { lock.lock(); stamp = nil; lock.unlock() }
+    private func refresh() {
+        let rev = revision
+        guard rev != stamp, !blocked else { return }
+        cached = SettingsDocument((try? String(contentsOf: url, encoding: .utf8)) ?? "")
+        parsed.removeAll(); stamp = rev
+    }
+    func text(_ scope: String) -> String {
+        lock.lock(); defer { lock.unlock() }; refresh(); return cached.text(scope)
+    }
+    func values(_ scope: String) -> [String: String] {
+        lock.lock(); defer { lock.unlock() }; refresh()
+        if let v = parsed[scope] { return v }
+        let v = MadeiraConfig.parse(cached.text(scope)); parsed[scope] = v; return v
+    }
+    @discardableResult func update(_ scope: String, _ updates: [(String, String?)]) -> Bool {
+        edit { try $0.update(scope, updates) }
+    }
+    @discardableResult func edit(_ body: (inout SettingsDocument) throws -> Void) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard !blocked else { return false }
         do {
-            try (lines.joined(separator: "\n") + "\n").write(to: u, atomically: true, encoding: .utf8)
-            log("madeira.cfg written from legacy files (\(migrated.joined(separator: ", "))); the madeira-*.txt files are now ignored and can be deleted")
-        } catch {
-            log("madeira.cfg could not be written: \(error)")
-            return []
-        }
-        return migrated
+            let rev = revision
+            let previous = rev.isEmpty ? "" : try String(contentsOf: url, encoding: .utf8)
+            guard valid(previous) else { return false }
+            var next = SettingsDocument(previous)
+            try body(&next)
+            let output = next.serialized
+            guard revision == rev else { return false }
+            if output == previous { return true }
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try output.write(to: url, atomically: true, encoding: .utf8)
+            stamp = nil
+            DispatchQueue.main.async { NotificationCenter.default.post(name: Self.changed, object: nil) }
+            return true
+        } catch { fputs("[settings] write failed: \(error)\n", stderr); return false }
     }
 
-    /// Once madeira.cfg exists the legacy files are dead weight: remove every
-    /// known switch file (never logs, traces or the input map). Idempotent.
-    /// Returns the names removed.
-    @discardableResult
-    static func deleteLegacyFiles(log: (String) -> Void) -> [String] {
-        guard present, let d = documents else { return [] }
-        var removed: [String] = []
-        for name in legacyKeys.map({ "madeira-\($0).txt" }) + ["madeira-env.txt", "madeira-dxmt.txt"] {
-            let u = d.appendingPathComponent(name)
-            guard FileManager.default.fileExists(atPath: u.path) else { continue }
-            do { try FileManager.default.removeItem(at: u); removed.append(name) }
-            catch { log("could not remove \(name): \(error)") }
+    private func valid(_ text: String) -> Bool {
+        !text.contains("\0") && text.split(whereSeparator: \.isNewline).allSatisfy { raw in
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            return !line.hasPrefix("[") || (line.hasSuffix("]") && line.count > 2 && line != "[global]")
         }
-        if !removed.isEmpty { log("removed legacy config files (madeira.cfg is the one file now): " + removed.joined(separator: ", ")) }
-        return removed
+    }
+
+    /// Only the main app calls this, before constructing models. A pending
+    /// transaction ID in both files disambiguates a crash just after rename.
+    func install(build: String, support: URL, defaults: String, legacy: [String: Any]) throws {
+        lock.lock(); defer { stamp = nil; lock.unlock() }
+        blocked = true
+        let fm = FileManager.default, docs = url.deletingLastPathComponent()
+        let root = support.appendingPathComponent("SettingsBackups")
+        let marker = support.appendingPathComponent("settings-build")
+        let journal = support.appendingPathComponent("settings-pending")
+        try fm.createDirectory(at: support, withIntermediateDirectories: true)
+        try fm.createDirectory(at: docs, withIntermediateDirectories: true)
+        let previous = fm.fileExists(atPath: marker.path) ? try String(contentsOf: marker, encoding: .utf8) : nil
+        if previous == build {
+            if !fm.fileExists(atPath: url.path) { try defaults.write(to: url, atomically: true, encoding: .utf8) }
+            let existing = try String(contentsOf: url, encoding: .utf8)
+            guard valid(existing) else { throw CocoaError(.fileReadCorruptFile) }
+            blocked = false; return
+        }
+        if fm.fileExists(atPath: journal.path),
+           let pending = try? String(contentsOf: journal, encoding: .utf8), pending.hasPrefix(build + ":"),
+           let current = try? String(contentsOf: url, encoding: .utf8), current.hasPrefix("# install \(pending)\n") {
+            try build.write(to: marker, atomically: true, encoding: .utf8)
+            try? fm.removeItem(at: journal); blocked = false; return
+        }
+        let id = UUID().uuidString, token = build + ":" + id
+        let dest = root.appendingPathComponent(id)
+        let names = ["madeira.cfg", "madeira-input.json", "madeira-controls.json", "madeira-gesture-zones.json",
+                     "madeira-library.json", "madeira-env.txt", "madeira-dxmt.txt"] + MadeiraConfig.legacyKeys.map { "madeira-\($0).txt" }
+        let sources = names.map { docs.appendingPathComponent($0) } + [support.appendingPathComponent("GameConfigs")]
+        let rev = revision
+        for file in sources where fm.fileExists(atPath: file.path) {
+            try fm.createDirectory(at: dest, withIntermediateDirectories: true)
+            try fm.copyItem(at: file, to: dest.appendingPathComponent(file.lastPathComponent))
+        }
+        if !legacy.isEmpty {
+            try fm.createDirectory(at: dest, withIntermediateDirectories: true)
+            let data = try PropertyListSerialization.data(fromPropertyList: legacy, format: .binary, options: 0)
+            try data.write(to: dest.appendingPathComponent("preferences.plist"), options: .atomic)
+        }
+        try token.write(to: journal, atomically: true, encoding: .utf8)
+        guard rev == revision else { throw CocoaError(.fileWriteUnknown) }
+        try ("# install \(token)\n" + defaults).write(to: url, atomically: true, encoding: .utf8)
+        try build.write(to: marker, atomically: true, encoding: .utf8)
+        try? fm.removeItem(at: journal); blocked = false
     }
 }

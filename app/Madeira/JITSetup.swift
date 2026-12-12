@@ -194,7 +194,7 @@ final class JITCoordinator: ObservableObject {
                 loopbackAnswered = nil
                 txmPresent = nil
             }
-            UserDefaults.standard.set(method.rawValue, forKey: "madeiraJITMethod")
+            ConfigPreferences.standard.set(method.rawValue, forKey: "madeiraJITMethod")
         }
     }
     @Published private(set) var connectionProblem: ConnectionProblem?
@@ -215,7 +215,7 @@ final class JITCoordinator: ObservableObject {
     private var externalScriptCompletions: [(Result<Void, Error>) -> Void] = []
 
     private init() {
-        method = UserDefaults.standard.string(forKey: "madeiraJITMethod")
+        method = ConfigPreferences.standard.string(forKey: "madeiraJITMethod")
             .flatMap(JITMethod.init(rawValue:)) ?? .externalScript
     }
 

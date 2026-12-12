@@ -60,8 +60,8 @@ struct EAGamesSection: View {
     let open: (LibraryEntry) -> Void
     @ObservedObject private var ea = EALibrary.shared
     @ObservedObject private var library = LibraryModel.shared
-    @AppStorage("madeiraLibraryHideEA") private var hidden = false
-    @AppStorage("madeiraEAShowUninstalled") private var showUninstalled = true
+    @ConfigStorage("madeiraLibraryHideEA") private var hidden = false
+    @ConfigStorage("madeiraEAShowUninstalled") private var showUninstalled = true
     /// In the zoomable grid the section sits in a collection view cell: the grid's page attaches EASheets (LibraryGridPage.swift).
     var inGrid = false
     @ObservedObject private var sheets = LibraryStoreSheets.shared
