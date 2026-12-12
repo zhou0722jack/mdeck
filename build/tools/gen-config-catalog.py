@@ -84,6 +84,12 @@ OVERLAY = {
                 "note": "Default off. Uses Apple Silicon hardware MTLRasterizationRateMap uniform scaling on eligible 3D "
                         "render passes while keeping 2D UI crisp. 1: Smart Auto (scales to 85% above 75% GPU or 75% above 88% GPU "
                         "with 1.5 s hysteresis and thermal caps); 2: Balanced (85%); 3: Performance (75%). Live-switchable."},
+    "env.MADEIRA_VRR_DIAG": {"category": "Windows, display & input", "title": "Capture Metal render passes",
+                "kind": "int", "default": "0",
+                "sources": ["app/Madeira/Winios/MadeiraVRR.m"],
+                "note": "0 turns capture off. 1 captures for 30 seconds. Enter a duration from 5 to 600 seconds, "
+                        "such as 180 to include game loading. Capture starts at the first Metal pass, in any VRR mode. "
+                        "Look for [vrr-pass] and [vrr-frame] in the session log."},
     "env.MADEIRA_DOCK_STEAM_RUN": {"category": "Steam & Dock", "kind": "bool", "default": "1",
                 "note": "On by default: when a game in a Madeira Dock session asks Steam to start another game "
                         "(steam.exe with steam://run/<App ID>, as Black Ops II's campaign does for Zombies), "

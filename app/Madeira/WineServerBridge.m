@@ -88,8 +88,9 @@ static void *wineserver_thread_func(void *arg) {
         {
             int logfd = open(logPath.UTF8String, O_WRONLY | O_CREAT | O_APPEND, 0644);
             if (logfd >= 0) {
-                dup2(logfd, STDERR_FILENO);
-                close(logfd);
+                // dup2 replaces the descriptor but leaves a prior stdio error set.
+                if (dup2(logfd, STDERR_FILENO) >= 0) clearerr(stderr);
+                if (logfd != STDERR_FILENO) close(logfd);
             }
         }
 

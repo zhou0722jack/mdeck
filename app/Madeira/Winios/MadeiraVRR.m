@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 extern void madeira_fg_set_vrr_gpu_meter(int enabled) __attribute__((weak));
 
@@ -194,7 +195,58 @@ enum {
     kVRRMaxColorSlots = 24,
     kVRRMaxDepthSlots = 12,
     kVRRMaxPrivateDepthSlots = 12,
+    kVRRDiagSignatures = 512,
+    kVRRDiagHashSlots = 1024,
+    kVRRDiagFramePasses = 256,
+    kVRRDiagFrames = 128,
+    kVRRDiagDefaultSeconds = 30,
+    kVRRDiagMinSeconds = 5,
+    kVRRDiagMaxSeconds = 600,
 };
+
+typedef struct {
+    uintptr_t texture, resolveTexture;
+    uint32_t format, type, samples, usage, storage, surface;
+    uint32_t width, height, mip, slice, plane, load, store;
+    double clear[4];
+} VRRDiagAttachment;
+
+typedef struct {
+    VRRDiagAttachment attachments[10]; // colors 0–7, depth, stencil
+    uint32_t width, height, targetW, targetH, layers, samples, mrt;
+    uint32_t hasRRM, hasVisibility, rejectMask, otherMask;
+    int firstReject;
+} VRRDiagSignature;
+
+typedef struct {
+    VRRDiagSignature descriptor;
+    unsigned long long count, reported, frame, cb;
+    unsigned ordinal;
+} VRRDiagEntry;
+
+typedef struct {
+    uint16_t signature;
+    uint16_t cb; // relative command buffer sequence within this frame
+} VRRDiagPass;
+
+typedef struct {
+    unsigned long long number, firstCB, seen;
+    unsigned count;
+    VRRDiagPass passes[kVRRDiagFramePasses];
+} VRRDiagFrame;
+
+typedef struct {
+    double deadline, nextFlush;
+    int captureSeconds;
+    unsigned long long frames, overflow, cbNumber;
+    uintptr_t cbKey;
+    unsigned signatureCount, frameCount;
+    unsigned long long reportedFrameCounts[kVRRDiagFrames];
+    BOOL partial;
+    VRRDiagFrame current, examples[kVRRDiagFrames];
+    uint16_t signatureSlots[kVRRDiagHashSlots];
+    VRRDiagEntry signatures[kVRRDiagSignatures];
+} VRRDiagnostics;
 
 typedef struct {
     NSMutableArray<MadeiraVRRRateEntry *> *rateCache;
@@ -208,13 +260,26 @@ typedef struct {
     uint32_t depthRoundRobin;
 
     MadeiraVRRAutoState autoState;
+    VRRDiagnostics *diag;
+    uint64_t diagFrames;
     double gpuMeterLastBusy;
     uint64_t gpuMeterLastBufs;
     double gpuMeterLastWall;
     double gpuPctEma;
+    double gpuRawPct;
+    double gpuLastValidTime;
+    double gpuMeterDt;
+    uint64_t gpuMeterDeltaBufs;
+    int gpuSampleValid;
+    int gpuMeterSymbols;
+    const char *gpuSampleReason;
     int gpuMeterActive;
 
     uint64_t totalPasses;
+    uint64_t totalEligible;
+    uint64_t runtimeFailures;
+    uint64_t lastLoggedSkips[MADEIRA_VRR_SKIP_COUNT];
+    double physicalAreaPct;
     uint64_t totalDepthResolves;
     uint64_t autoSwitches;
     double resolveMsEma;
@@ -237,7 +302,9 @@ static _Atomic int g_vrr_saw_present = 0;
 static _Atomic int g_vrr_meter_active = 0;
 static _Atomic uint64_t g_vrr_present_frame = 0;
 static _Atomic uint64_t g_vrr_frame_eligible_passes = 0;
-static _Atomic uint64_t g_vrr_total_skipped = 0;
+static _Atomic uint64_t g_vrr_sleep_fast_frames = 0;
+static _Atomic int g_vrr_diag_active = 0;
+static uint64_t g_vrr_diag_session;
 static _Atomic uint64_t g_vrr_skip_reasons[MADEIRA_VRR_SKIP_COUNT];
 
 static const char *const kVRRSkipReasonNames[MADEIRA_VRR_SKIP_COUNT] = {
@@ -259,10 +326,7 @@ const char *madeira_vrr_skip_reason_name(int reason) {
 }
 
 static inline void vrrRecordSkip(int reason) {
-    atomic_fetch_add_explicit(&g_vrr_total_skipped, 1, memory_order_relaxed);
-    if (reason >= 0 && reason < MADEIRA_VRR_SKIP_COUNT) {
-        atomic_fetch_add_explicit(&g_vrr_skip_reasons[reason], 1, memory_order_relaxed);
-    }
+    atomic_fetch_add_explicit(&g_vrr_skip_reasons[reason], 1, memory_order_relaxed);
 }
 
 static inline double vrrNow(void) {
@@ -330,6 +394,10 @@ static void vrrSetGpuMeterEnabled(int enabled) {
 }
 
 static BOOL vrrSampleGpuMeter(double *outBusySec, uint64_t *outCmdbufs) {
+#ifdef MADEIRA_VRR_HOST_TEST
+    extern BOOL madeira_vrr_test_read_meter(double *, uint64_t *);
+    return madeira_vrr_test_read_meter(outBusySec, outCmdbufs);
+#else
     typedef double (*BusyFn)(void);
     typedef uint64_t (*BufsFn)(void);
     static BusyFn busyFn = NULL;
@@ -343,6 +411,7 @@ static BOOL vrrSampleGpuMeter(double *outBusySec, uint64_t *outCmdbufs) {
     if (outBusySec) *outBusySec = busyFn();
     if (outCmdbufs) *outCmdbufs = bufsFn();
     return YES;
+#endif
 }
 
 static int vrrDeviceSupported(id<MTLDevice> dev) {
@@ -381,17 +450,68 @@ static MadeiraVRRContext *vrrContextLocked(void) {
 }
 
 static void vrrSyncMeterLocked(MadeiraVRRContext *ctx, int mode) {
-    int want = (mode == MADEIRA_VRR_MODE_AUTO && !ctx->autoState.sleeping) ? 1 : 0;
+    /* The meter is a session-wide producer shared by Auto, fixed VRR, and
+     * FrameGen.  Sleeping only suppresses Auto's rendering probe. */
+    int want = mode != MADEIRA_VRR_MODE_OFF ? 1 : 0;
     if (want != ctx->gpuMeterActive) {
         ctx->gpuMeterActive = want;
         atomic_store_explicit(&g_vrr_meter_active, want, memory_order_relaxed);
-        if (!want) {
-            ctx->gpuMeterLastWall = 0.0;
-            ctx->gpuMeterLastBusy = 0.0;
-            ctx->gpuMeterLastBufs = 0;
-        }
         vrrSetGpuMeterEnabled(want);
     }
+}
+
+static void vrrResetGpuSampleLocked(MadeiraVRRContext *ctx) {
+    ctx->gpuMeterLastWall = 0.0;
+    ctx->gpuMeterLastBusy = 0.0;
+    ctx->gpuMeterLastBufs = 0;
+    ctx->gpuMeterDeltaBufs = 0;
+    ctx->gpuMeterDt = 0.0;
+    ctx->gpuPctEma = -1.0;
+    ctx->gpuRawPct = -1.0;
+    ctx->gpuLastValidTime = 0.0;
+    ctx->gpuSampleValid = 0;
+    ctx->gpuMeterSymbols = 0;
+    ctx->gpuSampleReason = "baseline";
+}
+
+static void vrrUpdateGpuSampleLocked(MadeiraVRRContext *ctx, double now) {
+    double dt = now - ctx->gpuMeterLastWall;
+    if (ctx->gpuMeterLastWall > 0.0 && dt >= 0.0 && dt < 0.20) return;
+    double busy = 0.0;
+    uint64_t bufs = 0;
+    if (!vrrSampleGpuMeter(&busy, &bufs)) {
+        vrrResetGpuSampleLocked(ctx);
+        ctx->gpuMeterLastWall = now;
+        ctx->gpuSampleReason = "symbols";
+        return;
+    }
+    ctx->gpuMeterSymbols = 1;
+    double used = busy - ctx->gpuMeterLastBusy;
+    if (!isfinite(busy) || used < 0.0 || bufs < ctx->gpuMeterLastBufs || dt < 0.0) {
+        vrrResetGpuSampleLocked(ctx);
+        ctx->gpuMeterSymbols = 1;
+        ctx->gpuSampleReason = dt < 0.0 ? "clock_reset" : "counter_reset";
+        if (!isfinite(busy)) return;
+    } else if (ctx->gpuMeterLastWall > 0.0) {
+        ctx->gpuMeterDt = dt;
+        ctx->gpuMeterDeltaBufs = bufs - ctx->gpuMeterLastBufs;
+        if (ctx->gpuMeterDeltaBufs > 0) {
+            double pct = fmin(100.0, used / dt * 100.0);
+            ctx->gpuRawPct = pct;
+            ctx->gpuPctEma = ctx->gpuSampleValid ? ctx->gpuPctEma * 0.65 + pct * 0.35 : pct;
+            ctx->gpuSampleValid = 1;
+            ctx->gpuLastValidTime = now;
+            ctx->gpuSampleReason = "ok";
+        } else if (ctx->gpuLastValidTime > 0.0 && now - ctx->gpuLastValidTime > 2.0) {
+            ctx->gpuSampleValid = 0;
+            ctx->gpuSampleReason = "stale";
+        } else {
+            ctx->gpuSampleReason = "no_completion";
+        }
+    }
+    ctx->gpuMeterLastBusy = busy;
+    ctx->gpuMeterLastBufs = bufs;
+    ctx->gpuMeterLastWall = now;
 }
 
 static inline BOOL vrrIsHDRFloatFormat(MTLPixelFormat fmt) {
@@ -556,6 +676,363 @@ static BOOL vrrEvaluateDescriptor(MTLRenderPassDescriptor *desc,
     return YES;
 }
 #undef VRR_REJECT
+
+enum {
+    VRR_DIAG_NO_COLOR, VRR_DIAG_NON_2D, VRR_DIAG_MIP, VRR_DIAG_SLICE,
+    VRR_DIAG_PLANE, VRR_DIAG_FORMAT, VRR_DIAG_SIZE, VRR_DIAG_RRM,
+    VRR_DIAG_ARRAY, VRR_DIAG_VISIBILITY, VRR_DIAG_STORE, VRR_DIAG_USAGE,
+    VRR_DIAG_TARGET_SIZE, VRR_DIAG_OTHER_COUNT,
+};
+
+static const char *const kVRRDiagOtherNames[VRR_DIAG_OTHER_COUNT] = {
+    "no_color", "non_2d", "mip", "slice", "plane", "color_format",
+    "attachment_size", "existing_rrm", "array_length", "visibility",
+    "color_store", "render_target_usage", "explicit_target_size",
+};
+
+static void vrrDiagReadAttachment(VRRDiagAttachment *slot, MTLRenderPassAttachmentDescriptor *att) {
+    id<MTLTexture> tex = att.texture;
+    slot->texture = (uintptr_t)(__bridge void *)tex;
+    slot->resolveTexture = (uintptr_t)(__bridge void *)att.resolveTexture;
+    if (!tex && !slot->resolveTexture) return;
+    slot->format = (uint32_t)tex.pixelFormat;
+    slot->type = (uint32_t)tex.textureType;
+    slot->samples = (uint32_t)tex.sampleCount;
+    slot->usage = (uint32_t)tex.usage;
+    slot->storage = (uint32_t)tex.storageMode;
+    slot->surface = tex.iosurface != NULL;
+    slot->width = (uint32_t)tex.width;
+    slot->height = (uint32_t)tex.height;
+    slot->mip = (uint32_t)att.level;
+    slot->slice = (uint32_t)att.slice;
+    slot->plane = (uint32_t)att.depthPlane;
+    slot->load = (uint32_t)att.loadAction;
+    slot->store = (uint32_t)att.storeAction;
+}
+
+static uint32_t vrrDiagTextureOther(const VRRDiagAttachment *att) {
+    uint32_t mask = 0;
+    if (att->type != MTLTextureType2D) mask |= 1u << VRR_DIAG_NON_2D;
+    if (att->mip) mask |= 1u << VRR_DIAG_MIP;
+    if (att->slice) mask |= 1u << VRR_DIAG_SLICE;
+    if (att->plane) mask |= 1u << VRR_DIAG_PLANE;
+    return mask;
+}
+
+static void vrrDiagScan(MTLRenderPassDescriptor *desc, VRRDiagSignature *sig) {
+    VRREligibleInfo info = {0};
+    int first = -1;
+    vrrEvaluateDescriptor(desc, &info, &first);
+    sig->firstReject = first;
+    if (first >= 0) sig->rejectMask = 1u << first;
+    sig->targetW = (uint32_t)desc.renderTargetWidth;
+    sig->targetH = (uint32_t)desc.renderTargetHeight;
+    sig->layers = (uint32_t)desc.renderTargetArrayLength;
+    sig->samples = (uint32_t)desc.defaultRasterSampleCount;
+    sig->hasRRM = desc.rasterizationRateMap != nil;
+    sig->hasVisibility = desc.visibilityResultBuffer != nil;
+
+    if (sig->hasRRM) sig->otherMask |= 1u << VRR_DIAG_RRM;
+    if (sig->layers > 1) sig->otherMask |= 1u << VRR_DIAG_ARRAY;
+    if (sig->hasVisibility) sig->otherMask |= 1u << VRR_DIAG_VISIBILITY;
+    if (sig->samples > 1) sig->rejectMask |= 1u << MADEIRA_VRR_SKIP_MSAA;
+    BOOL allHDR = YES;
+    for (NSUInteger i = 0; i < 8; i++) {
+        MTLRenderPassColorAttachmentDescriptor *color = desc.colorAttachments[i];
+        VRRDiagAttachment *att = &sig->attachments[i];
+        vrrDiagReadAttachment(att, color);
+        if (att->resolveTexture || att->samples > 1) sig->rejectMask |= 1u << MADEIRA_VRR_SKIP_MSAA;
+        if (!att->texture) continue;
+        if (att->load == MTLLoadActionClear) {
+            MTLClearColor c = color.clearColor;
+            att->clear[0] = c.red;
+            att->clear[1] = c.green;
+            att->clear[2] = c.blue;
+            att->clear[3] = c.alpha;
+        }
+        if (sig->mrt++ == 0) {
+            sig->width = att->width;
+            sig->height = att->height;
+        } else if (sig->width != att->width || sig->height != att->height) {
+            sig->otherMask |= 1u << VRR_DIAG_SIZE;
+        }
+        sig->otherMask |= vrrDiagTextureOther(att);
+        if (att->width < 640 || att->height < 360) sig->rejectMask |= 1u << MADEIRA_VRR_SKIP_SMALL;
+        if (att->surface) sig->rejectMask |= 1u << MADEIRA_VRR_SKIP_IOSURF;
+        if (att->load == MTLLoadActionLoad) sig->rejectMask |= 1u << MADEIRA_VRR_SKIP_LOAD;
+        if (!(att->usage & MTLTextureUsageRenderTarget)) sig->otherMask |= 1u << VRR_DIAG_USAGE;
+        if (att->store != MTLStoreActionStore && att->store != MTLStoreActionUnknown)
+            sig->otherMask |= 1u << VRR_DIAG_STORE;
+        if (!vrrIsAllowedColorFormat(att->format)) sig->otherMask |= 1u << VRR_DIAG_FORMAT;
+        if (!vrrIsHDRFloatFormat(att->format)) allHDR = NO;
+    }
+    if (sig->mrt > 2) sig->rejectMask |= 1u << MADEIRA_VRR_SKIP_MRT;
+
+    VRRDiagAttachment *depth = &sig->attachments[8], *stencil = &sig->attachments[9];
+    vrrDiagReadAttachment(depth, desc.depthAttachment);
+    vrrDiagReadAttachment(stencil, desc.stencilAttachment);
+    if (depth->texture && depth->load == MTLLoadActionClear) depth->clear[0] = desc.depthAttachment.clearDepth;
+    if (stencil->texture && stencil->load == MTLLoadActionClear) stencil->clear[0] = desc.stencilAttachment.clearStencil;
+    if (!sig->mrt) {
+        sig->otherMask |= 1u << VRR_DIAG_NO_COLOR;
+        sig->width = depth->width ?: (stencil->width ?: sig->targetW);
+        sig->height = depth->height ?: (stencil->height ?: sig->targetH);
+    }
+    if ((sig->targetW && sig->targetW != sig->width) || (sig->targetH && sig->targetH != sig->height))
+        sig->otherMask |= 1u << VRR_DIAG_TARGET_SIZE;
+    if (!depth->texture) {
+        if (!allHDR) sig->rejectMask |= 1u << MADEIRA_VRR_SKIP_SDR_NODP;
+        if (stencil->texture) sig->rejectMask |= 1u << MADEIRA_VRR_SKIP_STENCIL;
+    } else {
+        if (depth->resolveTexture || depth->samples != 1) sig->rejectMask |= 1u << MADEIRA_VRR_SKIP_MSAA;
+        sig->otherMask |= vrrDiagTextureOther(depth);
+        if (depth->width != sig->width || depth->height != sig->height) sig->otherMask |= 1u << VRR_DIAG_SIZE;
+        if (depth->load == MTLLoadActionLoad) sig->rejectMask |= 1u << MADEIRA_VRR_SKIP_DP_LOAD;
+        if (depth->store != MTLStoreActionDontCare) {
+            if (depth->format != MTLPixelFormatDepth32Float || depth->storage == MTLStorageModeMemoryless ||
+                (depth->store != MTLStoreActionStore && depth->store != MTLStoreActionUnknown))
+                sig->rejectMask |= 1u << MADEIRA_VRR_SKIP_DP_STORE;
+            if (depth->surface) sig->rejectMask |= 1u << MADEIRA_VRR_SKIP_IOSURF;
+            if (!(depth->usage & MTLTextureUsageRenderTarget)) sig->otherMask |= 1u << VRR_DIAG_USAGE;
+        }
+        if (stencil->texture &&
+            (depth->store != MTLStoreActionDontCare || stencil->load == MTLLoadActionLoad ||
+             stencil->store != MTLStoreActionDontCare || stencil->texture != depth->texture ||
+             stencil->mip || stencil->slice || stencil->plane))
+            sig->rejectMask |= 1u << MADEIRA_VRR_SKIP_STENCIL;
+    }
+    if (stencil->resolveTexture ||
+        (stencil->texture && (stencil->samples != 1 || stencil->type != MTLTextureType2D)))
+        sig->rejectMask |= 1u << MADEIRA_VRR_SKIP_MSAA;
+    if (sig->otherMask) sig->rejectMask |= 1u << MADEIRA_VRR_SKIP_OTHER;
+}
+
+static void vrrDiagMaskText(char *out, size_t cap, uint32_t mask, const char *const *names, unsigned count) {
+    size_t used = 0;
+    for (unsigned i = 0; i < count; i++) {
+        if (!(mask & (1u << i))) continue;
+        int n = snprintf(out + used, cap - used, "%s%s", used ? "|" : "", names[i]);
+        if (n < 0 || (size_t)n >= cap - used) return;
+        used += (size_t)n;
+    }
+    if (!used) snprintf(out, cap, "none");
+}
+
+static void vrrDiagAppendAttachment(NSMutableString *line, NSString *prefix, const VRRDiagAttachment *att) {
+    if (!att->texture && !att->resolveTexture) return;
+    // Metal enum values are decimal. Texture addresses identify resources within the capture.
+    [line appendFormat:@" %@={fmt=%u,load=%u,store=%u,type=%u,sampleCount=%u,usage=%u,storage=%u,iosurface=%u,"
+                        "mip=%u,slice=%u,plane=%u,size=%ux%u,id=%llx,resolve=%llx,clear=%g/%g/%g/%g}",
+        prefix, att->format, att->load, att->store, att->type, att->samples, att->usage, att->storage, att->surface,
+        att->mip, att->slice, att->plane, att->width, att->height,
+        (unsigned long long)att->texture, (unsigned long long)att->resolveTexture,
+        att->clear[0], att->clear[1], att->clear[2], att->clear[3]];
+}
+
+static void vrrDiagFlushLocked(VRRDiagnostics *diag, double now, BOOL final) {
+    @autoreleasepool {
+        for (unsigned i = 0; i < diag->signatureCount; i++) {
+            VRRDiagEntry *entry = &diag->signatures[i];
+            if (entry->count == entry->reported) continue;
+            if (!entry->reported) {
+                const VRRDiagSignature *sig = &entry->descriptor;
+                const VRRDiagAttachment *depth = &sig->attachments[8], *stencil = &sig->attachments[9];
+                char rejects[128], other[256];
+                vrrDiagMaskText(rejects, sizeof(rejects), sig->rejectMask, kVRRSkipReasonNames, MADEIRA_VRR_SKIP_COUNT);
+                vrrDiagMaskText(other, sizeof(other), sig->otherMask, kVRRDiagOtherNames, VRR_DIAG_OTHER_COUNT);
+                NSMutableString *line = [NSMutableString stringWithFormat:
+                    @"[vrr-pass] sig=%u frame=%llu cb=%llu ordinal=%u first=%llu count=%llu"
+                     " reject=%s reject_mask=%s other=%s WxH=%ux%u mrt=%u dfmt=%u dload=%u dstore=%u"
+                     " sfmt=%u sload=%u sstore=%u sampleCount=%u explicit=%ux%u arrayLength=%u visibility=%u rrm=%u",
+                    i + 1, entry->frame, entry->cb, entry->ordinal, entry->frame, entry->count,
+                    sig->firstReject < 0 ? "none" : kVRRSkipReasonNames[sig->firstReject], rejects, other,
+                    sig->width, sig->height, sig->mrt, depth->format, depth->load, depth->store,
+                    stencil->format, stencil->load, stencil->store, sig->samples,
+                    sig->targetW, sig->targetH, sig->layers, sig->hasVisibility, sig->hasRRM];
+                for (unsigned j = 0; j < 8; j++) {
+                    const VRRDiagAttachment *color = &sig->attachments[j];
+                    if (!color->texture && !color->resolveTexture) continue;
+                    [line appendFormat:@" cfmt[%u]=%u cload[%u]=%u cstore[%u]=%u",
+                        j, color->format, j, color->load, j, color->store];
+                    vrrDiagAppendAttachment(line, [NSString stringWithFormat:@"c%u", j], color);
+                }
+                vrrDiagAppendAttachment(line, @"depth", depth);
+                vrrDiagAppendAttachment(line, @"stencil", stencil);
+                dprintf(STDERR_FILENO, "%s\n", line.UTF8String);
+            } else {
+                dprintf(STDERR_FILENO, "[vrr-pass] sig=%u count=%llu delta=%llu\n",
+                        i + 1, entry->count, entry->count - entry->reported);
+            }
+            entry->reported = entry->count;
+        }
+        for (unsigned i = 0; i < diag->frameCount; i++) {
+            const VRRDiagFrame *frame = &diag->examples[i];
+            if (diag->reportedFrameCounts[i]) {
+                if (diag->reportedFrameCounts[i] != frame->seen) {
+                    dprintf(STDERR_FILENO, "[vrr-frame] frame=%llu count=%llu delta=%llu\n",
+                            frame->number, frame->seen, frame->seen - diag->reportedFrameCounts[i]);
+                    diag->reportedFrameCounts[i] = frame->seen;
+                }
+                continue;
+            }
+            NSMutableString *line = [NSMutableString stringWithFormat:
+                @"[vrr-frame] frame=%llu first_cb=%llu passes=%u count=%llu sequence=",
+                frame->number, frame->firstCB, frame->count, frame->seen];
+            for (unsigned j = 0; j < frame->count; j++)
+                [line appendFormat:@"%s%u:%u@%u", j ? "," : "", j + 1,
+                    frame->passes[j].signature, frame->passes[j].cb];
+            dprintf(STDERR_FILENO, "%s\n", line.UTF8String);
+            diag->reportedFrameCounts[i] = frame->seen;
+        }
+        dprintf(STDERR_FILENO, "[vrr-frame] diag_frames=%llu signatures=%u representative_frames=%u diag_overflow=%llu final=%d\n",
+                diag->frames, diag->signatureCount, diag->frameCount, diag->overflow, final);
+    }
+    diag->nextFlush = now + 3.0;
+}
+
+static void vrrDiagEndFrameLocked(VRRDiagnostics *diag) {
+    VRRDiagFrame *frame = &diag->current;
+    if (!frame->count && !diag->partial) return;
+    diag->frames++;
+    if (!diag->partial) {
+        unsigned match = 0;
+        for (; match < diag->frameCount; match++) {
+            VRRDiagFrame *example = &diag->examples[match];
+            if (example->count == frame->count &&
+                memcmp(example->passes, frame->passes, frame->count * sizeof(VRRDiagPass)) == 0) {
+                if (diag->frames > 3) example->seen++;
+                break;
+            }
+        }
+        // Retain the first three full frames even when they have the same sequence.
+        if (diag->frames <= 3 || match == diag->frameCount) {
+            if (diag->frameCount < kVRRDiagFrames) {
+                frame->seen = 1;
+                diag->examples[diag->frameCount++] = *frame;
+            } else {
+                diag->overflow++;
+            }
+        }
+    }
+    frame->count = 0;
+    diag->partial = NO;
+}
+
+static void vrrDiagFinishLocked(MadeiraVRRContext *ctx, double now) {
+    if (!ctx || !ctx->diag) return;
+    // The deadline can fall mid-frame. Report its pass counts without
+    // presenting its incomplete sequence as a representative frame.
+    if (ctx->diag->current.count)
+        dprintf(STDERR_FILENO, "[vrr-frame] partial_tail_passes=%u\n", ctx->diag->current.count);
+    vrrDiagFlushLocked(ctx->diag, now, YES);
+    ctx->diagFrames = ctx->diag->frames;
+    free(ctx->diag);
+    ctx->diag = NULL;
+    atomic_store_explicit(&g_vrr_diag_active, 0, memory_order_release);
+}
+
+static int vrrDiagCaptureSeconds(const char *value) {
+    if (!value) return 0;
+    int seconds = 0;
+    for (; *value; value++) {
+        if (*value < '0' || *value > '9') return 0;
+        // Cap as we parse so even very large decimal inputs cannot overflow.
+        seconds = seconds * 10 + (*value - '0');
+        if (seconds > kVRRDiagMaxSeconds) seconds = kVRRDiagMaxSeconds;
+    }
+    if (seconds == 0) return 0;
+    if (seconds == 1) return kVRRDiagDefaultSeconds;
+    return seconds < kVRRDiagMinSeconds ? kVRRDiagMinSeconds : seconds;
+}
+
+void madeira_vrr_begin_diagnostics(void) {
+    // MADEIRA_VRR_DIAG: 0 disables; 1 captures 30 seconds; other positive integers set the duration.
+    int captureSeconds = vrrDiagCaptureSeconds(getenv("MADEIRA_VRR_DIAG"));
+    if (!captureSeconds) return;
+    pthread_mutex_lock(&g_vrr_mu);
+    MadeiraVRRContext *ctx = vrrContextLocked();
+    if (!ctx->diag) {
+        ctx->diag = calloc(1, sizeof(*ctx->diag));
+        if (ctx->diag) ctx->diag->captureSeconds = captureSeconds;
+    }
+    if (ctx->diag) {
+        atomic_store_explicit(&g_vrr_diag_active, 1, memory_order_release);
+    } else {
+        dprintf(STDERR_FILENO, "[vrr-frame] diag_overflow=1 reason=allocation final=1\n");
+    }
+    pthread_mutex_unlock(&g_vrr_mu);
+}
+
+static void vrrDiagRecord(id<MTLCommandBuffer> cb, MTLRenderPassDescriptor *desc) {
+    pthread_mutex_lock(&g_vrr_mu);
+    MadeiraVRRContext *ctx = g_vrr;
+    VRRDiagnostics *diag = ctx ? ctx->diag : NULL;
+    if (!diag) {
+        pthread_mutex_unlock(&g_vrr_mu);
+        return;
+    }
+    double now = vrrNow();
+    if (!diag->deadline) {
+        diag->deadline = now + diag->captureSeconds;
+        diag->nextFlush = now + 3.0;
+        uint64_t session = ++g_vrr_diag_session;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)diag->captureSeconds * NSEC_PER_SEC),
+                       dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            pthread_mutex_lock(&g_vrr_mu);
+            if (session == g_vrr_diag_session) vrrDiagFinishLocked(g_vrr, vrrNow());
+            pthread_mutex_unlock(&g_vrr_mu);
+        });
+        dprintf(STDERR_FILENO, "[vrr-frame] capture_seconds=%d signature_capacity=%d frame_capacity=%d ordinal_capacity=%d\n",
+                diag->captureSeconds, kVRRDiagSignatures, kVRRDiagFrames, kVRRDiagFramePasses);
+    }
+    if (now >= diag->deadline) {
+        vrrDiagFinishLocked(ctx, now);
+        pthread_mutex_unlock(&g_vrr_mu);
+        return;
+    }
+    uintptr_t cbKey = (uintptr_t)(__bridge void *)cb;
+    if (diag->cbKey != cbKey) {
+        diag->cbKey = cbKey;
+        diag->cbNumber++;
+    }
+    VRRDiagFrame *frame = &diag->current;
+    if (frame->count == 0) {
+        frame->firstCB = diag->cbNumber;
+        frame->number = diag->frames + 1;
+    }
+    VRRDiagSignature signature;
+    memset(&signature, 0, sizeof(signature));
+    vrrDiagScan(desc, &signature);
+    uint64_t hash = 14695981039346656037ull;
+    const unsigned char *bytes = (const unsigned char *)&signature;
+    for (size_t i = 0; i < sizeof(signature); i++) hash = (hash ^ bytes[i]) * 1099511628211ull;
+    unsigned slot = (unsigned)hash & (kVRRDiagHashSlots - 1);
+    while (diag->signatureSlots[slot]) {
+        unsigned found = diag->signatureSlots[slot] - 1;
+        if (!memcmp(&diag->signatures[found].descriptor, &signature, sizeof(signature))) break;
+        slot = (slot + 1) & (kVRRDiagHashSlots - 1);
+    }
+    unsigned index = diag->signatureSlots[slot] ? diag->signatureSlots[slot] - 1 : diag->signatureCount;
+    if (index == diag->signatureCount && index < kVRRDiagSignatures) {
+        VRRDiagEntry *entry = &diag->signatures[diag->signatureCount++];
+        diag->signatureSlots[slot] = (uint16_t)(index + 1);
+        memcpy(&entry->descriptor, &signature, sizeof(signature));
+        entry->frame = frame->number;
+        entry->cb = diag->cbNumber;
+        entry->ordinal = frame->count + 1;
+    }
+    if (index < diag->signatureCount) diag->signatures[index].count++;
+    else diag->overflow++;
+    if (frame->count < kVRRDiagFramePasses && index < diag->signatureCount &&
+        diag->cbNumber - frame->firstCB <= UINT16_MAX) {
+        frame->passes[frame->count++] = (VRRDiagPass){ (uint16_t)(index + 1), (uint16_t)(diag->cbNumber - frame->firstCB) };
+    } else {
+        diag->partial = YES;
+        diag->overflow++;
+    }
+    if (now >= diag->nextFlush) vrrDiagFlushLocked(diag, now, NO);
+    pthread_mutex_unlock(&g_vrr_mu);
+}
 
 static MadeiraVRRRateEntry *vrrGetOrBuildRateEntryLocked(MadeiraVRRContext *ctx,
                                                          id<MTLDevice> dev,
@@ -817,7 +1294,7 @@ static MadeiraVRRPipelineCache *vrrEnsurePipelineCacheLocked(MadeiraVRRContext *
     NSError *err = nil;
     id<MTLLibrary> lib = [dev newLibraryWithSource:@(kMadeiraVRRMSL) options:opts error:&err];
     if (!lib) {
-        fprintf(stderr, "[vrr] failed to compile resolve shader: %s\n",
+        dprintf(STDERR_FILENO, "[vrr] failed to compile resolve shader: %s\n",
                 err.localizedDescription.UTF8String ?: "unknown");
         return nil;
     }
@@ -854,7 +1331,7 @@ static id<MTLRenderPipelineState> vrrGetResolvePSOLocked(MadeiraVRRContext *ctx,
     NSError *err = nil;
     id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
     if (!pso) {
-        fprintf(stderr, "[vrr] failed to create resolve PSO for fmt %lu: %s\n",
+        dprintf(STDERR_FILENO, "[vrr] failed to create resolve PSO for fmt %lu: %s\n",
                 (unsigned long)fmt, err.localizedDescription.UTF8String ?: "unknown");
         return nil;
     }
@@ -876,7 +1353,7 @@ static MadeiraVRRPipelineCache *vrrGetDepthResolveCacheLocked(MadeiraVRRContext 
         NSError *err = nil;
         id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
         if (!pso) {
-            fprintf(stderr, "[vrr] failed to create depth resolve PSO: %s\n",
+            dprintf(STDERR_FILENO, "[vrr] failed to create depth resolve PSO: %s\n",
                     err.localizedDescription.UTF8String ?: "unknown");
             return nil;
         }
@@ -924,23 +1401,25 @@ static void vrrReleasePassSlotsLocked(MadeiraVRRContext *ctx, MadeiraVRRActivePa
 }
 
 static void vrrMaybeLogLocked(MadeiraVRRContext *ctx, int mode, int activeRate, double now, BOOL sleeping) {
-    double interval = sleeping ? 15.0 : 5.0;
-    if (now - ctx->lastLogTime < interval) return;
-    uint64_t skipped = atomic_load_explicit(&g_vrr_total_skipped, memory_order_relaxed);
-    if (ctx->totalPasses == 0 && skipped == 0) return;
+    if (now - ctx->lastLogTime < 5.0) return;
     ctx->lastLogTime = now;
 
     const char *topName = NULL;
-    uint64_t topCount = 0;
+    uint64_t topCount = 0, skipped = 0;
+    unsigned long long skip[MADEIRA_VRR_SKIP_COUNT], delta[MADEIRA_VRR_SKIP_COUNT];
     for (int i = 0; i < MADEIRA_VRR_SKIP_COUNT; i++) {
         uint64_t c = atomic_load_explicit(&g_vrr_skip_reasons[i], memory_order_relaxed);
+        skip[i] = c;
+        skipped += c;
+        delta[i] = c - ctx->lastLoggedSkips[i];
+        ctx->lastLoggedSkips[i] = c;
         if (c > topCount) {
             topCount = c;
             topName = kVRRSkipReasonNames[i];
         }
     }
 
-    char suffix[96];
+    char suffix[768];
     suffix[0] = '\0';
     size_t pos = 0;
     if (sleeping) {
@@ -953,31 +1432,36 @@ static void vrrMaybeLogLocked(MadeiraVRRContext *ctx, int mode, int activeRate, 
         if (n > 0 && (size_t)n < sizeof(suffix) - pos) pos += (size_t)n;
     }
 
-    if (suffix[0] != '\0') {
-        fprintf(stderr,
-                "[vrr] mode=%d rate=%d%% passes=%llu skipped=%llu resolve_ms=%.2f gpu_pct=%.0f sw=%llu%s\n",
-                mode, activeRate,
-                (unsigned long long)ctx->totalPasses,
-                (unsigned long long)skipped,
-                ctx->resolveMsEma,
-                ctx->gpuPctEma >= 0.0 ? ctx->gpuPctEma : 0.0,
-                (unsigned long long)ctx->autoSwitches,
-                suffix);
-    } else {
-        fprintf(stderr,
-                "[vrr] mode=%d rate=%d%% passes=%llu skipped=%llu resolve_ms=%.2f gpu_pct=%.0f sw=%llu\n",
-                mode, activeRate,
-                (unsigned long long)ctx->totalPasses,
-                (unsigned long long)skipped,
-                ctx->resolveMsEma,
-                ctx->gpuPctEma >= 0.0 ? ctx->gpuPctEma : 0.0,
-                (unsigned long long)ctx->autoSwitches);
-    }
+    char raw[16] = "na";
+    if (ctx->gpuSampleValid) snprintf(raw, sizeof(raw), "%.0f", ctx->gpuRawPct);
+    // The legacy numeric fields carry the CPU resolve EMA and GPU load.
+    // gpu_valid distinguishes the GPU placeholder from a measured zero.
+    dprintf(STDERR_FILENO,
+            "[vrr] mode=%d rate=%d%% passes=%llu skipped=%llu resolve_ms=%.2f gpu_pct=%.0f sw=%llu%s"
+            " gpu_raw=%s gpu_valid=%d gpu_age_ms=%.0f meter_req=%d meter_symbols=%d meter_dbufs=%llu meter_dt_ms=%.0f"
+            " meter_reason=%s resolve_cpu_ms=%.2f eligible=%llu intercepted=%llu physical_area_pct=%.1f"
+            " sleep_fast_frames=%llu diag_frames=%llu"
+            " skip_mrt=%llu skip_small=%llu skip_iosurf=%llu skip_load=%llu skip_sdr_nodp=%llu"
+            " skip_dp_store=%llu skip_dp_load=%llu skip_stencil=%llu skip_msaa=%llu skip_other=%llu rt_fail=%llu"
+            " skip_delta=%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
+            mode, activeRate, (unsigned long long)ctx->totalPasses, (unsigned long long)skipped,
+            ctx->resolveMsEma, ctx->gpuSampleValid ? ctx->gpuPctEma : 0.0,
+            (unsigned long long)ctx->autoSwitches, suffix, raw, ctx->gpuSampleValid,
+            ctx->gpuLastValidTime > 0.0 ? (now - ctx->gpuLastValidTime) * 1000.0 : -1.0,
+            ctx->gpuMeterActive, ctx->gpuMeterSymbols, (unsigned long long)ctx->gpuMeterDeltaBufs,
+            ctx->gpuMeterDt * 1000.0, ctx->gpuSampleReason ?: "baseline", ctx->resolveMsEma,
+            (unsigned long long)ctx->totalEligible, (unsigned long long)ctx->totalPasses, ctx->physicalAreaPct,
+            (unsigned long long)atomic_load_explicit(&g_vrr_sleep_fast_frames, memory_order_relaxed),
+            (unsigned long long)(ctx->diag ? ctx->diag->frames : ctx->diagFrames),
+            skip[0], skip[1], skip[2], skip[3], skip[4], skip[5], skip[6], skip[7], skip[8], skip[9],
+            (unsigned long long)ctx->runtimeFailures,
+            delta[0], delta[1], delta[2], delta[3], delta[4], delta[5], delta[6], delta[7], delta[8], delta[9]);
 }
 
 static void vrrStepFrameLocked(MadeiraVRRContext *ctx, double now) {
     int mode = vrrCurrentMode();
     uint64_t passesThisFrame = atomic_exchange_explicit(&g_vrr_frame_eligible_passes, 0, memory_order_relaxed);
+    ctx->totalEligible += passesThisFrame;
     int hadEligible = (passesThisFrame > 0) ? 1 : 0;
     atomic_store_explicit(&g_vrr_hud_passes, (int)(passesThisFrame > 9999 ? 9999 : passesThisFrame), memory_order_relaxed);
 
@@ -988,61 +1472,35 @@ static void vrrStepFrameLocked(MadeiraVRRContext *ctx, double now) {
         return;
     }
 
+    vrrSyncMeterLocked(ctx, mode);
+    vrrUpdateGpuSampleLocked(ctx, now);
+
     int activeRate = 100;
     BOOL sleeping = NO;
     if (mode == MADEIRA_VRR_MODE_BALANCED) {
-        vrrSyncMeterLocked(ctx, mode);
         atomic_store_explicit(&g_vrr_hud_sleeping, 0, memory_order_relaxed);
         activeRate = 85;
     } else if (mode == MADEIRA_VRR_MODE_PERFORMANCE) {
-        vrrSyncMeterLocked(ctx, mode);
         atomic_store_explicit(&g_vrr_hud_sleeping, 0, memory_order_relaxed);
         activeRate = 75;
     } else { // MADEIRA_VRR_MODE_AUTO
         if (ctx->autoState.sleeping && !hadEligible) {
-            vrrSyncMeterLocked(ctx, mode);
             atomic_store_explicit(&g_vrr_hud_sleeping, 1, memory_order_relaxed);
             atomic_store_explicit(&g_vrr_active_rate_pct, 100, memory_order_relaxed);
             vrrMaybeLogLocked(ctx, mode, 100, now, YES);
             return;
         }
-        vrrSyncMeterLocked(ctx, mode);
-        double busy = 0.0;
-        uint64_t bufs = 0;
-        if (vrrSampleGpuMeter(&busy, &bufs)) {
-            if (ctx->gpuMeterLastWall > 0.0) {
-                double wallDt = now - ctx->gpuMeterLastWall;
-                if (wallDt >= 0.20) {
-                    if (bufs > ctx->gpuMeterLastBufs) {
-                        double used = busy - ctx->gpuMeterLastBusy;
-                        if (used < 0.0) used = 0.0;
-                        double pct = (used / wallDt) * 100.0;
-                        if (pct > 100.0) pct = 100.0;
-                        ctx->gpuPctEma = (ctx->gpuPctEma >= 0.0)
-                            ? (ctx->gpuPctEma * 0.65 + pct * 0.35) : pct;
-                    }
-                    ctx->gpuMeterLastBusy = busy;
-                    ctx->gpuMeterLastBufs = bufs;
-                    ctx->gpuMeterLastWall = now;
-                }
-            } else {
-                ctx->gpuMeterLastBusy = busy;
-                ctx->gpuMeterLastBufs = bufs;
-                ctx->gpuMeterLastWall = now;
-            }
-        }
         int thermal = atomic_load_explicit(&g_vrr_thermal_state, memory_order_relaxed);
         int prevRate = ctx->autoState.initialized ? ctx->autoState.rate_pct : 100;
-        activeRate = madeira_vrr_auto_step(&ctx->autoState, ctx->gpuPctEma, thermal,
+        activeRate = madeira_vrr_auto_step(&ctx->autoState, ctx->gpuSampleValid ? ctx->gpuPctEma : -1.0, thermal,
                                            hadEligible, now, 1.5);
         if (activeRate != prevRate) {
             ctx->autoSwitches++;
-            fprintf(stderr, "[vrr] auto switch %d%% -> %d%% (gpu=%.0f%% thermal=%s)\n",
+            dprintf(STDERR_FILENO, "[vrr] auto switch %d%% -> %d%% (gpu=%.0f%% thermal=%s)\n",
                     prevRate, activeRate,
                     ctx->gpuPctEma >= 0.0 ? ctx->gpuPctEma : 0.0,
                     vrrThermalName(thermal));
         }
-        vrrSyncMeterLocked(ctx, mode);
         sleeping = ctx->autoState.sleeping ? YES : NO;
         atomic_store_explicit(&g_vrr_hud_sleeping, sleeping ? 1 : 0, memory_order_relaxed);
     }
@@ -1050,6 +1508,24 @@ static void vrrStepFrameLocked(MadeiraVRRContext *ctx, double now) {
     atomic_store_explicit(&g_vrr_active_rate_pct, activeRate, memory_order_relaxed);
     vrrMaybeLogLocked(ctx, mode, activeRate, now, sleeping);
 }
+
+#ifdef MADEIRA_VRR_HOST_TEST
+void madeira_vrr_test_step(double now, MadeiraVRRMeterTest *out) {
+    pthread_mutex_lock(&g_vrr_mu);
+    MadeiraVRRContext *ctx = vrrContextLocked();
+    vrrStepFrameLocked(ctx, now);
+    *out = (MadeiraVRRMeterTest){
+        .ema = ctx->gpuPctEma,
+        .raw = ctx->gpuRawPct,
+        .valid = ctx->gpuSampleValid,
+        .symbols = ctx->gpuMeterSymbols,
+        .request = ctx->gpuMeterActive,
+        .sleeping = ctx->autoState.sleeping,
+        .reason = ctx->gpuSampleReason,
+    };
+    pthread_mutex_unlock(&g_vrr_mu);
+}
+#endif
 
 // ---- Public C / Swift runtime controls ----
 
@@ -1081,9 +1557,9 @@ void madeira_vrr_hud_status(MadeiraVRRHUDStatus *out) {
 void madeira_vrr_get_stats(MadeiraVRRStats *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
-    out->total_skipped = atomic_load_explicit(&g_vrr_total_skipped, memory_order_relaxed);
     for (int i = 0; i < MADEIRA_VRR_SKIP_COUNT; i++) {
         out->skip_counts[i] = atomic_load_explicit(&g_vrr_skip_reasons[i], memory_order_relaxed);
+        out->total_skipped += out->skip_counts[i];
     }
     out->present_frames = atomic_load_explicit(&g_vrr_present_frame, memory_order_relaxed);
     out->saw_present = atomic_load_explicit(&g_vrr_saw_present, memory_order_relaxed);
@@ -1096,14 +1572,21 @@ void madeira_vrr_get_stats(MadeiraVRRStats *out) {
     pthread_mutex_unlock(&g_vrr_mu);
 }
 
-void madeira_vrr_set_live_mode(int mode) {
+static int vrrApplyMode(int mode, BOOL setLive) {
     vrrEnsureObservers();
     int clamped = mode < 0 ? -1 : (mode > 3 ? 3 : mode);
-    atomic_store_explicit(&g_vrr_env_mode_cache, -1, memory_order_relaxed);
-    atomic_store_explicit(&g_vrr_live_mode, clamped, memory_order_relaxed);
-    int eff = vrrCurrentMode();
     pthread_mutex_lock(&g_vrr_mu);
+    int previous = vrrCurrentMode();
+    atomic_store_explicit(&g_vrr_env_mode_cache, -1, memory_order_relaxed);
+    if (setLive) atomic_store_explicit(&g_vrr_live_mode, clamped, memory_order_relaxed);
+    int eff = vrrCurrentMode();
     MadeiraVRRContext *ctx = vrrContextLocked();
+    if (previous != eff || clamped < 0) {
+        vrrResetGpuSampleLocked(ctx);
+        if (eff == MADEIRA_VRR_MODE_AUTO) {
+            ctx->autoState = (MadeiraVRRAutoState){ .rate_pct = 100 };
+        }
+    }
     if (eff == MADEIRA_VRR_MODE_OFF) {
         atomic_store_explicit(&g_vrr_active_rate_pct, 100, memory_order_relaxed);
         atomic_store_explicit(&g_vrr_hud_sleeping, 0, memory_order_relaxed);
@@ -1123,6 +1606,15 @@ void madeira_vrr_set_live_mode(int mode) {
     }
     vrrSyncMeterLocked(ctx, eff);
     pthread_mutex_unlock(&g_vrr_mu);
+    return eff;
+}
+
+void madeira_vrr_set_live_mode(int mode) {
+    vrrApplyMode(mode, YES);
+}
+
+int madeira_vrr_refresh_launch_mode(void) {
+    return vrrApplyMode(-1, NO);
 }
 
 void madeira_vrr_release_memory(void) {
@@ -1148,6 +1640,9 @@ void madeira_vrr_release_memory(void) {
 }
 
 void madeira_vrr_reset_session(void) {
+    pthread_mutex_lock(&g_vrr_mu);
+    vrrDiagFinishLocked(g_vrr, vrrNow());
+    g_vrr_diag_session++;
     atomic_store_explicit(&g_vrr_live_mode, -1, memory_order_relaxed);
     atomic_store_explicit(&g_vrr_env_mode_cache, -1, memory_order_relaxed);
     atomic_store_explicit(&g_vrr_active_rate_pct, 100, memory_order_relaxed);
@@ -1157,11 +1652,10 @@ void madeira_vrr_reset_session(void) {
     atomic_store_explicit(&g_vrr_meter_active, 0, memory_order_relaxed);
     atomic_store_explicit(&g_vrr_present_frame, 0, memory_order_relaxed);
     atomic_store_explicit(&g_vrr_frame_eligible_passes, 0, memory_order_relaxed);
-    atomic_store_explicit(&g_vrr_total_skipped, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_vrr_sleep_fast_frames, 0, memory_order_relaxed);
     for (int i = 0; i < MADEIRA_VRR_SKIP_COUNT; i++) {
         atomic_store_explicit(&g_vrr_skip_reasons[i], 0, memory_order_relaxed);
     }
-    pthread_mutex_lock(&g_vrr_mu);
     if (g_vrr) {
         [g_vrr->activePasses removeAllObjects];
         atomic_store_explicit(&g_vrr_active_encoders, 0, memory_order_relaxed);
@@ -1172,11 +1666,13 @@ void madeira_vrr_reset_session(void) {
         g_vrr->pipeCache = nil;
         memset(&g_vrr->autoState, 0, sizeof(g_vrr->autoState));
         g_vrr->autoState.rate_pct = 100;
-        g_vrr->gpuMeterLastBusy = 0.0;
-        g_vrr->gpuMeterLastBufs = 0;
-        g_vrr->gpuMeterLastWall = 0.0;
-        g_vrr->gpuPctEma = -1.0;
+        vrrResetGpuSampleLocked(g_vrr);
         g_vrr->totalPasses = 0;
+        g_vrr->totalEligible = 0;
+        g_vrr->diagFrames = 0;
+        g_vrr->runtimeFailures = 0;
+        g_vrr->physicalAreaPct = 0.0;
+        memset(g_vrr->lastLoggedSkips, 0, sizeof(g_vrr->lastLoggedSkips));
         g_vrr->totalDepthResolves = 0;
         g_vrr->autoSwitches = 0;
         g_vrr->resolveMsEma = 0.0;
@@ -1194,6 +1690,8 @@ int madeira_vrr_prepare_render_pass(id<MTLCommandBuffer> cb,
                                     MTLRenderPassDescriptor *desc,
                                     void *out_token_buf,
                                     size_t token_cap) {
+    if (__builtin_expect(atomic_load_explicit(&g_vrr_diag_active, memory_order_acquire), 0) && cb && desc)
+        vrrDiagRecord(cb, desc);
     int mode = vrrCurrentMode();
     if (mode == MADEIRA_VRR_MODE_OFF) return 0;
 
@@ -1259,7 +1757,7 @@ int madeira_vrr_prepare_render_pass(id<MTLCommandBuffer> cb,
 
     MadeiraVRRRateEntry *rateEntry = vrrGetOrBuildRateEntryLocked(ctx, dev, elig.logicalW, elig.logicalH, ratePct);
     if (!rateEntry) {
-        vrrRecordSkip(MADEIRA_VRR_SKIP_OTHER);
+        ctx->runtimeFailures++;
         pthread_mutex_unlock(&g_vrr_mu);
         return 0;
     }
@@ -1268,7 +1766,7 @@ int madeira_vrr_prepare_render_pass(id<MTLCommandBuffer> cb,
     id<MTLTexture> shadow0 = vrrAcquireShadowColorLocked(
         ctx, dev, rateEntry.physW, rateEntry.physH, elig.origColor[0].pixelFormat, nil, &poolIdx0);
     if (!shadow0) {
-        vrrRecordSkip(MADEIRA_VRR_SKIP_OTHER);
+        ctx->runtimeFailures++;
         pthread_mutex_unlock(&g_vrr_mu);
         return 0;
     }
@@ -1277,7 +1775,7 @@ int madeira_vrr_prepare_render_pass(id<MTLCommandBuffer> cb,
         shadow1 = vrrAcquireShadowColorLocked(
             ctx, dev, rateEntry.physW, rateEntry.physH, elig.origColor[1].pixelFormat, shadow0, &poolIdx1);
         if (!shadow1) {
-            vrrRecordSkip(MADEIRA_VRR_SKIP_OTHER);
+            ctx->runtimeFailures++;
             pthread_mutex_unlock(&g_vrr_mu);
             return 0;
         }
@@ -1293,7 +1791,7 @@ int madeira_vrr_prepare_render_pass(id<MTLCommandBuffer> cb,
                 ctx, dev, rateEntry.physW, rateEntry.physH, elig.origDepth.pixelFormat);
         }
         if (!shadowDepth) {
-            vrrRecordSkip(MADEIRA_VRR_SKIP_OTHER);
+            ctx->runtimeFailures++;
             pthread_mutex_unlock(&g_vrr_mu);
             return 0;
         }
@@ -1345,6 +1843,8 @@ int madeira_vrr_prepare_render_pass(id<MTLCommandBuffer> cb,
     memcpy(out_token_buf, &tok, sizeof(tok));
 
     ctx->totalPasses++;
+    ctx->physicalAreaPct = 100.0 * ((double)rateEntry.physW * rateEntry.physH) /
+                          ((double)elig.logicalW * elig.logicalH);
     pthread_mutex_unlock(&g_vrr_mu);
     return 1;
 }
@@ -1352,7 +1852,13 @@ int madeira_vrr_prepare_render_pass(id<MTLCommandBuffer> cb,
 void madeira_vrr_register_encoder(id<MTLRenderCommandEncoder> enc,
                                   id<MTLCommandBuffer> cb,
                                   const void *token_buf) {
-    if (!enc || !cb || !token_buf) return;
+    if (!cb || !token_buf) return;
+    if (!enc) {
+        pthread_mutex_lock(&g_vrr_mu);
+        if (g_vrr) g_vrr->runtimeFailures++;
+        pthread_mutex_unlock(&g_vrr_mu);
+        return;
+    }
     MadeiraVRRPassToken tok;
     memcpy(&tok, token_buf, sizeof(tok));
     if (tok.magic != VRR_TOKEN_MAGIC || tok.colorCount == 0 || tok.colorCount > 2) return;
@@ -1488,15 +1994,23 @@ void madeira_vrr_after_end_encoding(id<MTLCommandEncoder> enc) {
     BOOL skips[2] = {pass.skipResolve0, pass.skipResolve1};
     BOOL didResolve = NO;
     BOOL didDepthResolve = NO;
+    unsigned failures = 0;
 
     for (uint32_t k = 0; k < pass.colorCount; k++) {
-        if (skips[k] || !psos[k] || !origs[k] || !shadows[k]) continue;
+        if (skips[k]) continue;
+        if (!psos[k] || !origs[k] || !shadows[k]) {
+            failures++;
+            continue;
+        }
         MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
         rp.colorAttachments[0].texture = origs[k];
         rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
         rp.colorAttachments[0].storeAction = MTLStoreActionStore;
         id<MTLRenderCommandEncoder> renc = [pass.cb renderCommandEncoderWithDescriptor:rp];
-        if (!renc) continue;
+        if (!renc) {
+            failures++;
+            continue;
+        }
         [renc setLabel:@"MadeiraVRRResolve"];
         [renc setRenderPipelineState:psos[k]];
         [renc setViewport:vp];
@@ -1529,11 +2043,13 @@ void madeira_vrr_after_end_encoding(id<MTLCommandEncoder> enc) {
             didDepthResolve = YES;
         }
     }
+    if (pass.needsDepthResolve && !pass.skipDepthResolve && !didDepthResolve) failures++;
     double resolveMs = didResolve ? (vrrNow() - t0) * 1000.0 : 0.0;
 
     pthread_mutex_lock(&g_vrr_mu);
     if (g_vrr) {
         vrrReleasePassSlotsLocked(g_vrr, pass);
+        g_vrr->runtimeFailures += failures;
         if (didDepthResolve) g_vrr->totalDepthResolves++;
         if (didResolve) {
             g_vrr->resolveMsEma = (g_vrr->resolveMsEma > 0.0)
@@ -1548,16 +2064,21 @@ void madeira_vrr_on_present(id<MTLCommandBuffer> cb) {
     if (atomic_load_explicit(&g_vrr_saw_present, memory_order_relaxed) == 0) {
         atomic_store_explicit(&g_vrr_saw_present, 1, memory_order_relaxed);
     }
-    atomic_fetch_add_explicit(&g_vrr_present_frame, 1, memory_order_relaxed);
+    uint64_t frame = atomic_fetch_add_explicit(&g_vrr_present_frame, 1, memory_order_relaxed);
+    if (atomic_load_explicit(&g_vrr_hud_sleeping, memory_order_relaxed) &&
+        (frame & (MADEIRA_VRR_SLEEP_PROBE_INTERVAL - 1)))
+        atomic_fetch_add_explicit(&g_vrr_sleep_fast_frames, 1, memory_order_relaxed);
 
     int mode = vrrCurrentMode();
-    if (mode == MADEIRA_VRR_MODE_OFF) return;
+    int diagnostic = atomic_load_explicit(&g_vrr_diag_active, memory_order_acquire);
+    if (mode == MADEIRA_VRR_MODE_OFF && !diagnostic) return;
     vrrEnsureObservers();
     double now = vrrNow();
     pthread_mutex_lock(&g_vrr_mu);
     MadeiraVRRContext *ctx = vrrContextLocked();
     ctx->sawPresent = YES;
     ctx->lastPresentTime = now;
+    if (ctx->diag) vrrDiagEndFrameLocked(ctx->diag);
     vrrStepFrameLocked(ctx, now);
     pthread_mutex_unlock(&g_vrr_mu);
 }
@@ -1565,6 +2086,12 @@ void madeira_vrr_on_present(id<MTLCommandBuffer> cb) {
 void madeira_vrr_on_commit(id<MTLCommandBuffer> cb) {
     if (!cb) return;
     int active = atomic_load_explicit(&g_vrr_active_encoders, memory_order_acquire);
+    if (__builtin_expect(atomic_load_explicit(&g_vrr_diag_active, memory_order_acquire), 0)) {
+        pthread_mutex_lock(&g_vrr_mu);
+        if (g_vrr && g_vrr->diag && g_vrr->diag->cbKey == (uintptr_t)(__bridge void *)cb)
+            g_vrr->diag->cbKey = 0;
+        pthread_mutex_unlock(&g_vrr_mu);
+    }
     if (active == 0 && atomic_load_explicit(&g_vrr_saw_present, memory_order_relaxed) != 0) {
         return;
     }

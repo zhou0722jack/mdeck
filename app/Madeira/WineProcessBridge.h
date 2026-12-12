@@ -5,11 +5,24 @@
 extern "C" {
 #endif
 
-// Start Wine process initialization on a background thread.
-// Must be called AFTER wineserver is running.
-// prefix_path: path to the Wine prefix directory
+typedef enum {
+    MADEIRA_GRAPHICS_PROFILE_NONE = 0,
+    MADEIRA_GRAPHICS_PROFILE_STEAM_BASE,
+    MADEIRA_GRAPHICS_PROFILE_GAME,
+} MadeiraGraphicsProfileSource;
+
+typedef struct {
+    // -1 inherits configuration, 0 is an explicit Off.
+    int vrr_entry, fg_entry;
+    int vrr_profile_source, fg_profile_source;
+} MadeiraGraphicsLaunch;
+
+typedef void (^MadeiraGraphicsResolved)(int vrr, int fg);
+// Start Wine on a background thread after wineserver is running.
+// The optional resolution callback runs on that thread before the guest starts.
 // Returns 0 on success, -1 on error.
-int wine_process_start(const char *prefix_path);
+int wine_process_start(const char *prefix_path, MadeiraGraphicsLaunch graphics,
+                       MadeiraGraphicsResolved resolved);
 
 /* Guest stdin. -1 until the pipe is enabled via Documents/madeira-stdin.txt. */
 extern int madeira_stdin_master;

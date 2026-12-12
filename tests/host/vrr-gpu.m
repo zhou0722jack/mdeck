@@ -17,6 +17,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
 
 static const char *const kTestShaders =
     "#include <metal_stdlib>\n"
@@ -495,6 +497,172 @@ static void testWhitelistRejections(id<MTLDevice> dev, id<MTLCommandQueue> q) {
     printf("PASS: all 16 Tier-1/Tier-2 whitelist rejections + all 10 atomic skip-reason buckets verified\n");
 }
 
+static double fakeBusy;
+static uint64_t fakeBuffers;
+static BOOL fakeSymbols = YES;
+static int fakeRequest;
+
+BOOL madeira_vrr_test_read_meter(double *busy, uint64_t *buffers) {
+    *busy = fakeBusy;
+    *buffers = fakeBuffers;
+    return fakeSymbols;
+}
+
+void madeira_fg_set_vrr_gpu_meter(int enabled) {
+    fakeRequest = enabled;
+}
+
+static void testStderrError(id<MTLDevice> device) {
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.renderTargetWidth = 800;
+    rp.renderTargetHeight = 600;
+
+    // The parent sends stderr to a log file. Keep that descriptor open while
+    // making the stderr FILE record a genuine Darwin write error.
+    int logfd = dup(STDERR_FILENO);
+    assert(logfd >= 0);
+    setbuf(stderr, NULL);
+    assert(close(STDERR_FILENO) == 0);
+    assert(fputs("write to closed stderr\n", stderr) == EOF);
+    assert(ferror(stderr));
+    assert(dup2(logfd, STDERR_FILENO) == STDERR_FILENO);
+    assert(close(logfd) == 0);
+    assert(setvbuf(stderr, NULL, _IOLBF, 0) == 0);
+    assert(ferror(stderr));
+    // The bytes can reach disk with line buffering even when fprintf reports
+    // the outstanding error. The parent checks the bytes for every stage.
+    fprintf(stderr, "[stderr-test] line-buffered %d\n", 133);
+    setbuf(stderr, NULL);
+    assert(ferror(stderr));
+    assert(fprintf(stderr, "[stderr-test] lost %d\n", 133) == -1);
+
+    // Call the real VRR log paths with stderr's error still set.
+    madeira_vrr_reset_session();
+    madeira_vrr_set_live_mode(MADEIRA_VRR_MODE_PERFORMANCE);
+    setenv("MADEIRA_VRR_DIAG", "1", 1);
+    madeira_vrr_begin_diagnostics();
+    uint8_t token[256];
+    assert(!madeira_vrr_prepare_render_pass(cb, rp, token, sizeof(token)));
+    madeira_vrr_on_present(cb);
+    struct timespec now;
+    assert(clock_gettime(CLOCK_MONOTONIC, &now) == 0);
+    MadeiraVRRMeterTest meter;
+    madeira_vrr_test_step(now.tv_sec + now.tv_nsec * 1e-9 + 6.0, &meter);
+    madeira_vrr_reset_session();
+    unsetenv("MADEIRA_VRR_DIAG");
+    assert(ferror(stderr));
+
+    clearerr(stderr);
+    assert(!ferror(stderr));
+    assert(fprintf(stderr, "[stderr-test] recovered %d\n", 133) > 0);
+}
+
+static void testMeterWindows(void) {
+    madeira_vrr_reset_session();
+    madeira_vrr_set_live_mode(MADEIRA_VRR_MODE_AUTO);
+    MadeiraVRRMeterTest meter;
+    double now = 100.0;
+    for (unsigned frame = 0; frame < 120; frame++) {
+        now += 0.05;
+        fakeBusy += frame < 60 ? 0.008 : 0.045;
+        fakeBuffers++;
+        madeira_vrr_test_step(now, &meter);
+        assert(fakeRequest == 1);
+    }
+    assert(meter.sleeping && meter.valid && meter.ema > 85.0);
+    const int modes[] = {3, 2, 1};
+    for (unsigned i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+        madeira_vrr_set_live_mode(modes[i]);
+        madeira_vrr_test_step(now += 0.1, &meter);
+        assert(!meter.valid && meter.ema < 0.0 && meter.request);
+        if (modes[i] == MADEIRA_VRR_MODE_AUTO) assert(!meter.sleeping);
+        fakeBusy += 0.08;
+        fakeBuffers++;
+        madeira_vrr_test_step(now += 0.25, &meter);
+        assert(meter.valid && fabs(meter.ema - 32.0) < 0.02 && meter.ema == meter.raw);
+    }
+    madeira_vrr_test_step(now += 2.25, &meter);
+    assert(!meter.valid && !strcmp(meter.reason, "stale"));
+    fakeBusy = 0;
+    fakeBuffers = 0;
+    madeira_vrr_test_step(now += 0.25, &meter);
+    assert(!meter.valid && !strcmp(meter.reason, "counter_reset"));
+    fakeBusy = 0.2;
+    fakeBuffers = 1;
+    madeira_vrr_test_step(now += 0.25, &meter);
+    assert(meter.valid && fabs(meter.ema - 80.0) < 0.02);
+    madeira_vrr_test_step(now -= 1.0, &meter);
+    assert(!meter.valid && !strcmp(meter.reason, "clock_reset"));
+    fakeSymbols = NO;
+    madeira_vrr_test_step(now += 0.25, &meter);
+    assert(!meter.valid && !meter.symbols && !strcmp(meter.reason, "symbols"));
+    madeira_vrr_reset_session();
+    assert(fakeRequest == 0);
+    madeira_vrr_test_step(now += 0.25, &meter);
+    assert(!meter.request && !meter.valid && meter.ema < 0.0);
+    fakeSymbols = YES;
+    printf("PASS: GPU meter through sleep, live transitions, stale/reset/missing symbols, and session reset\n");
+}
+
+static void testDiagnosticCapture(id<MTLDevice> dev, id<MTLCommandQueue> q) {
+    madeira_vrr_reset_session();
+    madeira_vrr_set_live_mode(MADEIRA_VRR_MODE_OFF);
+    setenv("MADEIRA_VRR_DIAG", "1", 1);
+    madeira_vrr_begin_diagnostics();
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    id<MTLTexture> ldr = makeColorTex(dev, 128, 128, MTLPixelFormatBGRA8Unorm, 1, 1);
+    rp.colorAttachments[0].texture = ldr;
+    rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+    rp.colorAttachments[0].storeAction = MTLStoreActionDontCare;
+    uint8_t token[256];
+    // Repeat exactly the same descriptor within the same frame.
+    for (unsigned i = 0; i < 39; i++)
+        assert(!madeira_vrr_prepare_render_pass(cb, rp, token, sizeof(token)));
+    madeira_vrr_on_present(cb);
+    assert(rp.colorAttachments[0].texture == ldr);
+    assert(rp.colorAttachments[0].loadAction == MTLLoadActionLoad);
+    assert(rp.colorAttachments[0].storeAction == MTLStoreActionDontCare);
+    for (unsigned i = 0; i < 257; i++)
+        assert(!madeira_vrr_prepare_render_pass(cb, rp, token, sizeof(token)));
+    madeira_vrr_on_present(cb);
+    rp.colorAttachments[0].texture = nil;
+    rp.renderTargetWidth = 800;
+    rp.renderTargetHeight = 600;
+    assert(!madeira_vrr_prepare_render_pass(cb, rp, token, sizeof(token)));
+    madeira_vrr_on_present(cb);
+    MadeiraVRRStats stats;
+    madeira_vrr_get_stats(&stats);
+    assert(stats.total_skipped == 0 && stats.total_passes == 0);
+    unsetenv("MADEIRA_VRR_DIAG");
+    madeira_vrr_reset_session();
+}
+
+static void testDiagnosticDuration(id<MTLCommandQueue> q) {
+    const char *settings[] = {NULL, "", "0", "-5", "180s", "999999999999x", "180", "2", "999999999999999999999"};
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.renderTargetHeight = 600;
+    uint8_t token[256];
+    for (unsigned i = 0; i < sizeof(settings) / sizeof(settings[0]); i++) {
+        madeira_vrr_reset_session();
+        if (settings[i]) setenv("MADEIRA_VRR_DIAG", settings[i], 1);
+        else unsetenv("MADEIRA_VRR_DIAG");
+        madeira_vrr_begin_diagnostics();
+        // Distinct sequences exercise the larger bounded table over a simulated startup.
+        unsigned frames = settings[i] && !strcmp(settings[i], "180") ? 128 : 1;
+        for (unsigned frame = 0; frame < frames; frame++) {
+            rp.renderTargetWidth = 800 + frame;
+            assert(!madeira_vrr_prepare_render_pass(cb, rp, token, sizeof(token)));
+            madeira_vrr_on_present(cb);
+        }
+    }
+    unsetenv("MADEIRA_VRR_DIAG");
+    madeira_vrr_reset_session();
+}
+
 static void testFastpathsAndSleepProbe(id<MTLDevice> dev, id<MTLCommandQueue> q) {
     // 1. Cached MADEIRA_VRR env parsing (re-read on reset_session / set_live_mode)
     setenv("MADEIRA_VRR", "2", 1);
@@ -512,6 +680,11 @@ static void testFastpathsAndSleepProbe(id<MTLDevice> dev, id<MTLCommandQueue> q)
     madeira_vrr_set_live_mode(-1);
     madeira_vrr_hud_status(&hud);
     assert(hud.mode == MADEIRA_VRR_MODE_PERFORMANCE);
+
+    madeira_vrr_set_live_mode(0);
+    assert(madeira_vrr_refresh_launch_mode() == MADEIRA_VRR_MODE_OFF);
+    madeira_vrr_reset_session();
+    assert(madeira_vrr_refresh_launch_mode() == MADEIRA_VRR_MODE_PERFORMANCE);
 
     unsetenv("MADEIRA_VRR");
     madeira_vrr_reset_session();
@@ -532,6 +705,10 @@ static void testFastpathsAndSleepProbe(id<MTLDevice> dev, id<MTLCommandQueue> q)
     MadeiraVRRStats st;
     madeira_vrr_get_stats(&st);
     assert(st.sleeping == 1 && st.saw_present == 1 && st.present_frames == MADEIRA_VRR_IDLE_FRAMES);
+
+    setenv("MADEIRA_VRR_DIAG", "1", 1);
+    madeira_vrr_begin_diagnostics();
+    unsetenv("MADEIRA_VRR_DIAG");
 
     // Zero-lock on_commit fastpath with active==0 && saw_present==1
     madeira_vrr_on_commit(cb);
@@ -1083,10 +1260,14 @@ static double runGpuBenchmark(id<MTLDevice> dev, id<MTLCommandQueue> q,
     return median;
 }
 
-int main(void) {
+int main(int argc, const char *argv[]) {
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         assert(dev != nil);
+        if (argc == 2 && !strcmp(argv[1], "--stderr-regression")) {
+            testStderrError(dev);
+            return 0;
+        }
         printf("GPU device: %s | VRR supported: %d\n",
                dev.name.UTF8String, madeira_vrr_is_supported());
         assert(madeira_vrr_is_supported() == 1);
@@ -1164,6 +1345,9 @@ int main(void) {
 
         // 1. Whitelist rejection suite + skip-reason buckets + zero-lock fastpaths & 1-in-16 sleep probe
         testWhitelistRejections(dev, q);
+        testMeterWindows();
+        testDiagnosticCapture(dev, q);
+        testDiagnosticDuration(q);
         testFastpathsAndSleepProbe(dev, q);
 
         // 2. Case A (RGBA16Float, depth == nil) pixel accuracy & spatial alignment

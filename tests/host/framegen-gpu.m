@@ -1,6 +1,7 @@
 // Real Metal regression harness. Shader source comes from the production .m.
 #import "../../app/Madeira/Winios/MadeiraFrameGen.h"
 #include <assert.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -676,6 +677,36 @@ static void adaptiveSynthUpscaleCheck(int inW, int inH, int outW, int outH, floa
     }
     free(got);
 }
+static _Atomic int nativeMeterEnabled;
+
+void madeira_gpu_meter_enable(int enabled) {
+    atomic_store(&nativeMeterEnabled, enabled);
+}
+
+static void meterRequests(void) {
+    madeira_fg_reset_session();
+    setenv("MADEIRA_FRAMEGEN", "5", 1);
+    assert(madeira_fg_refresh_launch_mode() == 5 && atomic_load(&nativeMeterEnabled));
+    madeira_fg_set_overlay_gpu_meter(1);
+    madeira_fg_set_vrr_gpu_meter(1);
+    madeira_fg_set_vrr_gpu_meter(0);
+    assert(atomic_load(&nativeMeterEnabled));
+    madeira_fg_set_live_enabled(0);
+    assert(madeira_fg_refresh_launch_mode() == 0 && atomic_load(&nativeMeterEnabled));
+    dispatch_apply(500, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+        madeira_fg_set_vrr_gpu_meter(i % 2);
+    });
+    madeira_fg_set_vrr_gpu_meter(0);
+    assert(atomic_load(&nativeMeterEnabled));
+    madeira_fg_set_overlay_gpu_meter(0);
+    assert(!atomic_load(&nativeMeterEnabled));
+    madeira_fg_reset_session();
+    assert(madeira_fg_refresh_launch_mode() == 5 && atomic_load(&nativeMeterEnabled));
+    unsetenv("MADEIRA_FRAMEGEN");
+    madeira_fg_reset_session();
+    printf("PASS: GPU meter OR across overlay, VRR, inherited Auto FG and live Off\n");
+}
+
 static void modeParsingAndNV12Check(void) {
     // 1. Mode parsing (MADEIRA_FRAMEGEN env + live override 0..4) and VT support query.
     madeira_fg_reset_session();
@@ -840,7 +871,7 @@ int main(void) { @autoreleasepool {
     NSError *err=nil; lib=[dev newLibraryWithSource:@(madeira_fg_msl_source()) options:opts error:&err];
     if(!lib) { NSLog(@"%@",err); return 1; } pipelines=[NSMutableDictionary dictionary];
     printf("GPU: %s\n",dev.name.UTF8String);
-    pacing(); modeParsingAndNV12Check(); motion(14.5,-9.25,NO,NO); motion(56,0,NO,NO); motion(14.5,-9.25,YES,NO); motion(0,0,NO,YES);
+    pacing(); meterRequests(); modeParsingAndNV12Check(); motion(14.5,-9.25,NO,NO); motion(56,0,NO,NO); motion(14.5,-9.25,YES,NO); motion(0,0,NO,YES);
     motionRes(1920,1080,28.5,-17.25,NO,NO,YES);
     motionRes(1920,1080,28.5,-17.25,YES,NO,YES);
     motionRes(1920,1080,0,0,NO,YES,YES);

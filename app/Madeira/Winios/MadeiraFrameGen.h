@@ -580,6 +580,8 @@ void madeira_fg_set_vrr_gpu_meter(int enabled);
 int madeira_fg_auto_active_submode(void);
 void madeira_fg_hud_stats(MadeiraFGHUDStats *out);
 int madeira_fg_hook_enabled(void);
+int madeira_fg_refresh_launch_mode(void);
+void madeira_fg_set_vrr_gpu_meter(int enabled);
 const char *madeira_fg_msl_source(void);
 #ifdef __OBJC__
 #import <Metal/Metal.h>

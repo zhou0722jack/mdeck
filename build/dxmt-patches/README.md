@@ -46,3 +46,7 @@ and permits a clean full rebuild with the installed toolchain.
 render passes to `MadeiraVRR.m` for hardware `MTLRasterizationRateMap`
 full-screen uniform scaling and immediate fragment-shader resolve, with zero
 PE ABI or `airconv` changes. Checked by `tests/host/check-vrr.py`.
+
+`0010-ios-frame-gpu-span.patch` feeds valid GPU intervals into the `[frame]`
+busy accumulator from the existing frame-stats completion handler. Checked by
+`tests/host/check-vrr.py`.

@@ -158,12 +158,8 @@ static void my_release_win_data(struct macdrv_win_data *data) {
 }
 
 static int madeira_desktop_mode(void) {
-    static int desk = -1;
-    if (desk < 0) {
-        const char *d = getenv("MADEIRA_DESKTOP");
-        desk = d && *d == '1';
-    }
-    return desk;
+    const char *d = getenv("MADEIRA_DESKTOP");
+    return d && *d == '1';
 }
 
 // Winios.m compositor: per-window CAMetalLayer inside the window's

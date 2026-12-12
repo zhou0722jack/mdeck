@@ -11,7 +11,8 @@ Checks:
    covering Case A (RGBA16Float, depth==nil), Case B (BGRA8Unorm_sRGB + Depth32Float_Stencil8
    DontCare memoryless), 2-MRT + late DontCare resolve skip, 13 Tier-1 whitelist rejections,
    and 1.00x vs 0.85x vs 0.75x net GPU frame-time speedup.
-4. Patch stack (0001..0009 apply + reverse on clean dxmt archive), clean dxmt submodule,
+4. Darwin stderr error recovery after descriptor redirection and VRR logging with the error set.
+5. Patch stack (0001..0010 apply + reverse on clean dxmt archive), clean dxmt submodule,
    libdxmt_combined.a weak hook references, Xcode project, bridging header, UI/Benchmark/LogAnalyzer
    wiring, and 6-language Localizable.xcstrings completeness.
 """
@@ -21,6 +22,7 @@ import ast
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
@@ -51,6 +53,15 @@ def main() -> int:
     bench_swift = (ROOT / "app/Madeira/MadeiraBenchmark.swift").read_text(encoding="utf-8")
     log_swift = (ROOT / "app/Madeira/LogAnalyzer.swift").read_text(encoding="utf-8")
     bridge_m = (ROOT / "app/Madeira/WineProcessBridge.m").read_text(encoding="utf-8")
+    server_bridge_m = (ROOT / "app/Madeira/WineServerBridge.m").read_text(encoding="utf-8")
+    for bridge in (server_bridge_m, bridge_m):
+        assert re.search(r"dup2\([^,\n]+,\s*STDERR_FILENO\)\s*>=\s*0\)\s*clearerr\(stderr\);", bridge)
+    stdout_redirects = re.findall(r"dup2\([^,\n]+,\s*STDOUT_FILENO\)", bridge_m)
+    assert stdout_redirects and all(
+        f"{redirect} >= 0) clearerr(stdout);" in bridge_m for redirect in stdout_redirects
+    ), stdout_redirects
+    for graphics_source in (source, FG_SOURCE.read_text(encoding="utf-8")):
+        assert not re.search(r"\bfprintf\s*\(\s*stderr\s*,", graphics_source)
 
     for token in (
         "madeira_vrr_parse_mode(",
@@ -103,7 +114,7 @@ def main() -> int:
         assert token in source, f"missing {token} in MadeiraVRR.m"
 
     assert "Winios/MadeiraVRR.m in Sources" in pbx and "Winios/MadeiraVRR.h" in pbx
-    assert 'Picker("Dynamic rendering rate (VRR)"' in lib_swift and 'setenv("MADEIRA_VRR"' in lib_swift
+    assert 'Picker("Dynamic rendering rate (VRR)"' in lib_swift and 'graphics_export_entry(vrr_key' in bridge_m
     assert 'madeira_vrr_set_live_mode' in lib_swift and 'madeira_vrr_active_rate_pct' in lib_swift
     assert 'madeira_vrr_reset_session()' in lib_swift and 'madeira_vrr_reset_session();' in bridge_m
     assert '"MADEIRA_VRR"' in bridge_m and 'unsetenv("MADEIRA_VRR")' in bridge_m
@@ -266,23 +277,57 @@ int main(void) {
         # 3. Real Apple Silicon GPU verification & benchmark (first with MTL_DEBUG_LAYER=1, then clean)
         gpu_bin = tmp / "vrr-gpu"
         run("xcrun", "-sdk", "macosx", "clang", "-fobjc-arc", "-Wall", "-Wextra", "-Werror",
+            "-DMADEIRA_VRR_HOST_TEST",
             SOURCE, GPU_TEST, "-framework", "Foundation", "-framework", "Metal",
-            "-framework", "IOSurface", "-Wl,-U,_madeira_fg_set_vrr_gpu_meter",
+            "-framework", "IOSurface",
             "-o", gpu_bin)
-        run(gpu_bin, extra_env={"MTL_DEBUG_LAYER": "1"})
+        debug = subprocess.run([str(gpu_bin)], env=dict(ENV, MTL_DEBUG_LAYER="1"),
+                               stderr=subprocess.PIPE, text=True)
+        print(debug.stderr, end="")
+        assert debug.returncode == 0, debug.returncode
+        assert "reject_mask=small|load|sdr_nodp|other other=color_store WxH=128x128" in debug.stderr
+        assert "other=no_color WxH=800x600 mrt=0" in debug.stderr
+        match = re.search(r"passes=39 count=\d+ sequence=([^\n]+)", debug.stderr)
+        assert match and match[1].split(",") == [f"{i}:1@0" for i in range(1, 40)]
+        assert re.search(r"diag_overflow=[1-9]\d* final=1", debug.stderr)
+        captures = re.findall(r"^\[vrr-frame\] capture_seconds=(\d+) .*frame_capacity=(\d+)", debug.stderr, re.M)
+        assert captures == [(seconds, "128") for seconds in ("30", "180", "5", "600", "30")], captures
+        assert "diag_frames=128 signatures=128 representative_frames=128 diag_overflow=0 final=1" in debug.stderr
         run(gpu_bin)
 
-        # 4. Patch stack apply & reverse on clean dxmt archive
+        # 4. Exercise the Wine stdio buffer transitions on Darwin, using a real log descriptor.
+        stderr_log = tmp / "darwin-stderr.log"
+        with stderr_log.open("wb") as log:
+            result = subprocess.run([str(gpu_bin), "--stderr-regression"], env=ENV, stderr=log)
+        logged = stderr_log.read_text(encoding="utf-8")
+        assert result.returncode == 0, logged
+        assert "[stderr-test] line-buffered 133\n" in logged, logged
+        assert "[stderr-test] lost" not in logged, logged
+        before_clear, marker, _ = logged.partition("[stderr-test] recovered 133\n")
+        assert marker, logged
+        for expected in ("[vrr] mode=3 ", "[vrr-frame] capture_seconds=30 ", "[vrr-pass] sig=1 "):
+            assert expected in before_clear, logged
+        print("PASS: Darwin stderr ferror persists across dup2 and Wine buffer changes, drops unbuffered fprintf, "
+              "and clears with clearerr; [vrr], [vrr-frame], [vrr-pass] all logged while ferror was set")
+
+        # 5. Patch stack apply & reverse on clean dxmt archive
         sandbox = tmp / "dxmt"
         sandbox.mkdir()
         archive_bytes = subprocess.check_output(["git", "-C", str(ROOT / "dxmt"), "archive", "HEAD"])
         run("tar", "-xf", "-", "-C", sandbox, input=archive_bytes)
         patches = sorted(PATCH_DIR.glob("*.patch"))
         assert any(p.name == "0009-metal-vrr-hooks.patch" for p in patches)
+        assert any(p.name == "0010-ios-frame-gpu-span.patch" for p in patches)
         for p in patches:
             run("git", "apply", "--check", p, cwd=sandbox)
             run("git", "apply", p, cwd=sandbox)
         patched = (sandbox / "src/winemetal/unix/winemetal_unix.c").read_text(encoding="utf-8")
+        completion = re.search(r"if \(madeira_frame_hooks_on\(\)\) \{\n"
+                               r"    atomic_fetch_add_explicit\(&g_madeira_cmdbuf_inflight.*?\n  \}",
+                               patched, re.S)[0]
+        assert completion.count("addCompletedHandler:") == 1
+        assert completion.count("ios_frame_gpu_span(start_s, end_s)") == 1
+        assert "if (valid) ios_frame_gpu_span" in completion
         for sym in (
             "madeira_vrr_prepare_render_pass",
             "madeira_vrr_register_encoder",
@@ -318,10 +363,11 @@ int main(void) {
         "_madeira_vrr_after_end_encoding",
         "_madeira_vrr_on_commit",
         "_madeira_vrr_on_present",
+        "_ios_frame_gpu_span",
     ):
         assert sym in nm_out, f"missing {sym} in {archive_path}"
 
-    print("PASS: check-vrr.py complete (pure-C controller, Metal 3.0 MSL color+depth, iOS ARC, real Apple M2 GPU Tier-1/Tier-2 accuracy/whitelist/fastpaths/speedup, patch stack 0001-0009, libdxmt_combined.a hooks, UI & 6-lang l10n)")
+    print("PASS: VRR controller, meter, configurable diagnostics, Metal GPU, patch stack 0001–0010, archive hooks, UI and localization")
     return 0
 
 

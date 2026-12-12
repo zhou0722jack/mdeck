@@ -897,20 +897,8 @@ struct LibraryEntry: Codable, Identifiable {
         else { unsetenv("DXMT_D9_ANISO_LIMIT") }
         // Set or unset, so a previous session's choice never stays.
         if avx == true { setenv("MADEIRA_FEX_AVX", "1", 1) } else { unsetenv("MADEIRA_FEX_AVX") }
-        switch effectiveFrameGenerationMode {
-        case 5: setenv("MADEIRA_FRAMEGEN", "5", 1)
-        case 4: setenv("MADEIRA_FRAMEGEN", "4", 1)
-        case 3: setenv("MADEIRA_FRAMEGEN", "3", 1)
-        case 2: setenv("MADEIRA_FRAMEGEN", "2", 1)
-        case 1: setenv("MADEIRA_FRAMEGEN", "1", 1)
-        default: unsetenv("MADEIRA_FRAMEGEN")
-        }
-        switch effectiveVRRMode {
-        case 1: setenv("MADEIRA_VRR", "1", 1)
-        case 2: setenv("MADEIRA_VRR", "2", 1)
-        case 3: setenv("MADEIRA_VRR", "3", 1)
-        default: unsetenv("MADEIRA_VRR")
-        }
+        // WineProcessBridge applies graphics pickers with the other launch
+        // configuration so it can restore the inherited environment at exit.
         if autoCompanionEco == true { setenv("MADEIRA_PROC_AUTO_ECO", "1", 1) } else { unsetenv("MADEIRA_PROC_AUTO_ECO") }
         if let rules = processQoSRules?.trimmingCharacters(in: .whitespacesAndNewlines), !rules.isEmpty {
             setenv("MADEIRA_PROCESS_QOS", rules, 1)
@@ -1129,6 +1117,8 @@ final class LibraryModel: ObservableObject {
     @Published var frameGenerationLive = false
     @Published var frameGenerationModeLive = 0
     @Published var vrrModeLive = 0
+    private var frameGenerationEdited = false
+    private var vrrEdited = false
     @Published var autoCompanionEcoLive = false
 
     func setFrameGeneration(_ on: Bool) {
@@ -1137,9 +1127,11 @@ final class LibraryModel: ObservableObject {
 
     func setFrameGenerationMode(_ mode: Int) {
         let clamped = min(max(mode, 0), 5)
+        frameGenerationEdited = true
         frameGenerationModeLive = clamped
         frameGenerationLive = clamped != 0
         madeira_fg_set_live_enabled(Int32(clamped))
+        fputs("[bcd] graphics runtime fg=\(clamped) fg_source=live\n", stderr)
         activeEntry?.frameGeneration = clamped != 0 ? true : nil
         activeEntry?.frameGenerationMode = LibraryEntry.frameGenerationModeKey(for: clamped)
         ProMotionIntent.apply(mode: ProMotionIntent.supportedMode(fpsMode))
@@ -1148,10 +1140,25 @@ final class LibraryModel: ObservableObject {
 
     func setVRRMode(_ mode: Int) {
         let clamped = min(max(mode, 0), 3)
+        vrrEdited = true
         vrrModeLive = clamped
         madeira_vrr_set_live_mode(Int32(clamped))
+        fputs("[bcd] graphics runtime vrr=\(clamped) vrr_source=live\n", stderr)
         activeEntry?.vrrMode = LibraryEntry.vrrModeKey(for: clamped)
         saveCurrentProfile()
+    }
+
+    func resolveLaunchGraphics(vrr: Int, fg: Int, session: UUID?) {
+        guard let session, current == session, let entry = activeEntry else { return }
+        if !vrrEdited { vrrModeLive = vrr }
+        if !frameGenerationEdited {
+            frameGenerationModeLive = fg
+            frameGenerationLive = fg != 0
+            MainActor.assumeIsolated { ProMotionIntent.apply(mode: ProMotionIntent.supportedMode(fpsMode)) }
+        }
+        if entry.steamClientAppID != nil && !vrrEdited && !frameGenerationEdited {
+            initialSteamSessionProfile = encodedSessionProfile(sessionProfile(entry))
+        }
     }
 
     func setAutoCompanionEco(_ on: Bool) {
@@ -1900,9 +1907,9 @@ final class LibraryModel: ObservableObject {
         activeEntry = entry; current = entry.id; menu = false; performance = entry.performance; liveLogs = entry.liveLogs
         frameGenerationModeLive = entry.effectiveFrameGenerationMode
         frameGenerationLive = frameGenerationModeLive != 0
-        madeira_fg_set_live_enabled(Int32(frameGenerationModeLive))
         vrrModeLive = entry.effectiveVRRMode
-        madeira_vrr_set_live_mode(Int32(vrrModeLive))
+        frameGenerationEdited = false
+        vrrEdited = false
         autoCompanionEcoLive = entry.autoCompanionEco == true
         madeira_proc_qos_set_auto_companion(autoCompanionEcoLive ? 1 : -1)
         LogStore.shared.setDisplayActive(entry.liveLogs)
@@ -2131,9 +2138,11 @@ final class LibraryModel: ObservableObject {
         if ControlPresetsModel.enabled { entry.controlLayout = controls.layoutID }
         entry.touchControls = controls.visible
         entry.fpsMode = fpsMode; entry.performance = performance
-        entry.frameGeneration = frameGenerationModeLive != 0 ? true : nil
-        entry.frameGenerationMode = LibraryEntry.frameGenerationModeKey(for: frameGenerationModeLive)
-        entry.vrrMode = LibraryEntry.vrrModeKey(for: vrrModeLive)
+        if frameGenerationEdited {
+            entry.frameGeneration = frameGenerationModeLive != 0 ? true : nil
+            entry.frameGenerationMode = LibraryEntry.frameGenerationModeKey(for: frameGenerationModeLive)
+        }
+        if vrrEdited { entry.vrrMode = LibraryEntry.vrrModeKey(for: vrrModeLive) }
         entry.autoCompanionEco = autoCompanionEcoLive ? true : nil
         entry.overlayFields = overlayFields
         entry.controlOpacity = opacity; entry.controlSize = controls.sizeScale

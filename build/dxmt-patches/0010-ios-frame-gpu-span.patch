@@ -1,0 +1,23 @@
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -93,5 +93,6 @@
+ extern void ios_frame_encode_present(int skipped);
+ extern void ios_frame_drawable_wait(unsigned long long ns);
+ extern void ios_frame_gpu(unsigned long long gpu_ns, unsigned long long inflight);
++extern void ios_frame_gpu_span(double start_s, double end_s);
+ extern void ios_frame_note_display(int panel_hz, int intent_hz, int mode);
+ extern void ios_frame_limiter(unsigned long long ns);
+@@ -659,8 +660,11 @@
+     atomic_fetch_add_explicit(&g_madeira_cmdbuf_inflight, 1, memory_order_relaxed);
+     [(id<MTLCommandBuffer>)params->handle addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
+       uint64_t depth = atomic_fetch_sub_explicit(&g_madeira_cmdbuf_inflight, 1, memory_order_relaxed);
+-      double span = buffer.GPUEndTime - buffer.GPUStartTime;
+-      ios_frame_gpu(buffer.GPUStartTime > 0.0 && span > 0.0 ? (unsigned long long)(span * 1e9) : 0, depth);
++      double start_s = buffer.GPUStartTime;
++      double end_s = buffer.GPUEndTime;
++      bool valid = start_s > 0.0 && end_s > start_s;
++      ios_frame_gpu(valid ? (unsigned long long)((end_s - start_s) * 1e9) : 0, depth);
++      if (valid) ios_frame_gpu_span(start_s, end_s);
+     }];
+   }
+   if (atomic_load_explicit(&g_madeira_gpu_meter, memory_order_relaxed))

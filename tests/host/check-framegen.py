@@ -392,7 +392,7 @@ int main(void) {
         run("xcrun", "-sdk", "iphoneos", "clang", "-arch", "arm64", "-miphoneos-version-min=18.0",
             "-fobjc-arc", "-fsyntax-only", "-Wall", "-Wextra", "-Werror", SOURCE)
         run("xcrun", "-sdk", "macosx", "clang", "-fobjc-arc", "-Wall", "-Wextra", "-Werror",
-            SOURCE, ROOT / "tests/host/framegen-gpu.m", "-framework", "Foundation", "-framework", "Metal",
+            "-Wl,-export_dynamic", SOURCE, ROOT / "tests/host/framegen-gpu.m", "-framework", "Foundation", "-framework", "Metal",
             "-framework", "MetalFX", "-framework", "QuartzCore",
             "-framework", "VideoToolbox", "-framework", "CoreVideo",
             # Darwin requires -U for weak imports absent from every linked image.

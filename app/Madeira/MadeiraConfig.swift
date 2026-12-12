@@ -603,6 +603,7 @@ enum MadeiraConfig {
         var stamp = ""
         var exists = false
         var steamBaseProfileURL: URL?
+        var graphicsProfileSources = [String: GraphicsProfileSource]()
     }
     private static let cache = Cache()
     /// `present`, from the same cache as `all()`: no file system call per read.
@@ -623,6 +624,17 @@ enum MadeiraConfig {
         let url = cache.steamBaseProfileURL
         cache.steamBaseProfileURL = nil
         return url
+    }
+
+    enum GraphicsProfileSource: Int32 {
+        // Values match MadeiraGraphicsProfileSource in WineProcessBridge.h.
+        case none, steamBase, game
+    }
+
+    static func graphicsProfileSource(_ key: String) -> GraphicsProfileSource {
+        cache.lock.lock()
+        defer { cache.lock.unlock() }
+        return cache.graphicsProfileSources[key] ?? .none
     }
 
     /// The key/value pairs of text in madeira.cfg's syntax, the last line winning.
@@ -690,6 +702,12 @@ enum MadeiraConfig {
         let profileURL = bcdProfileURL()
         unsetenv("MADEIRA_CFG_GAME")
         let pairs = parse(text ?? "")
+        var graphicsSources = [String: GraphicsProfileSource]()
+        defer {
+            cache.lock.lock()
+            cache.graphicsProfileSources = getenv("MADEIRA_CFG_GAME") != nil ? graphicsSources : [:]
+            cache.lock.unlock()
+        }
         guard let u = gameURL else { return [:] }
 
         let effectiveSteamBaseURL: URL? = {
@@ -701,6 +719,10 @@ enum MadeiraConfig {
         let steamBasePairs = parse(steamBaseText)
         let profileText = profileURL.flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""
         let profilePairs = parse(profileText)
+        for key in ["env.MADEIRA_VRR", "env.MADEIRA_FRAMEGEN"] {
+            if profilePairs[key] != nil || pairs[key] != nil { graphicsSources[key] = .game }
+            else if steamBasePairs[key] != nil { graphicsSources[key] = .steamBase }
+        }
 
         if steamBasePairs.isEmpty {
             if let profileURL {

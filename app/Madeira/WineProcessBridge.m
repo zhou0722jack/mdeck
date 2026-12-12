@@ -38,17 +38,47 @@
 #include "PrefixExtractor.h"
 #include "FEXBridge.h"  // fex_get_jit_write_offset()
 #include "ChineseFonts.h"
+#include "Winios/MadeiraVRR.h"
+#include "Winios/MadeiraFrameGen.h"
 
 extern void madeira_prepare_desktop_applications(const char *prefix) __attribute__((weak));
 extern void winios_surface_stats_configure(int enabled);
 extern void winios_allocation_stats_configure(int enabled);
 extern void ios_steam_hotspot_configure(int enabled);
 extern void madeira_fsr_reset_session(void);
-extern void madeira_fg_reset_session(void);
-extern void madeira_vrr_reset_session(void);
 extern void madeira_proc_qos_reload_rules(void);
 extern void madeira_proc_qos_reset_session(void);
 extern void ios_steam_compile_log_configure(int enabled);
+
+static MadeiraGraphicsLaunch g_graphics_launch;
+static MadeiraGraphicsResolved g_graphics_resolved;
+
+static const char *graphics_profile_source(int source) {
+    return source == MADEIRA_GRAPHICS_PROFILE_STEAM_BASE ? "steam-base" : "game-profile";
+}
+
+static char *graphics_export_entry(const char *key, int mode) {
+    const char *inherited = getenv(key);
+    char *saved = inherited ? strdup(inherited) : NULL;
+    if (mode >= 0) {
+        char value[16];
+        snprintf(value, sizeof(value), "%d", mode);
+        setenv(key, value, 1);
+    }
+    return saved;
+}
+
+static void graphics_restore_environment(char *vrr, char *fg, char *diag) {
+    unsetenv("MADEIRA_VRR"); unsetenv("MADEIRA_FRAMEGEN"); unsetenv("MADEIRA_VRR_DIAG");
+    if (vrr) setenv("MADEIRA_VRR", vrr, 1);
+    if (fg) setenv("MADEIRA_FRAMEGEN", fg, 1);
+    if (diag) setenv("MADEIRA_VRR_DIAG", diag, 1);
+    free(vrr);
+    free(fg);
+    free(diag);
+    madeira_vrr_reset_session();
+    madeira_fg_reset_session();
+}
 
 /* Write end of the pipe on fd 0, or -1 when stdin was left alone. The app's
  * host writes the guest's keystrokes here. */
@@ -1573,6 +1603,7 @@ static BOOL madeira_link_matches_prefix(NSFileManager *fm, NSString *dst, NSStri
 
 static void *wine_process_thread(void *arg) {
     @autoreleasepool {
+        char *inherited_vrr = NULL, *inherited_fg = NULL, *inherited_diag = NULL;
         /* Perf: the guest main thread runs ON this pthread. Promote to
          * USER_INTERACTIVE so it schedules on P-cores with minimal kernel
          * timer coalescing (same rationale as start_thread in
@@ -1954,6 +1985,14 @@ static void *wine_process_thread(void *arg) {
                 unsetenv("MADEIRA_FEX_PREVIOUS_CODE"); /* opt-in must not leak across sessions */
                 unsetenv("MADEIRA_FEX_DUAL_CODE_SEGMENTS");
                 unsetenv("MADEIRA_FEX_DUAL_OWNER_MIGRATION");
+                const char *vrr_key = "MADEIRA_VRR", *fg_key = "MADEIRA_FRAMEGEN";
+                BOOL vrr_entry = g_graphics_launch.vrr_entry >= 0;
+                BOOL fg_entry = g_graphics_launch.fg_entry >= 0;
+                inherited_vrr = graphics_export_entry(vrr_key, g_graphics_launch.vrr_entry);
+                inherited_fg = graphics_export_entry(fg_key, g_graphics_launch.fg_entry);
+                inherited_diag = graphics_export_entry("MADEIRA_VRR_DIAG", -1);
+                const char *vrr_source = vrr_entry ? "entry" : (inherited_vrr ? "env" : "default");
+                const char *fg_source = fg_entry ? "entry" : (inherited_fg ? "env" : "default");
                 /* ml1095: "env.NAME = value" lines of madeira.cfg; the legacy
                  * madeira-env.txt (KEY=VALUE lines) only when madeira.cfg is absent. */
                 NSString *text = nil;
@@ -1999,6 +2038,10 @@ static void *wine_process_thread(void *arg) {
                 enum { per_launch_count = sizeof(per_launch) / sizeof(per_launch[0]) };
                 BOOL game_set[per_launch_count];
                 for (size_t i = 0; i < per_launch_count; i++) game_set[i] = getenv(per_launch[i]) != NULL;
+                for (size_t i = 0; i < per_launch_count; i++) {
+                    if (!strcmp(per_launch[i], vrr_key)) game_set[i] = vrr_entry;
+                    if (!strcmp(per_launch[i], fg_key)) game_set[i] = fg_entry;
+                }
                 for (NSString *raw in [text componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
                     NSString *line = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
                     NSRange eq = [line rangeOfString:@"="];
@@ -2017,7 +2060,10 @@ static void *wine_process_thread(void *arg) {
                                 "the config value is ignored\n", k.UTF8String);
                         continue;
                     }
-                    setenv(k.UTF8String, v.UTF8String, 1);
+                    if (setenv(k.UTF8String, v.UTF8String, 1) == 0) {
+                        if (!strcmp(k.UTF8String, vrr_key)) vrr_source = "global-cfg";
+                        if (!strcmp(k.UTF8String, fg_key)) fg_source = "global-cfg";
+                    }
                     LOG("madeira.cfg env: %{public}s=%{public}s", k.UTF8String, v.UTF8String);
                     fprintf(stderr, "[madeira-env] ml1062 %s=%s\n", k.UTF8String, v.UTF8String);
                 }
@@ -2037,15 +2083,30 @@ static void *wine_process_thread(void *arg) {
                     NSString *k = [[line substringWithRange:NSMakeRange(4, eq.location - 4)] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
                     NSString *v = [[line substringFromIndex:eq.location + 1] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
                     if (!k.length) continue;
+                    if ((!strcmp(k.UTF8String, vrr_key) && vrr_entry &&
+                         g_graphics_launch.vrr_profile_source == MADEIRA_GRAPHICS_PROFILE_STEAM_BASE) ||
+                        (!strcmp(k.UTF8String, fg_key) && fg_entry &&
+                         g_graphics_launch.fg_profile_source == MADEIRA_GRAPHICS_PROFILE_STEAM_BASE))
+                        continue;
                     if (madeira_env_is_locked(k.UTF8String)) {
                         fprintf(stderr, "[madeira-env] %s is set by the app; "
                                 "the config value is ignored\n", k.UTF8String);
                         continue;
                     }
-                    setenv(k.UTF8String, v.UTF8String, 1);
+                    if (setenv(k.UTF8String, v.UTF8String, 1) == 0) {
+                        if (!strcmp(k.UTF8String, vrr_key)) vrr_source = graphics_profile_source(g_graphics_launch.vrr_profile_source);
+                        if (!strcmp(k.UTF8String, fg_key)) fg_source = graphics_profile_source(g_graphics_launch.fg_profile_source);
+                    }
                     LOG("game config env: %{public}s=%{public}s", k.UTF8String, v.UTF8String);
                     fprintf(stderr, "[madeira-env] game %s=%s\n", k.UTF8String, v.UTF8String);
                 }
+                int vrr = madeira_vrr_refresh_launch_mode();
+                int fg = madeira_fg_refresh_launch_mode();
+                fprintf(stderr, "[bcd] graphics resolved vrr=%d vrr_source=%s fg=%d fg_source=%s vrr_raw=%s fg_raw=%s\n",
+                        vrr, vrr_source, fg, fg_source, getenv(vrr_key) ?: "unset", getenv(fg_key) ?: "unset");
+                madeira_vrr_begin_diagnostics();
+                if (g_graphics_resolved) g_graphics_resolved(vrr, fg);
+                g_graphics_resolved = nil;
                 madeira_proc_qos_reload_rules();
                 /* Japanese locale (madeira_japanese_prefix above): Wine's system and user
                  * locale ja-JP (ANSI/OEM code page 932) and the extra code page tables. A
@@ -2121,9 +2182,9 @@ static void *wine_process_thread(void *arg) {
             NSString *logPath2 = [docs stringByAppendingPathComponent:@"madeira-log.txt"];
             int logfd = open(logPath2.UTF8String, O_WRONLY | O_CREAT | O_APPEND, 0644);
             if (logfd >= 0) {
-                dup2(logfd, STDERR_FILENO);
-                dup2(logfd, STDOUT_FILENO);
-                close(logfd);
+                if (dup2(logfd, STDERR_FILENO) >= 0) clearerr(stderr);
+                if (dup2(logfd, STDOUT_FILENO) >= 0) clearerr(stdout);
+                if (logfd != STDERR_FILENO && logfd != STDOUT_FILENO) close(logfd);
             }
         }
 
@@ -2171,7 +2232,7 @@ static void *wine_process_thread(void *arg) {
                 if (pipe(fds) != 0) {
                     dprintf(STDERR_FILENO, "[stdout-pipe] pipe() failed errno=%d\n", errno);
                 } else {
-                    dup2(fds[1], STDOUT_FILENO);
+                    if (dup2(fds[1], STDOUT_FILENO) >= 0) clearerr(stdout);
                     if (fds[1] != STDOUT_FILENO) close(fds[1]);
                     /* Non-blocking: the reader polls and must not stall while
                      * the guest is quiet. */
@@ -2739,6 +2800,7 @@ static void *wine_process_thread(void *arg) {
             ios_steam_compile_log_configure(0);
             winios_allocation_stats_configure(0);
             winios_surface_stats_configure(0);
+            graphics_restore_environment(inherited_vrr, inherited_fg, inherited_diag);
             g_wine_running = 0;
             wineserver_stop();
             return NULL;
@@ -2896,7 +2958,6 @@ static void *wine_process_thread(void *arg) {
         ios_steam_compile_log_configure(0);
         winios_allocation_stats_configure(0);
         winios_surface_stats_configure(0);
-        g_wine_running = 0;
         /* ml1184: these belong to the launch that just ended; a later session in this app
          * run gets its own from its game, or madeira.cfg's. */
         unsetenv("MADEIRA_FASTSYNC"); unsetenv("MADEIRA_FASTSYNC_SEM");
@@ -2910,13 +2971,12 @@ static void *wine_process_thread(void *arg) {
          * of this app run (GTA V Enhanced runs without them). */
         unsetenv("MADEIRA_SRV_FGETPATH");
         g_madeira_srv_fgetpath = 0;
-        unsetenv("MADEIRA_FEX_AVX"); unsetenv("MADEIRA_FRAMEGEN"); unsetenv("MADEIRA_VRR");   /* ml1184 */
+        unsetenv("MADEIRA_FEX_AVX");
+        graphics_restore_environment(inherited_vrr, inherited_fg, inherited_diag);
         unsetenv("MADEIRA_PROC_AUTO_ECO"); unsetenv("MADEIRA_PROCESS_QOS");
         unsetenv("MADEIRA_UPSCALE_BACKEND"); unsetenv("MADEIRA_FSR_SHARPNESS");
         unsetenv("MADEIRA_UPSCALE_FACTOR");
         madeira_fsr_reset_session();
-        madeira_fg_reset_session();
-        madeira_vrr_reset_session();
         madeira_proc_qos_reset_session();
         unsetenv("DXMT_ENABLE_NVEXT"); unsetenv("DXMT_WSI_MONITOR_IDENTITY"); unsetenv("DXMT_WSI_MODE_TABLE");
         unsetenv("MADEIRA_GPU_VENDOR"); unsetenv("MADEIRA_GPU_DEVICE"); unsetenv("MADEIRA_GPU_NAME");
@@ -2949,11 +3009,13 @@ static void *wine_process_thread(void *arg) {
             tsd_base &= ~7ULL;
             *(void **)(tsd_base + 275 * 8) = NULL;
         }
+        g_wine_running = 0;
     }
     return NULL;
 }
 
-int wine_process_start(const char *prefix_path) {
+int wine_process_start(const char *prefix_path, MadeiraGraphicsLaunch graphics,
+                       MadeiraGraphicsResolved resolved) {
     if (g_wine_running) {
         LOG("Wine process already running");
         return 0;
@@ -2996,9 +3058,12 @@ int wine_process_start(const char *prefix_path) {
     pthread_attr_init(&attr);
     pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0);
 
+    g_graphics_launch = graphics;
+    g_graphics_resolved = [resolved copy];
     int ret = pthread_create(&g_wine_thread, &attr, wine_process_thread, NULL);
     pthread_attr_destroy(&attr);
     if (ret != 0) {
+        g_graphics_resolved = nil;
         LOG("Failed to create Wine process thread: %d", ret);
         close(pair[0]);
         close(pair[1]);

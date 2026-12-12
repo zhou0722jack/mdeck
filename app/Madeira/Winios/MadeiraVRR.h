@@ -205,6 +205,8 @@ typedef struct {
 extern "C" {
 #endif
 void madeira_vrr_set_live_mode(int mode);
+int madeira_vrr_refresh_launch_mode(void);
+void madeira_vrr_begin_diagnostics(void);
 int madeira_vrr_active_rate_pct(void);
 void madeira_vrr_hud_status(MadeiraVRRHUDStatus *out);
 void madeira_vrr_get_stats(MadeiraVRRStats *out);
@@ -213,6 +215,14 @@ int madeira_vrr_is_supported(void);
 void madeira_vrr_reset_session(void);
 void madeira_vrr_release_memory(void);
 const char *madeira_vrr_msl_source(void);
+#ifdef MADEIRA_VRR_HOST_TEST
+typedef struct {
+    double ema, raw;
+    int valid, symbols, request, sleeping;
+    const char *reason;
+} MadeiraVRRMeterTest;
+void madeira_vrr_test_step(double now, MadeiraVRRMeterTest *out);
+#endif
 #ifdef __OBJC__
 #import <Metal/Metal.h>
 int madeira_vrr_prepare_render_pass(id<MTLCommandBuffer> cb,

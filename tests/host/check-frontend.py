@@ -567,6 +567,8 @@ start = bridge.index('static uint64_t g_launch_exit')
 end = bridge.index('static char *g_prefix_path')
 c_src += 'void wine_launched_process_did_exit(int status);\nvoid wine_exit_status_reset(void);\nint wine_crash_exit_status(uint32_t *status);\n'
 c_src += bridge[start:end]
+c_src += '\n' + block(shim, 'static int madeira_desktop_mode(void)')
+c_src += '\n' + block(bridge, 'static char *graphics_export_entry(')
 c_src += r'''
 static int failed;
 static void expect(int cond, const char *what) { printf("%s: %s\n", cond ? "PASS" : "FAIL", what); if (!cond) failed++; }
@@ -583,6 +585,26 @@ int main(void) {
     expect(wine_crash_exit_status(NULL), "a NULL status pointer is allowed");
     wine_exit_status_reset();
     expect(!wine_crash_exit_status(&status), "reset clears the status");
+    setenv("MADEIRA_DESKTOP", "1", 1);
+    expect(madeira_desktop_mode(), "desktop route selected");
+    setenv("MADEIRA_DESKTOP", "0", 1);
+    expect(!madeira_desktop_mode(), "same process can select direct route");
+    setenv("MADEIRA_DESKTOP", "1", 1);
+    expect(madeira_desktop_mode(), "same process can return to desktop route");
+    setenv("MADEIRA_VRR", "2", 1);
+    char *inherited = graphics_export_entry("MADEIRA_VRR", -1);
+    expect(inherited && !strcmp(inherited, "2") && !strcmp(getenv("MADEIRA_VRR"), "2"),
+           "env-only VRR survives a launch with no entry picker");
+    free(inherited);
+    inherited = graphics_export_entry("MADEIRA_VRR", 3);
+    expect(inherited && !strcmp(inherited, "2") && !strcmp(getenv("MADEIRA_VRR"), "3"),
+           "an explicit entry mode overrides and preserves inherited VRR");
+    free(inherited);
+    setenv("MADEIRA_FRAMEGEN", "5", 1);
+    inherited = graphics_export_entry("MADEIRA_FRAMEGEN", 0);
+    expect(inherited && !strcmp(inherited, "5") && !strcmp(getenv("MADEIRA_FRAMEGEN"), "0"),
+           "an explicit FrameGen Off remains a valid override");
+    free(inherited);
     return failed ? 1 : 0;
 }
 '''
@@ -642,16 +664,24 @@ snap = bridge.find('game_set[i] = getenv(per_launch[i]) != NULL;')
 bat_add = lib[lib.index('if ["bat", "cmd"].contains(url.pathExtension.lowercased())'):]
 bat_add = bat_add[:bat_add.index('let h = try FileHandle(forReadingFrom: url)')]
 check('launchMode' not in bat_add, 'an added .bat/.cmd starts directly by default, like every entry (upstream has no other mode)')
-check(0 <= snap < loop and 'getenv(per_launch[i])' not in bridge[loop:bridge.index('setenv(k.UTF8String, v.UTF8String, 1);', loop)],
+check(0 <= snap < loop and 'getenv(per_launch[i])' not in bridge[loop:bridge.index('setenv(k.UTF8String, v.UTF8String, 1)', loop)],
       "ml1184: the per-launch keys a game set are noted before madeira.cfg's env lines run, so a later cfg line still wins")
 # ml1184: every switch a game's page exports is one of those keys, and is cleared when the session ends.
 per_launch = set(re.findall(r'"([A-Z0-9_]+)"', block(bridge, 'static const char *const per_launch[] =')))
 exported = set(re.findall(r'setenv\("([A-Z0-9_]+)"', block(lib, 'func applyEnvironment()')))
-ended = bridge[bridge.index('g_wine_running = 0;\n        /* ml1184'):]
+ended = bridge[bridge.index('/* ml1184: these belong to the launch that just ended;'):]
 ended = set(re.findall(r'unsetenv\("([A-Z0-9_]+)"\)', ended[:ended.index('stopping wineserver')]))
+ended |= set(re.findall(r'unsetenv\("([A-Z0-9_]+)"\)', block(bridge, 'static void graphics_restore_environment(')))
 check(exported and exported <= per_launch and per_launch <= ended,
       "ml1184: the per-launch list holds every key applyEnvironment exports, and the session's end unsets them "
       "(missing: %s)" % sorted((exported - per_launch) | (per_launch - ended)))
+check(bridge.index('LOG("game config env:') < bridge.index('[bcd] graphics resolved') <
+      bridge.index('g_graphics_resolved(vrr, fg)'),
+      "the bridge reports and publishes the final graphics settings after profile export")
+check('frameGenerationEdited' in block(lib, 'private func sessionProfile(')
+      and 'initialSteamSessionProfile = encodedSessionProfile(sessionProfile(entry))' in
+      block(lib, 'func resolveLaunchGraphics('),
+      "resolved graphics refresh Steam's baseline without persisting an inherited picker")
 check('LibraryController.shared' in gamepad and 'library.ownsInput' in gamepad,
       'player 1 pad drives the library and is neutral while the library owns input')
 

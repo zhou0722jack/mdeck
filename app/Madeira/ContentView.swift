@@ -3729,7 +3729,12 @@ struct ContentView: View {
                 Thread.sleep(forTimeInterval: 2.0)
             }
             winios_phase("wine-start")
-            self.startWineProcess()
+            let graphics = MadeiraGraphicsLaunch(
+                vrr_entry: profile?.vrrMode == nil ? -1 : Int32(profile?.effectiveVRRMode ?? 0),
+                fg_entry: profile?.frameGeneration == nil ? -1 : Int32(profile?.effectiveFrameGenerationMode ?? 0),
+                vrr_profile_source: MadeiraConfig.graphicsProfileSource("env.MADEIRA_VRR").rawValue,
+                fg_profile_source: MadeiraConfig.graphicsProfileSource("env.MADEIRA_FRAMEGEN").rawValue)
+            self.startWineProcess(graphics: graphics, session: selectedSession)
 
             // Step 4: Wait for Wine to finish instead of fixed timer
             // Poll wine_process_is_running() — it clears when __wine_main returns
@@ -4136,7 +4141,7 @@ struct ContentView: View {
         }
     }
 
-    private func startWineProcess() {
+    private func startWineProcess(graphics: MadeiraGraphicsLaunch, session: UUID?) {
         logStore.log("Starting Wine process...")
 
         if wineserver_is_running() == 0 {
@@ -4148,7 +4153,11 @@ struct ContentView: View {
         let winePrefixPath = documentsPath.appendingPathComponent("wine").path
 
         // Call synchronously — caller already waited for wineserver to be ready
-        let result = wine_process_start(winePrefixPath)
+        let result = wine_process_start(winePrefixPath, graphics) { vrr, fg in
+            DispatchQueue.main.async {
+                LibraryModel.shared.resolveLaunchGraphics(vrr: Int(vrr), fg: Int(fg), session: session)
+            }
+        }
         if result == 0 {
             logStore.log("Wine process thread launched", level: .success)
         } else {

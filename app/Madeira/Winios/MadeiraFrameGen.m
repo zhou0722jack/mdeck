@@ -1150,16 +1150,19 @@ static _Atomic int g_hud_fg_engine = MADEIRA_FG_ENGINE_OFF;
 
 static void syncGpuMeterEnabled(void) {
     typedef void (*EnableFn)(int);
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     static EnableFn fn = NULL;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         fn = (EnableFn)dlsym(RTLD_DEFAULT, "madeira_gpu_meter_enable");
     });
     if (!fn) return;
+    pthread_mutex_lock(&lock);
     int want = (atomic_load_explicit(&g_gpu_meter_overlay, memory_order_relaxed) > 0 ||
                 atomic_load_explicit(&g_gpu_meter_auto_fg, memory_order_relaxed) > 0 ||
                 atomic_load_explicit(&g_gpu_meter_auto_vrr, memory_order_relaxed) > 0) ? 1 : 0;
     fn(want);
+    pthread_mutex_unlock(&lock);
 }
 
 static BOOL sampleWinemetalGpuMeter(double *outBusySec, uint64_t *outCmdbufs) {
@@ -1277,6 +1280,14 @@ int madeira_fg_hook_enabled(void) {
     if (strcmp(s, "5") == 0 || strcasecmp(s, "auto") == 0) return 5;
     return 1;
 }
+int madeira_fg_refresh_launch_mode(void) {
+    pthread_mutex_lock(&g_fg_mu);
+    int mode = madeira_fg_hook_enabled();
+    atomic_store_explicit(&g_gpu_meter_auto_fg, mode == 5, memory_order_relaxed);
+    pthread_mutex_unlock(&g_fg_mu);
+    syncGpuMeterEnabled();
+    return mode;
+}
 int madeira_fg_is_supported(void) {
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
     if (!dev) return 0;
@@ -1313,7 +1324,7 @@ void madeira_fg_release_memory(void) {
     releaseVTResources(old);
     releaseScalerResources(old);
     if (old)
-        fprintf(stderr, "[framegen] released GPU textures (memory pressure / idle)\n");
+        dprintf(STDERR_FILENO, "[framegen] released GPU textures (memory pressure / idle)\n");
 }
 static _Atomic int g_fg_thermal_state = 0;
 
@@ -1422,7 +1433,7 @@ void madeira_fg_set_live_enabled(int enabled) {
     releaseVTResources(old);
     releaseScalerResources(old);
     if (old && !madeira_fg_hook_enabled())
-        fprintf(stderr, "[framegen] released GPU textures (memory pressure / idle)\n");
+        dprintf(STDERR_FILENO, "[framegen] released GPU textures (memory pressure / idle)\n");
     if (madeira_fg_hook_enabled()) dispatch_async(dispatch_get_main_queue(), ^{
         for (CAMetalLayer *layer in layers) layer.framebufferOnly = NO;
     });
@@ -1500,13 +1511,13 @@ static MadeiraFGState *setup(id<MTLCommandBuffer> cb, CAMetalLayer *layer, id<MT
     if (isVTMode(fgMode)) {
         NSInteger maxDim = 1920, maxPix = 2073600;
         if (!madeira_fg_is_vt_supported()) {
-            fprintf(stderr, "[framegen] VT ANE frame generation unsupported on this device/OS; passing through\n");
+            dprintf(STDERR_FILENO, "[framegen] VT ANE frame generation unsupported on this device/OS; passing through\n");
             s->vtUnsupported = YES;
             atomic_store(&s->vtState, FGVTStateFailed);
             return s;
         }
         if (!vtComputeWorkingSize(s->width, s->height, &s->vtWidth, &s->vtHeight, &maxDim, &maxPix)) {
-            fprintf(stderr, "[framegen] VT ANE unsupported resolution %lux%lu (require dims >=64 with an even working size >=64, <=%ld, <=%ld px); falling back to pass-through\n",
+            dprintf(STDERR_FILENO, "[framegen] VT ANE unsupported resolution %lux%lu (require dims >=64 with an even working size >=64, <=%ld, <=%ld px); falling back to pass-through\n",
                     (unsigned long)s->width, (unsigned long)s->height, (long)maxDim, (long)maxPix);
             s->vtUnsupported = YES;
             atomic_store(&s->vtState, FGVTStateFailed);
@@ -1564,7 +1575,7 @@ static MadeiraFGState *setup(id<MTLCommandBuffer> cb, CAMetalLayer *layer, id<MT
                                                                             frameHeight:(NSInteger)s->vtHeight
                                                              numberOfInterpolatedFrames:1];
             if (!vtCfg) {
-                fprintf(stderr, "[framegen] VT ANE configuration rejected %lux%lu (vt_res=%lux%lu); falling back to pass-through\n",
+                dprintf(STDERR_FILENO, "[framegen] VT ANE configuration rejected %lux%lu (vt_res=%lux%lu); falling back to pass-through\n",
                         (unsigned long)s->width, (unsigned long)s->height,
                         (unsigned long)s->vtWidth, (unsigned long)s->vtHeight);
                 s->vtUnsupported = YES;
@@ -1660,7 +1671,7 @@ static MadeiraFGState *setup(id<MTLCommandBuffer> cb, CAMetalLayer *layer, id<MT
                 BOOL ok = [proc startSessionWithConfiguration:vtCfg error:&vtErr];
                 double loadMs = (CACurrentMediaTime() - t0) * 1000.0;
                 if (!ok) {
-                    fprintf(stderr, "[framegen] VT ANE startSession failed (%lux%lu vt_res=%lux%lu mode=%d %.1f ms): %s\n",
+                    dprintf(STDERR_FILENO, "[framegen] VT ANE startSession failed (%lux%lu vt_res=%lux%lu mode=%d %.1f ms): %s\n",
                             (unsigned long)initState->width, (unsigned long)initState->height,
                             (unsigned long)initState->vtWidth, (unsigned long)initState->vtHeight, initState->fgMode,
                             loadMs, vtErr ? vtErr.localizedDescription.UTF8String : "unknown");
@@ -1679,7 +1690,7 @@ static MadeiraFGState *setup(id<MTLCommandBuffer> cb, CAMetalLayer *layer, id<MT
                 atomic_store_explicit(&initState->vtLoadMsX10, (uint64_t)llround(fmax(0.0, loadMs) * 10.0), memory_order_relaxed);
                 atomic_store_explicit(&initState->vtState, FGVTStateReady, memory_order_release);
                 pthread_mutex_unlock(&initState->vtMu);
-                fprintf(stderr, "[framegen] VT ANE session ready (%lux%lu mode=%d load=%.1f ms vt_res=%lux%lu)\n",
+                dprintf(STDERR_FILENO, "[framegen] VT ANE session ready (%lux%lu mode=%d load=%.1f ms vt_res=%lux%lu)\n",
                         (unsigned long)initState->width, (unsigned long)initState->height, initState->fgMode, loadMs,
                         (unsigned long)initState->vtWidth, (unsigned long)initState->vtHeight);
             }});
@@ -1876,7 +1887,7 @@ static MadeiraFGState *setup(id<MTLCommandBuffer> cb, CAMetalLayer *layer, id<MT
                             BOOL ok = [proc startSessionWithConfiguration:vtCfg error:&vtErr];
                             double loadMs = (CACurrentMediaTime() - t0) * 1000.0;
                             if (!ok) {
-                                fprintf(stderr, "[framegen] VT ANE startSession failed (%lux%lu vt_res=%lux%lu mode=%d %.1f ms): %s\n",
+                                dprintf(STDERR_FILENO, "[framegen] VT ANE startSession failed (%lux%lu vt_res=%lux%lu mode=%d %.1f ms): %s\n",
                                         (unsigned long)initState->width, (unsigned long)initState->height,
                                         (unsigned long)initState->vtWidth, (unsigned long)initState->vtHeight, initState->fgMode,
                                         loadMs, vtErr ? vtErr.localizedDescription.UTF8String : "unknown");
@@ -1895,7 +1906,7 @@ static MadeiraFGState *setup(id<MTLCommandBuffer> cb, CAMetalLayer *layer, id<MT
                             atomic_store_explicit(&initState->vtLoadMsX10, (uint64_t)llround(fmax(0.0, loadMs) * 10.0), memory_order_relaxed);
                             atomic_store_explicit(&initState->vtState, FGVTStateReady, memory_order_release);
                             pthread_mutex_unlock(&initState->vtMu);
-                            fprintf(stderr, "[framegen] VT ANE session ready (%lux%lu mode=%d load=%.1f ms vt_res=%lux%lu)\n",
+                            dprintf(STDERR_FILENO, "[framegen] VT ANE session ready (%lux%lu mode=%d load=%.1f ms vt_res=%lux%lu)\n",
                                     (unsigned long)initState->width, (unsigned long)initState->height, initState->fgMode, loadMs,
                                     (unsigned long)initState->vtWidth, (unsigned long)initState->vtHeight);
                         }});
@@ -3090,7 +3101,7 @@ static int presentAdaptiveLocked(MadeiraFGState *s, id<MTLCommandBuffer> cb, id<
             s->autoSwitches++;
             if (autoSub == MADEIRA_FG_AUTO_METALFX) s->autoMfxReset = 1;
             if (prevSub == MADEIRA_FG_AUTO_AI || prevSub == MADEIRA_FG_AUTO_BYPASS) s->resetHud = 1;
-            fprintf(stderr, "[framegen] auto switch %s -> %s (fps=%.1f gpu=%.0f%%)\n",
+            dprintf(STDERR_FILENO, "[framegen] auto switch %s -> %s (fps=%.1f gpu=%.0f%%)\n",
                     madeira_fg_auto_submode_name(prevSub), madeira_fg_auto_submode_name(autoSub),
                     rawFps, s->autoGpuPctEma >= 0.0 ? s->autoGpuPctEma : 0.0);
         }
@@ -3452,7 +3463,7 @@ static int presentAdaptiveLocked(MadeiraFGState *s, id<MTLCommandBuffer> cb, id<
         if (isAuto) {
             double vtMs = (double)atomic_load_explicit(&s->vtTimeUsEma, memory_order_relaxed) / 1000.0;
             double vtLoadMs = (double)atomic_load_explicit(&s->vtLoadMsX10, memory_order_relaxed) / 10.0;
-            fprintf(stderr, "[framegen] %llu real / %llu frames (shown=%llu clamp=%llu drop=%llu offscreen=%llu scenecut=%llu nodraw=%llu), dt=%.1f ms lag=%.1f ms wait=%.1f ms gpu=%.1f ms auto=1 sub=%s gpu_pct=%.0f sw=%llu mfx_mid=%llu vt_ms=%.2f vt_load_ms=%.1f step=%lu panel=%dHz adaptive=1 in=%lux%lu out=%lux%lu deferred_up=%d zerocopy=%llu hi_bypass=%llu dskip=%llu dgpu=%.1f ms pskip=%llu hz=%d disp_hz=%.1f ddrop=%llu/%llu/%llu/%llu thermal=%s pace=%d vt_res=%lux%lu vt_mid=%llu/%llu inflight=%d resamp=%llu\n",
+            dprintf(STDERR_FILENO, "[framegen] %llu real / %llu frames (shown=%llu clamp=%llu drop=%llu offscreen=%llu scenecut=%llu nodraw=%llu), dt=%.1f ms lag=%.1f ms wait=%.1f ms gpu=%.1f ms auto=1 sub=%s gpu_pct=%.0f sw=%llu mfx_mid=%llu vt_ms=%.2f vt_load_ms=%.1f step=%lu panel=%dHz adaptive=1 in=%lux%lu out=%lux%lu deferred_up=%d zerocopy=%llu hi_bypass=%llu dskip=%llu dgpu=%.1f ms pskip=%llu hz=%d disp_hz=%.1f ddrop=%llu/%llu/%llu/%llu thermal=%s pace=%d vt_res=%lux%lu vt_mid=%llu/%llu inflight=%d resamp=%llu\n",
                     s->generated, s->frames, (unsigned long long)atomic_load(&s->realPresented),
                     (unsigned long long)atomic_load(&s->adaptiveClamped),
                     (unsigned long long)atomic_load(&s->realDropped),
@@ -3479,7 +3490,7 @@ static int presentAdaptiveLocked(MadeiraFGState *s, id<MTLCommandBuffer> cb, id<
         } else if (isVTAdapt) {
             double vtMs = (double)atomic_load_explicit(&s->vtTimeUsEma, memory_order_relaxed) / 1000.0;
             double vtLoadMs = (double)atomic_load_explicit(&s->vtLoadMsX10, memory_order_relaxed) / 10.0;
-            fprintf(stderr, "[framegen] %llu real / %llu frames (shown=%llu clamp=%llu drop=%llu offscreen=%llu scenecut=%llu nodraw=%llu), dt=%.1f ms lag=%.1f ms wait=%.1f ms gpu=%.1f ms vt=2 vt_ms=%.2f vt_load_ms=%.1f step=%lu panel=%dHz adaptive=1 in=%lux%lu out=%lux%lu deferred_up=%d zerocopy=%llu hi_bypass=%llu dskip=%llu dgpu=%.1f ms pskip=%llu hz=%d disp_hz=%.1f ddrop=%llu/%llu/%llu/%llu thermal=%s pace=%d vt_res=%lux%lu vt_mid=%llu/%llu inflight=%d resamp=%llu\n",
+            dprintf(STDERR_FILENO, "[framegen] %llu real / %llu frames (shown=%llu clamp=%llu drop=%llu offscreen=%llu scenecut=%llu nodraw=%llu), dt=%.1f ms lag=%.1f ms wait=%.1f ms gpu=%.1f ms vt=2 vt_ms=%.2f vt_load_ms=%.1f step=%lu panel=%dHz adaptive=1 in=%lux%lu out=%lux%lu deferred_up=%d zerocopy=%llu hi_bypass=%llu dskip=%llu dgpu=%.1f ms pskip=%llu hz=%d disp_hz=%.1f ddrop=%llu/%llu/%llu/%llu thermal=%s pace=%d vt_res=%lux%lu vt_mid=%llu/%llu inflight=%d resamp=%llu\n",
                     s->generated, s->frames, (unsigned long long)atomic_load(&s->realPresented),
                     (unsigned long long)atomic_load(&s->adaptiveClamped),
                     (unsigned long long)atomic_load(&s->realDropped),
@@ -3499,7 +3510,7 @@ static int presentAdaptiveLocked(MadeiraFGState *s, id<MTLCommandBuffer> cb, id<
                     (unsigned long long)atomic_load_explicit(&s->vtAsyncBusy, memory_order_relaxed),
                     s->maxDispInFlight, dResamp);
         } else {
-            fprintf(stderr, "[framegen] %llu real / %llu frames (shown=%llu clamp=%llu drop=%llu offscreen=%llu scenecut=%llu nodraw=%llu), dt=%.1f ms lag=%.1f ms wait=%.1f ms gpu=%.1f ms step=%lu panel=%dHz adaptive=1 in=%lux%lu out=%lux%lu deferred_up=%d zerocopy=%llu hi_bypass=%llu dskip=%llu dgpu=%.1f ms pskip=%llu hz=%d disp_hz=%.1f ddrop=%llu/%llu/%llu/%llu thermal=%s pace=%d inflight=%d resamp=%llu\n",
+            dprintf(STDERR_FILENO, "[framegen] %llu real / %llu frames (shown=%llu clamp=%llu drop=%llu offscreen=%llu scenecut=%llu nodraw=%llu), dt=%.1f ms lag=%.1f ms wait=%.1f ms gpu=%.1f ms step=%lu panel=%dHz adaptive=1 in=%lux%lu out=%lux%lu deferred_up=%d zerocopy=%llu hi_bypass=%llu dskip=%llu dgpu=%.1f ms pskip=%llu hz=%d disp_hz=%.1f ddrop=%llu/%llu/%llu/%llu thermal=%s pace=%d inflight=%d resamp=%llu\n",
                     s->generated, s->frames, (unsigned long long)atomic_load(&s->realPresented),
                     (unsigned long long)atomic_load(&s->adaptiveClamped),
                     (unsigned long long)atomic_load(&s->realDropped),
@@ -3861,7 +3872,7 @@ static int presentVT2xLocked(MadeiraFGState *s, id<MTLCommandBuffer> cb, id<CAMe
                 double gpuEmaMs = (double)atomic_load_explicit(&s->gpuTimeUsEma, memory_order_relaxed) / 1000.0;
                 double vtMs = (double)atomic_load_explicit(&s->vtTimeUsEma, memory_order_relaxed) / 1000.0;
                 double vtLoadMs = (double)atomic_load_explicit(&s->vtLoadMsX10, memory_order_relaxed) / 10.0;
-                fprintf(stderr, "[framegen] %llu generated / %llu frames (bypass fast=%llu slow=%llu cap=%llu scenecut=%llu nodraw=%llu real=%llu drop=%llu), dt=%.1f ms target=%.1f ms wait=%.1f ms gpu=%.1f ms vt=1 vt_ms=%.2f vt_load_ms=%.1f in=%lux%lu out=%lux%lu deferred_up=%d step=%lu panel=%dHz mode=%d decoupled=1 vt_res=%lux%lu\n",
+                dprintf(STDERR_FILENO, "[framegen] %llu generated / %llu frames (bypass fast=%llu slow=%llu cap=%llu scenecut=%llu nodraw=%llu real=%llu drop=%llu), dt=%.1f ms target=%.1f ms wait=%.1f ms gpu=%.1f ms vt=1 vt_ms=%.2f vt_load_ms=%.1f in=%lux%lu out=%lux%lu deferred_up=%d step=%lu panel=%dHz mode=%d decoupled=1 vt_res=%lux%lu\n",
                         s->generated, s->frames, s->fast, s->slow, s->cap, atomic_load(&g_fg_scene_cuts), s->nodraw,
                         (unsigned long long)atomic_load(&s->realPresented), (unsigned long long)atomic_load(&s->realDropped),
                         s->ema*1000, pacing.target_dt*1000, realWaitMs, gpuEmaMs, vtMs, vtLoadMs,
@@ -3888,7 +3899,7 @@ static int presentVT2xLocked(MadeiraFGState *s, id<MTLCommandBuffer> cb, id<CAMe
         if (s->generated == 1 || s->frames % 600 == 0) {
             double vtMs = (double)atomic_load_explicit(&s->vtTimeUsEma, memory_order_relaxed) / 1000.0;
             double vtLoadMs = (double)atomic_load_explicit(&s->vtLoadMsX10, memory_order_relaxed) / 10.0;
-            fprintf(stderr, "[framegen] %llu generated / %llu frames (bypass fast=%llu slow=%llu cap=%llu scenecut=%llu nodraw=%llu), dt=%.1f ms target=%.1f ms wait=%.1f ms vt=1 vt_ms=%.2f vt_load_ms=%.1f panel=%dHz mode=%d vt_res=%lux%lu\n",
+            dprintf(STDERR_FILENO, "[framegen] %llu generated / %llu frames (bypass fast=%llu slow=%llu cap=%llu scenecut=%llu nodraw=%llu), dt=%.1f ms target=%.1f ms wait=%.1f ms vt=1 vt_ms=%.2f vt_load_ms=%.1f panel=%dHz mode=%d vt_res=%lux%lu\n",
                     s->generated, s->frames, s->fast, s->slow, s->cap, atomic_load(&g_fg_scene_cuts), s->nodraw,
                     s->ema*1000, pacing.target_dt*1000, extraWait*1000, vtMs, vtLoadMs, panel, mode,
                     (unsigned long)s->vtWidth, (unsigned long)s->vtHeight);
@@ -4178,7 +4189,7 @@ static int presentLocked(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable,
             if (s->generated == 1 || s->frames % 600 == 0) {
                 double realWaitMs = (double)atomic_load_explicit(&s->lastRealWaitUs, memory_order_relaxed) / 1000.0;
                 double gpuEmaMs = (double)atomic_load_explicit(&s->gpuTimeUsEma, memory_order_relaxed) / 1000.0;
-                fprintf(stderr, "[framegen] %llu generated / %llu frames (bypass fast=%llu slow=%llu cap=%llu scenecut=%llu nodraw=%llu real=%llu drop=%llu), dt=%.1f ms target=%.1f ms wait=%.1f ms gpu=%.1f ms in=%lux%lu out=%lux%lu deferred_up=%d step=%lu panel=%dHz mode=%d decoupled=1\n",
+                dprintf(STDERR_FILENO, "[framegen] %llu generated / %llu frames (bypass fast=%llu slow=%llu cap=%llu scenecut=%llu nodraw=%llu real=%llu drop=%llu), dt=%.1f ms target=%.1f ms wait=%.1f ms gpu=%.1f ms in=%lux%lu out=%lux%lu deferred_up=%d step=%lu panel=%dHz mode=%d decoupled=1\n",
                         s->generated, s->frames, s->fast, s->slow, s->cap, atomic_load(&g_fg_scene_cuts), s->nodraw,
                         (unsigned long long)atomic_load(&s->realPresented), (unsigned long long)atomic_load(&s->realDropped),
                         s->ema*1000, pacing.target_dt*1000, realWaitMs, gpuEmaMs,
@@ -4217,7 +4228,7 @@ static int presentLocked(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable,
         atomic_fetch_add_explicit(&g_hud_fg_generated, 1, memory_order_relaxed);
         s->lastReal = (extraWait > 0.002) ? now : pacing.t_real; s->lastGen = now; s->generated++;
         if (s->generated == 1 || s->frames % 600 == 0)
-            fprintf(stderr, "[framegen] %llu generated / %llu frames (bypass fast=%llu slow=%llu cap=%llu scenecut=%llu nodraw=%llu), dt=%.1f ms target=%.1f ms wait=%.1f ms panel=%dHz mode=%d\n",
+            dprintf(STDERR_FILENO, "[framegen] %llu generated / %llu frames (bypass fast=%llu slow=%llu cap=%llu scenecut=%llu nodraw=%llu), dt=%.1f ms target=%.1f ms wait=%.1f ms panel=%dHz mode=%d\n",
                     s->generated, s->frames, s->fast, s->slow, s->cap, atomic_load(&g_fg_scene_cuts), s->nodraw,
                     s->ema*1000, pacing.target_dt*1000, extraWait*1000, panel, mode);
         return 1;
@@ -4321,7 +4332,7 @@ int madeira_fg_hook_present(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawabl
     releaseScalerResources(replaced);
     releaseScalerResources(released);
     if (released)
-        fprintf(stderr, "[framegen] released GPU textures (memory pressure / idle)\n");
+        dprintf(STDERR_FILENO, "[framegen] released GPU textures (memory pressure / idle)\n");
     // Safety invariant: a virtual MadeiraFGOffscreenDrawable must NEVER escape
     // to caller's [cb presentDrawable:drawable]. Materialize and present if
     // Adaptive couldn't consume it (e.g. concurrent live toggle / mode change).

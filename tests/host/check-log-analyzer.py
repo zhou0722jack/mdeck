@@ -334,7 +334,16 @@ struct LogAnalyzerHostCheck {
         expect(vrrSleepOnly.vrr?.avgResolveMs == nil, "sleep-only 0-pass line leaves avgResolveMs nil")
         expect(!vrrSleepOnly.findings.contains(where: { $0.id == "vrr-active" }), "0-pass sleeping VRR must not emit vrr-active")
 
-        print("PASS: all 11 LogAnalyzer streaming & diagnostic test suites passed")
+        let vrr133Report = LogAnalyzer.analyze(lines: [
+            "[vrr] mode=3 rate=75% passes=24 skipped=10 resolve_ms=0.12 gpu_pct=0 sw=0 skip_top=load:1 gpu_raw=na gpu_valid=0 meter_reason=stale skip_dp_load=1 rt_fail=2",
+            "[vrr-pass] sig=1 frame=1 count=24 reject=load reject_mask=load|dp_load WxH=1920x1080",
+            "[vrr-frame] frame=1 passes=2 sequence=1:1@0,2:1@0",
+        ])
+        expect(vrr133Report.vrr?.mode == .performance && vrr133Report.vrr?.totalPasses == 24 &&
+               vrr133Report.vrr?.totalSkipped == 10 && vrr133Report.vrr?.topSkipReason == "load:1",
+               "Build 133 diagnostics coexist with the legacy VRR summary")
+
+        print("PASS: all 12 LogAnalyzer streaming & diagnostic test suites passed")
     }
 }
 """

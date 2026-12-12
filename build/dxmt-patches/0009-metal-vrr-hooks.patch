@@ -48,7 +48,7 @@
    params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle renderCommandEncoderWithDescriptor:descriptor];
  
 +#if TARGET_OS_IOS
-+  if (params->ret && madeira_vrr_active && madeira_vrr_register_encoder) {
++  if (madeira_vrr_active && madeira_vrr_register_encoder) {
 +    madeira_vrr_register_encoder((id<MTLRenderCommandEncoder>)params->ret,
 +                                 (id<MTLCommandBuffer>)params->handle,
 +                                 madeira_vrr_token);

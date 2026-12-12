@@ -256,10 +256,13 @@ page-fit = 1
 env.MADEIRA_POOL_HEAD_RESERVE_MB = 48
 env.MADEIRA_SRW_HANG_KILL_S = 40
 env.MADEIRA_FEX_L1_HASH = 1
+env.MADEIRA_VRR = 2
+env.MADEIRA_FRAMEGEN = 5
 """.write(to: steamBaseFile, atomically: true, encoding: .utf8)
 try! """
 env.MADEIRA_FEX_L1_HASH = 0
 env.MADEIRA_GAME_ONLY = 1
+env.MADEIRA_VRR = 3
 """.write(to: gameOwnFile, atomically: true, encoding: .utf8)
 
 // Case A: Steam base + game entry lines + game's own GameProfile file -> GameProfile > entry lines > Steam base.
@@ -278,12 +281,19 @@ expect(MadeiraConfig.gameValue("pool-low") == "1"
        && MadeiraConfig.gameValue("env.MADEIRA_SRW_HANG_KILL_S") == "60"
        && MadeiraConfig.gameValue("env.MADEIRA_FEX_L1_HASH") == "0",
        "merged MADEIRA_CFG_GAME file reflects layered precedence on disk")
+expect(layeredA["env.MADEIRA_VRR"] == "3" && layeredA["env.MADEIRA_FRAMEGEN"] == "5"
+       && MadeiraConfig.graphicsProfileSource("env.MADEIRA_VRR") == .game
+       && MadeiraConfig.graphicsProfileSource("env.MADEIRA_FRAMEGEN") == .steamBase,
+       "game and Steam graphics settings carry the source of each winning value")
 
 // Case B: One-shot consumption prevents Steam base from leaking to the next launch.
 unsetenv("MADEIRA_CFG_GAME")
 let cleanNext = try! MadeiraConfig.applyGame(nil)
 expect(cleanNext.isEmpty && getenv("MADEIRA_CFG_GAME") == nil,
        "Steam base profile is consumed once and does not leak to subsequent launches")
+expect(MadeiraConfig.graphicsProfileSource("env.MADEIRA_VRR") == .none
+       && MadeiraConfig.graphicsProfileSource("env.MADEIRA_FRAMEGEN") == .none,
+       "graphics profile sources clear at the next launch")
 
 // Case C: Steam base alone (customized game has only picker lines, no GameProfile file).
 unsetenv("MADEIRA_CFG_GAME")
