@@ -1,0 +1,38 @@
+name: Upload existing CS2 diagnostic IPA
+
+on:
+  push:
+    branches:
+      - ci/upload-existing-cs2diag-ipa
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download the already built IPA and zip
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p existing
+          gh release download build154-cs2diag --repo "$GITHUB_REPOSITORY" --dir existing
+          ls -l existing
+          sha256sum existing/*
+          echo "c59a257d980923fc446561c9b4c2c81240cb1712aca3996d1be2bb8b85db264d  existing/mdeck-NewUI-FSR-Build154-cs2diag.ipa" | sha256sum -c
+          echo "77e9035edd5f1ad4d11b73e775d5cc3d5b3d974e1e05db7028bd28708f3dce48  existing/mdeck-NewUI-FSR-Build154-cs2diag.zip" | sha256sum -c
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mdeck-NewUI-FSR-Build154-cs2diag-ipa
+          path: existing/mdeck-NewUI-FSR-Build154-cs2diag.ipa
+          if-no-files-found: error
+      - name: Upload zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mdeck-NewUI-FSR-Build154-cs2diag-zip
+          path: existing/mdeck-NewUI-FSR-Build154-cs2diag.zip
+          if-no-files-found: error
