@@ -71,6 +71,9 @@ static void winios_drv_post_key(unsigned short vk,unsigned flags){keys++;}
 static void winios_drv_post_mouse(int x,int y,unsigned flags,unsigned data,HWND h){
     assert(!data);moves++;total+=x;lastFlags=flags;
 }
+int winios_drv_post_look(unsigned epoch,int x,int y){
+    winios_drv_post_mouse(x,y,MOUSEEVENTF_MOVE,0,NULL);return 1;
+}
 ''' + section(w,'#define WINIOS_RING_SIZE','static void winios_game_cursor_touch(int x, int y);') + section(w,'void winios_look_move(', '\n}') + '\n}\n' + section(w,'void winios_post_key(int vk, int down)', 'BOOL winios_pProcessEvents(__unused') + r'''
 static unsigned poll(void){now+=.061;ios_look_poll();return winios_look_poll(1,1,1);}
 static void center(void){winios_look_signal(pid,0x6014c,-1,1,640,360);}
@@ -93,9 +96,9 @@ int main(void){
     assert(!poll());
     center();assert(!poll());center();
     unsigned e=poll();assert(e && lookOverride==1);
-    for(int i=0;i<500;i++)winios_look_move(e,7,0);
+    for(int i=0;i<500;i++)winios_look_move(e,7,0,1);
     winios_drain_input();assert(total==3500 && lastFlags==1);
-    winios_look_move(e,99,0);
+    winios_look_move(e,99,0,0);
     winios_post_key(27,1);assert(!poll());winios_drain_input();
     assert(total==3500 && keys==1 && !lookOverride);
     winios_look_choice(0);assert(poll());
@@ -104,9 +107,11 @@ int main(void){
     assert(!winios_look_poll(0,1,1) && !lookOverride);
     assert(!winios_look_poll(1,0,1));
     e=poll();assert(e);
-    winios_look_move(e,999,0);pid++;winios_drain_input();assert(total==3500);
+    winios_look_move(e,999,0,0);pid++;winios_drain_input();assert(total==3500);
     assert(!poll());pid--;pinned=nullCursor=0;
     assert(!poll());winios_look_choice(1);e=poll();assert(e);
+    center();center();winios_look_signal(pid,0x6014c,1,0,0,0);
+    assert(poll()==e && look.centered && look.raw && !look.hidden);
     focus=0;assert(!poll());focus=1;assert(!poll());
     for(int i=0;i<4;i++){
         winios_look_choice(1);assert(poll());
@@ -126,7 +131,7 @@ int main(void){
     uint64_t stale=winios_look_probe();
     winios_look_session(0);winios_look_session(1);
     winios_look_sample(stale,window,pid,123,1,1,1,640,360);
-    winios_look_move(e,333,0);winios_drain_input();
+    winios_look_move(e,333,0,1);winios_drain_input();
     assert(!look.hwnd && total==3500);
     diagSession=1;for(int i=0;i<30;i++)poll();
     puts("PASS Wine foreground, ownership, clip, warp, raw, menu, Esc, focus, expiry, stale session, ring and flags");
@@ -139,7 +144,7 @@ s = 'import Foundation\n'+ pure + r'''
 func CACurrentMediaTime()->Double { 1 }
 class InputSettings { static let shared=InputSettings();var sensMouse=0.5 }
 var packets=[(UInt32,Int32,Int32)]()
-func winios_look_move(_ e:UInt32,_ x:Int32,_ y:Int32){if x != 0 || y != 0 {packets.append((e,x,y))}}
+func winios_look_move(_ e:UInt32,_ x:Int32,_ y:Int32,_ source:Int32){assert(source==1);if x != 0 || y != 0 {packets.append((e,x,y))}}
 class Mouse {
     let motionLock=NSLock()
     var motionEpoch:UInt32=0
@@ -171,13 +176,14 @@ for i in 0..<6 {
 }
 print("PASS 143 lift and repeated 1800 counts, 141 GCMouse 1500 counts with inverted y, 140 keyboard and hover no automatic lock")
 '''
-with tempfile.TemporaryDirectory() as td:
-    p=Path(td)
-    (p/'look.c').write_text(c)
-    subprocess.run(['xcrun','clang','-std=c11','-fsanitize=address,undefined','-I',app/'Winios',p/'look.c','-o',p/'look'],check=True)
-    res=subprocess.run([p/'look'],capture_output=True,text=True)
-    print(res.stderr, res.stdout)
-    assert res.returncode==0 and res.stderr.count('[cs2-diag] input')==2
-    (p/'main.swift').write_text(s)
-    subprocess.run(['xcrun','swiftc',p/'main.swift','-o',p/'motion'],check=True)
-    subprocess.run([p/'motion'],check=True)
+if __name__ == '__main__':
+    with tempfile.TemporaryDirectory() as td:
+        p=Path(td)
+        (p/'look.c').write_text(c)
+        subprocess.run(['xcrun','clang','-std=c11','-fsanitize=address,undefined','-I',app/'Winios',p/'look.c','-o',p/'look'],check=True)
+        res=subprocess.run([p/'look'],capture_output=True,text=True)
+        print(res.stderr, res.stdout)
+        assert res.returncode==0 and res.stderr.count('[cs2-diag] input')==2
+        (p/'main.swift').write_text(s)
+        subprocess.run(['xcrun','swiftc',p/'main.swift','-o',p/'motion'],check=True)
+        subprocess.run([p/'motion'],check=True)

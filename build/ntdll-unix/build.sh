@@ -90,6 +90,19 @@ else
     FAILED=$((FAILED + 1))
     FAILED_FILES="$FAILED_FILES proc_qos_ios"
 fi
+echo -n "  memory_policy_ios... "
+if xcrun -sdk iphoneos clang \
+    -arch arm64 -isysroot "$SDK" -miphoneos-version-min=17.0 \
+    -O2 -fPIC -fvisibility=hidden -fno-stack-protector -fno-strict-aliasing -Wall -Wextra -Werror \
+    -DWINE_IOS=1 \
+    -c "$BUILD_DIR/memory_policy_ios.c" -o "$OBJ_DIR/memory_policy_ios.o" 2>"$OBJ_DIR/memory_policy_ios.err"; then
+    echo "OK"
+    SUCCEEDED=$((SUCCEEDED + 1))
+else
+    echo "FAILED"
+    FAILED=$((FAILED + 1))
+    FAILED_FILES="$FAILED_FILES memory_policy_ios"
+fi
 GNUTLS_PREFIX="$REPO_ROOT/toolchains/gnutls-ios"
 compile_unixlib() {
     local src=$1 name=$2 prefix=$3
@@ -313,7 +326,7 @@ echo ""
 echo "=== Building libntdll_unix.a ==="
 ar rcs "$OBJ_DIR/libntdll_unix.a" \
     "$OBJ_DIR/steam_cef_guard.o" "$OBJ_DIR/steam_cef_pools.o" "$OBJ_DIR/steam_hotspot.o" "$OBJ_DIR/steam_compile_log.o" \
-    "$OBJ_DIR/proc_qos_ios.o" \
+    "$OBJ_DIR/proc_qos_ios.o" "$OBJ_DIR/memory_policy_ios.o" \
     "$OBJ_DIR/audio_null_ios.o" "$OBJ_DIR/madsync.o" "$OBJ_DIR/nsi_unixlib_ios.o" \
     "$OBJ_DIR/nsi_network_ios.o" "$OBJ_DIR/nsi_ndis.o" "$OBJ_DIR/nsi_ip.o" \
     "$OBJ_DIR/gnutls_symtab_ios.o" "$OBJ_DIR/ws2_32_unixlib.o" \
@@ -347,6 +360,11 @@ for symbol in ios_steam_cef_allocation_result ios_steam_cef_process_exit ios_ste
               madeira_proc_qos_has_active_game madeira_proc_qos_cef_note_alloc_fail \
               madeira_proc_qos_cef_note_exit madeira_proc_qos_cef_spawn_blocked \
               madeira_proc_qos_cef_retire_for_game madeira_proc_qos_cef_is_retired_for_game \
+              madeira_mem_policy_session_reset madeira_mem_policy_on_dispatch_pressure \
+              madeira_mem_policy_on_ui_warning madeira_mem_policy_tick \
+              madeira_mem_policy_desired_state madeira_mem_policy_should_steer_x64 \
+              madeira_mem_policy_gpu_rearm_blocked madeira_mem_policy_should_reclaim_gpu \
+              madeira_mem_policy_dxmt_coordinate \
               ios_dead_reclaim_register_peb; do
     if ! grep -Eq "[[:space:]]_${symbol}$" <<<"$cef_symbols"; then
         echo "ERROR: libntdll_unix.a is missing $symbol" >&2

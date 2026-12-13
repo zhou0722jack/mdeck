@@ -24679,6 +24679,20 @@ static int ios_swap_map( void *base, size_t size, int unix_prot )
     donor_first = wow || x64 == 1 || (x64 == 0 && (ios_swap_x64_title || !ios_swap_wow_in_session()));
     file_only = !wow && (ios_swap_map_mode == 1 || ios_swap_browser());   /* a browser's, or an opt-in large whole reservation: the file only */
     if (file_only) { donor_first = 0; ios_swap_whole_file += len; }
+#ifdef WINE_IOS
+    /* Build 152: when memory-auto is on and swap-x64 is automatic, boundedly steer
+     * suitable new 64-bit allocations to the swap file under elevated pressure while
+     * keeping disk-space guards, 32-bit compatibility and donor fallback intact. */
+    if (donor_first && !wow && !file_only)
+    {
+        extern int madeira_mem_policy_should_steer_x64( int wow, int x64_cfg, int has_file, int donor_only,
+                                                        uint64_t len, uint64_t swap_disk_used, uint64_t swap_cap, int swap_fd );
+        if (madeira_mem_policy_should_steer_x64( wow, x64, ios_swap_fd >= 0 && !ios_swap_donor_only,
+                                                 ios_swap_donor_only, (uint64_t)len,
+                                                 ios_swap_disk_used(), ios_swap_cap, ios_swap_fd ))
+            donor_first = 0;
+    }
+#endif
     if (donor_first)   /* ml1150: the donor pool first, while the guard allows; ml2021: in pieces */
     {
         done = ios_swap_donor_pieces( hs, len, unix_prot, size );
@@ -28484,8 +28498,16 @@ unsigned long long ios_avail_phys( unsigned long long host_free )
     extern size_t os_proc_available_memory( void );
     static int on = -1, band = -1, said, capped;
     static unsigned long long memsize, cef;
-    unsigned long long left, value = host_free;
+    unsigned long long left = 0, value = host_free;
     int now;
+#ifdef WINE_IOS
+    extern uint64_t madeira_mem_policy_session_gen( void );
+    extern int madeira_mem_policy_auto_avail_phys( void );
+    extern void madeira_mem_policy_note_avail_phys_query( uint64_t host_free, uint64_t reported, uint64_t proc_avail );
+    static uint64_t last_session_gen;
+    uint64_t cur_session_gen = madeira_mem_policy_session_gen();
+    if (on >= 0 && cur_session_gen != last_session_gen) on = -1;
+#endif
 
     if (on < 0)
     {
@@ -28493,6 +28515,15 @@ unsigned long long ios_avail_phys( unsigned long long host_free )
         long long mb;
         if (sysctlbyname( "hw.memsize", &memsize, &len, NULL, 0 )) memsize = 0;
         on = madeira_cfg_bool( "avail-phys", 0 );   /* madeira.cfg avail-phys = 1 */
+#ifdef WINE_IOS
+        last_session_gen = cur_session_gen;
+        if (!on && madeira_mem_policy_auto_avail_phys())
+        {
+            on = 1;
+            dprintf( 2, "[avail-phys] on via memory-auto (avail-phys unset; explicit avail-phys still wins)\n" );
+        }
+        else
+#endif
         if (on) dprintf( 2, "[avail-phys] on: available physical memory is what remains before this "
                          "app's memory limit (madeira.cfg avail-phys = 1)\n" );
         /* MB of available memory SocialClubHelper.exe / steamwebhelper.exe see at most (0 = off; 300 = Chromium's critical level). */
@@ -28526,6 +28557,9 @@ unsigned long long ios_avail_phys( unsigned long long host_free )
                      "(madeira.cfg avail-phys-cef-mb)\n", cef >> 20, value >> 20 );
         value = cef;
     }
+#ifdef WINE_IOS
+    madeira_mem_policy_note_avail_phys_query( host_free, value, left );
+#endif
     return value;
 }
 

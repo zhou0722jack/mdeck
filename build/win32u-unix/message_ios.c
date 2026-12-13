@@ -36,6 +36,7 @@
 #include "dde.h"
 #include "immdev.h"
 #include "wine/debug.h"
+#include "../cs2_motion.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(msg);
 WINE_DECLARE_DEBUG_CHANNEL(key);
@@ -2899,6 +2900,42 @@ static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, H
     return !eat_msg;
 }
 
+/* Mouse capture supplies client motion even outside the desktop. Hit testing
+ * the virtual point would drop it or turn it into a non-client message. */
+static BOOL process_look_message(MSG *msg, UINT hw_id, const struct hardware_msg_data *data,
+                                 HWND filter, UINT first, UINT last, BOOL remove)
+{
+    BOOL raw = msg->message == WM_INPUT;
+    HWND active = NtUserGetForegroundWindow();
+    if (!winios_look_active((unsigned)msg->lParam, GetCurrentProcessId(), wine_server_user_handle(active)) ||
+        (!raw && (msg->hwnd != active || !is_current_thread_window(msg->hwnd))))
+    {
+        if (!raw) accept_hardware_message(hw_id);
+        winios_look_count(LOOK_DROP);
+        return FALSE;
+    }
+    if (raw)
+    {
+        if (!process_rawinput_message(msg, hw_id, data)) return FALSE;
+        if (remove) winios_look_count(LOOK_RAW_MSG);
+    }
+    else
+    {
+        if (msg->message < first || msg->message > last || !check_hwnd_filter(msg, filter)) return FALSE;
+        msg->pt = point_phys_to_win_dpi(msg->hwnd, msg->pt);
+        POINT pt = msg->pt;
+        set_thread_dpi_awareness_context(get_window_dpi_awareness_context(msg->hwnd));
+        screen_to_client(msg->hwnd, &pt);
+        msg->lParam = MAKELONG(pt.x, pt.y);
+        if (remove)
+        {
+            accept_hardware_message(hw_id);
+            winios_look_count(LOOK_MOVE_MSG);
+        }
+    }
+    return TRUE;
+}
+
 /***********************************************************************
  *           process_hardware_message
  *
@@ -2921,7 +2958,10 @@ static BOOL process_hardware_message( MSG *msg, UINT hw_id, const struct hardwar
     msg->pt.x = rect.left;
     msg->pt.y = rect.top;
 
-    if (msg->message == WM_INPUT || msg->message == WM_INPUT_DEVICE_CHANGE)
+    if ((msg->message == WM_MOUSEMOVE || msg->message == WM_INPUT) && msg->lParam &&
+        (msg_data->flags & CS2_LOOK_PACKET))
+        ret = process_look_message(msg, hw_id, msg_data, hwnd_filter, first, last, remove);
+    else if (msg->message == WM_INPUT || msg->message == WM_INPUT_DEVICE_CHANGE)
         ret = process_rawinput_message( msg, hw_id, msg_data );
     else if (is_keyboard_message( msg->message ))
         ret = process_keyboard_message( msg, hw_id, hwnd_filter, first, last, remove );

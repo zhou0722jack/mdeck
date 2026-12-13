@@ -72595,6 +72595,127 @@
           }
         }
       }
+    },
+    "Adaptive memory management": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自适应内存管理"
+          }
+        }
+      }
+    },
+    "Target free headroom": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目标可用内存余量"
+          }
+        }
+      }
+    },
+    "Default (1024 MB)": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "默认（1024 MB）"
+          }
+        }
+      }
+    },
+    "Recovery cooldown": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "恢复冷却时间"
+          }
+        }
+      }
+    },
+    "Default (20 s)": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "默认（20 秒）"
+          }
+        }
+      }
+    },
+    "Adaptive memory management (off by default; target free headroom 1024 MB, recovery cooldown 20 s) responds to iPadOS memory pressure and remaining app headroom. When enabled, it coordinates Windows memory notifications, available-memory reporting (unless avail-phys is set), bounded 64-bit swap steering under pressure (respecting explicit swap-x64, 32-bit compatibility and disk-space guards), DXMT dynamic budget trimming, and cooldown-throttled FrameGen/VRR/upscaler cache reclaim without persistently changing graphics settings. Turn it off to restore manual behavior.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自适应内存管理（默认关闭；目标可用余量默认 1024 MB，恢复冷却默认 20 秒）综合响应 iPadOS 内存压力与进程可用余量。开启后将联动标准 Windows 内存通知、未显式设置时的可用内存上报、压力下对适合的新增 64 位分配在共享内存池与交换文件间有界调节（尊重已有 swap-x64 策略、保持 32 位兼容并带磁盘空间保护）、DXMT 动态显存预算协调，以及带冷却节流的插帧/VRR/超分缓存回收，不会持久更改画质设置。关闭即可恢复手动策略。"
+          }
+        }
+      }
+    },
+    "Adaptive memory target free headroom (MB)": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自适应内存目标可用余量（MB）"
+          }
+        }
+      }
+    },
+    "Adaptive memory recovery cooldown (seconds)": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自适应内存恢复冷却（秒）"
+          }
+        }
+      }
+    },
+    "Default off (0). 1: enables conservative adaptive memory management under iPadOS memory pressure and low process headroom: links avail-phys when unset, boundedly steers suitable new 64-bit allocations between Donor RAM and swap file with disk-space guards (respecting explicit swap-x64 and 32-bit rules), coordinates DXMT dynamic budget trimming, and throttles FrameGen/VRR/FSR cache reclaim with recovery cooldown without changing graphics settings.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "默认关闭（0）。设为 1 开启保守的自适应内存管理：在 iPadOS 压力和低余量下自动联动未显式配置的 avail-phys、对适合的新增 64 位分配在共享内存池与交换文件间有界调节（保留显式 swap-x64、32 位兼容与磁盘保护）、协调 DXMT 动态预算，并对插帧/VRR/超分缓存做冷却节流回收，不持久更改图形设置。"
+          }
+        }
+      }
+    },
+    "Default 1024 MB (range 256-4096 MB). Target os_proc_available_memory() headroom used to derive low/neutral/high notification watermarks and DXMT adaptive trim coordination.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "默认 1024 MB（范围 256–4096 MB）。用于计算 Windows 内存通知的低/中性/充足水位和 DXMT 动态预算协调的目标进程可用余量。"
+          }
+        }
+      }
+    },
+    "Default 20 s (range 5-120 s). Minimum quiet recovery dwell before clearing low-memory state, decaying stale pressure signals, or re-arming reclaimed FrameGen caches.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "默认 20 秒（范围 5–120 秒）。解除低内存状态、衰减陈旧压力信号以及重新启用已回收插帧缓存前的最短恢复冷却时间。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

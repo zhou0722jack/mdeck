@@ -1417,6 +1417,7 @@ static NSMapTable<CAMetalLayer *, id> *g_layer_states = nil;
 @property (nonatomic, strong) id<MTLTexture> slot1;
 @property (nonatomic, strong) id<MTLTexture> slot2;
 @property (nonatomic) uint32_t slotCursor;
+@property (nonatomic) uint64_t lastUsedNs;
 @end
 
 @implementation MadeiraFSRLayerState
@@ -1430,6 +1431,7 @@ static NSMapTable<CAMetalLayer *, id> *g_layer_states = nil;
 
 - (id<MTLTexture>)nextSourceTexture {
     if (!_device || !_guestW || !_guestH) return nil;
+    _lastUsedNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     id<MTLTexture> slots[FSR_LAYER_RING] = { _slot0, _slot1, _slot2 };
     uint32_t idx = _slotCursor % FSR_LAYER_RING;
     _slotCursor = (_slotCursor + 1) % FSR_LAYER_RING;
@@ -1448,6 +1450,7 @@ static NSMapTable<CAMetalLayer *, id> *g_layer_states = nil;
 - (MadeiraFSR1Scaler *)scalerForOutputWidth:(NSUInteger)outW
                                      height:(NSUInteger)outH
                                      format:(MTLPixelFormat)outFmt {
+    _lastUsedNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     MadeiraUpscaleBackend wantBackend = current_backend_for_device(_device);
     if (_scaler &&
         _scaler.inW == _guestW && _scaler.inH == _guestH &&
@@ -2079,4 +2082,72 @@ int madeira_fsr_encode_gl(id<MTLDevice> device, id<MTLCommandBuffer> cb,
                                         (NSUInteger)in_w, (NSUInteger)in_h,
                                         (NSUInteger)out_w, (NSUInteger)out_h,
                                         1, nil, io_scaler_cache);
+}
+
+static int fsr_has_idle_layer_cache_locked(uint64_t nowNs) {
+    if (!g_layer_states) return 0;
+    for (CAMetalLayer *layer in g_layer_states) {
+        MadeiraFSRLayerState *st = [g_layer_states objectForKey:layer];
+        if (!st) continue;
+        if (!st.slot0 && !st.slot1 && !st.slot2 && !st.scaler) continue;
+        if (!st.active || (st.lastUsedNs > 0 && nowNs >= st.lastUsedNs &&
+                           (nowNs - st.lastUsedNs) >= 2000000000ull)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void madeira_fsr_release_memory(void) {
+    uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    os_unfair_lock_lock(&g_fsr_lock);
+    if (g_layer_states) {
+        for (CAMetalLayer *layer in g_layer_states) {
+            MadeiraFSRLayerState *st = [g_layer_states objectForKey:layer];
+            if (!st) continue;
+            /* Never invalidate an actively presenting layer's GPU textures mid-frame. */
+            if (!st.active || (st.lastUsedNs > 0 && nowNs >= st.lastUsedNs &&
+                               (nowNs - st.lastUsedNs) >= 2000000000ull)) {
+                [st invalidateTextures];
+            }
+        }
+    }
+    os_unfair_lock_unlock(&g_fsr_lock);
+}
+
+#if !TARGET_OS_IOS
+#include <dlfcn.h>
+#endif
+
+void madeira_fsr_on_memory_warning(void) {
+#if TARGET_OS_IOS
+    extern int madeira_mem_policy_auto_enabled(void);
+    extern int madeira_mem_policy_should_reclaim_gpu(int subsystem, int has_resources);
+    int autoOn = madeira_mem_policy_auto_enabled();
+#else
+    typedef int (*AutoFn)(void);
+    typedef int (*ReclaimFn)(int, int);
+    static AutoFn autoFn;
+    static ReclaimFn reclaimFn;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        autoFn = (AutoFn)dlsym(RTLD_DEFAULT, "madeira_mem_policy_auto_enabled");
+        reclaimFn = (ReclaimFn)dlsym(RTLD_DEFAULT, "madeira_mem_policy_should_reclaim_gpu");
+    });
+    int autoOn = autoFn ? autoFn() : 0;
+#endif
+    if (autoOn) {
+        uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        os_unfair_lock_lock(&g_fsr_lock);
+        int hasIdle = fsr_has_idle_layer_cache_locked(nowNs);
+        os_unfair_lock_unlock(&g_fsr_lock);
+#if TARGET_OS_IOS
+        if (!madeira_mem_policy_should_reclaim_gpu(2 /* MADEIRA_GPU_SUBSYS_FSR */, hasIdle))
+            return;
+#else
+        if (reclaimFn && !reclaimFn(2 /* MADEIRA_GPU_SUBSYS_FSR */, hasIdle))
+            return;
+#endif
+        madeira_fsr_release_memory();
+    }
 }

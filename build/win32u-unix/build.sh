@@ -91,6 +91,10 @@ for src in $WINE_SRC/dlls/win32u/*.c $WINE_SRC/dlls/win32u/dibdrv/*.c; do
 
     # Per-file iOS overrides (analogous to ntdll-unix's pattern).
     case "$name" in
+        input|rawinput)
+            compile_one "$BUILD_DIR/${name}_ios.c" "$name"
+            continue
+            ;;
         window)
             compile_one "$OBJ_DIR/window_ios.c" "window"
             continue

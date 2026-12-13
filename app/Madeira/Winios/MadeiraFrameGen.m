@@ -30,6 +30,36 @@ extern int madeira_fsr_encode_to_output(id<MTLDevice>, id<MTLCommandBuffer>,
 extern int madeira_fsr_copy_flip_y(id<MTLDevice>, id<MTLCommandBuffer>,
     id<MTLTexture>, id<MTLTexture>, id<MTLFence>) __attribute__((weak));
 extern int madeira_fsr_is_pixel_art_backend(void) __attribute__((weak));
+#if TARGET_OS_IOS
+extern int madeira_memory_monitor_owns_ui_warning(void);
+extern int madeira_mem_policy_auto_enabled(void);
+extern int madeira_mem_policy_gpu_rearm_blocked(void);
+extern int madeira_mem_policy_should_reclaim_gpu(int subsystem, int has_resources);
+static inline int fgMemOwnsUIWarning(void) { return madeira_memory_monitor_owns_ui_warning(); }
+static inline int fgMemAutoEnabled(void) { return madeira_mem_policy_auto_enabled(); }
+static inline int fgMemGpuRearmBlocked(void) { return madeira_mem_policy_gpu_rearm_blocked(); }
+static inline int fgMemShouldReclaim(int hasResources) { return madeira_mem_policy_should_reclaim_gpu(0, hasResources); }
+#else
+static int fgMemAutoEnabled(void) {
+    typedef int (*Fn)(void);
+    static Fn fn; static dispatch_once_t once;
+    dispatch_once(&once, ^{ fn = (Fn)dlsym(RTLD_DEFAULT, "madeira_mem_policy_auto_enabled"); });
+    return fn ? fn() : 0;
+}
+static int fgMemGpuRearmBlocked(void) {
+    typedef int (*Fn)(void);
+    static Fn fn; static dispatch_once_t once;
+    dispatch_once(&once, ^{ fn = (Fn)dlsym(RTLD_DEFAULT, "madeira_mem_policy_gpu_rearm_blocked"); });
+    return fn ? fn() : 0;
+}
+static int fgMemShouldReclaim(int hasResources) {
+    typedef int (*Fn)(int, int);
+    static Fn fn; static dispatch_once_t once;
+    dispatch_once(&once, ^{ fn = (Fn)dlsym(RTLD_DEFAULT, "madeira_mem_policy_should_reclaim_gpu"); });
+    return fn ? fn(0, hasResources) : 1;
+}
+#endif
+static _Atomic int g_fg_paused_by_mem = 0;
 
 // The host regression compiles this exact string under Metal 3.0.
 // === MADEIRA_FRAMEGEN_MSL_BEGIN ===
@@ -1393,8 +1423,37 @@ static int fgDispInFlightLimit(void) {
     return madeira_fg_disp_inflight_limit(getenv("MADEIRA_FRAMEGEN_DISP_INFLIGHT"));
 }
 
+void madeira_fg_on_memory_warning(void) {
+    if (fgMemAutoEnabled()) {
+        int hasResources = 0;
+        pthread_mutex_lock(&g_fg_mu);
+        if (g_fg) hasResources = 1;
+        pthread_mutex_unlock(&g_fg_mu);
+        if (!hasResources) {
+            pthread_mutex_lock(&g_offscreen_mu);
+            for (int i = 0; i < kOffscreenSlots; i++) {
+                if (g_offscreen_tex[i]) { hasResources = 1; break; }
+            }
+            pthread_mutex_unlock(&g_offscreen_mu);
+        }
+        if (!hasResources) {
+            pthread_mutex_lock(&g_fallback_mu);
+            if (fallbackScaler) hasResources = 1;
+            pthread_mutex_unlock(&g_fallback_mu);
+        }
+        if (!fgMemShouldReclaim(hasResources)) {
+            atomic_store_explicit(&g_fg_paused_by_mem, 1, memory_order_relaxed);
+            return;
+        }
+        atomic_store_explicit(&g_fg_paused_by_mem, 1, memory_order_relaxed);
+    }
+    madeira_fg_release_memory();
+}
+
 static void ensureMemoryWarningObserver(void) {
 #if TARGET_OS_IOS
+    if (fgMemOwnsUIWarning())
+        return;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         [[NSNotificationCenter defaultCenter]
@@ -1403,7 +1462,7 @@ static void ensureMemoryWarningObserver(void) {
                          queue:nil
                     usingBlock:^(__unused NSNotification *note) {
             cs2_diag_pressure(3);
-            madeira_fg_release_memory();
+            madeira_fg_on_memory_warning();
         }];
     });
 #endif
@@ -1417,6 +1476,7 @@ void madeira_fg_reset_session(void) {
     g_last_present_time = 0;
     atomic_fetch_add(&g_epoch, 1);
     atomic_store(&g_pending_reset_history, 0);
+    atomic_store_explicit(&g_fg_paused_by_mem, 0, memory_order_relaxed);
     atomic_store(&g_fg_scene_cuts, 0);
     atomic_store(&g_live, -1);
     atomic_store(&g_offscreen_acquired, 0);
@@ -3987,6 +4047,13 @@ static int presentLocked(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable,
         }
     }
     MTLPixelFormat normFmt = fgNonSrgbFormat(src.pixelFormat);
+    if (!g_fg && fgMemGpuRearmBlocked()) {
+        /* Build 152: hold FrameGen rebuild during active memory pressure / recovery cooldown
+         * without mutating g_live or persisted graphics settings; caller presents natively. */
+        atomic_store_explicit(&g_fg_paused_by_mem, 1, memory_order_relaxed);
+        atomic_store_explicit(&g_hud_fg_engine, MADEIRA_FG_ENGINE_BYPASS, memory_order_relaxed);
+        return 0;
+    }
     if (!g_fg || g_fg->requestedMode != fgMode || g_fg->layer != layer || g_fg->queue != cb.commandQueue ||
         g_fg->width != src.width || g_fg->height != src.height || g_fg->format != normFmt ||
         g_fg->deferredUpscale != (def != NULL) || g_fg->outWidth != outW || g_fg->outHeight != outH) {
@@ -3995,7 +4062,11 @@ static int presentLocked(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable,
         clearOffscreenPool(NO); // setup re-arms only an actual Adaptive state.
         unsigned newEpoch = atomic_fetch_add(&g_epoch, 1) + 1;
         g_fg = setup(cb, layer, src, fgMode, newEpoch);
-        if (g_fg) noteFG(g_fg, CS2_SETUP);
+        if (g_fg) {
+            noteFG(g_fg, CS2_SETUP);
+            if (atomic_exchange_explicit(&g_fg_paused_by_mem, 0, memory_order_relaxed))
+                dprintf(STDERR_FILENO, "[mem-auto] action=gpu-rearm subsys=framegen epoch=%u mode=%d\n", newEpoch, fgMode);
+        }
         else {
             uint64_t token = cs2_diag_token(layer);
             if (token) cs2_diag_fg(token, CS2_SETUP_FAILED, newEpoch, fgMode);

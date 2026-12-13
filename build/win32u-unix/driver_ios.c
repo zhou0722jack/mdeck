@@ -34,6 +34,7 @@
 #include "wine/winbase16.h"
 #include "wine/list.h"
 #include "wine/debug.h"
+#include "../cs2_motion.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(driver);
 WINE_DECLARE_DEBUG_CHANNEL(winediag);
@@ -1071,6 +1072,13 @@ static void ios_tiny_window_poll(void)
 /* Sample foreground input, not the last WM_WINE_SETCURSOR (which can
  * belong to the window under the pointer, including Steam). Only call
  * win32u functions here on a Wine thread. Never hold app locks across them. */
+int winios_drv_post_look(unsigned epoch, int dx, int dy)
+{
+    INPUT input = { .type = INPUT_MOUSE, .mi = { .dx = dx, .dy = dy,
+                    .mouseData = epoch, .dwFlags = MOUSEEVENTF_MOVE } };
+    return !send_hardware_message(NULL, epoch ? SEND_HWMSG_CS2_LOOK : 0, &input, 0);
+}
+
 extern unsigned long long winios_look_probe(void);
 extern void winios_look_sample(unsigned long long, HWND, unsigned, unsigned, int, int,
                                int, int, int);

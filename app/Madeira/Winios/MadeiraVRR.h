@@ -214,6 +214,7 @@ const char *madeira_vrr_skip_reason_name(int reason);
 int madeira_vrr_is_supported(void);
 void madeira_vrr_reset_session(void);
 void madeira_vrr_release_memory(void);
+void madeira_vrr_on_memory_warning(void);
 const char *madeira_vrr_msl_source(void);
 #ifdef MADEIRA_VRR_HOST_TEST
 typedef struct {

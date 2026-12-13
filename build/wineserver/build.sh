@@ -63,7 +63,9 @@ PATCHED_FILES=(
     # ml805: event/handle carry the [evt-hist] instrumentation. Both MUST be
     # listed here -- they are otherwise linked from a prebuilt object and the
     # source edits would be dead code, the same trap as the unix/*.c forks.
-    "event:$WINE_SRC/server/event.c:event.o"
+    # Build 152: event_ios.c wraps upstream event.c to observe Low/HighMemoryCondition.
+    "event:$BUILD_DIR/event_ios.c:event.o"
+    "memory_notify_ios:memory_notify_ios.c:memory_notify_ios.o"
     # Fastsync's semaphore half (madeira_semaphore_cell_index and friends in
     # server/semaphore.c) is referenced by inproc_sync.c and thread.c, so it is
     # compiled from the submodule and swapped in as well.
@@ -201,6 +203,7 @@ REPLACEMENTS=(
     # compiles cleanly, ships the OLD object, and fails at link with an undefined
     # symbol -- which is exactly what happened first try.
     "event.o:event.o"
+    "memory_notify_ios.o:memory_notify_ios.o"
     "semaphore.o:semaphore.o"
     "handle.o:handle.o"
     "inproc_sync.o:inproc_sync.o"   # ml1058

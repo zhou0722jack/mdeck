@@ -875,6 +875,24 @@ OVERLAY = {
                         "remains before Madeira's memory limit instead of the phone's free memory, so Chromium "
                         "(Social Club, Steam) frees caches below 1000 MB and 400 MB left, and a game can see memory "
                         "running out. Set it in the game's own file; read at session start."},
+    "memory-auto": {"category": "Memory & JIT pool", "title": "Adaptive memory management",
+                "kind": "bool", "default": "0",
+                "sources": ["build/ntdll-unix/memory_policy_ios.c", "app/Madeira/Library.swift"],
+                "note": "Default off (0). 1: enables conservative adaptive memory management under iPadOS memory "
+                        "pressure and low process headroom: links avail-phys when unset, boundedly steers suitable "
+                        "new 64-bit allocations between Donor RAM and swap file with disk-space guards (respecting "
+                        "explicit swap-x64 and 32-bit rules), coordinates DXMT dynamic budget trimming, and throttles "
+                        "FrameGen/VRR/FSR cache reclaim with recovery cooldown without changing graphics settings."},
+    "memory-target-free-mb": {"category": "Memory & JIT pool", "title": "Adaptive memory target free headroom (MB)",
+                "kind": "int", "default": "1024",
+                "sources": ["build/ntdll-unix/memory_policy_ios.c", "app/Madeira/Library.swift"],
+                "note": "Default 1024 MB (range 256-4096 MB). Target os_proc_available_memory() headroom used to "
+                        "derive low/neutral/high notification watermarks and DXMT adaptive trim coordination."},
+    "memory-recovery-seconds": {"category": "Memory & JIT pool", "title": "Adaptive memory recovery cooldown (seconds)",
+                "kind": "int", "default": "20",
+                "sources": ["build/ntdll-unix/memory_policy_ios.c", "app/Madeira/Library.swift"],
+                "note": "Default 20 s (range 5-120 s). Minimum quiet recovery dwell before clearing low-memory "
+                        "state, decaying stale pressure signals, or re-arming reclaimed FrameGen caches."},
     # madeira-bcd: the memory before the game (2026-10-09, virtual_ios.c ios_avail_phys / ios_swap_image_flush).
     "avail-phys-cef-mb": {"category": "Memory & JIT pool", "title": "Available memory Chromium sees (MB)",
                 "kind": "int", "default": "0",

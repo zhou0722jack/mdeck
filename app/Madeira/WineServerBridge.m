@@ -159,6 +159,7 @@ int wineserver_start(const char *prefix_path) {
         extern int wineserver_ready;
         __atomic_store_n(&wineserver_ready, 0, __ATOMIC_RELEASE);
     }
+    g_wineserver_should_stop = 0;
     g_wineserver_running = 1;
 
     /* 2026-07-04 perf: the wineserver thread used to be created at LOWERED
@@ -197,8 +198,10 @@ int wineserver_is_ready(void) {
 }
 
 void wineserver_stop(void) {
+    extern void ios_wineserver_wake(void) __attribute__((weak));
     wine_log_msg("Wineserver stop requested");
     g_wineserver_should_stop = 1;
+    if (ios_wineserver_wake) ios_wineserver_wake();
     // Join the wineserver thread to ensure it actually stops before we return.
     // This prevents iOS from killing us for excessive CPU from a spinning wineserver.
     pthread_t t = g_wineserver_thread;

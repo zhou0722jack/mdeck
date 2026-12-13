@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include "../../../build/cs2_motion.h"
 
 /* Shared by the Wine sampler and the UIKit poll, under lookLock.
  * A centered, tiny clip is distinct from Wine's fullscreen monitor clip.
@@ -24,7 +25,7 @@ static inline void look_observe(struct cs2_look *s, uint64_t ticket, double now,
     s->pid = pid;
     s->tid = tid;
     s->sample = now;
-    if (!hidden || cx != s->cx || cy != s->cy) {
+    if (hidden != s->hidden || cx != s->cx || cy != s->cy) {
         s->raw = s->centered = 0;
         s->lastCenter = 0;
     }
@@ -41,7 +42,7 @@ static inline void look_observe(struct cs2_look *s, uint64_t ticket, double now,
 
 static inline void look_signal(struct cs2_look *s, double now, unsigned pid, unsigned hwnd,
                                int raw, int warp, int x, int y) {
-    if (!s->hidden || s->pid != pid || s->hwnd != hwnd || now - s->sample > .5) return;
+    if ((!s->hidden && !s->manual) || s->pid != pid || s->hwnd != hwnd || now - s->sample > .5) return;
     if (raw >= 0) s->raw = raw;
     if (warp && x >= s->cx - 2 && x <= s->cx + 2 && y >= s->cy - 2 && y <= s->cy + 2) {
         if (s->lastCenter && now - s->lastCenter <= .35) s->centered = 1;

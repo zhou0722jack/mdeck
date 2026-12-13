@@ -387,6 +387,28 @@ static inline int vrrThermalFromProcessInfo(void) {
     }
 }
 
+#if TARGET_OS_IOS
+extern int madeira_memory_monitor_owns_ui_warning(void);
+extern int madeira_mem_policy_auto_enabled(void);
+extern int madeira_mem_policy_should_reclaim_gpu(int subsystem, int has_resources);
+static inline int vrrMemOwnsUIWarning(void) { return madeira_memory_monitor_owns_ui_warning(); }
+static inline int vrrMemAutoEnabled(void) { return madeira_mem_policy_auto_enabled(); }
+static inline int vrrMemShouldReclaim(int hasIdle) { return madeira_mem_policy_should_reclaim_gpu(1, hasIdle); }
+#else
+static int vrrMemAutoEnabled(void) {
+    typedef int (*Fn)(void);
+    static Fn fn; static dispatch_once_t once;
+    dispatch_once(&once, ^{ fn = (Fn)dlsym(RTLD_DEFAULT, "madeira_mem_policy_auto_enabled"); });
+    return fn ? fn() : 0;
+}
+static int vrrMemShouldReclaim(int hasIdle) {
+    typedef int (*Fn)(int, int);
+    static Fn fn; static dispatch_once_t once;
+    dispatch_once(&once, ^{ fn = (Fn)dlsym(RTLD_DEFAULT, "madeira_mem_policy_should_reclaim_gpu"); });
+    return fn ? fn(1, hasIdle) : 1;
+}
+#endif
+
 static void vrrEnsureObservers(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -399,13 +421,15 @@ static void vrrEnsureObservers(void) {
             atomic_store_explicit(&g_vrr_thermal_state, vrrThermalFromProcessInfo(), memory_order_relaxed);
         }];
 #if TARGET_OS_IOS
-        [[NSNotificationCenter defaultCenter]
-            addObserverForName:UIApplicationDidReceiveMemoryWarningNotification
-                        object:nil
-                         queue:nil
-                    usingBlock:^(__unused NSNotification *note) {
-            madeira_vrr_release_memory();
-        }];
+        if (!vrrMemOwnsUIWarning()) {
+            [[NSNotificationCenter defaultCenter]
+                addObserverForName:UIApplicationDidReceiveMemoryWarningNotification
+                            object:nil
+                             queue:nil
+                        usingBlock:^(__unused NSNotification *note) {
+                madeira_vrr_on_memory_warning();
+            }];
+        }
 #endif
     });
 }
@@ -1613,6 +1637,32 @@ int madeira_vrr_refresh_launch_mode(void) {
     return vrrApplyMode(-1, NO);
 }
 
+void madeira_vrr_on_memory_warning(void) {
+    if (vrrMemAutoEnabled()) {
+        int hasIdle = 0;
+        pthread_mutex_lock(&g_vrr_mu);
+        if (g_vrr) {
+            for (MadeiraVRRTextureSlot *slot in g_vrr->colorPool) {
+                if (!slot.inUse) { hasIdle = 1; break; }
+            }
+            if (!hasIdle) {
+                for (MadeiraVRRTextureSlot *slot in g_vrr->privateDepthPool) {
+                    if (!slot.inUse) { hasIdle = 1; break; }
+                }
+            }
+            if (!hasIdle && g_vrr->activePasses.count == 0 &&
+                (g_vrr->depthPool.count > 0 || g_vrr->rateCache.count > 0 || g_vrr->pipeCache != nil)) {
+                hasIdle = 1;
+            }
+        }
+        pthread_mutex_unlock(&g_vrr_mu);
+        if (!vrrMemShouldReclaim(hasIdle)) {
+            return;
+        }
+    }
+    madeira_vrr_release_memory();
+}
+
 void madeira_vrr_release_memory(void) {
     pthread_mutex_lock(&g_vrr_mu);
     if (g_vrr) {
@@ -1626,8 +1676,8 @@ void madeira_vrr_release_memory(void) {
             if (!g_vrr->privateDepthPool[i].inUse) [dropPrivDepth addIndex:i];
         }
         [g_vrr->privateDepthPool removeObjectsAtIndexes:dropPrivDepth];
-        [g_vrr->depthPool removeAllObjects];
         if (g_vrr->activePasses.count == 0) {
+            [g_vrr->depthPool removeAllObjects];
             [g_vrr->rateCache removeAllObjects];
             g_vrr->pipeCache = nil;
         }

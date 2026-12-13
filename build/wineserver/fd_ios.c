@@ -1688,6 +1688,14 @@ void main_loop(void)
                 }
             }
 
+            /* Build 152: reconcile \KernelObjects\LowMemoryCondition and
+             * \KernelObjects\HighMemoryCondition strictly on the wineserver
+             * thread while ios_srv_loop_enter() is held. */
+            {
+                extern void madeira_memory_notify_server_poll(void);
+                madeira_memory_notify_server_poll();
+            }
+
             /* Check for injected client fd (socketpair bypass) */
             {
                 int injected = __atomic_exchange_n(&g_injected_client_fd, -1, __ATOMIC_SEQ_CST);

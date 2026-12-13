@@ -1930,6 +1930,14 @@ static void *wine_process_thread(void *arg) {
             /* a game session starts with no game-mode overlay windows and
              * no known Metal windows (Winios.m) */
             { extern void winios_session_reset(void); winios_session_reset(); }
+            /* Build 152: start unified iPadOS memory pressure monitor once (independent
+             * of donor-pool enablement) and refresh per-session adaptive memory policy. */
+            {
+                extern void MadeiraMemoryPressureMonitorStart(void);
+                extern void madeira_mem_policy_session_reset(void);
+                MadeiraMemoryPressureMonitorStart();
+                madeira_mem_policy_session_reset();
+            }
             LOG("Wine log file: %{public}s", logPath.UTF8String);
             /* Expose the app Documents dir to Wine code (e.g. for fex-jit-dump.bin) */
             setenv("MADEIRA_DOCS_DIR", docs.UTF8String, 1);

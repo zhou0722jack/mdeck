@@ -824,10 +824,12 @@ final class MetalBackedView: UIView {
             guard epoch != 0, touch.type == .direct else { continue }
             switch phase {
             case .began: lookSwipe.begin(id, at: touch.location(in: self))
-            case .moved:
+            case .moved, .ended:
+                // UIKit can deliver the last bit of a fast stroke only on lift.
                 let d = lookSwipe.move(id, to: touch.location(in: self), gain: InputSettings.shared.sensRel)
-                winios_look_move(epoch, d.dx, d.dy)
-            case .ended, .cancelled: lookSwipe.end(id)
+                winios_look_move(epoch, d.dx, d.dy, 0)
+                if phase == .ended { lookSwipe.end(id) }
+            case .cancelled: lookSwipe.end(id)
             default: break
             }
         }

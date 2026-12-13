@@ -7,12 +7,19 @@
 // source feeds the tier's guard, which stops taking pool memory under pressure.
 
 #import <Foundation/Foundation.h>
+#if TARGET_OS_IOS
+#import <UIKit/UIKit.h>
+#endif
 #import "MemoryHostProtocol.h"
 #import "Winios/CS2Diagnostics.h"
+#import "../../build/madeira_mem_policy.h"
 #import <signal.h>
 
 int madeira_donor_pool_add(unsigned int entry, unsigned long long size);
 void madeira_donor_pool_set_pressure(int level);
+extern void madeira_fg_on_memory_warning(void) __attribute__((weak));
+extern void madeira_vrr_on_memory_warning(void) __attribute__((weak));
+extern void madeira_fsr_on_memory_warning(void) __attribute__((weak));
 
 @protocol MPExtensionClass
 + (id)extensionWithIdentifier:(NSString *)identifier error:(NSError **)error;
@@ -42,18 +49,60 @@ void madeira_donor_pool_set_pressure(int level);
 - (void)extensionReady:(int)pid available:(uint64_t)available {}
 @end
 
-static void MPStartPressureSource(void) {
-    static dispatch_source_t source;
-    source = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
-                                    DISPATCH_MEMORYPRESSURE_NORMAL | DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
-                                    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
-    dispatch_source_set_event_handler(source, ^{
-        unsigned long level = dispatch_source_get_data(source);
-        int pressure = level & DISPATCH_MEMORYPRESSURE_CRITICAL ? 2 : level & DISPATCH_MEMORYPRESSURE_WARN ? 1 : 0;
-        madeira_donor_pool_set_pressure(pressure);
-        cs2_diag_pressure(pressure);
+/* Build 152: unified iPadOS memory pressure & warning monitor.
+ * Independent of donor-pool enablement and installed strictly once via dispatch_once
+ * so DISPATCH_SOURCE_TYPE_MEMORYPRESSURE and UIApplicationDidReceiveMemoryWarningNotification
+ * never register duplicate listeners across sessions or subsystems. */
+int madeira_memory_monitor_owns_ui_warning(void) {
+    return 1;
+}
+
+void MadeiraMemoryPressureMonitorStart(void) {
+    static dispatch_once_t once;
+    static dispatch_source_t pressureSource;
+    static dispatch_source_t recoveryTimer;
+    dispatch_once(&once, ^{
+        dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        pressureSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+                                                DISPATCH_MEMORYPRESSURE_NORMAL | DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
+                                                q);
+        dispatch_source_set_event_handler(pressureSource, ^{
+            unsigned long level = dispatch_source_get_data(pressureSource);
+            int pressure = (level & DISPATCH_MEMORYPRESSURE_CRITICAL) ? 2 : (level & DISPATCH_MEMORYPRESSURE_WARN) ? 1 : 0;
+            madeira_donor_pool_set_pressure(pressure);
+            madeira_mem_policy_on_dispatch_pressure(pressure);
+            cs2_diag_pressure(pressure);
+        });
+        dispatch_resume(pressureSource);
+
+#if TARGET_OS_IOS
+        [[NSNotificationCenter defaultCenter]
+            addObserverForName:UIApplicationDidReceiveMemoryWarningNotification
+                        object:nil
+                         queue:nil
+                    usingBlock:^(__unused NSNotification *note) {
+            cs2_diag_pressure(3);
+            madeira_mem_policy_on_ui_warning();
+            if (madeira_fg_on_memory_warning) madeira_fg_on_memory_warning();
+            if (madeira_vrr_on_memory_warning) madeira_vrr_on_memory_warning();
+            if (madeira_fsr_on_memory_warning) madeira_fsr_on_memory_warning();
+        }];
+#endif
+
+        /* Low-frequency 1 Hz timer with 250 ms leeway: evaluates os_proc_available_memory()
+         * and recovery cooldown even when iPadOS stops sending dispatch pressure notifications
+         * after repeated CRITICAL warnings (log 145). */
+        recoveryTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                               dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+        dispatch_source_set_timer(recoveryTimer,
+                                  dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC),
+                                  NSEC_PER_SEC,
+                                  250 * NSEC_PER_MSEC);
+        dispatch_source_set_event_handler(recoveryTimer, ^{
+            madeira_mem_policy_tick();
+        });
+        dispatch_resume(recoveryTimer);
     });
-    dispatch_resume(source);
 }
 
 /// Blocks for at most ~15 s. Returns the MB registered with the tier. `purgeable` picks
@@ -119,6 +168,6 @@ long MadeiraDonorPoolStart(long megabytes, int purgeable) {
     }
     [connection invalidate];
     fprintf(stderr, "[swap] ml1150 donor pool: %ld x 512 MB registered, extension %s\n", added, gone ? "exited" : "did NOT report exiting");
-    if (added) MPStartPressureSource();
+    MadeiraMemoryPressureMonitorStart();
     return added * 512;
 }

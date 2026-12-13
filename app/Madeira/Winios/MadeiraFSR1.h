@@ -138,6 +138,9 @@ int madeira_fsr_encode_gl(id<MTLDevice> device,
                           int out_h,
                           id __strong *io_scaler_cache);
 
+void madeira_fsr_release_memory(void);
+void madeira_fsr_on_memory_warning(void);
+
 #endif /* __OBJC__ */
 
 #ifdef __cplusplus

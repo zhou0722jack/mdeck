@@ -26,6 +26,13 @@ vram-mb = 1536
 pool = 640
 totalphys = 4096
 swap-canary = 0
+# Adaptive memory management (Build 152, conservative defaults: off, 1024 MB target headroom, 20 s recovery cooldown).
+# Standard Windows memory notifications (LowMemoryCondition / HighMemoryCondition) always follow iPadOS pressure and valid process headroom.
+# Setting memory-auto = 1 enables bounded 64-bit swap steering under pressure (respecting explicit swap-x64 and 32-bit compatibility),
+# automatic avail-phys linkage (unless avail-phys is explicitly set), DXMT dynamic budget coordination, and cooldown-throttled GPU cache reclaim.
+memory-auto = 0
+# memory-target-free-mb = 1024
+# memory-recovery-seconds = 20
 
 # emulator environment (FEX reads FEX_* from the process environment)
 env.FEX_TSOENABLED = 1

@@ -94,6 +94,7 @@ final class GestureZoneView: UIView {
         var origin: CGPoint
         var last: CGPoint
         var began: TimeInterval
+        var lookEpoch: UInt32
         var swiped = false
         var stickDir = -1
     }
@@ -124,13 +125,16 @@ final class GestureZoneView: UIView {
         for f in fingers.values { release(f) }
         fingers.removeAll()
         driver = nil
+        carryX = 0
+        carryY = 0
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         for t in touches {
             let p = t.location(in: self)
             let key = ObjectIdentifier(t)
-            fingers[key] = Finger(origin: p, last: p, began: t.timestamp)
+            fingers[key] = Finger(origin: p, last: p, began: t.timestamp,
+                                  lookEpoch: HardwareInput.shared.lookEpoch)
             if zone.kind != .swipe, driver == nil { driver = key }
         }
     }
@@ -158,7 +162,10 @@ final class GestureZoneView: UIView {
     private func finish(_ touches: Set<UITouch>, tapAllowed: Bool) {
         for t in touches {
             let key = ObjectIdentifier(t)
-            guard let f = fingers.removeValue(forKey: key) else { continue }
+            guard var f = fingers.removeValue(forKey: key) else { continue }
+            if zone.kind == .look, f.lookEpoch != 0, key == driver, tapAllowed {
+                look(&f, t.location(in: self))
+            }
             if zone.kind == .swipe, tapAllowed, !f.swiped,
                hypot(f.last.x - f.origin.x, f.last.y - f.origin.y) < 12, t.timestamp - f.began < 0.3 {
                 pulse(zone.tap)
@@ -196,11 +203,16 @@ final class GestureZoneView: UIView {
     // ---- look ----
 
     private func look(_ f: inout Finger, _ p: CGPoint) {
+        guard f.lookEpoch == HardwareInput.shared.lookEpoch else { return }
         carryX += Double(p.x - f.last.x) * 2 * zone.sensitivity
         carryY += Double(p.y - f.last.y) * 2 * zone.sensitivity
         let dx = carryX.rounded(.towardZero), dy = carryY.rounded(.towardZero)
         carryX -= dx; carryY -= dy
-        if dx != 0 || dy != 0 { HardwareInput.shared.postRelative(Int32(dx), Int32(dy)) }
+        if f.lookEpoch != 0 {
+            winios_look_move(f.lookEpoch, Int32(dx), Int32(dy), 0)
+        } else if dx != 0 || dy != 0 {
+            HardwareInput.shared.postRelative(Int32(dx), Int32(dy))
+        }
     }
 
     // ---- swipe ----

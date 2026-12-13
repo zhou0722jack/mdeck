@@ -50,3 +50,10 @@ PE ABI or `airconv` changes. Checked by `tests/host/check-vrr.py`.
 `0010-ios-frame-gpu-span.patch` feeds valid GPU intervals into the `[frame]`
 busy accumulator from the existing frame-stats completion handler. Checked by
 `tests/host/check-vrr.py`.
+
+`0011-adaptive-memory-budget.patch` calls the weak hook
+`madeira_mem_policy_dxmt_coordinate` inside `madeira_ml1075_dynamic_budget`
+when `vram-trim-mb > 0`, coordinating adaptive memory trim with the existing
+footprint/donor budget via `max` (never double-counting or altering physical
+RAM reporting) and preserving the 768 MB floor and `base` cap. Checked by
+`tests/host/check-memory-management.py` and `tests/host/check-framegen.py`.

@@ -46,6 +46,7 @@
 #include "process.h"
 #include "request.h"
 #include "user.h"
+#include "../cs2_motion.h"
 
 #define QS_DRIVER       0x80000000
 #define QS_HARDWARE     0x40000000
@@ -910,6 +911,8 @@ static int merge_mousemove( struct thread_input *input, const struct message *ms
     struct message *prev;
 
     if (!(prev = find_mouse_message( input, msg ))) return 0;
+    /* Never replace a captured position by a desktop update, or vice versa. */
+    if (prev->lparam != msg->lparam) return 0;
 
     prev->wparam  = msg->wparam;
     prev->lparam  = msg->lparam;
@@ -1890,6 +1893,12 @@ static user_handle_t find_hardware_message_window( struct desktop *desktop, stru
         break;
     case QS_MOUSEMOVE:
     case QS_MOUSEBUTTON:
+        if (msg->msg == WM_MOUSEMOVE && msg->lparam && msg->type == MSG_HARDWARE &&
+            (((struct hardware_msg_data *)msg->data)->flags & CS2_LOOK_PACKET))
+        {
+            win = msg->win; /* virtual position can be outside every window */
+            break;
+        }
         if (!input || !(win = input_shm->capture))
         {
             if (is_window_visible( msg->win ) && !is_window_transparent( msg->win )) win = msg->win;
@@ -1948,6 +1957,16 @@ static unsigned int get_rawinput_device_flags( struct process *process, struct m
     return 0;
 }
 
+static int look_foreground(struct desktop *desktop, unsigned epoch, unsigned pid)
+{
+    struct thread_input *input = desktop->foreground_input;
+    input_shm_t *s = input ? input->shared : NULL;
+    return s && s->active && s->focus && !s->menu_owner && !s->move_size &&
+           (s->focus == s->active || is_child_window(s->active, s->focus)) &&
+           (!s->capture || s->capture == s->active || is_child_window(s->active, s->capture)) &&
+           winios_look_active(epoch, pid, s->active);
+}
+
 /* queue a hardware message into a given thread input */
 static void queue_hardware_message( struct desktop *desktop, struct message *msg, int always_queue )
 {
@@ -1958,6 +1977,8 @@ static void queue_hardware_message( struct desktop *desktop, struct message *msg
     struct hardware_msg_data *msg_data = msg->data;
     unsigned int msg_code;
     int flags, msg_bit;
+    int look = (msg->msg == WM_MOUSEMOVE || msg->msg == WM_INPUT) &&
+               msg->lparam && (msg_data->flags & CS2_LOOK_PACKET);
 
     update_desktop_key_state( desktop, msg->msg, msg->wparam );
     last_input_time = get_tick_count();
@@ -1972,10 +1993,11 @@ static void queue_hardware_message( struct desktop *desktop, struct message *msg
             msg->lparam &= ~(KF_EXTENDED << 16);
         break;
     case QS_MOUSEMOVE:
-        prepend_cursor_history( msg->x, msg->y, msg->time, msg_data->info );
+        if (look) always_queue = 1;
+        else prepend_cursor_history( msg->x, msg->y, msg->time, msg_data->info );
         /* fallthrough */
     case QS_MOUSEBUTTON:
-        if (update_desktop_cursor_pos( desktop, msg->win, msg->x, msg->y )) always_queue = 1;
+        if (!look && update_desktop_cursor_pos( desktop, msg->win, msg->x, msg->y )) always_queue = 1;
         if (desktop_shm->keystate[VK_LBUTTON] & 0x80)  msg->wparam |= MK_LBUTTON;
         if (desktop_shm->keystate[VK_MBUTTON] & 0x80)  msg->wparam |= MK_MBUTTON;
         if (desktop_shm->keystate[VK_RBUTTON] & 0x80)  msg->wparam |= MK_RBUTTON;
@@ -1985,8 +2007,11 @@ static void queue_hardware_message( struct desktop *desktop, struct message *msg
         if (desktop_shm->keystate[VK_XBUTTON2] & 0x80) msg->wparam |= MK_XBUTTON2;
         break;
     }
-    msg->x = desktop_shm->cursor.x;
-    msg->y = desktop_shm->cursor.y;
+    if (!look || msg->msg != WM_MOUSEMOVE)
+    {
+        msg->x = desktop_shm->cursor.x;
+        msg->y = desktop_shm->cursor.y;
+    }
 
     if (msg->win && (thread = get_window_thread( msg->win )))
     {
@@ -2001,8 +2026,10 @@ static void queue_hardware_message( struct desktop *desktop, struct message *msg
     if (input && (get_hardware_msg_bit( msg->msg ) & (QS_KEY | QS_MOUSEBUTTON)))
         input->user_time = monotonic_time;
 
-    if (!win || !thread || (flags & RIDEV_NOLEGACY))
+    if (!win || !thread || (flags & RIDEV_NOLEGACY) ||
+        (look && !look_foreground(desktop, msg->lparam, thread->process->id)))
     {
+        if (look) winios_look_count(LOOK_DROP);
         if (input && !(flags & RIDEV_NOLEGACY)) update_thread_input_key_state( input, msg->msg, msg->wparam );
         free_message( msg );
         if (thread) release_object( thread );
@@ -2013,6 +2040,7 @@ static void queue_hardware_message( struct desktop *desktop, struct message *msg
     if (!always_queue || merge_message( input, msg )) free_message( msg );
     else
     {
+        if (look) winios_look_count(msg->msg == WM_INPUT ? LOOK_RAW_QUEUE : LOOK_MOVE_QUEUE);
         msg->unique_id = 0;  /* will be set once we return it to the app */
         list_add_tail( &input->msg_list, &msg->entry );
         set_queue_bits( thread->queue, msg_bit );
@@ -2189,6 +2217,7 @@ static void rawhid_init( struct rawinput *rawinput, RAWHID *hid, const union hw_
 
 struct rawinput_message
 {
+    unsigned int             look_epoch;
     struct thread           *foreground;
     struct hw_msg_source     source;
     unsigned int             time;
@@ -2243,14 +2272,19 @@ static void queue_rawinput_message( struct desktop *desktop, struct process *pro
         wparam = RIM_INPUTSINK;
     }
 
-    if (!(msg = alloc_hardware_message( info, raw_msg->source, raw_msg->time, data_size + report_size ))) return;
+    if (!(msg = alloc_hardware_message( info, raw_msg->source, raw_msg->time, data_size + report_size )))
+    {
+        if (raw_msg->look_epoch) winios_look_count(LOOK_DROP);
+        return;
+    }
     msg->win    = device->target;
+    if (raw_msg->look_epoch && !msg->win) msg->win = desktop->foreground_input->shared->focus;
     msg->msg    = raw_msg->message;
     msg->wparam = wparam;
-    msg->lparam = 0;
+    msg->lparam = raw_msg->look_epoch;
 
     msg_data = msg->data;
-    msg_data->flags = raw_msg->flags;
+    msg_data->flags = raw_msg->flags | (raw_msg->look_epoch ? CS2_LOOK_PACKET : 0);
     msg_data->rawinput = raw_msg->rawinput;
     ptr = mem_append( msg_data + 1, &raw_msg->data, data_size );
     mem_append( ptr, raw_msg->hid_report, report_size );
@@ -2293,14 +2327,13 @@ static void madeira_report_mouse_reader( struct desktop *desktop, struct thread 
     struct thread *hook;
     unsigned int flags = 0;
 
-    if (!winios_direct_cursor_reader) return;
     /* RIDEV_NOLEGACY is two bits (RIDEV_EXCLUDE | RIDEV_PAGEONLY): both must be set. */
     if ((raw = foreground->process->rawinput_mouse) &&
         ((raw->flags & RIDEV_NOLEGACY) == RIDEV_NOLEGACY || (raw->flags & RIDEV_CAPTUREMOUSE)))
         flags |= 1;   /* WINIOS_READER_RAW_CAPTURE */
     if ((hook = get_first_global_hook( desktop, WH_MOUSE_LL )) && hook->process == foreground->process)
         flags |= 2;   /* WINIOS_READER_LL_HOOK */
-    winios_direct_cursor_reader( flags );
+    if (winios_direct_cursor_reader) winios_direct_cursor_reader( flags );
     if (winios_look_signal && desktop->foreground_input)
     {
         /* Full-monitor clipping may be synthesized by Wine. Count only
@@ -2309,6 +2342,59 @@ static void madeira_report_mouse_reader( struct desktop *desktop, struct thread 
         winios_look_signal(foreground->process->id, desktop->foreground_input->shared->active,
                            (flags & 1) ? 1 : raw && clip ? 2 : 0, 0, 0, 0);
     }
+}
+
+/* Manual capture is confined to the sampled foreground process. Use Wine's
+ * existing registration and target, including a dedicated raw input thread.
+ * Do not change the shared desktop cursor or broadcast to background sinks. */
+static void queue_look_motion(struct desktop *desktop, const union hw_input *input)
+{
+    struct thread *fg = get_foreground_thread(desktop, 0);
+    unsigned epoch = input->mouse.data;
+    struct rawinput_message raw = {0};
+    const struct rawinput_device *device;
+    struct message *msg;
+    int x = desktop->shared->cursor.x, y = desktop->shared->cursor.y;
+    int dx = input->mouse.x, dy = input->mouse.y;
+
+    if (!fg || !epoch || input->mouse.flags != MOUSEEVENTF_MOVE ||
+        !look_foreground(desktop, epoch, fg->process->id) ||
+        !winios_look_position(epoch, fg->process->id, desktop->foreground_input->shared->active,
+                              &x, &y, dx, dy, 0))
+    {
+        winios_look_count(LOOK_DROP);
+        if (fg) release_object(fg);
+        return;
+    }
+    winios_look_count(LOOK_SERVER);
+    raw.time = get_tick_count();
+    raw.source = (struct hw_msg_source){ IMDT_MOUSE, IMO_HARDWARE };
+    madeira_report_mouse_reader(desktop, fg);
+    if ((device = fg->process->rawinput_mouse))
+    {
+        winios_look_count(LOOK_REGISTERED);
+        if (device->target) winios_look_count(LOOK_TARGET);
+        raw.foreground = fg;
+        raw.message = WM_INPUT;
+        raw.flags = MOUSEEVENTF_MOVE;
+        raw.look_epoch = epoch;
+        rawmouse_init(&raw.rawinput, &raw.data.mouse, dx, dy, raw.flags, 0, 0);
+        queue_rawinput_message(desktop, fg->process, &raw);
+    }
+    if (device && (device->flags & RIDEV_NOLEGACY) == RIDEV_NOLEGACY)
+        winios_look_count(LOOK_EXCLUSIVE);
+    else if ((msg = alloc_hardware_message(0, raw.source, raw.time, 0)))
+    {
+        msg->win = desktop->foreground_input->shared->active;
+        msg->msg = WM_MOUSEMOVE;
+        msg->lparam = epoch;
+        msg->x = x;
+        msg->y = y;
+        ((struct hardware_msg_data *)msg->data)->flags = CS2_LOOK_PACKET;
+        queue_hardware_message(desktop, msg, 1);
+    }
+    else winios_look_count(LOOK_DROP);
+    release_object(fg);
 }
 
 /* queue a hardware message for a mouse event */
@@ -2799,6 +2885,17 @@ static int check_hw_message_filter( user_handle_t win, unsigned int msg_code,
     }
 }
 
+static int stale_look(struct desktop *desktop, struct message *msg, unsigned pid)
+{
+    if ((msg->msg != WM_INPUT && msg->msg != WM_MOUSEMOVE) || !msg->lparam ||
+        !(((struct hardware_msg_data *)msg->data)->flags & CS2_LOOK_PACKET) ||
+        look_foreground(desktop, msg->lparam, pid)) return 0;
+    winios_look_count(LOOK_DROP);
+    list_remove(&msg->entry);
+    free_message(msg);
+    return 1;
+}
+
 /* find a hardware message for the given queue */
 static int get_hardware_message( struct thread *thread, unsigned int hw_id, user_handle_t filter_win,
                                  unsigned int first, unsigned int last, unsigned int flags,
@@ -2840,6 +2937,7 @@ static int get_hardware_message( struct thread *thread, unsigned int hw_id, user
         struct hardware_msg_data *data = msg->data;
 
         ptr = list_next( &input->msg_list, ptr );
+        if (stale_look(input->desktop, msg, thread->process->id)) continue;
         if (no_legacy && msg->msg == WM_MOUSEMOVE && msg->type == MSG_HARDWARE)
         {
             list_remove( &msg->entry );
@@ -3368,7 +3466,8 @@ DECL_HANDLER(send_hardware_message)
     switch (req->input.type)
     {
     case INPUT_MOUSE:
-        wait = queue_mouse_message( desktop, req->win, &req->input, origin, sender );
+        if (req->flags == SEND_HWMSG_CS2_LOOK) queue_look_motion(desktop, &req->input);
+        else wait = queue_mouse_message( desktop, req->win, &req->input, origin, sender );
         break;
     case INPUT_KEYBOARD:
         wait = queue_keyboard_message( desktop, req->win, &req->input, origin, sender, 0 );
@@ -4193,7 +4292,14 @@ DECL_HANDLER(set_cursor)
     }
     SHARED_WRITE_END;
 
-    if (req->flags & SET_CURSOR_POS) set_cursor_pos( desktop, req->x, req->y );
+    if (req->flags & SET_CURSOR_POS)
+    {
+        int x = req->x, y = req->y;
+        if (desktop->foreground_input == input && look_foreground(desktop, 0, current->process->id) &&
+            winios_look_position(0, current->process->id, input_shm->active, &x, &y, 0, 0, 1))
+            winios_look_count(LOOK_WARP);
+        else set_cursor_pos( desktop, req->x, req->y );
+    }
     if (req->flags & SET_CURSOR_CLIP) set_clip_rectangle( desktop, &req->clip, req->flags, 0 );
     if (req->flags & SET_CURSOR_NOCLIP) set_clip_rectangle( desktop, NULL, SET_CURSOR_NOCLIP, 0 );
 
@@ -4261,6 +4367,7 @@ DECL_HANDLER(get_rawinput_buffer)
 
         LIST_FOR_EACH_ENTRY_SAFE( msg, next_msg, &queue->input->msg_list, struct message, entry )
         {
+            if (stale_look(queue->input->desktop, msg, current->process->id)) continue;
             if (msg->msg == WM_INPUT)
             {
                 RAWINPUT *rawinput = (RAWINPUT *)(buffer + total_size);
@@ -4278,6 +4385,7 @@ DECL_HANDLER(get_rawinput_buffer)
                 rawinput->header.hDevice = UlongToHandle(msg_data->rawinput.device);
                 rawinput->header.wParam  = msg_data->rawinput.wparam;
                 memcpy( &rawinput->header + 1, msg_data + 1, data_size );
+                if (msg_data->flags & CS2_LOOK_PACKET) winios_look_count(LOOK_RAW_BUFFER);
 
                 total_size += (rawinput->header.dwSize + align) & ~align;
                 reply->time = msg->time;

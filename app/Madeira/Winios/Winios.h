@@ -147,7 +147,8 @@ void winios_cs2_begin(int enabled, int diagnostics);
 void winios_look_session(int enabled);
 unsigned winios_look_poll(int allowed, int automatic, int gc);
 void winios_look_choice(int mode);
-void winios_look_move(unsigned epoch, int dx, int dy);
+/* source is used only for aggregate counters. 0 finger, 1 GCMouse, 2 UIKit pointer. */
+void winios_look_move(unsigned epoch, int dx, int dy, int source);
 /* Independent of first-frame handoff. Main thread, once per library poll. */
 void winios_cs2_diag_tick(void);
 void winios_cs2_diag_end(int haveStatus, unsigned status);

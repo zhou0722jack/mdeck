@@ -66,6 +66,8 @@ c = r'''
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stddef.h>
+#include <stdint.h>
+#define winios_look_count(stage) ((void)0)
 #define INPUT_KEYBOARD 1
 #define KEYEVENTF_KEYUP 0x0002
 #define KEYEVENTF_UNICODE 4
@@ -91,7 +93,7 @@ static int send_hardware_message(void *window, int flags, const INPUT *input, in
 '''+text_driver+queue+r'''
 static void winios_drv_post_key(unsigned short vk, unsigned int flags) { winios_text_key(vk, flags); }
 static void winios_drv_post_mouse(int x, int y, unsigned int flags, unsigned int data, void *hwnd) {}
-static int lookDeliver(unsigned epoch) { return 0; }
+static int lookDeliver(unsigned epoch, int dx, int dy) { return 0; }
 '''+drain_input+r'''
 static void drain(void) {
     while (g_input_q.tail != g_input_q.head) {

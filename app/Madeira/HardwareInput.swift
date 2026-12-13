@@ -1531,7 +1531,7 @@ final class HardwareInput: ObservableObject {
         }
         motionLock.unlock()
         // Post before the main hop: the delta is the thing with a deadline.
-        if let lookMove { winios_look_move(epoch, lookMove.dx, lookMove.dy) }
+        if let lookMove { winios_look_move(epoch, lookMove.dx, lookMove.dy, 1) }
         else if r == .relative { postMotion(dx, -dy) }
         if first || wake {
             let isFirst = first
@@ -1909,7 +1909,11 @@ final class HardwareInput: ObservableObject {
             case .cancelled: uikitButtons([])       // no mask worth reading: drop all
             case .began, .ended: pointerButtons(event, ending: phase == .ended)
             }
-            return true
+            // A locked mouse button and a real finger can share a callback.
+            // Do not strand the swipe owner by swallowing its lift.
+            guard lookEpoch != 0 else { return true }
+            let fingers = touches.filter { $0.type == .direct }
+            return fingers.isEmpty || interceptTouches(fingers, event, phase)
         }
         if !Self.mouseRoutingEnabled {
             let drop = shouldIgnore(touches, logging: phase == .began)
@@ -2036,7 +2040,7 @@ final class HardwareInput: ObservableObject {
             guard !gcDeltaLive else { motionLock.unlock(); return }
             let d = carry.add(Double(dx), Double(dy), gain: InputSettings.shared.sensMouse)
             motionLock.unlock()
-            winios_look_move(lookEpoch, d.dx, d.dy)
+            winios_look_move(lookEpoch, d.dx, d.dy, 2)
             return
         }
         postMotion(Double(dx), Double(dy))

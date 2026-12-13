@@ -429,7 +429,8 @@ enum MadeiraConfig {
         let value: String
     }
     static let defaultAdditions: [DefaultAddition] = [
-        .init(introducedIn: 151, scope: .global, key: "env.MADEIRA_CS2_DIAG", value: "0")
+        .init(introducedIn: 151, scope: .global, key: "env.MADEIRA_CS2_DIAG", value: "0"),
+        .init(introducedIn: 152, scope: .global, key: "memory-auto", value: "0"),
     ]
 
     static func cs2Diagnostics(steamClientAppID: Int?) -> Bool {
