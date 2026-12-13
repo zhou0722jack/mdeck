@@ -365,7 +365,12 @@ for symbol in ios_steam_cef_allocation_result ios_steam_cef_process_exit ios_ste
               madeira_mem_policy_desired_state madeira_mem_policy_should_steer_x64 \
               madeira_mem_policy_gpu_rearm_blocked madeira_mem_policy_should_reclaim_gpu \
               madeira_mem_policy_dxmt_coordinate \
-              ios_dead_reclaim_register_peb; do
+              madeira_mem_policy_set_steam_launcher_session madeira_mem_policy_clear_steam_launcher_session \
+              madeira_mem_policy_steam_launcher_swap_active madeira_mem_policy_steam_launcher_min_bytes \
+              madeira_mem_policy_register_process_utf16 madeira_mem_policy_unregister_process \
+              madeira_mem_policy_lookup_steam_proc madeira_mem_policy_steam_launcher_try_file_first \
+              madeira_mem_policy_steam_launcher_note_outcome madeira_mem_policy_steam_launcher_snapshot \
+              ios_dead_reclaim_register_peb ios_dead_reclaim_peb_gen; do
     if ! grep -Eq "[[:space:]]_${symbol}$" <<<"$cef_symbols"; then
         echo "ERROR: libntdll_unix.a is missing $symbol" >&2
         exit 1

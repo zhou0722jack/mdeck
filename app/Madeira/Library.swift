@@ -2302,6 +2302,7 @@ final class LibraryModel: ObservableObject {
         madeira_vrr_reset_session()
         autoCompanionEcoLive = false
         madeira_proc_qos_reset_session()
+        wine_steam_launcher_session_clear()
         quitRequestedAt = nil; forceCloseOffered = false; dockGameEnded = false; dockGameEndedAt = nil
         displayMode = .fit
         LogStore.shared.setDisplayActive(true)
@@ -7739,6 +7740,7 @@ struct RuntimeMemorySyncSettings: View {
     /// search leave them out.
     static let featuredKeys: Set<String> = Set(["pool", "vram-mb", "swap-mb", "env.MADEIRA_SWAP_COVERAGE", "donor-pool-mb", "swap-wow64",
                                                 "memory-auto", "memory-target-free-mb", "memory-recovery-seconds",
+                                                "steam-launcher-swap", "steam-launcher-swap-min-mb",
                                                 "inproc-sync", "env.MADEIRA_FASTSYNC", "eco"]).union(GraphicsSettings.featuredKeys)
     // ml1241: 256 (the launch's lower bound) for the pool, 512 and 1024 for video memory
     // (winemetal accepts vram-mb >= 256), at the user's request.

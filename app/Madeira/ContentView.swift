@@ -2856,6 +2856,7 @@ struct ContentView: View {
     /// `profile` is a library entry whose launch profile applies to this run.
     private func runWineFullSequence(profile: LibraryEntry? = nil) {
         guard jit_check_debugged() else {
+            wine_steam_launcher_session_clear()
             logStore.log("JIT not enabled. Press 'Enable JIT' first.", level: .error)
             if profile != nil { LibraryModel.shared.launchFailed() }
             return
@@ -2929,6 +2930,13 @@ struct ContentView: View {
             } else {
                 MadeiraConfig.stage()
                 _ = try? MadeiraConfig.applyGame(nil)   // no library game: no game's own lines
+            }
+            // Build 153: pass explicit typed Steam library-wrapper route state before Wine starts.
+            if let steamSwap = SteamClient.launcherSwapSession(for: profile) {
+                wine_steam_launcher_session_configure(1, steamSwap.appID, steamSwap.clientWindowsDir)
+                logStore.log("[steam-swap] armed library-client route app_id=\(steamSwap.appID)")
+            } else {
+                wine_steam_launcher_session_clear()
             }
 
             // Step 1: Allocate JIT pool (BRK suspends entire process)
@@ -3472,6 +3480,7 @@ struct ContentView: View {
                 // the lines above this one in the log carry the detail.
                 let reason = StikJITHelper.poolFailure
                 logStore.log("  " + (reason ?? "No reason was recorded; see the pool lines above."), level: .info)
+                wine_steam_launcher_session_clear()
                 logStore.uiPaused = false
                 // A library session that never started returns to the library.
                 let offerJIT = reason == StikJITHelper.noDebuggerMessage
@@ -3906,6 +3915,7 @@ struct ContentView: View {
         logStore.log("Starting Wine process...")
 
         if wineserver_is_running() == 0 {
+            wine_steam_launcher_session_clear()
             logStore.log("Wineserver not running! Start it first.", level: .error)
             return
         }
@@ -3922,6 +3932,7 @@ struct ContentView: View {
         if result == 0 {
             logStore.log("Wine process thread launched", level: .success)
         } else {
+            wine_steam_launcher_session_clear()
             logStore.log("Failed to start Wine process (error: \(result))", level: .error)
         }
     }

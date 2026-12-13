@@ -409,6 +409,7 @@ int ios_end_child_process_sync( void *peb, int status, const char *reason )
     extern void ios_fd_cache_release( void *peb );
     extern void ios_subfloor_release_owner( void *owner );
     extern void ios_wow_window_release( void *peb_id );
+    extern void madeira_mem_policy_unregister_process( void *peb );
     char name[64];
     int i, n, fd = -1;
     const char *tag = (reason && *reason) ? reason : "storm-end";
@@ -437,6 +438,7 @@ int ios_end_child_process_sync( void *peb, int status, const char *reason )
     ios_child_slot_exited( peb );
     ios_child_slot_note_exit( peb, status );
     ios_dead_pebs[__sync_fetch_and_add( &ios_dead_peb_next, 1 ) % IOS_DEAD_PEB_MAX] = peb;
+    madeira_mem_policy_unregister_process( peb );
     ios_fd_cache_release( peb );
     ios_subfloor_release_owner( peb );
     ios_jit_reclaim_process( peb );
@@ -5674,6 +5676,10 @@ void process_exit_wrapper( int status )
                                (unsigned)status, dead_peb);
         }
         ios_dead_pebs[__sync_fetch_and_add( &ios_dead_peb_next, 1 ) % IOS_DEAD_PEB_MAX] = dead_peb;
+        {
+            extern void madeira_mem_policy_unregister_process( void *peb );
+            madeira_mem_policy_unregister_process( dead_peb );
+        }
         /* ml571: drop this pseudo-process's fd cache and close what it held.
          * Must happen on the SAME identity used to key it, and before the JIT
          * reclaim below reuses anything. */

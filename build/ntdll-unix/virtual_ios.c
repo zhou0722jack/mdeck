@@ -14088,6 +14088,14 @@ static void ios_dead_reclaim_current_owner( void **out_peb, uint32_t *out_gen )
     *out_gen = gen;
 }
 
+uint32_t ios_dead_reclaim_peb_gen( void *peb )
+{
+    uint32_t gen = 0;
+    if (!peb) return 0;
+    ios_dead_reclaim_lookup_peb( peb, &gen );
+    return gen;
+}
+
 static void ios_dead_reclaim_enqueue( void *peb )
 {
     if (!ios_dead_reclaim_enabled()) return;
@@ -23730,6 +23738,48 @@ static unsigned long long ios_swap_resv_bytes, ios_swap_resv_n, ios_swap_merges,
 static unsigned long long ios_swap_holes, ios_swap_disk_refused, ios_swap_churn_skips;   /* ml1257 / ml1258 */
 static unsigned long long ios_swap_churn_donor, ios_swap_whole_file;   /* churny blocks in donor RAM; large whole reservations kept off it */
 static int ios_swap_map_mode;   /* (ios_swap_map): 1 = the file only, 2 = donor RAM only */
+#ifdef WINE_IOS
+static int ios_swap_steam_role_cur;      /* Build 153: verified Steam background role for current ios_swap_map call */
+static int ios_swap_steam_subfloor_cur;  /* Build 153: 1 when size < ios_swap_min (never steal Donor RAM on refusal) */
+
+static int ios_swap_steam_cur_role( void )
+{
+    extern int madeira_mem_policy_steam_launcher_swap_active( void );
+    extern int madeira_mem_policy_lookup_steam_proc( void *peb, uint32_t peb_gen );
+    void *peb;
+    uint32_t gen;
+    if (!madeira_mem_policy_steam_launcher_swap_active()) return 0;
+    peb = ios_jit_current_peb();
+    gen = ios_dead_reclaim_peb_gen( peb );
+    if (!peb || !gen) return 0;
+    return madeira_mem_policy_lookup_steam_proc( peb, gen );
+}
+
+static int ios_swap_steam_view_role( const struct file_view *view, int *out_uncertain )
+{
+    extern int madeira_mem_policy_steam_launcher_swap_active( void );
+    extern int madeira_mem_policy_lookup_steam_proc( void *peb, uint32_t peb_gen );
+    void *peb;
+    uint32_t gen;
+    int cur_role;
+    if (out_uncertain) *out_uncertain = 0;
+    if (!madeira_mem_policy_steam_launcher_swap_active()) return 0;
+    peb = ios_jit_current_peb();
+    gen = ios_dead_reclaim_peb_gen( peb );
+    if (!peb || !gen) return 0;
+    cur_role = madeira_mem_policy_lookup_steam_proc( peb, gen );
+    if (!cur_role) return 0;
+    /* Require exact view ownership match (peb + generation) to guard against
+     * cross-process allocations, foreign views, or ABA PEB reuse. */
+    if (!view || !view->owner_peb || !view->owner_gen ||
+        view->owner_peb != peb || view->owner_gen != gen)
+    {
+        if (out_uncertain) *out_uncertain = 1;
+        return 0;
+    }
+    return cur_role;
+}
+#endif
 #define IOS_SWAP_CHURN_NS (3ull * 1000000000ull)
 /* ml1226: hits = young deaths, backs = backings of the size; see ios_swap_churny */
 static struct { size_t size; unsigned hits; unsigned backs; } ios_swap_churn[64];
@@ -24538,6 +24588,9 @@ static int ios_swap_churn_to_donor( const void *base, size_t size )
     if (!on || ios_donor_room() < size) return 0;
     if (ios_wow_window_covering( base, (const char *)base + size )) return 0;   /* a 32-bit program's: exempt, the tier already takes it */
     if (ios_swap_browser()) return 0;
+#ifdef WINE_IOS
+    if (ios_swap_steam_cur_role() > 0) return 0;
+#endif
     x64 = ios_swap_x64_policy();
     return x64 == 1 || (x64 == 0 && (ios_swap_x64_title || !ios_swap_wow_in_session()));
 }
@@ -24652,6 +24705,31 @@ static size_t ios_swap_donor_pieces( char *hs, size_t len, int unix_prot, size_t
     }
     return done;
 }
+#ifdef WINE_IOS
+static void ios_swap_steam_report_map( int steam_role, int guard_reason, int map_reason, size_t orig_len )
+{
+    extern void madeira_mem_policy_steam_launcher_note_outcome( int role, int outcome,
+                                                                int reason, uint64_t bytes );
+    uint64_t file_bytes = 0, donor_bytes = 0, anon_bytes = 0;
+    unsigned i;
+    int fb_reason;
+    if (steam_role <= 0 || !orig_len) return;
+    for (i = ios_swap_map_first; i < ios_swap_n; i++)
+    {
+        if (ios_swap_ext[i].off & IOS_DONOR_FLAG) donor_bytes += ios_swap_ext[i].len;
+        else file_bytes += ios_swap_ext[i].len;
+    }
+    if (file_bytes + donor_bytes < orig_len)
+        anon_bytes = (uint64_t)orig_len - (file_bytes + donor_bytes);
+    fb_reason = (map_reason > 0) ? map_reason : (guard_reason > 0 ? guard_reason : 9);
+    if (file_bytes > 0)
+        madeira_mem_policy_steam_launcher_note_outcome( steam_role, 0, 1, file_bytes );
+    if (donor_bytes > 0)
+        madeira_mem_policy_steam_launcher_note_outcome( steam_role, 1, fb_reason, donor_bytes );
+    if (anon_bytes > 0)
+        madeira_mem_policy_steam_launcher_note_outcome( steam_role, 2, fb_reason, anon_bytes );
+}
+#endif
 /* Map the host-page interior of [base, base+size) from the file with
  * unix_prot. Returns IOS_SW_BACKED, IOS_SW_SMALL, IOS_SW_REFUSED or IOS_SW_MAPFAIL. */
 static int ios_swap_map( void *base, size_t size, int unix_prot )
@@ -24659,9 +24737,20 @@ static int ios_swap_map( void *base, size_t size, int unix_prot )
     char *hs = (char *)(((uintptr_t)base + host_page_mask) & ~(uintptr_t)host_page_mask);
     char *he = (char *)(((uintptr_t)base + size) & ~(uintptr_t)host_page_mask);
     size_t len, done; uint64_t off; void *p; int wow, donor_first, x64, file_only;
+#ifdef WINE_IOS
+    size_t orig_len;
+    int steam_role = ios_swap_steam_role_cur;
+    int steam_subfloor = ios_swap_steam_subfloor_cur;
+    int steam_file_first = 0;
+    int steam_guard_reason = 0;
+    int steam_map_reason = 0;
+#endif
     if (he <= hs) return IOS_SW_SMALL;
     if (ios_swap_n >= 16384) { if (ios_swap_v2) ios_swap_refused++; return IOS_SW_REFUSED; }
     len = he - hs;
+#ifdef WINE_IOS
+    orig_len = len;
+#endif
     ios_swap_map_first = ios_swap_n;
     if (ios_swap_map_mode == 2)   /* a churny size, donor RAM or nothing (no file, so no disk cap) */
     {
@@ -24672,7 +24761,13 @@ static int ios_swap_map( void *base, size_t size, int unix_prot )
         goto mapped;
     }
     /* ml1257: in broad the cap is the disk the sparse file really occupies */
-    if (ios_swap_broad && !ios_swap_donor_only && ios_swap_disk_used() >= ios_swap_cap) { ios_swap_disk_refused++; ios_swap_refused++; return IOS_SW_REFUSED; }
+    if (ios_swap_broad && !ios_swap_donor_only && ios_swap_disk_used() >= ios_swap_cap)
+    {
+#ifdef WINE_IOS
+        if (steam_role > 0) ios_swap_steam_report_map( steam_role, 7, 7, orig_len );
+#endif
+        ios_swap_disk_refused++; ios_swap_refused++; return IOS_SW_REFUSED;
+    }
     wow = ios_wow_window_covering( hs, he ) != 0;   /* ml2021: a 32-bit program's range */
     if (wow && ios_swap_wow64_policy() == 2) { ios_swap_wow_kept += len; return IOS_SW_WOW64; }
     x64 = ios_swap_x64_policy();
@@ -24680,6 +24775,41 @@ static int ios_swap_map( void *base, size_t size, int unix_prot )
     file_only = !wow && (ios_swap_map_mode == 1 || ios_swap_browser());   /* a browser's, or an opt-in large whole reservation: the file only */
     if (file_only) { donor_first = 0; ios_swap_whole_file += len; }
 #ifdef WINE_IOS
+    /* Build 153: during an explicit mdeck library -> Steam client game launch,
+     * prefer madeira-swap.bin for verified background Steam client processes
+     * (even when swap-x64=1), without changing global game policy or 32-bit safety. */
+    if (steam_role > 0)
+    {
+        extern int madeira_mem_policy_steam_launcher_try_file_first( int role, int wow, int has_file,
+                                                                     int donor_only, uint64_t len,
+                                                                     uint64_t swap_cap, int swap_fd,
+                                                                     int *out_reason );
+        extern void madeira_mem_policy_steam_launcher_note_outcome( int role, int outcome,
+                                                                    int reason, uint64_t bytes );
+        if (wow)
+        {
+            madeira_mem_policy_steam_launcher_note_outcome( steam_role, 2, 13, (uint64_t)orig_len );
+            steam_role = 0;
+        }
+        else
+        {
+            steam_file_first = madeira_mem_policy_steam_launcher_try_file_first(
+                steam_role, wow, ios_swap_fd >= 0 && !ios_swap_donor_only,
+                ios_swap_donor_only, (uint64_t)len, ios_swap_cap, ios_swap_fd, &steam_guard_reason );
+            if (steam_file_first)
+            {
+                donor_first = 0;
+                if (steam_subfloor) file_only = 1;
+            }
+            else if (steam_subfloor)
+            {
+                /* Sub-global-floor block refused by disk/cap/donor-only guard: leave anonymous,
+                 * never steal Donor RAM needed by the foreground game. */
+                madeira_mem_policy_steam_launcher_note_outcome( steam_role, 2, steam_guard_reason, (uint64_t)orig_len );
+                return IOS_SW_REFUSED;
+            }
+        }
+    }
     /* Build 152: when memory-auto is on and swap-x64 is automatic, boundedly steer
      * suitable new 64-bit allocations to the swap file under elevated pressure while
      * keeping disk-space guards, 32-bit compatibility and donor fallback intact. */
@@ -24709,6 +24839,9 @@ static int ios_swap_map( void *base, size_t size, int unix_prot )
     off = ios_swap_take( len );
     if (off == (uint64_t)-1)
     {
+#ifdef WINE_IOS
+        if (steam_role > 0 && steam_file_first) steam_map_reason = 9; /* FILE_FULL */
+#endif
         if (!donor_first && !file_only && (done = ios_swap_donor_pieces( hs, len, unix_prot, size )) != 0)   /* ml2021: the pool behind the file */
         {
             off = ios_swap_ext[ios_swap_n - 1].off;
@@ -24718,6 +24851,9 @@ static int ios_swap_map( void *base, size_t size, int unix_prot )
             goto mapped;
         }
         ios_swap_refused++;
+#ifdef WINE_IOS
+        if (steam_role > 0) ios_swap_steam_report_map( steam_role, steam_guard_reason, steam_map_reason, orig_len );
+#endif
         return ios_swap_n > ios_swap_map_first ? IOS_SW_BACKED : IOS_SW_REFUSED;
     }
     p = mmap( hs, len, unix_prot, MAP_FIXED | MAP_SHARED, ios_swap_fd, (off_t)off );
@@ -24726,10 +24862,16 @@ static int ios_swap_map( void *base, size_t size, int unix_prot )
         static int said;
         if (said++ < 8) dprintf( 2, "[swap] ml1077 mmap MAP_SHARED %p+0x%zx failed errno=%d (range stays anonymous)\n", hs, len, errno );
         ios_swap_give( off, len );
+#ifdef WINE_IOS
+        if (steam_role > 0) ios_swap_steam_report_map( steam_role, steam_guard_reason, 10 /* MMAP_FAIL */, orig_len );
+#endif
         return ios_swap_n > ios_swap_map_first ? IOS_SW_BACKED : IOS_SW_MAPFAIL;
     }
     ios_swap_record( hs, len, off, size );
 mapped:
+#ifdef WINE_IOS
+    if (steam_role > 0) ios_swap_steam_report_map( steam_role, steam_guard_reason, steam_map_reason, orig_len );
+#endif
     ios_swap_backs++;
     /* ml1081: NO page touches under virtual_mutex. ml1078's first-touch timing loop
      * ran here with the lock held; in ph-rdr46 that thread sat in a single page-in
@@ -24996,12 +25138,96 @@ static void ios_swap_note( int why, size_t size )
     ios_swap_why_bytes[why] += size;
     ios_swap_tick( 0 );
 }
+#ifdef WINE_IOS
+static int ios_swap_try_steam_launcher_commit( void *base, size_t size, unsigned int vprot, struct file_view *view )
+{
+    extern uint64_t madeira_mem_policy_steam_launcher_min_bytes( void );
+    extern void madeira_mem_policy_steam_launcher_note_outcome( int role, int outcome,
+                                                                int reason, uint64_t bytes );
+    int uncertain = 0;
+    int role = ios_swap_steam_view_role( view, &uncertain );
+    uintptr_t b = (uintptr_t)base;
+    size_t steam_min;
+    int why;
+
+    if (uncertain)
+    {
+        madeira_mem_policy_steam_launcher_note_outcome( 0, 2, 12, (uint64_t)size );
+        return 0;
+    }
+    if (role <= 0) return 0;
+
+    /* Preserve 32-bit safety boundary completely untouched. */
+    if (ios_wow_window_covering( base, (const char *)base + size ))
+    {
+        madeira_mem_policy_steam_launcher_note_outcome( role, 2, 13, (uint64_t)size );
+        return 0;
+    }
+
+    /* Keep all existing protections for executable, guard, shared, module, JIT,
+     * TEB, thread stack, and quarantined views intact. */
+    if (!(vprot & VPROT_WRITE) || (vprot & (VPROT_EXEC | VPROT_WRITECOPY | VPROT_GUARD | VPROT_WRITEWATCH)))
+    {
+        if (ios_swap_v2) ios_swap_note( IOS_SW_PROT, size );
+        return 1;
+    }
+    if (!view || !is_view_valloc( view ) ||
+        (view->protect & (SEC_FILE | SEC_IMAGE | SEC_RESERVE | VPROT_SYSTEM | VPROT_PLACEHOLDER |
+                          VPROT_FREE_PLACEHOLDER | VPROT_ARM64EC | VPROT_WRITEWATCH)) ||
+        (view->ios_flags & (IOS_VIEW_QUARANTINED | IOS_VIEW_WOW_CPU | IOS_VIEW_DEAD_ADVISED |
+                            IOS_VIEW_JIT_ALIASED | IOS_VIEW_THREAD_STACK | IOS_VIEW_TEB)))
+    {
+        if (ios_swap_v2) ios_swap_note( IOS_SW_VIEW, size );
+        return 1;
+    }
+    if (ios_swap_is_fexjit( b, size ))
+    {
+        if (ios_swap_v2) ios_swap_note( IOS_SW_FEXJIT, size );
+        return 1;
+    }
+    if (ios_swap_broad)
+    {
+        if (b + size > 0x7c00000000ULL) { if (ios_swap_v2) ios_swap_note( IOS_SW_BAND, size ); return 1; }
+    }
+    else if (!ios_swap_wide && (b < 0x7000000000ULL || b >= 0x7c00000000ULL))
+    {
+        if (ios_swap_v2) ios_swap_note( IOS_SW_BAND, size );
+        return 1;
+    }
+    if (ios_swap_n && ios_swap_overlaps( base, size ))
+    {
+        if (ios_swap_v2) ios_swap_note( IOS_SW_PRESENT, size );
+        return 1;
+    }
+
+    steam_min = (size_t)madeira_mem_policy_steam_launcher_min_bytes();
+    if (size < steam_min) return 0;
+
+    if (ios_swap_broad && ios_swap_churny( size ) && !ios_swap_churn_exempt( b, size ))
+    {
+        ios_swap_churn_skips++;
+        if (ios_swap_v2) ios_swap_note( IOS_SW_CHURN, size );
+        return 1;
+    }
+
+    ios_swap_steam_role_cur = role;
+    ios_swap_steam_subfloor_cur = (size < ios_swap_min) ? 1 : 0;
+    why = ios_swap_map( base, size, get_unix_prot( vprot | VPROT_COMMITTED ) );
+    ios_swap_steam_role_cur = 0;
+    ios_swap_steam_subfloor_cur = 0;
+    if (ios_swap_v2) ios_swap_note( why, size );
+    return 1;
+}
+#endif
 /* A fresh commit (MEM_COMMIT, with or without MEM_RESERVE) of [base, base+size).
  * classic runs the original rule unchanged. */
 static void ios_swap_commit( void *base, size_t size, unsigned int vprot, struct file_view *view )
 {
     int why;
     if (ios_swap_fd < 0) return;
+#ifdef WINE_IOS
+    if (ios_swap_try_steam_launcher_commit( base, size, vprot, view )) return;
+#endif
     if (!ios_swap_v2) { if (ios_swap_eligible( base, size, vprot, view )) ios_swap_back( base, size, vprot ); return; }
     if ((ios_swap_wide || ios_swap_broad) && ios_swap_n && ios_swap_overlaps( base, size )) { ios_swap_note( IOS_SW_PRESENT, size ); return; }
     why = ios_swap_why( base, size, vprot, view );
@@ -25019,10 +25245,24 @@ static void ios_swap_commit( void *base, size_t size, unsigned int vprot, struct
  * pages. Holes read as zero, so every first commit is zero-filled. */
 static void ios_swap_reserve( void *base, size_t size, unsigned int vprot, struct file_view *view )
 {
+    int why;
     if (ios_swap_fd < 0 || !ios_swap_wide) return;
     if ((vprot & VPROT_COMMITTED) || size > ios_swap_resv_max) return;
     if (ios_swap_why( base, size, vprot, view ) != IOS_SW_BACKED) return;
-    if (ios_swap_map( base, size, get_unix_prot( vprot ) ) != IOS_SW_BACKED) return;
+#ifdef WINE_IOS
+    if (view && !(view->ios_flags & (IOS_VIEW_QUARANTINED | IOS_VIEW_WOW_CPU | IOS_VIEW_DEAD_ADVISED |
+                                     IOS_VIEW_JIT_ALIASED | IOS_VIEW_THREAD_STACK | IOS_VIEW_TEB)))
+    {
+        ios_swap_steam_role_cur = ios_swap_steam_view_role( view, NULL );
+        ios_swap_steam_subfloor_cur = 0;
+    }
+#endif
+    why = ios_swap_map( base, size, get_unix_prot( vprot ) );
+#ifdef WINE_IOS
+    ios_swap_steam_role_cur = 0;
+    ios_swap_steam_subfloor_cur = 0;
+#endif
+    if (why != IOS_SW_BACKED) return;
     /* ml1257: decommit inside it punches in place, like broad's reservations, so a
      * small recommit stays file-backed instead of splitting the extent (wide has not
      * run on a device yet). ml2021: every extent the call made (pool pieces). */
@@ -25057,7 +25297,19 @@ static int ios_swap_whole_resv( struct file_view *view, unsigned int vprot )
     { ios_swap_churn_skips++; ios_swap_skip_bytes[IOS_SWK_CHURN] += view->size; return 0; }
     ios_swap_map_tag = " (whole reservation, ml1257)";
     if (view->size > ios_donor_whole_max()) ios_swap_map_mode = 1;   /* opt-in, the file only */
+#ifdef WINE_IOS
+    if (!(view->ios_flags & (IOS_VIEW_QUARANTINED | IOS_VIEW_WOW_CPU | IOS_VIEW_DEAD_ADVISED |
+                             IOS_VIEW_JIT_ALIASED | IOS_VIEW_THREAD_STACK | IOS_VIEW_TEB)))
+    {
+        ios_swap_steam_role_cur = ios_swap_steam_view_role( view, NULL );
+        ios_swap_steam_subfloor_cur = 0;
+    }
+#endif
     why = ios_swap_map( view->base, view->size, get_unix_prot( vprot ) );
+#ifdef WINE_IOS
+    ios_swap_steam_role_cur = 0;
+    ios_swap_steam_subfloor_cur = 0;
+#endif
     ios_swap_map_mode = 0;
     ios_swap_map_tag = "";
     if (why == IOS_SW_BACKED)

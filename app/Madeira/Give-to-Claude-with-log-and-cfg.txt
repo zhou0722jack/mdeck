@@ -162,6 +162,14 @@ MB). Bigger worlds that hit the iOS memory kill: swap tier, e.g.
   vram-mb = 1024
 A late Steam DLL (steamclient64.dll) failing with no memory: try
 env.MADEIRA_POOL_HEAD_RESERVE_MB = 192.
+Background Steam client swap priority (library Steam game launches only):
+  steam-launcher-swap = 1
+  steam-launcher-swap-min-mb = 1
+Prefers madeira-swap.bin for background Steam client processes to keep
+Donor RAM for the foreground game; set steam-launcher-swap = 0 to disable.
+Only active for mdeck library Steam-client launches (not standalone Steam,
+direct EXEs, or games themselves). Does not change global swap-min-mb or
+32-bit safety rules. Check [steam-swap] lines (mapped bytes != RSS).
 
 32-bit games (pill "32", PE 0x14c; also .NET "AnyCPU" exes). Each 32-bit
 process gets its own 4 GB window; 32-bit code never copies into the pool.

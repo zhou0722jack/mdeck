@@ -13,6 +13,8 @@
 | 32 位程序 | 仅共享 RAM |
 | 同步引擎 | Fastsync |
 | 节能模式 | 关闭 |
+| 自适应内存管理（`memory-auto`） | 关闭（`0`） |
+| 后台 Steam 客户端优先使用虚拟内存（`steam-launcher-swap`） | 开启（`1`，仅限从 mdeck 游戏库通过 Steam 外层启动游戏；门槛默认 `1 MB`） |
 
 ## 覆盖安装与恢复
 
@@ -26,6 +28,8 @@ Build 146 读取 `[ui]` 的 `madeira.steam.contentMode`。缺失、无效或 `ma
 `probe` 为单块验证，`ordinary` 才启用允许境外和局域网的普通模式及上述地区优先选项。
 145 的 `madeira.steam.mainlandProbe` 不参与选择。用户主动保存模式时才移除旧键，其余设置不变。
 Build 148 新增读取 `[ui]` 的 `madeira.steam.mainlandAllowHTTPToken`，缺失或为 `true` 时允许严格大陆模式与单块验证模式对三个中国大陆 HTTP 节点携带短期 Steam CDN 授权令牌获取清单与加密分块；显式 `false` 时回退为 Build 147 的仅允许 HTTPS 授权策略。读取时不改写已有配置。
+Build 152 新增全局默认项 `memory-auto = 0`（默认关闭自适应内存管理，尊重已有值与注释）。
+Build 153 新增全局默认项 `steam-launcher-swap = 1`（尊重已有值、显式 `0` 禁用与注释），仅在从 mdeck 游戏库携带有效 `steamClientAppID` 通过 Steam 外层启动游戏时生效，让后台 Steam 客户端进程从启动起优先使用 `madeira-swap.bin` 虚拟内存；单独阈值 `steam-launcher-swap-min-mb` 默认 `1` MB（限幅 `1..64` MB），不改变全局游戏 `swap-min-mb`、显式 `swap-x64`（对游戏）及 32 位安全边界。
 旧版二进制仍会运行当时的重置逻辑，回装旧包前请另存配置。
 
 有实际增量时，应用先把原 cfg 和旧配置来源备份到

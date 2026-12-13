@@ -256,6 +256,36 @@ enum SteamClient {
         entry = self.entry(install: false, appID: entry.steamClientAppID)
     }
 
+    struct LauncherSwapSession: Equatable {
+        let appID: UInt32
+        let clientWindowsDir: String
+    }
+
+    /// Explicit typed route predicate for Build 153 Steam background-client swap priority.
+    /// Active ONLY when launching a game from the mdeck library through SteamClient.entry
+    /// carrying a valid steamClientAppID (never inferred from command-line strings).
+    static func launcherSwapSession(for entry: LibraryEntry?) -> LauncherSwapSession? {
+        guard let entry else { return nil }
+        guard owns(entry),
+              entry.id == clientID,
+              entry.desktop != true,
+              entry.steamAppID == nil,
+              let rawAppID = entry.steamClientAppID,
+              rawAppID > 0,
+              UInt64(rawAppID) < UInt64(UInt32.max) else { return nil }
+        let normRel = entry.relativePath
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\\", with: "/")
+            .lowercased()
+        if normRel == "program files/steam client/steam.exe" {
+            return LauncherSwapSession(appID: UInt32(rawAppID), clientWindowsDir: "C:\\Program Files\\Steam Client")
+        }
+        if normRel == "program files/steam client32/steam.exe" {
+            return LauncherSwapSession(appID: UInt32(rawAppID), clientWindowsDir: "C:\\Program Files\\Steam Client32")
+        }
+        return nil
+    }
+
     /// Native child spawning already supports an image-specific argument rule.
     /// Installers and Steam's updater otherwise launch steam.exe without the
     /// compatibility flags used by the home button. Preserve Steam-specific
@@ -473,9 +503,20 @@ enum SteamClient {
 
 /// Global preferences shared by the home button and game cards.
 struct SteamClientLaunchSettings: View {
+    private static let launcherSwapMinChoices = [1, 2, 4, 8, 16, 32, 64]
+
+    private static func currentLauncherSwapMinMB() -> Int {
+        guard let raw = MadeiraConfig.get("steam-launcher-swap-min-mb"),
+              let parsed = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+              parsed > 0 else { return 1 }
+        return min(max(parsed, 1), 64)
+    }
+
     @ConfigStorage(SteamClient.bigPictureKey) private var bigPicture = true
     @State private var arguments = SteamClient.extraArguments
     @State private var invalidArguments = false
+    @State private var launcherSwap = MadeiraConfig.bool("steam-launcher-swap", default: true)
+    @State private var launcherSwapMinMB = Self.currentLauncherSwapMinMB()
 
     var body: some View {
         Section {
@@ -498,8 +539,37 @@ struct SteamClientLaunchSettings: View {
             Text("These global options apply to Start Steam and games launched from the library. Required compatibility options are always included. Changes apply to the next session.")
             Text("The Steam interface defaults to Simplified Chinese. Game download language is configured separately under Account and Downloads.")
         }
+        Section {
+            Toggle(L("Prefer virtual memory for background Steam client"), isOn: Binding(get: { launcherSwap }, set: { on in
+                launcherSwap = on
+                MadeiraConfig.set("steam-launcher-swap", on ? "1" : "0")
+                fputs("[steam-settings] steam-launcher-swap=\(on ? 1 : 0)\n", stderr)
+            }))
+            Picker(L("Background Steam swap floor"), selection: Binding(get: { launcherSwapMinMB }, set: { mb in
+                let clamped = min(max(mb, 1), 64)
+                launcherSwapMinMB = clamped
+                MadeiraConfig.set("steam-launcher-swap-min-mb", String(clamped))
+                fputs("[steam-settings] steam-launcher-swap-min-mb=\(clamped)\n", stderr)
+            })) {
+                ForEach(Self.launcherSwapMinChoices, id: \.self) { mb in
+                    Text(mb == 1 ? L("Default (1 MB)") : "\(mb) MB").tag(mb)
+                }
+                if !Self.launcherSwapMinChoices.contains(launcherSwapMinMB) {
+                    Text("\(launcherSwapMinMB) MB").tag(launcherSwapMinMB)
+                }
+            }
+            .disabled(!launcherSwap)
+        } header: { Text(L("Background Steam memory")) } footer: {
+            Text(L("Applies only when launching a game from the mdeck library through the Steam client. Background Steam client processes prefer the existing swap file (madeira-swap.bin) to preserve Donor RAM for the foreground game; standalone Steam, direct launches, 32-bit safety rules, and game memory settings stay unchanged. Changes apply to the next session."))
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
             arguments = SteamClient.extraArguments
+            launcherSwap = MadeiraConfig.bool("steam-launcher-swap", default: true)
+            launcherSwapMinMB = Self.currentLauncherSwapMinMB()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: SettingsFile.changed)) { _ in
+            launcherSwap = MadeiraConfig.bool("steam-launcher-swap", default: true)
+            launcherSwapMinMB = Self.currentLauncherSwapMinMB()
         }
     }
 }

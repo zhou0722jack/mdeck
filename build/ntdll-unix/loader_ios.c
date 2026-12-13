@@ -386,10 +386,12 @@ void ios_register_proc_ident( void *peb_id, const SECTION_IMAGE_INFORMATION *inf
 void ios_proc_ident_release( void *peb_id )
 {
     extern void madeira_proc_qos_unregister( void *peb );
+    extern void madeira_mem_policy_unregister_process( void *peb );
     int i, n = ios_proc_ident_count;
 
     if (!peb_id) return;
     madeira_proc_qos_unregister( peb_id );
+    madeira_mem_policy_unregister_process( peb_id );
     for (i = 0; i < n; i++)
     {
         if (ios_proc_idents[i].peb != peb_id) continue;
@@ -3449,10 +3451,16 @@ static void start_main_thread(void)
     {
         extern void madeira_proc_qos_thread_enter( void *peb, uint32_t pid, const uint16_t *wstr, size_t wchars );
         extern void ios_eco_apply_self( void );
+        extern uint32_t ios_dead_reclaim_peb_gen( void *peb );
+        extern int madeira_mem_policy_register_process_utf16( void *peb, uint32_t peb_gen,
+                                                              const uint16_t *image_utf16, size_t image_chars );
         RTL_USER_PROCESS_PARAMETERS *pp = peb ? peb->ProcessParameters : NULL;
         madeira_proc_qos_thread_enter( peb, (uint32_t)(ULONG_PTR)teb->ClientId.UniqueProcess,
                                        pp ? pp->ImagePathName.Buffer : NULL,
                                        pp ? pp->ImagePathName.Length / sizeof(WCHAR) : 0 );
+        madeira_mem_policy_register_process_utf16( peb, ios_dead_reclaim_peb_gen( peb ),
+                                                   pp ? pp->ImagePathName.Buffer : NULL,
+                                                   pp ? pp->ImagePathName.Length / sizeof(WCHAR) : 0 );
         ios_eco_apply_self();
     }
 #endif
@@ -4217,11 +4225,17 @@ DECLSPEC_EXPORT void wine_ios_child_main( int argc, char *argv[], int child_fd_s
             {
                 extern void madeira_proc_qos_thread_enter( void *peb, uint32_t pid, const uint16_t *wstr, size_t wchars );
                 extern void ios_eco_apply_self( void );
+                extern uint32_t ios_dead_reclaim_peb_gen( void *peb );
+                extern int madeira_mem_policy_register_process_utf16( void *peb, uint32_t peb_gen,
+                                                                      const uint16_t *image_utf16, size_t image_chars );
                 RTL_USER_PROCESS_PARAMETERS *pp = child_peb ? child_peb->ProcessParameters : NULL;
                 madeira_proc_qos_thread_enter( child_peb,
                                                (uint32_t)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueProcess,
                                                pp ? pp->ImagePathName.Buffer : NULL,
                                                pp ? pp->ImagePathName.Length / sizeof(WCHAR) : 0 );
+                madeira_mem_policy_register_process_utf16( child_peb, ios_dead_reclaim_peb_gen( child_peb ),
+                                                           pp ? pp->ImagePathName.Buffer : NULL,
+                                                           pp ? pp->ImagePathName.Length / sizeof(WCHAR) : 0 );
                 ios_eco_apply_self();
             }
             startup_state.completed = 1;

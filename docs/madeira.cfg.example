@@ -33,6 +33,15 @@ swap-canary = 0
 memory-auto = 0
 # memory-target-free-mb = 1024
 # memory-recovery-seconds = 20
+# Background Steam client virtual memory priority (Build 153):
+# Applies ONLY when launching a game from the mdeck library through the Steam client wrapper.
+# Keeps Donor RAM available for the foreground game by preferring madeira-swap.bin for
+# verified background Steam client processes (steam.exe, steamservice.exe, steamwebhelper.exe,
+# etc.) from earliest identity. Set to 0 to roll back to Build 152 behavior.
+steam-launcher-swap = 1
+# Minimum private writable allocation size in MB for background Steam client file-first backing
+# during library Steam launches (default 1, clamped 1..64); does not change global swap-min-mb.
+# steam-launcher-swap-min-mb = 1
 
 # emulator environment (FEX reads FEX_* from the process environment)
 env.FEX_TSOENABLED = 1

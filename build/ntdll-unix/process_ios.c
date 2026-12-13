@@ -2811,10 +2811,12 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
                         n_wh, debugstr_us(&params->ImagePathName));
                 for (wi = 0; wi < n_wh; wi++)
                 {
+                    extern void madeira_mem_policy_unregister_process( void *peb );
                     ios_end_child_process_sync(wh_pebs[wi], 0, "cef-retire");
                     ios_steam_cef_pool_forget(getenv("MADEIRA_STEAM_RUN_ID"), (uintptr_t)wh_pebs[wi]);
                     ios_steam_cef_grants_mark_dead(wh_pebs[wi]);
                     madeira_proc_qos_unregister(wh_pebs[wi]);
+                    madeira_mem_policy_unregister_process(wh_pebs[wi]);
                 }
                 if (n_wh > 0)
                 {
@@ -4047,6 +4049,7 @@ NTSTATUS WINAPI NtTerminateProcess( HANDLE handle, LONG exit_code )
             (unsigned int)exit_code);
         if (teb)
         {
+            extern void madeira_mem_policy_unregister_process( void *peb );
             ios_steam_cef_pool_forget(getenv("MADEIRA_STEAM_RUN_ID"),(uintptr_t)teb->Peb);
             ios_steam_cef_grants_mark_dead(teb->Peb);
             madeira_proc_qos_cef_note_exit(teb->Peb,
@@ -4054,6 +4057,7 @@ NTSTATUS WINAPI NtTerminateProcess( HANDLE handle, LONG exit_code )
                 pp ? pp->ImagePathName.Length / sizeof(WCHAR) : 0,
                 (unsigned int)exit_code);
             madeira_proc_qos_unregister( teb->Peb );
+            madeira_mem_policy_unregister_process( teb->Peb );
         }
     }
     if ((unsigned int)exit_code == 0xE0000008u && handle == NtCurrentProcess())

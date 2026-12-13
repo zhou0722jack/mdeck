@@ -893,6 +893,22 @@ OVERLAY = {
                 "sources": ["build/ntdll-unix/memory_policy_ios.c", "app/Madeira/Library.swift"],
                 "note": "Default 20 s (range 5-120 s). Minimum quiet recovery dwell before clearing low-memory "
                         "state, decaying stale pressure signals, or re-arming reclaimed FrameGen caches."},
+    "steam-launcher-swap": {"category": "Memory & JIT pool", "title": "Prefer virtual memory for background Steam client",
+                "kind": "bool", "default": "1",
+                "sources": ["build/ntdll-unix/memory_policy_ios.c", "app/Madeira/SteamClient.swift"],
+                "note": "Default on (1). Active only when launching a game from the mdeck library through the Steam "
+                        "client wrapper with a valid App ID. Verified background Steam client processes (steam.exe, "
+                        "steamservice.exe, steamwebhelper.exe, and canonical Steam helpers) prefer madeira-swap.bin "
+                        "from earliest identity to keep Donor RAM for the foreground game, even when swap-x64 = 1. "
+                        "Does not affect standalone Steam, direct launches, 32-bit safety boundaries, or game "
+                        "memory settings; falls back safely when no swap file exists or disk headroom is low. "
+                        "Set to 0 to disable."},
+    "steam-launcher-swap-min-mb": {"category": "Memory & JIT pool", "title": "Background Steam swap floor (MB)",
+                "kind": "int", "default": "1",
+                "sources": ["build/ntdll-unix/memory_policy_ios.c", "app/Madeira/SteamClient.swift"],
+                "note": "Default 1 MB (clamped 1-64 MB). Minimum private writable allocation size for background "
+                        "Steam client file-first backing during mdeck library Steam launches. Does not change "
+                        "the global game swap-min-mb floor or relax protected/executable/32-bit mapping rules."},
     # madeira-bcd: the memory before the game (2026-10-09, virtual_ios.c ios_avail_phys / ios_swap_image_flush).
     "avail-phys-cef-mb": {"category": "Memory & JIT pool", "title": "Available memory Chromium sees (MB)",
                 "kind": "int", "default": "0",

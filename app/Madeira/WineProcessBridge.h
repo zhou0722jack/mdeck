@@ -28,6 +28,12 @@ typedef void (^MadeiraGraphicsResolved)(int vrr, int fg);
 int wine_process_start(const char *prefix_path, MadeiraGraphicsLaunch graphics,
                        MadeiraGraphicsResolved resolved);
 
+// Build 153: explicit session route state for background Steam client swap priority.
+// Active only when mdeck library launches a game through SteamClient.entry with a
+// valid steamClientAppID. Cleared on session exit, launch failure, retry, and reentry.
+void wine_steam_launcher_session_configure(int active, uint32_t app_id, const char *client_windows_dir);
+void wine_steam_launcher_session_clear(void);
+
 /* Guest stdin. -1 until the pipe is enabled via Documents/madeira-stdin.txt. */
 extern int madeira_stdin_master;
 int  madeira_stdin_is_open(void);

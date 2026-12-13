@@ -72716,6 +72716,94 @@
           }
         }
       }
+    },
+    "Background Steam memory": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "后台 Steam 虚拟内存"
+          }
+        }
+      }
+    },
+    "Prefer virtual memory for background Steam client": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "后台 Steam 客户端优先使用虚拟内存"
+          }
+        }
+      }
+    },
+    "Background Steam swap floor": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "后台 Steam 虚拟内存块门槛"
+          }
+        }
+      }
+    },
+    "Background Steam swap floor (MB)": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "后台 Steam 虚拟内存块门槛（MB）"
+          }
+        }
+      }
+    },
+    "Default (1 MB)": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "默认（1 MB）"
+          }
+        }
+      }
+    },
+    "Applies only when launching a game from the mdeck library through the Steam client. Background Steam client processes prefer the existing swap file (madeira-swap.bin) to preserve Donor RAM for the foreground game; standalone Steam, direct launches, 32-bit safety rules, and game memory settings stay unchanged. Changes apply to the next session.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅在从 mdeck 游戏库通过 Steam 客户端启动游戏时生效。后台 Steam 客户端进程会优先使用现有交换文件（madeira-swap.bin），为前台游戏保留共享内存池（Donor RAM）；单独打开 Steam、直接启动、32 位安全边界和游戏自身内存设置保持不变。更改在下次启动时生效。"
+          }
+        }
+      }
+    },
+    "Default on (1). Active only when launching a game from the mdeck library through the Steam client wrapper with a valid App ID. Verified background Steam client processes (steam.exe, steamservice.exe, steamwebhelper.exe, and canonical Steam helpers) prefer madeira-swap.bin from earliest identity to keep Donor RAM for the foreground game, even when swap-x64 = 1. Does not affect standalone Steam, direct launches, 32-bit safety boundaries, or game memory settings; falls back safely when no swap file exists or disk headroom is low. Set to 0 to disable.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "默认开启（1）。仅在从 mdeck 游戏库携带有效 App ID 通过 Steam 外层启动游戏时生效。经验证的后台 Steam 客户端进程（steam.exe、steamservice.exe、steamwebhelper.exe 及标准辅助进程）会从最早确认身份起优先使用 madeira-swap.bin，为前台游戏保留共享内存池（即便 swap-x64 = 1）。不影响单独打开 Steam、直接启动、32 位安全边界及游戏自身内存策略；无交换文件或磁盘余量不足时安全回退。设为 0 可关闭。"
+          }
+        }
+      }
+    },
+    "Default 1 MB (clamped 1-64 MB). Minimum private writable allocation size for background Steam client file-first backing during mdeck library Steam launches. Does not change the global game swap-min-mb floor or relax protected/executable/32-bit mapping rules.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "默认 1 MB（限幅 1–64 MB）。仅用于从 mdeck 游戏库通过 Steam 启动游戏时后台 Steam 客户端私有可写数据块的文件后备门槛，不改变全局游戏 swap-min-mb，也不放宽受保护、可执行或 32 位映射限制。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

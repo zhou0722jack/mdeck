@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <time.h>
 #include <unistd.h>
@@ -114,6 +115,16 @@ MADEIRA_EXPORT void madeira_mem_config_normalize(struct madeira_mem_policy_confi
 
     cfg->avail_phys_explicit = cfg->avail_phys_explicit ? 1 : 0;
     cfg->swap_x64_explicit = cfg->swap_x64_explicit ? 1 : 0;
+
+    cfg->steam_launcher_swap = (cfg->steam_launcher_swap < 0)
+                                   ? MADEIRA_STEAM_SWAP_DEFAULT_ENABLED
+                                   : (cfg->steam_launcher_swap ? 1 : 0);
+    if (cfg->steam_launcher_swap_min_mb <= 0)
+        cfg->steam_launcher_swap_min_mb = MADEIRA_STEAM_SWAP_DEFAULT_MIN_MB;
+    if (cfg->steam_launcher_swap_min_mb < MADEIRA_STEAM_SWAP_MIN_MB)
+        cfg->steam_launcher_swap_min_mb = MADEIRA_STEAM_SWAP_MIN_MB;
+    if (cfg->steam_launcher_swap_min_mb > MADEIRA_STEAM_SWAP_MAX_MB)
+        cfg->steam_launcher_swap_min_mb = MADEIRA_STEAM_SWAP_MAX_MB;
 }
 
 MADEIRA_EXPORT int madeira_mem_avail_is_valid(uint64_t avail_bytes, uint64_t memsize_bytes)
@@ -601,6 +612,12 @@ static int          g_pub_target_mb = MADEIRA_MEM_DEFAULT_TARGET_FREE_MB;
 static int          g_pub_recovery_s = MADEIRA_MEM_DEFAULT_RECOVERY_SECONDS;
 static uint64_t     g_pub_gpu_block_until_ns = 0;
 static uint64_t     g_pub_session_gen = 1;
+static int          g_pub_steam_swap_enabled = MADEIRA_STEAM_SWAP_DEFAULT_ENABLED;
+static int          g_pub_steam_swap_min_mb = MADEIRA_STEAM_SWAP_DEFAULT_MIN_MB;
+static int          g_pub_steam_route = MADEIRA_STEAM_ROUTE_INACTIVE;
+static uint32_t     g_pub_steam_active_procs = 0;
+
+static void steam_session_reset_runtime(void);
 
 static void read_cfg_locked(struct madeira_mem_policy_config *cfg)
 {
@@ -612,6 +629,10 @@ static void read_cfg_locked(struct madeira_mem_policy_config *cfg)
     cfg->target_free_mb = (int)madeira_cfg_int("memory-target-free-mb", MADEIRA_MEM_DEFAULT_TARGET_FREE_MB);
     /* Recovery cooldown in seconds before clearing low-memory state or re-arming reclaimed FrameGen caches (default 20, range 5-120). */
     cfg->recovery_seconds = (int)madeira_cfg_int("memory-recovery-seconds", MADEIRA_MEM_DEFAULT_RECOVERY_SECONDS);
+    /* Default on (1). When launching a game from the mdeck library through the Steam client wrapper, prefer the swap file (madeira-swap.bin) for background Steam client processes to keep Donor RAM for the foreground game; 0 restores Build 152 behavior. */
+    cfg->steam_launcher_swap = madeira_cfg_bool("steam-launcher-swap", MADEIRA_STEAM_SWAP_DEFAULT_ENABLED);
+    /* Minimum private writable allocation size in MB for background Steam client file-first backing during library Steam launches (default 1, range 1-64); does not change the global game swap-min-mb floor. */
+    cfg->steam_launcher_swap_min_mb = (int)madeira_cfg_int("steam-launcher-swap-min-mb", MADEIRA_STEAM_SWAP_DEFAULT_MIN_MB);
 
     cfg->avail_phys_explicit = madeira_cfg_get("avail-phys", tmp, sizeof(tmp)) ? 1 : 0;
     {
@@ -633,6 +654,8 @@ static void publish_locked(void)
     __atomic_store_n(&g_pub_target_mb, g_engine.cfg.target_free_mb, __ATOMIC_RELAXED);
     __atomic_store_n(&g_pub_recovery_s, g_engine.cfg.recovery_seconds, __ATOMIC_RELAXED);
     __atomic_store_n(&g_pub_gpu_block_until_ns, g_engine.gpu_block_until_ns, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_pub_steam_swap_enabled, g_engine.cfg.steam_launcher_swap, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_pub_steam_swap_min_mb, g_engine.cfg.steam_launcher_swap_min_mb, __ATOMIC_RELAXED);
     __atomic_store_n(&g_pub_seq, g_engine.seq, __ATOMIC_RELEASE);
 }
 
@@ -714,6 +737,7 @@ MADEIRA_EXPORT void madeira_mem_policy_session_reset(void)
             g_engine.cfg.avail_phys_explicit,
             g_engine.cfg.swap_x64_explicit);
     pthread_mutex_unlock(&g_mem_lock);
+    steam_session_reset_runtime();
     if (madeira_memory_notify_wake_server)
         madeira_memory_notify_wake_server();
 }
@@ -1000,4 +1024,733 @@ MADEIRA_EXPORT void madeira_mem_policy_snapshot(struct madeira_mem_policy_snapsh
     out->session_gen = __atomic_load_n(&g_pub_session_gen, __ATOMIC_ACQUIRE);
     out->gpu_rearm_blocked = madeira_mem_engine_gpu_rearm_blocked(&g_engine, now_ns);
     pthread_mutex_unlock(&g_mem_lock);
+}
+
+/* ---- Build 153: Steam background-client file-first swap policy ---------- */
+
+#define MADEIRA_STEAM_PROC_SLOTS 64
+#define MADEIRA_STEAM_PATH_MAX   512
+#define MADEIRA_STEAM_STAT_TTL_NS 500000000ull /* 500 ms cache for fstat/fstatvfs */
+
+struct madeira_steam_proc_slot {
+    void *peb;
+    uint32_t gen;
+    int role;
+    uint64_t session_gen;
+    int active;
+};
+
+static pthread_mutex_t g_steam_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_steam_route = MADEIRA_STEAM_ROUTE_INACTIVE;
+static uint32_t g_steam_app_id = 0;
+static char g_steam_client_dir[MADEIRA_STEAM_PATH_MAX];
+static struct madeira_steam_proc_slot g_steam_procs[MADEIRA_STEAM_PROC_SLOTS];
+static struct madeira_steam_swap_snapshot g_steam_stats;
+static uint64_t g_steam_log_count = 0;
+static uint64_t g_steam_last_log_ns = 0;
+static uint32_t g_steam_logged_reason_mask = 0;
+
+static int g_steam_stat_fd = -1;
+static uint64_t g_steam_stat_ns = 0;
+static uint64_t g_steam_stat_disk_used = 0;
+static int g_steam_stat_disk_valid = 0;
+static uint64_t g_steam_stat_fs_avail = 0;
+static int g_steam_stat_fs_valid = 0;
+
+#ifdef MADEIRA_MEM_POLICY_HOST_TEST
+typedef int (*madeira_mem_test_steam_fs_fn)(uint64_t *disk_used,
+                                            uint64_t *fs_avail,
+                                            int *fs_valid);
+static madeira_mem_test_steam_fs_fn g_steam_test_fs_override = NULL;
+
+MADEIRA_EXPORT void madeira_mem_policy_test_set_steam_fs_override(madeira_mem_test_steam_fs_fn fn)
+{
+    pthread_mutex_lock(&g_steam_lock);
+    g_steam_test_fs_override = fn;
+    g_steam_stat_ns = 0;
+    pthread_mutex_unlock(&g_steam_lock);
+}
+#endif
+
+MADEIRA_EXPORT const char *madeira_steam_route_name(int route)
+{
+    return route == MADEIRA_STEAM_ROUTE_LIBRARY_CLIENT ? "library-client" : "inactive";
+}
+
+MADEIRA_EXPORT const char *madeira_steam_role_name(int role)
+{
+    switch (role) {
+    case MADEIRA_STEAM_ROLE_MAIN:      return "main";
+    case MADEIRA_STEAM_ROLE_SERVICE:   return "service";
+    case MADEIRA_STEAM_ROLE_WEBHELPER: return "webhelper";
+    case MADEIRA_STEAM_ROLE_AUX:       return "aux";
+    default:                           return "none";
+    }
+}
+
+MADEIRA_EXPORT const char *madeira_steam_outcome_name(int outcome)
+{
+    switch (outcome) {
+    case MADEIRA_STEAM_SWAP_OUTCOME_FILE:           return "file-backed";
+    case MADEIRA_STEAM_SWAP_OUTCOME_DONOR_FALLBACK: return "donor-fallback";
+    case MADEIRA_STEAM_SWAP_OUTCOME_ANON_FALLBACK:  return "anon-fallback";
+    default:                                        return "unknown";
+    }
+}
+
+MADEIRA_EXPORT const char *madeira_steam_reason_name(int reason)
+{
+    switch (reason) {
+    case MADEIRA_STEAM_SWAP_REASON_FILE_FIRST:         return "file-first";
+    case MADEIRA_STEAM_SWAP_REASON_DISABLED:           return "disabled";
+    case MADEIRA_STEAM_SWAP_REASON_WRONG_ROUTE:        return "wrong-route";
+    case MADEIRA_STEAM_SWAP_REASON_NOT_STEAM_ROLE:     return "not-steam-role";
+    case MADEIRA_STEAM_SWAP_REASON_NO_FILE:            return "no-file";
+    case MADEIRA_STEAM_SWAP_REASON_DONOR_ONLY:         return "donor-only";
+    case MADEIRA_STEAM_SWAP_REASON_CAP_GUARD:          return "cap-guard";
+    case MADEIRA_STEAM_SWAP_REASON_DISK_GUARD:         return "disk-guard";
+    case MADEIRA_STEAM_SWAP_REASON_FILE_FULL:          return "file-full";
+    case MADEIRA_STEAM_SWAP_REASON_MMAP_FAIL:          return "mmap-fail";
+    case MADEIRA_STEAM_SWAP_REASON_BELOW_MIN:          return "below-min";
+    case MADEIRA_STEAM_SWAP_REASON_UNCERTAIN_IDENTITY: return "uncertain-identity";
+    case MADEIRA_STEAM_SWAP_REASON_WOW32:              return "wow32";
+    case MADEIRA_STEAM_SWAP_REASON_PROTECTED_VIEW:     return "protected-view";
+    default:                                           return "none";
+    }
+}
+
+static int steam_validate_normalized_path(char *buf, size_t len, int strip_trailing_slash, int require_subdir)
+{
+    size_t start = 0;
+    size_t pos;
+    size_t seg_count = 0;
+
+    if (len >= 4 &&
+        ((buf[0] == '\\' && buf[1] == '?' && buf[2] == '?' && buf[3] == '\\') ||
+         (buf[0] == '\\' && buf[1] == '\\' && buf[2] == '?' && buf[3] == '\\'))) {
+        start = 4;
+    }
+
+    if (start > 0) {
+        len -= start;
+        memmove(buf, buf + start, len + 1);
+    }
+
+    if (len < 4) return 0;
+    if (buf[0] == '\\' && buf[1] == '\\') return 0; /* reject UNC / device paths */
+    if (!((buf[0] >= 'a' && buf[0] <= 'z')) || buf[1] != ':' || buf[2] != '\\') return 0;
+
+    if (strip_trailing_slash && len > 3 && buf[len - 1] == '\\') {
+        buf[--len] = '\0';
+    }
+    if (len <= 3) return 0;
+
+    pos = 3;
+    while (pos < len) {
+        size_t seg_start = pos;
+        size_t seg_len;
+        while (pos < len && buf[pos] != '\\') {
+            if (buf[pos] == ':') return 0; /* reject NTFS ADS or colon tricks */
+            pos++;
+        }
+        seg_len = pos - seg_start;
+        if (seg_len == 0) return 0; /* reject double backslash or trailing slash */
+        if ((seg_len == 1 && buf[seg_start] == '.') ||
+            (seg_len == 2 && buf[seg_start] == '.' && buf[seg_start + 1] == '.'))
+            return 0;
+        if (buf[seg_start + seg_len - 1] == '.' || buf[seg_start + seg_len - 1] == ' ')
+            return 0;
+        seg_count++;
+        if (pos < len) {
+            pos++; /* skip '\\' */
+            if (pos == len) return 0; /* trailing slash after segment */
+        }
+    }
+
+    if (require_subdir && seg_count == 0) return 0;
+    return 1;
+}
+
+static int steam_norm_utf8(const char *src, char *out, size_t out_cap, int strip_trailing_slash, int require_subdir)
+{
+    size_t i = 0;
+    if (!src || !out || out_cap < 8) return 0;
+    while (src[i] != '\0') {
+        unsigned char c = (unsigned char)src[i];
+        if (i + 1 >= out_cap || i + 1 >= MADEIRA_STEAM_PATH_MAX) return 0;
+        if (c < 0x20u || c > 0x7eu) return 0; /* reject control chars and non-ASCII homoglyphs */
+        if (c == '/') c = '\\';
+        else if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + ('a' - 'A'));
+        out[i++] = (char)c;
+    }
+    out[i] = '\0';
+    return steam_validate_normalized_path(out, i, strip_trailing_slash, require_subdir);
+}
+
+static int steam_norm_utf16(const uint16_t *src, size_t chars, char *out, size_t out_cap)
+{
+    size_t i;
+    if (!src || chars == 0 || !out || out_cap < 8) return 0;
+    if (chars + 1 >= out_cap || chars + 1 >= MADEIRA_STEAM_PATH_MAX) return 0;
+    for (i = 0; i < chars; i++) {
+        uint16_t ch = src[i];
+        if (ch < 0x20u || ch > 0x7eu) return 0; /* reject NUL, control chars, non-ASCII */
+        if (ch == '/') ch = '\\';
+        else if (ch >= 'A' && ch <= 'Z') ch = (uint16_t)(ch + ('a' - 'A'));
+        out[i] = (char)ch;
+    }
+    out[chars] = '\0';
+    return steam_validate_normalized_path(out, chars, 0, 1);
+}
+
+MADEIRA_EXPORT int madeira_steam_normalize_client_dir(const char *client_windows_dir, char *out, size_t out_cap)
+{
+    return steam_norm_utf8(client_windows_dir, out, out_cap, 1, 1);
+}
+
+static int steam_classify_normalized(const char *norm_dir, const char *norm_img)
+{
+    static const char *const aux_rel_paths[] = {
+        "steamerrorreporter.exe",
+        "steamerrorreporter64.exe",
+        "steamsysinfo.exe",
+        "gameoverlayui.exe",
+        "gameoverlayui64.exe",
+        "writeminidump.exe",
+        "bin\\steam_monitor.exe",
+        "bin\\gldriverquery.exe",
+        "bin\\gldriverquery64.exe",
+        "bin\\vulkandriverquery.exe",
+        "bin\\vulkandriverquery64.exe",
+        "bin\\hardwareupdater\\hardwareupdater.exe",
+        "bin\\secure_desktop_capture.exe",
+        "bin\\steamxboxutil.exe",
+        "bin\\steamxboxutil64.exe",
+        "bin\\fossilize-replay.exe",
+        "bin\\fossilize-replay64.exe",
+    };
+    size_t dir_len = strlen(norm_dir);
+    const char *rel;
+    size_t i;
+
+    /* Official Windows Steam Client Service location in Common Files. */
+    if (strcmp(norm_img, "c:\\program files (x86)\\common files\\steam\\steamservice.exe") == 0 ||
+        strcmp(norm_img, "c:\\program files\\common files\\steam\\steamservice.exe") == 0) {
+        return MADEIRA_STEAM_ROLE_SERVICE;
+    }
+
+    /* Require exact directory boundary so "Steam Client2" never matches "Steam Client". */
+    if (strncmp(norm_img, norm_dir, dir_len) != 0 || norm_img[dir_len] != '\\')
+        return MADEIRA_STEAM_ROLE_NONE;
+
+    rel = norm_img + dir_len + 1;
+    /* Never classify any game or tool located inside steamapps\. */
+    if (strncmp(rel, "steamapps\\", 10) == 0)
+        return MADEIRA_STEAM_ROLE_NONE;
+
+    if (strcmp(rel, "steam.exe") == 0)
+        return MADEIRA_STEAM_ROLE_MAIN;
+
+    if (strcmp(rel, "bin\\steamservice.exe") == 0 || strcmp(rel, "steamservice.exe") == 0)
+        return MADEIRA_STEAM_ROLE_SERVICE;
+
+    if (strcmp(rel, "bin\\cef\\cef.win64\\steamwebhelper.exe") == 0 ||
+        strcmp(rel, "bin\\cef\\cef.win7\\steamwebhelper.exe") == 0 ||
+        strcmp(rel, "bin\\cef\\cef.win7x64\\steamwebhelper.exe") == 0)
+        return MADEIRA_STEAM_ROLE_WEBHELPER;
+
+    for (i = 0; i < sizeof(aux_rel_paths) / sizeof(aux_rel_paths[0]); i++) {
+        if (strcmp(rel, aux_rel_paths[i]) == 0)
+            return MADEIRA_STEAM_ROLE_AUX;
+    }
+    return MADEIRA_STEAM_ROLE_NONE;
+}
+
+MADEIRA_EXPORT int madeira_steam_classify_image_utf8(const char *client_windows_dir, const char *image_path_utf8)
+{
+    char norm_dir[MADEIRA_STEAM_PATH_MAX];
+    char norm_img[MADEIRA_STEAM_PATH_MAX];
+    if (!madeira_steam_normalize_client_dir(client_windows_dir, norm_dir, sizeof(norm_dir)))
+        return MADEIRA_STEAM_ROLE_NONE;
+    if (!steam_norm_utf8(image_path_utf8, norm_img, sizeof(norm_img), 0, 1))
+        return MADEIRA_STEAM_ROLE_NONE;
+    return steam_classify_normalized(norm_dir, norm_img);
+}
+
+MADEIRA_EXPORT int madeira_steam_classify_image_utf16(const char *client_windows_dir,
+                                                      const uint16_t *image_utf16,
+                                                      size_t image_chars)
+{
+    char norm_dir[MADEIRA_STEAM_PATH_MAX];
+    char norm_img[MADEIRA_STEAM_PATH_MAX];
+    if (!madeira_steam_normalize_client_dir(client_windows_dir, norm_dir, sizeof(norm_dir)))
+        return MADEIRA_STEAM_ROLE_NONE;
+    if (!steam_norm_utf16(image_utf16, image_chars, norm_img, sizeof(norm_img)))
+        return MADEIRA_STEAM_ROLE_NONE;
+    return steam_classify_normalized(norm_dir, norm_img);
+}
+
+MADEIRA_EXPORT int madeira_mem_engine_steam_launcher_try_file_first(
+    const struct madeira_mem_policy_config *cfg,
+    int route,
+    int role,
+    int wow,
+    int has_file,
+    int donor_only,
+    uint64_t len,
+    uint64_t swap_disk_used,
+    uint64_t swap_cap,
+    uint64_t fs_avail,
+    int fs_valid,
+    int *out_reason)
+{
+    uint64_t min_bytes, margin, fs_need;
+    if (out_reason) *out_reason = MADEIRA_STEAM_SWAP_REASON_NONE;
+    if (!cfg || !cfg->steam_launcher_swap) {
+        if (out_reason) *out_reason = MADEIRA_STEAM_SWAP_REASON_DISABLED;
+        return 0;
+    }
+    if (route != MADEIRA_STEAM_ROUTE_LIBRARY_CLIENT) {
+        if (out_reason) *out_reason = MADEIRA_STEAM_SWAP_REASON_WRONG_ROUTE;
+        return 0;
+    }
+    if (role <= MADEIRA_STEAM_ROLE_NONE || role >= MADEIRA_STEAM_ROLE_COUNT) {
+        if (out_reason) *out_reason = MADEIRA_STEAM_SWAP_REASON_NOT_STEAM_ROLE;
+        return 0;
+    }
+    if (wow) {
+        if (out_reason) *out_reason = MADEIRA_STEAM_SWAP_REASON_WOW32;
+        return 0;
+    }
+    if (donor_only) {
+        if (out_reason) *out_reason = MADEIRA_STEAM_SWAP_REASON_DONOR_ONLY;
+        return 0;
+    }
+    if (!has_file || swap_cap < (64ull * ONE_MIB)) {
+        if (out_reason) *out_reason = MADEIRA_STEAM_SWAP_REASON_NO_FILE;
+        return 0;
+    }
+    min_bytes = (uint64_t)(cfg->steam_launcher_swap_min_mb > 0
+                               ? cfg->steam_launcher_swap_min_mb
+                               : MADEIRA_STEAM_SWAP_DEFAULT_MIN_MB) * ONE_MIB;
+    if (len < min_bytes) {
+        if (out_reason) *out_reason = MADEIRA_STEAM_SWAP_REASON_BELOW_MIN;
+        return 0;
+    }
+    margin = swap_cap / 8ull;
+    if (margin > 256ull * ONE_MIB) margin = 256ull * ONE_MIB;
+    if (margin >= swap_cap || swap_disk_used >= swap_cap - margin ||
+        len > (swap_cap - margin) - swap_disk_used) {
+        if (out_reason) *out_reason = MADEIRA_STEAM_SWAP_REASON_CAP_GUARD;
+        return 0;
+    }
+    if (!fs_valid || len > UINT64_MAX - EXTRA_FS_MARGIN) {
+        if (out_reason) *out_reason = MADEIRA_STEAM_SWAP_REASON_DISK_GUARD;
+        return 0;
+    }
+    fs_need = len + EXTRA_FS_MARGIN;
+    if (fs_need < MIN_FS_RESERVE) fs_need = MIN_FS_RESERVE;
+    if (fs_avail < fs_need) {
+        if (out_reason) *out_reason = MADEIRA_STEAM_SWAP_REASON_DISK_GUARD;
+        return 0;
+    }
+    if (out_reason) *out_reason = MADEIRA_STEAM_SWAP_REASON_FILE_FIRST;
+    return 1;
+}
+
+static void steam_clear_procs_locked(void)
+{
+    memset(g_steam_procs, 0, sizeof(g_steam_procs));
+    __atomic_store_n(&g_pub_steam_active_procs, 0u, __ATOMIC_RELEASE);
+}
+
+static void steam_reset_counters_locked(void)
+{
+    memset(&g_steam_stats, 0, sizeof(g_steam_stats));
+    g_steam_log_count = 0;
+    g_steam_last_log_ns = 0;
+    g_steam_logged_reason_mask = 0;
+    g_steam_stat_fd = -1;
+    g_steam_stat_ns = 0;
+    g_steam_stat_disk_used = 0;
+    g_steam_stat_disk_valid = 0;
+    g_steam_stat_fs_avail = 0;
+    g_steam_stat_fs_valid = 0;
+}
+
+static void steam_session_reset_runtime(void)
+{
+    pthread_mutex_lock(&g_steam_lock);
+    steam_clear_procs_locked();
+    steam_reset_counters_locked();
+    pthread_mutex_unlock(&g_steam_lock);
+}
+
+MADEIRA_EXPORT void madeira_mem_policy_set_steam_launcher_session(int active,
+                                                                  uint32_t app_id,
+                                                                  const char *client_windows_dir)
+{
+    char norm_dir[MADEIRA_STEAM_PATH_MAX];
+    int enabled, min_mb;
+
+    if (!__atomic_load_n(&g_pub_seq, __ATOMIC_ACQUIRE))
+        madeira_mem_policy_reload_config();
+    enabled = __atomic_load_n(&g_pub_steam_swap_enabled, __ATOMIC_RELAXED);
+    min_mb = __atomic_load_n(&g_pub_steam_swap_min_mb, __ATOMIC_RELAXED);
+
+    pthread_mutex_lock(&g_steam_lock);
+    steam_clear_procs_locked();
+    steam_reset_counters_locked();
+    if (active && app_id > 0 &&
+        madeira_steam_normalize_client_dir(client_windows_dir, norm_dir, sizeof(norm_dir))) {
+        g_steam_route = MADEIRA_STEAM_ROUTE_LIBRARY_CLIENT;
+        g_steam_app_id = app_id;
+        memcpy(g_steam_client_dir, norm_dir, strlen(norm_dir) + 1);
+        __atomic_store_n(&g_pub_steam_route, MADEIRA_STEAM_ROUTE_LIBRARY_CLIENT, __ATOMIC_RELEASE);
+        dprintf(STDERR_FILENO,
+                "[steam-swap] session route=library-client app_id=%u enabled=%d min_mb=%d\n",
+                (unsigned)app_id, enabled, min_mb);
+    } else {
+        g_steam_route = MADEIRA_STEAM_ROUTE_INACTIVE;
+        g_steam_app_id = 0;
+        g_steam_client_dir[0] = '\0';
+        __atomic_store_n(&g_pub_steam_route, MADEIRA_STEAM_ROUTE_INACTIVE, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&g_steam_lock);
+}
+
+MADEIRA_EXPORT void madeira_mem_policy_clear_steam_launcher_session(void)
+{
+    int enabled = __atomic_load_n(&g_pub_steam_swap_enabled, __ATOMIC_RELAXED);
+    int min_mb = __atomic_load_n(&g_pub_steam_swap_min_mb, __ATOMIC_RELAXED);
+
+    pthread_mutex_lock(&g_steam_lock);
+    if (g_steam_route == MADEIRA_STEAM_ROUTE_LIBRARY_CLIENT &&
+        (g_steam_stats.file_mapped_count || g_steam_stats.donor_fallback_count ||
+         g_steam_stats.anon_fallback_count)) {
+        dprintf(STDERR_FILENO,
+                "[steam-swap] session-end route=library-client app_id=%u enabled=%d min_mb=%d "
+                "file_mapped_kb=%llu donor_fallback_kb=%llu anon_fallback_kb=%llu "
+                "(mapped_only_not_resident_savings) roles_file_kb=main:%llu,svc:%llu,web:%llu,aux:%llu\n",
+                (unsigned)g_steam_app_id, enabled, min_mb,
+                (unsigned long long)(g_steam_stats.file_mapped_bytes >> 10),
+                (unsigned long long)(g_steam_stats.donor_fallback_bytes >> 10),
+                (unsigned long long)(g_steam_stats.anon_fallback_bytes >> 10),
+                (unsigned long long)(g_steam_stats.role_file_mapped_bytes[MADEIRA_STEAM_ROLE_MAIN] >> 10),
+                (unsigned long long)(g_steam_stats.role_file_mapped_bytes[MADEIRA_STEAM_ROLE_SERVICE] >> 10),
+                (unsigned long long)(g_steam_stats.role_file_mapped_bytes[MADEIRA_STEAM_ROLE_WEBHELPER] >> 10),
+                (unsigned long long)(g_steam_stats.role_file_mapped_bytes[MADEIRA_STEAM_ROLE_AUX] >> 10));
+    }
+    g_steam_route = MADEIRA_STEAM_ROUTE_INACTIVE;
+    g_steam_app_id = 0;
+    g_steam_client_dir[0] = '\0';
+    steam_clear_procs_locked();
+    steam_reset_counters_locked();
+    __atomic_store_n(&g_pub_steam_route, MADEIRA_STEAM_ROUTE_INACTIVE, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_steam_lock);
+}
+
+MADEIRA_EXPORT int madeira_mem_policy_steam_launcher_swap_active(void)
+{
+    if (__atomic_load_n(&g_pub_steam_route, __ATOMIC_ACQUIRE) != MADEIRA_STEAM_ROUTE_LIBRARY_CLIENT)
+        return 0;
+    if (!__atomic_load_n(&g_pub_steam_swap_enabled, __ATOMIC_RELAXED))
+        return 0;
+    return __atomic_load_n(&g_pub_steam_active_procs, __ATOMIC_ACQUIRE) > 0 ? 1 : 0;
+}
+
+MADEIRA_EXPORT uint64_t madeira_mem_policy_steam_launcher_min_bytes(void)
+{
+    int mb;
+    if (!__atomic_load_n(&g_pub_seq, __ATOMIC_ACQUIRE))
+        madeira_mem_policy_reload_config();
+    mb = __atomic_load_n(&g_pub_steam_swap_min_mb, __ATOMIC_RELAXED);
+    if (mb < MADEIRA_STEAM_SWAP_MIN_MB) mb = MADEIRA_STEAM_SWAP_DEFAULT_MIN_MB;
+    if (mb > MADEIRA_STEAM_SWAP_MAX_MB) mb = MADEIRA_STEAM_SWAP_MAX_MB;
+    return (uint64_t)mb * ONE_MIB;
+}
+
+static void steam_recount_procs_locked(void)
+{
+    uint32_t count = 0;
+    unsigned i;
+    for (i = 0; i < MADEIRA_STEAM_PROC_SLOTS; i++) {
+        if (g_steam_procs[i].active) count++;
+    }
+    __atomic_store_n(&g_pub_steam_active_procs, count, __ATOMIC_RELEASE);
+}
+
+MADEIRA_EXPORT int madeira_mem_policy_register_process_utf16(void *peb,
+                                                             uint32_t peb_gen,
+                                                             const uint16_t *image_utf16,
+                                                             size_t image_chars)
+{
+    uint64_t cur_sgen = __atomic_load_n(&g_pub_session_gen, __ATOMIC_ACQUIRE);
+    int role = MADEIRA_STEAM_ROLE_NONE;
+    unsigned i;
+    int free_idx = -1;
+    int stale_idx = -1;
+    char norm_img[MADEIRA_STEAM_PATH_MAX];
+
+    if (!peb) return MADEIRA_STEAM_ROLE_NONE;
+    if (__atomic_load_n(&g_pub_steam_route, __ATOMIC_ACQUIRE) != MADEIRA_STEAM_ROUTE_LIBRARY_CLIENT &&
+        __atomic_load_n(&g_pub_steam_active_procs, __ATOMIC_RELAXED) == 0) {
+        return MADEIRA_STEAM_ROLE_NONE;
+    }
+
+    pthread_mutex_lock(&g_steam_lock);
+    /* Always evict any previous slot using the same PEB address to prevent ABA reuse. */
+    for (i = 0; i < MADEIRA_STEAM_PROC_SLOTS; i++) {
+        if (g_steam_procs[i].active && g_steam_procs[i].peb == peb) {
+            memset(&g_steam_procs[i], 0, sizeof(g_steam_procs[i]));
+        }
+    }
+
+    if (peb_gen != 0 &&
+        g_steam_route == MADEIRA_STEAM_ROUTE_LIBRARY_CLIENT &&
+        g_steam_client_dir[0] != '\0' &&
+        steam_norm_utf16(image_utf16, image_chars, norm_img, sizeof(norm_img))) {
+        role = steam_classify_normalized(g_steam_client_dir, norm_img);
+    }
+
+    if (role > MADEIRA_STEAM_ROLE_NONE && role < MADEIRA_STEAM_ROLE_COUNT) {
+        for (i = 0; i < MADEIRA_STEAM_PROC_SLOTS; i++) {
+            if (!g_steam_procs[i].active) {
+                free_idx = (int)i;
+                break;
+            }
+            if (stale_idx < 0 && g_steam_procs[i].session_gen != cur_sgen)
+                stale_idx = (int)i;
+        }
+        if (free_idx < 0) free_idx = stale_idx;
+        if (free_idx >= 0) {
+            g_steam_procs[free_idx].peb = peb;
+            g_steam_procs[free_idx].gen = peb_gen;
+            g_steam_procs[free_idx].role = role;
+            g_steam_procs[free_idx].session_gen = cur_sgen;
+            g_steam_procs[free_idx].active = 1;
+            if (g_steam_log_count < 64) {
+                g_steam_log_count++;
+                dprintf(STDERR_FILENO,
+                        "[steam-swap] proc-register role=%s route=library-client app_id=%u enabled=%d min_mb=%d\n",
+                        madeira_steam_role_name(role),
+                        (unsigned)g_steam_app_id,
+                        __atomic_load_n(&g_pub_steam_swap_enabled, __ATOMIC_RELAXED),
+                        __atomic_load_n(&g_pub_steam_swap_min_mb, __ATOMIC_RELAXED));
+            }
+        } else {
+            role = MADEIRA_STEAM_ROLE_NONE;
+        }
+    }
+    steam_recount_procs_locked();
+    pthread_mutex_unlock(&g_steam_lock);
+    return role;
+}
+
+MADEIRA_EXPORT void madeira_mem_policy_unregister_process(void *peb)
+{
+    unsigned i;
+    int removed = 0;
+    if (!peb) return;
+    if (__atomic_load_n(&g_pub_steam_active_procs, __ATOMIC_ACQUIRE) == 0)
+        return;
+
+    pthread_mutex_lock(&g_steam_lock);
+    for (i = 0; i < MADEIRA_STEAM_PROC_SLOTS; i++) {
+        if (g_steam_procs[i].active && g_steam_procs[i].peb == peb) {
+            memset(&g_steam_procs[i], 0, sizeof(g_steam_procs[i]));
+            removed = 1;
+        }
+    }
+    if (removed) steam_recount_procs_locked();
+    pthread_mutex_unlock(&g_steam_lock);
+}
+
+MADEIRA_EXPORT int madeira_mem_policy_lookup_steam_proc(void *peb, uint32_t peb_gen)
+{
+    uint64_t cur_sgen;
+    unsigned i;
+    int role = MADEIRA_STEAM_ROLE_NONE;
+
+    if (!peb || peb_gen == 0) return MADEIRA_STEAM_ROLE_NONE;
+    if (!madeira_mem_policy_steam_launcher_swap_active()) return MADEIRA_STEAM_ROLE_NONE;
+
+    cur_sgen = __atomic_load_n(&g_pub_session_gen, __ATOMIC_ACQUIRE);
+    pthread_mutex_lock(&g_steam_lock);
+    if (g_steam_route == MADEIRA_STEAM_ROUTE_LIBRARY_CLIENT) {
+        for (i = 0; i < MADEIRA_STEAM_PROC_SLOTS; i++) {
+            if (g_steam_procs[i].active &&
+                g_steam_procs[i].peb == peb &&
+                g_steam_procs[i].gen == peb_gen &&
+                g_steam_procs[i].session_gen == cur_sgen) {
+                role = g_steam_procs[i].role;
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_steam_lock);
+    return role;
+}
+
+MADEIRA_EXPORT int madeira_mem_policy_steam_launcher_try_file_first(int role,
+                                                                    int wow,
+                                                                    int has_file,
+                                                                    int donor_only,
+                                                                    uint64_t len,
+                                                                    uint64_t swap_cap,
+                                                                    int swap_fd,
+                                                                    int *out_reason)
+{
+    struct madeira_mem_policy_config cfg;
+    uint64_t now_ns;
+    uint64_t disk_used = 0;
+    uint64_t fs_avail = 0;
+    int fs_valid = 0;
+    int disk_valid = 0;
+    int route;
+    int allow;
+    int reason = MADEIRA_STEAM_SWAP_REASON_NONE;
+
+    if (out_reason) *out_reason = MADEIRA_STEAM_SWAP_REASON_NONE;
+    if (!__atomic_load_n(&g_pub_seq, __ATOMIC_ACQUIRE))
+        madeira_mem_policy_reload_config();
+
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.steam_launcher_swap = __atomic_load_n(&g_pub_steam_swap_enabled, __ATOMIC_RELAXED);
+    cfg.steam_launcher_swap_min_mb = __atomic_load_n(&g_pub_steam_swap_min_mb, __ATOMIC_RELAXED);
+    madeira_mem_config_normalize(&cfg);
+
+    route = __atomic_load_n(&g_pub_steam_route, __ATOMIC_ACQUIRE);
+    if (!cfg.steam_launcher_swap || route != MADEIRA_STEAM_ROUTE_LIBRARY_CLIENT ||
+        role <= MADEIRA_STEAM_ROLE_NONE || role >= MADEIRA_STEAM_ROLE_COUNT ||
+        wow || donor_only || !has_file || swap_fd < 0 || swap_cap < (64ull * ONE_MIB)) {
+        return madeira_mem_engine_steam_launcher_try_file_first(
+            &cfg, route, role, wow, has_file && swap_fd >= 0, donor_only,
+            len, 0, swap_cap, 0, 0, out_reason);
+    }
+
+    now_ns = mem_now_ns();
+    pthread_mutex_lock(&g_steam_lock);
+#ifdef MADEIRA_MEM_POLICY_HOST_TEST
+    if (g_steam_test_fs_override &&
+        g_steam_test_fs_override(&disk_used, &fs_avail, &fs_valid)) {
+        disk_valid = 1;
+    } else
+#endif
+    {
+        if (g_steam_stat_fd != swap_fd || g_steam_stat_ns == 0 ||
+            now_ns < g_steam_stat_ns ||
+            (now_ns - g_steam_stat_ns) >= MADEIRA_STEAM_STAT_TTL_NS) {
+            struct stat st;
+            struct statvfs vfs;
+            if (fstat(swap_fd, &st) == 0) {
+                g_steam_stat_disk_used = st.st_blocks > 0 ? (uint64_t)st.st_blocks * 512ull : 0ull;
+                g_steam_stat_disk_valid = 1;
+            } else {
+                g_steam_stat_disk_used = 0;
+                g_steam_stat_disk_valid = 0;
+            }
+            if (fstatvfs(swap_fd, &vfs) == 0 && vfs.f_frsize > 0) {
+                g_steam_stat_fs_avail = (uint64_t)vfs.f_bavail * (uint64_t)vfs.f_frsize;
+                g_steam_stat_fs_valid = 1;
+            } else {
+                g_steam_stat_fs_avail = 0;
+                g_steam_stat_fs_valid = 0;
+            }
+            g_steam_stat_fd = swap_fd;
+            g_steam_stat_ns = now_ns;
+        }
+        disk_used = g_steam_stat_disk_used;
+        disk_valid = g_steam_stat_disk_valid;
+        fs_avail = g_steam_stat_fs_avail;
+        fs_valid = g_steam_stat_fs_valid;
+    }
+    route = g_steam_route;
+    pthread_mutex_unlock(&g_steam_lock);
+
+    if (!disk_valid) {
+        if (out_reason) *out_reason = MADEIRA_STEAM_SWAP_REASON_CAP_GUARD;
+        return 0;
+    }
+    allow = madeira_mem_engine_steam_launcher_try_file_first(
+        &cfg, route, role, wow, 1, 0, len, disk_used, swap_cap, fs_avail, fs_valid, &reason);
+    if (out_reason) *out_reason = reason;
+    return allow;
+}
+
+MADEIRA_EXPORT void madeira_mem_policy_steam_launcher_note_outcome(int role,
+                                                                   int outcome,
+                                                                   int reason,
+                                                                   uint64_t bytes)
+{
+    uint64_t now_ns = mem_now_ns();
+    int r_idx = (role >= 0 && role < MADEIRA_STEAM_ROLE_COUNT) ? role : MADEIRA_STEAM_ROLE_NONE;
+    int reas_idx = (reason >= 0 && reason < MADEIRA_STEAM_SWAP_REASON_COUNT) ? reason : MADEIRA_STEAM_SWAP_REASON_NONE;
+    int enabled = __atomic_load_n(&g_pub_steam_swap_enabled, __ATOMIC_RELAXED);
+    int min_mb = __atomic_load_n(&g_pub_steam_swap_min_mb, __ATOMIC_RELAXED);
+    uint32_t rbit = (reas_idx < 32) ? (1u << (unsigned)reas_idx) : 0u;
+    int should_log = 0;
+
+    pthread_mutex_lock(&g_steam_lock);
+    if (outcome == MADEIRA_STEAM_SWAP_OUTCOME_FILE) {
+        g_steam_stats.file_mapped_count++;
+        g_steam_stats.file_mapped_bytes += bytes;
+        g_steam_stats.role_file_mapped_bytes[r_idx] += bytes;
+    } else if (outcome == MADEIRA_STEAM_SWAP_OUTCOME_DONOR_FALLBACK) {
+        g_steam_stats.donor_fallback_count++;
+        g_steam_stats.donor_fallback_bytes += bytes;
+        g_steam_stats.role_donor_fallback_bytes[r_idx] += bytes;
+    } else {
+        g_steam_stats.anon_fallback_count++;
+        g_steam_stats.anon_fallback_bytes += bytes;
+        g_steam_stats.role_anon_fallback_bytes[r_idx] += bytes;
+    }
+    g_steam_stats.reason_counts[reas_idx]++;
+
+    if (g_steam_log_count < 64) {
+        if (g_steam_log_count < 6 || (rbit && !(g_steam_logged_reason_mask & rbit)) ||
+            (now_ns >= g_steam_last_log_ns && (now_ns - g_steam_last_log_ns) >= 5ull * NS_PER_SEC)) {
+            should_log = 1;
+            g_steam_log_count++;
+            g_steam_last_log_ns = now_ns;
+            g_steam_logged_reason_mask |= rbit;
+        }
+    }
+    if (should_log) {
+        dprintf(STDERR_FILENO,
+                "[steam-swap] event route=%s enabled=%d min_mb=%d role=%s outcome=%s reason=%s "
+                "req_kb=%llu file_mapped_kb=%llu donor_fallback_kb=%llu anon_fallback_kb=%llu "
+                "(mapped_only_not_resident_savings) roles_file_kb=main:%llu,svc:%llu,web:%llu,aux:%llu\n",
+                madeira_steam_route_name(g_steam_route),
+                enabled,
+                min_mb,
+                madeira_steam_role_name(r_idx),
+                madeira_steam_outcome_name(outcome),
+                madeira_steam_reason_name(reas_idx),
+                (unsigned long long)(bytes >> 10),
+                (unsigned long long)(g_steam_stats.file_mapped_bytes >> 10),
+                (unsigned long long)(g_steam_stats.donor_fallback_bytes >> 10),
+                (unsigned long long)(g_steam_stats.anon_fallback_bytes >> 10),
+                (unsigned long long)(g_steam_stats.role_file_mapped_bytes[MADEIRA_STEAM_ROLE_MAIN] >> 10),
+                (unsigned long long)(g_steam_stats.role_file_mapped_bytes[MADEIRA_STEAM_ROLE_SERVICE] >> 10),
+                (unsigned long long)(g_steam_stats.role_file_mapped_bytes[MADEIRA_STEAM_ROLE_WEBHELPER] >> 10),
+                (unsigned long long)(g_steam_stats.role_file_mapped_bytes[MADEIRA_STEAM_ROLE_AUX] >> 10));
+    }
+    pthread_mutex_unlock(&g_steam_lock);
+}
+
+MADEIRA_EXPORT void madeira_mem_policy_steam_launcher_snapshot(struct madeira_steam_swap_snapshot *out)
+{
+    if (!out) return;
+    if (!__atomic_load_n(&g_pub_seq, __ATOMIC_ACQUIRE))
+        madeira_mem_policy_reload_config();
+    pthread_mutex_lock(&g_steam_lock);
+    *out = g_steam_stats;
+    out->route = g_steam_route;
+    out->app_id = g_steam_app_id;
+    out->cfg_enabled = __atomic_load_n(&g_pub_steam_swap_enabled, __ATOMIC_RELAXED);
+    out->cfg_min_mb = __atomic_load_n(&g_pub_steam_swap_min_mb, __ATOMIC_RELAXED);
+    out->active_proc_count = __atomic_load_n(&g_pub_steam_active_procs, __ATOMIC_ACQUIRE);
+    out->session_gen = __atomic_load_n(&g_pub_session_gen, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_steam_lock);
 }

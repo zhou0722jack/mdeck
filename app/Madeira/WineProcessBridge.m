@@ -390,6 +390,48 @@ extern void wine_log_set_file(const char *path);
 volatile int g_madeira_srv_fgetpath = 0;
 static pthread_t g_wine_thread;
 static volatile int g_wine_running = 0;
+
+/* Build 153: staged Steam library-wrapper session route passed from Swift before
+ * starting Wine. Protected by g_steam_launcher_lock and mirrored into ntdll's
+ * memory_policy_ios.c. Never derived from raw command-line strings. */
+static pthread_mutex_t g_steam_launcher_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_steam_launcher_active = 0;
+static uint32_t g_steam_launcher_app_id = 0;
+static char g_steam_launcher_dir[256] = {0};
+
+void wine_steam_launcher_session_configure(int active, uint32_t app_id, const char *client_windows_dir) {
+    extern void madeira_mem_policy_set_steam_launcher_session(int active, uint32_t app_id, const char *client_windows_dir);
+    extern void madeira_mem_policy_clear_steam_launcher_session(void);
+    int eff_active = (active && app_id > 0 && client_windows_dir && client_windows_dir[0]) ? 1 : 0;
+
+    pthread_mutex_lock(&g_steam_launcher_lock);
+    if (eff_active) {
+        g_steam_launcher_active = 1;
+        g_steam_launcher_app_id = app_id;
+        snprintf(g_steam_launcher_dir, sizeof(g_steam_launcher_dir), "%s", client_windows_dir);
+    } else {
+        g_steam_launcher_active = 0;
+        g_steam_launcher_app_id = 0;
+        g_steam_launcher_dir[0] = '\0';
+    }
+    pthread_mutex_unlock(&g_steam_launcher_lock);
+
+    if (eff_active) {
+        madeira_mem_policy_set_steam_launcher_session(1, app_id, client_windows_dir);
+    } else {
+        madeira_mem_policy_clear_steam_launcher_session();
+    }
+}
+
+void wine_steam_launcher_session_clear(void) {
+    extern void madeira_mem_policy_clear_steam_launcher_session(void);
+    pthread_mutex_lock(&g_steam_launcher_lock);
+    g_steam_launcher_active = 0;
+    g_steam_launcher_app_id = 0;
+    g_steam_launcher_dir[0] = '\0';
+    pthread_mutex_unlock(&g_steam_launcher_lock);
+    madeira_mem_policy_clear_steam_launcher_session();
+}
 /* madeira-bcd: the server's per-launch switches (fd_ios.c, request_ios.c; ntdll's
  * server_ios.c reads g_madeira_srv_direct too), for the in-app wineserver, which is
  * running before a game's env lines are set. Set after they are applied, cleared when
@@ -1935,8 +1977,23 @@ static void *wine_process_thread(void *arg) {
             {
                 extern void MadeiraMemoryPressureMonitorStart(void);
                 extern void madeira_mem_policy_session_reset(void);
+                extern void madeira_mem_policy_set_steam_launcher_session(int active, uint32_t app_id, const char *client_windows_dir);
+                extern void madeira_mem_policy_clear_steam_launcher_session(void);
+                int sl_active = 0;
+                uint32_t sl_app_id = 0;
+                char sl_dir[256] = {0};
                 MadeiraMemoryPressureMonitorStart();
                 madeira_mem_policy_session_reset();
+                pthread_mutex_lock(&g_steam_launcher_lock);
+                sl_active = g_steam_launcher_active;
+                sl_app_id = g_steam_launcher_app_id;
+                if (sl_active) snprintf(sl_dir, sizeof(sl_dir), "%s", g_steam_launcher_dir);
+                pthread_mutex_unlock(&g_steam_launcher_lock);
+                if (sl_active && sl_app_id > 0 && sl_dir[0]) {
+                    madeira_mem_policy_set_steam_launcher_session(1, sl_app_id, sl_dir);
+                } else {
+                    madeira_mem_policy_clear_steam_launcher_session();
+                }
             }
             LOG("Wine log file: %{public}s", logPath.UTF8String);
             /* Expose the app Documents dir to Wine code (e.g. for fex-jit-dump.bin) */
@@ -2007,6 +2064,22 @@ static void *wine_process_thread(void *arg) {
                             long got = MadeiraDonorPoolStart(poolMB, strcmp(poolKind, "purgeable") == 0);
                             LOG("ml1150 donor pool: %ld of %ld MB (%s)", got, poolMB, poolKind[0] ? poolKind : "ledger");
                         }
+                    }
+                }
+                {
+                    int sl_active = 0;
+                    uint32_t sl_app_id = 0;
+                    pthread_mutex_lock(&g_steam_launcher_lock);
+                    sl_active = g_steam_launcher_active;
+                    sl_app_id = g_steam_launcher_app_id;
+                    pthread_mutex_unlock(&g_steam_launcher_lock);
+                    if (sl_active) {
+                        const char *backing_mode = "no-file";
+                        long poolMB_cfg = (long)madeira_cfg_int("donor-pool-mb", 0);
+                        if (capMB >= 64 && getenv("MADEIRA_SWAP_FILE")) backing_mode = "file-ready";
+                        else if (getenv("MADEIRA_SWAP_DONOR_ONLY")) backing_mode = "donor-only";
+                        fprintf(stderr, "[steam-swap] backing route=library-client app_id=%u mode=%s swap_cap_mb=%ld donor_pool_mb=%ld\n",
+                                (unsigned)sl_app_id, backing_mode, capMB, poolMB_cfg);
                     }
                 }
             }
@@ -2838,6 +2911,7 @@ static void *wine_process_thread(void *arg) {
             ios_steam_compile_log_configure(0);
             winios_allocation_stats_configure(0);
             winios_surface_stats_configure(0);
+            wine_steam_launcher_session_clear();
             graphics_restore_environment(inherited_vrr, inherited_fg, inherited_diag, inherited_load_pass);
             g_wine_running = 0;
             wineserver_stop();
@@ -3029,6 +3103,7 @@ static void *wine_process_thread(void *arg) {
         unsetenv("MADEIRA_DXMT_FASTMATH"); unsetenv("FEX_TSOENABLED");
         unsetenv("MADEIRA_D3D11_MAX_LATENCY");
         unsetenv("MADEIRA_PROBES"); unsetenv("MADEIRA_FRAME_STATS");
+        wine_steam_launcher_session_clear();
 
         // Stop wineserver to prevent CPU spin (iOS kills for excessive CPU)
         dprintf(STDERR_FILENO, "[WineProc] stopping wineserver...\n");
@@ -3073,6 +3148,7 @@ int wine_process_start(const char *prefix_path, MadeiraGraphicsLaunch graphics,
     int pair[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == -1) {
         LOG("socketpair failed: %{public}s", strerror(errno));
+        wine_steam_launcher_session_clear();
         g_wine_running = 0;
         return -1;
     }
@@ -3106,6 +3182,7 @@ int wine_process_start(const char *prefix_path, MadeiraGraphicsLaunch graphics,
         LOG("Failed to create Wine process thread: %d", ret);
         close(pair[0]);
         close(pair[1]);
+        wine_steam_launcher_session_clear();
         g_wine_running = 0;
         return -1;
     }

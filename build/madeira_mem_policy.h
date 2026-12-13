@@ -52,12 +52,80 @@ enum madeira_gpu_reclaim_subsys {
 #define MADEIRA_MEM_MIN_RECOVERY_SECONDS     5
 #define MADEIRA_MEM_MAX_RECOVERY_SECONDS     120
 
+#define MADEIRA_STEAM_SWAP_DEFAULT_ENABLED   1
+#define MADEIRA_STEAM_SWAP_DEFAULT_MIN_MB    1
+#define MADEIRA_STEAM_SWAP_MIN_MB            1
+#define MADEIRA_STEAM_SWAP_MAX_MB            64
+
+/* Explicit launch route state for Steam background-client swap priority. */
+enum madeira_steam_launcher_route {
+    MADEIRA_STEAM_ROUTE_INACTIVE       = 0,
+    MADEIRA_STEAM_ROUTE_LIBRARY_CLIENT = 1
+};
+
+/* Verified Steam client process role under the active Steam Client directory. */
+enum madeira_steam_proc_role {
+    MADEIRA_STEAM_ROLE_NONE      = 0,
+    MADEIRA_STEAM_ROLE_MAIN      = 1, /* steam.exe */
+    MADEIRA_STEAM_ROLE_SERVICE   = 2, /* steamservice.exe */
+    MADEIRA_STEAM_ROLE_WEBHELPER = 3, /* steamwebhelper.exe */
+    MADEIRA_STEAM_ROLE_AUX       = 4, /* verified Steam client aux helpers */
+    MADEIRA_STEAM_ROLE_COUNT     = 5
+};
+
+/* Mapping outcome recorded for redacted diagnostics (mapped bytes != resident savings). */
+enum madeira_steam_swap_outcome {
+    MADEIRA_STEAM_SWAP_OUTCOME_FILE           = 0,
+    MADEIRA_STEAM_SWAP_OUTCOME_DONOR_FALLBACK = 1,
+    MADEIRA_STEAM_SWAP_OUTCOME_ANON_FALLBACK  = 2
+};
+
+enum madeira_steam_swap_reason {
+    MADEIRA_STEAM_SWAP_REASON_NONE               = 0,
+    MADEIRA_STEAM_SWAP_REASON_FILE_FIRST         = 1,
+    MADEIRA_STEAM_SWAP_REASON_DISABLED           = 2,
+    MADEIRA_STEAM_SWAP_REASON_WRONG_ROUTE        = 3,
+    MADEIRA_STEAM_SWAP_REASON_NOT_STEAM_ROLE     = 4,
+    MADEIRA_STEAM_SWAP_REASON_NO_FILE            = 5,
+    MADEIRA_STEAM_SWAP_REASON_DONOR_ONLY         = 6,
+    MADEIRA_STEAM_SWAP_REASON_CAP_GUARD          = 7,
+    MADEIRA_STEAM_SWAP_REASON_DISK_GUARD         = 8,
+    MADEIRA_STEAM_SWAP_REASON_FILE_FULL          = 9,
+    MADEIRA_STEAM_SWAP_REASON_MMAP_FAIL          = 10,
+    MADEIRA_STEAM_SWAP_REASON_BELOW_MIN          = 11,
+    MADEIRA_STEAM_SWAP_REASON_UNCERTAIN_IDENTITY = 12,
+    MADEIRA_STEAM_SWAP_REASON_WOW32              = 13,
+    MADEIRA_STEAM_SWAP_REASON_PROTECTED_VIEW     = 14,
+    MADEIRA_STEAM_SWAP_REASON_COUNT              = 15
+};
+
 struct madeira_mem_policy_config {
     int auto_enabled;        /* memory-auto (default 0) */
     int target_free_mb;      /* memory-target-free-mb (default 1024, clamped 256..4096) */
     int recovery_seconds;    /* memory-recovery-seconds (default 20, clamped 5..120) */
     int avail_phys_explicit; /* 1 when madeira.cfg/game explicitly defines avail-phys */
     int swap_x64_explicit;   /* 1 when madeira.cfg/game explicitly sets swap-x64 = 1 or 2 */
+    int steam_launcher_swap;        /* steam-launcher-swap (default 1 in cfg; 0 disables) */
+    int steam_launcher_swap_min_mb; /* steam-launcher-swap-min-mb (default 1, clamped 1..64) */
+};
+
+struct madeira_steam_swap_snapshot {
+    int route;
+    uint32_t app_id;
+    int cfg_enabled;
+    int cfg_min_mb;
+    uint32_t active_proc_count;
+    uint64_t session_gen;
+    uint64_t file_mapped_count;
+    uint64_t file_mapped_bytes;
+    uint64_t donor_fallback_count;
+    uint64_t donor_fallback_bytes;
+    uint64_t anon_fallback_count;
+    uint64_t anon_fallback_bytes;
+    uint64_t role_file_mapped_bytes[MADEIRA_STEAM_ROLE_COUNT];
+    uint64_t role_donor_fallback_bytes[MADEIRA_STEAM_ROLE_COUNT];
+    uint64_t role_anon_fallback_bytes[MADEIRA_STEAM_ROLE_COUNT];
+    uint64_t reason_counts[MADEIRA_STEAM_SWAP_REASON_COUNT];
 };
 
 struct madeira_mem_policy_snapshot {
@@ -215,6 +283,56 @@ void     madeira_mem_policy_note_avail_phys_query(uint64_t host_free,
 void     madeira_mem_policy_snapshot(struct madeira_mem_policy_snapshot *out);
 const char *madeira_mem_state_name(int state);
 void     madeira_mem_format_source(unsigned int mask, char *buf, size_t cap);
+
+/* Pure deterministic Steam launcher swap helpers (host-testable without iOS APIs). */
+int  madeira_steam_normalize_client_dir(const char *client_windows_dir, char *out, size_t out_cap);
+int  madeira_steam_classify_image_utf8(const char *client_windows_dir, const char *image_path_utf8);
+int  madeira_steam_classify_image_utf16(const char *client_windows_dir,
+                                        const uint16_t *image_utf16,
+                                        size_t image_chars);
+int  madeira_mem_engine_steam_launcher_try_file_first(const struct madeira_mem_policy_config *cfg,
+                                                      int route,
+                                                      int role,
+                                                      int wow,
+                                                      int has_file,
+                                                      int donor_only,
+                                                      uint64_t len,
+                                                      uint64_t swap_disk_used,
+                                                      uint64_t swap_cap,
+                                                      uint64_t fs_avail,
+                                                      int fs_valid,
+                                                      int *out_reason);
+const char *madeira_steam_route_name(int route);
+const char *madeira_steam_role_name(int role);
+const char *madeira_steam_outcome_name(int outcome);
+const char *madeira_steam_reason_name(int reason);
+
+/* Steam launcher swap runtime API (exported from libntdll_unix.a). */
+void     madeira_mem_policy_set_steam_launcher_session(int active,
+                                                       uint32_t app_id,
+                                                       const char *client_windows_dir);
+void     madeira_mem_policy_clear_steam_launcher_session(void);
+int      madeira_mem_policy_steam_launcher_swap_active(void);
+uint64_t madeira_mem_policy_steam_launcher_min_bytes(void);
+int      madeira_mem_policy_register_process_utf16(void *peb,
+                                                   uint32_t peb_gen,
+                                                   const uint16_t *image_utf16,
+                                                   size_t image_chars);
+void     madeira_mem_policy_unregister_process(void *peb);
+int      madeira_mem_policy_lookup_steam_proc(void *peb, uint32_t peb_gen);
+int      madeira_mem_policy_steam_launcher_try_file_first(int role,
+                                                          int wow,
+                                                          int has_file,
+                                                          int donor_only,
+                                                          uint64_t len,
+                                                          uint64_t swap_cap,
+                                                          int swap_fd,
+                                                          int *out_reason);
+void     madeira_mem_policy_steam_launcher_note_outcome(int role,
+                                                        int outcome,
+                                                        int reason,
+                                                        uint64_t bytes);
+void     madeira_mem_policy_steam_launcher_snapshot(struct madeira_steam_swap_snapshot *out);
 
 #ifdef __cplusplus
 }
