@@ -78,6 +78,7 @@ compile_one "$BUILD_DIR/steam_cef_guard.c" "steam_cef_guard"
 compile_one "$BUILD_DIR/steam_cef_pools.c" "steam_cef_pools"
 compile_one "$BUILD_DIR/steam_hotspot.c" "steam_hotspot"
 compile_one "$BUILD_DIR/steam_compile_log.c" "steam_compile_log"
+compile_one "$BUILD_DIR/cs2_crash.c" "cs2_crash"
 echo -n "  proc_qos_ios... "
 if xcrun -sdk iphoneos clang \
     -arch arm64 -isysroot "$SDK" -miphoneos-version-min=17.0 \
@@ -326,7 +327,7 @@ echo ""
 echo "=== Building libntdll_unix.a ==="
 ar rcs "$OBJ_DIR/libntdll_unix.a" \
     "$OBJ_DIR/steam_cef_guard.o" "$OBJ_DIR/steam_cef_pools.o" "$OBJ_DIR/steam_hotspot.o" "$OBJ_DIR/steam_compile_log.o" \
-    "$OBJ_DIR/proc_qos_ios.o" "$OBJ_DIR/memory_policy_ios.o" \
+    "$OBJ_DIR/proc_qos_ios.o" "$OBJ_DIR/memory_policy_ios.o" "$OBJ_DIR/cs2_crash.o" \
     "$OBJ_DIR/audio_null_ios.o" "$OBJ_DIR/madsync.o" "$OBJ_DIR/nsi_unixlib_ios.o" \
     "$OBJ_DIR/nsi_network_ios.o" "$OBJ_DIR/nsi_ndis.o" "$OBJ_DIR/nsi_ip.o" \
     "$OBJ_DIR/gnutls_symtab_ios.o" "$OBJ_DIR/ws2_32_unixlib.o" \

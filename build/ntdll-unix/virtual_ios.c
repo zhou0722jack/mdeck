@@ -28,6 +28,7 @@
 #include "../madeira_cfg.h"   /* ml1095: one config file */
 #ifdef WINE_IOS
 #include "steam_alloc_stats.h"
+#include "cs2_crash.h"
 #endif
 #include <malloc/malloc.h>
 
@@ -194,9 +195,61 @@ struct ios_jit_mapping {
     unsigned char  hybrid_cached;   /* ml1245: image carries ARM64EC metadata */
     unsigned char  hybrid_valid;    /* 0 = hybrid_cached not yet populated */
     unsigned char  is_fex;          /* copy of FEX's ARM64EC module (xtajit64.dll) */
+    uint64_t cs2_token;
+    unsigned cs2_kind, cs2_stamp;
 };
 static struct ios_jit_mapping ios_jit_mappings[IOS_JIT_MAX_MAPPINGS];
 static int ios_jit_mapping_count = 0;
+
+/* Diagnostic-only index for CS2 images that never enter ios_jit_mappings. */
+#define CS2_NOCOPY_MAX 128
+struct cs2_nocopy_image {
+    void *base;
+    size_t size;
+    void *peb;
+    uint64_t token;
+    unsigned kind, stamp;
+};
+static struct cs2_nocopy_image cs2_nocopy[CS2_NOCOPY_MAX];
+
+/* Use the existing Wine mapping as the range index. Bind only the two
+ * allowed basenames at load, before a fault. Never look up a symbol, read
+ * guest memory or retain a PC on the exception path. */
+struct cs2_site cs2_wine_site(uint64_t token, uintptr_t site)
+{
+    for (int i = 0; i < IOS_JIT_MAX_MAPPINGS; i++)
+    {
+        struct ios_jit_mapping *m = &ios_jit_mappings[i];
+        if (__atomic_load_n(&m->cs2_token, __ATOMIC_ACQUIRE) != token) continue;
+        uintptr_t base = (uintptr_t)__atomic_load_n(&m->pe_base, __ATOMIC_RELAXED);
+        size_t size = __atomic_load_n(&m->size, __ATOMIC_RELAXED);
+        if (!base || site - base >= size || size > UINT32_MAX) continue;
+        struct cs2_site found = { __atomic_load_n(&m->cs2_kind, __ATOMIC_RELAXED),
+                                  (unsigned)(site - base), __atomic_load_n(&m->cs2_stamp, __ATOMIC_RELAXED),
+                                  (unsigned)size };
+        if (__atomic_load_n(&m->cs2_token, __ATOMIC_ACQUIRE) == token &&
+            base == (uintptr_t)__atomic_load_n(&m->pe_base, __ATOMIC_RELAXED) &&
+            size == __atomic_load_n(&m->size, __ATOMIC_RELAXED)) return found;
+    }
+    /* Pure-x64 images mapped with MADEIRA_X64_IMAGE_NOCOPY have no JIT-pool
+     * copy and therefore no ios_jit_mappings entry. The diagnostic side table
+     * records their PE base so a reconstructed guest RIP can still be named. */
+    for (int i = 0; i < CS2_NOCOPY_MAX; i++)
+    {
+        struct cs2_nocopy_image *n = &cs2_nocopy[i];
+        if (__atomic_load_n(&n->token, __ATOMIC_ACQUIRE) != token) continue;
+        uintptr_t base = (uintptr_t)__atomic_load_n(&n->base, __ATOMIC_RELAXED);
+        size_t size = __atomic_load_n(&n->size, __ATOMIC_RELAXED);
+        if (!base || site < base || site - base >= size || size > UINT32_MAX) continue;
+        struct cs2_site found = { __atomic_load_n(&n->kind, __ATOMIC_RELAXED),
+                                  (unsigned)(site - base), __atomic_load_n(&n->stamp, __ATOMIC_RELAXED),
+                                  (unsigned)size };
+        if (__atomic_load_n(&n->token, __ATOMIC_ACQUIRE) == token &&
+            base == (uintptr_t)__atomic_load_n(&n->base, __ATOMIC_RELAXED) &&
+            size == __atomic_load_n(&n->size, __ATOMIC_RELAXED)) return found;
+    }
+    return (struct cs2_site){0};
+}
 
 /* JIT pool head bump allocator. Owned by mprotect_exec's PE-image copy path
  * (was a function-local static there); file-scope so the S1 per-child
@@ -4426,6 +4479,7 @@ void ios_jit_add_mapping(void *pe_base, void *jit_base, size_t size)
             slot = ios_jit_mapping_count;
         }
         ios_jit_mappings[slot].jit_base = jit_base;
+        __atomic_store_n(&ios_jit_mappings[slot].cs2_token, 0, __ATOMIC_RELEASE);
         ios_jit_mappings[slot].size = size;
         ios_jit_mappings[slot].text_offset = 0;
         ios_jit_mappings[slot].text_size = 0;
@@ -15887,6 +15941,18 @@ static void ios_alias_release_view( const void *base, size_t size )
  */
 static void delete_view( struct file_view *view ) /* [in] View */
 {
+    if ((view->protect & SEC_IMAGE) && cs2_enabled())
+    {
+        for (int i = 0; i < ios_jit_mapping_count; i++)
+            if (ios_jit_mappings[i].pe_base == view->base)
+                __atomic_store_n(&ios_jit_mappings[i].cs2_token, 0, __ATOMIC_RELEASE);
+        for (int i = 0; i < CS2_NOCOPY_MAX; i++)
+            if (cs2_nocopy[i].base == view->base)
+            {
+                __atomic_store_n(&cs2_nocopy[i].token, 0, __ATOMIC_RELEASE);
+                cs2_nocopy[i].base = NULL;
+            }
+    }
     ios_vh_note( 'd', view );   /* madeira-bcd: view history */
     /* ml989: entered BEFORE any field of `view` is read, so "call never
      * entered" is distinguishable from "died reading the view". */
@@ -21501,6 +21567,7 @@ int ios_jit_copy_module_for_child(void *module_addr, void *child_peb)
         ios_jit_mappings[slot].hybrid_cached = 0;
         ios_jit_mappings[slot].hybrid_valid = 0;
         ios_jit_mappings[slot].is_fex = ios_image_is_fex( m->pe_base, m->size );
+        __atomic_store_n(&ios_jit_mappings[slot].cs2_token, 0, __ATOMIC_RELEASE);
         ios_jit_mappings[slot].jit_base = rx_dest;
         ios_jit_mappings[slot].unmapped = 0;
         ios_jit_mappings[slot].size = m->size;
@@ -27762,6 +27829,42 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
         ERR("iOS: eager JIT-copy section %.8s (addr=%p size=0x%lx)\n",
             sec[si].Name, sec_addr, (unsigned long)sec_size);
         mprotect_exec(sec_addr, sec_size, prot);
+    }
+    if (cs2_enabled() && cs2_thread_token() && !ios_map_resource_view && nt_name && nt_name->Buffer)
+    {
+        unsigned kind = ios_nt_name_has_basename(nt_name, "rendersystemdx11.dll") ? CS_RENDER :
+                        ios_nt_name_has_basename(nt_name, "tier0.dll") ? CS_TIER :
+                        nt_name->Length ? CS_OTHER_IMAGE : CS_UNKNOWN;
+        int bound = 0;
+        for (int i = 0; i < ios_jit_mapping_count; i++)
+        {
+            struct ios_jit_mapping *m = &ios_jit_mappings[i];
+            if (m->pe_base != ptr || m->map_peb != NtCurrentTeb()->Peb || m->unmapped) continue;
+            __atomic_store_n(&m->cs2_kind, kind, __ATOMIC_RELAXED);
+            __atomic_store_n(&m->cs2_stamp, nt->FileHeader.TimeDateStamp, __ATOMIC_RELAXED);
+            __atomic_store_n(&m->cs2_token, cs2_thread_token(), __ATOMIC_RELEASE);
+            bound = 1;
+        }
+        if (!bound && total_size && total_size <= UINT32_MAX)
+        {
+            int slot = -1;
+            for (int i = 0; i < CS2_NOCOPY_MAX; i++)
+            {
+                if (cs2_nocopy[i].base == ptr && cs2_nocopy[i].peb == NtCurrentTeb()->Peb) { slot = i; break; }
+                if (slot < 0 && !cs2_nocopy[i].base) slot = i;
+            }
+            if (slot >= 0)
+            {
+                struct cs2_nocopy_image *n = &cs2_nocopy[slot];
+                __atomic_store_n(&n->token, 0, __ATOMIC_RELEASE);
+                n->base = ptr;
+                n->size = total_size;
+                n->peb = NtCurrentTeb()->Peb;
+                n->kind = kind;
+                n->stamp = nt->FileHeader.TimeDateStamp;
+                __atomic_store_n(&n->token, cs2_thread_token(), __ATOMIC_RELEASE);
+            }
+        }
     }
     /* iOS: data sections were mapped MAP_PRIVATE + PROT_READ|PROT_WRITE
      * (see map_file_into_view) so they're already mprotect-able. No
@@ -35574,6 +35677,7 @@ NTSTATUS WINAPI NtAllocateVirtualMemory( HANDLE process, PVOID *ret, ULONG_PTR z
                       size_ptr ? *size_ptr : 0, ret ? (uintptr_t)*ret : 0, type, process != NtCurrentProcess() );
     }
     NTSTATUS status = ios_sa_NtAllocateVirtualMemory_impl( process, ret, zero_bits, size_ptr, type, protect );
+    if (status && process == NtCurrentProcess() && cs2_enabled()) cs2_alloc_failed((unsigned)status);
     ios_sa_end( &request, (unsigned)status );
     return status;
 }
@@ -37049,6 +37153,7 @@ NTSTATUS WINAPI NtAllocateVirtualMemoryEx( HANDLE process, PVOID *ret, SIZE_T *s
                       size_ptr ? *size_ptr : 0, ret ? (uintptr_t)*ret : 0, type, process != NtCurrentProcess() );
     }
     NTSTATUS status = ios_sa_NtAllocateVirtualMemoryEx_impl( process, ret, size_ptr, type, protect, parameters, count );
+    if (status && process == NtCurrentProcess() && cs2_enabled()) cs2_alloc_failed((unsigned)status);
     ios_sa_end( &request, (unsigned)status );
     return status;
 }

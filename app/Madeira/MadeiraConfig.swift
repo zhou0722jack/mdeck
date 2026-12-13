@@ -432,10 +432,17 @@ enum MadeiraConfig {
         .init(introducedIn: 151, scope: .global, key: "env.MADEIRA_CS2_DIAG", value: "0"),
         .init(introducedIn: 152, scope: .global, key: "memory-auto", value: "0"),
         .init(introducedIn: 153, scope: .global, key: "steam-launcher-swap", value: "1"),
+        .init(introducedIn: 154, scope: .global, key: "env.MADEIRA_CS2_CRASH_DIAG", value: "0"),
     ]
 
     static func cs2Diagnostics(steamClientAppID: Int?) -> Bool {
         steamClientAppID == 730 && MadeiraConfig.get("env.MADEIRA_CS2_DIAG") == "1"
+    }
+
+    static func cs2DiagnosticFlags(steamClientAppID id: Int?) -> Int32 {
+        guard id == 730 else { return 0 }
+        return (cs2Diagnostics(steamClientAppID: id) ? 1 : 0)
+            | (MadeiraConfig.get("env.MADEIRA_CS2_CRASH_DIAG") == "1" ? 2 : 0)
     }
 
     #if !os(iOS) // Historical standalone fixtures only; the app installs one complete document.

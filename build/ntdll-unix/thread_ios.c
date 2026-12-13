@@ -80,6 +80,7 @@ volatile long long ios_affinity_sets;   /* ml1117 */
 #include "wine/debug.h"
 #include "unix_private.h"
 #include "ios_wow.h"
+#include "cs2_crash.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(thread);
 WINE_DECLARE_DEBUG_CHANNEL(seh);
@@ -1249,6 +1250,7 @@ static DECLSPEC_NORETURN void pthread_exit_wrapper( int status )
             extern void madeira_proc_qos_thread_exit( void *peb );   /* MADEIRA_PROCESS_QOS */
             ios_thread_qos_exit( (unsigned)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread );
             madeira_proc_qos_thread_exit( NtCurrentTeb()->Peb );
+            if (cs2_enabled()) cs2_leave();
         }
     }
     pthread_exit( UIntToPtr(status) );
@@ -1679,6 +1681,8 @@ static void start_thread( TEB *teb )
     }
     ios_thread_qos_start( teb );   /* MADEIRA_THREAD_QOS + MADEIRA_PROCESS_QOS */
     server_init_thread( thread_data->start, &suspend );
+    if (cs2_enabled()) cs2_enter(teb->Peb, HandleToULong(teb->ClientId.UniqueProcess),
+                                 HandleToULong(teb->ClientId.UniqueThread));
     signal_start_thread( thread_data->start, thread_data->param, suspend, teb );
 }
 
@@ -2770,6 +2774,11 @@ NTSTATUS WINAPI NtRaiseException( EXCEPTION_RECORD *rec, CONTEXT *context, BOOL 
     if (rec && first_chance && ios_steam_api_message( rec )) ios_steam_api_diag();
 #endif
     status = send_debug_event( rec, context, first_chance, !(is_win64 || is_wow64() || is_old_wow64()) );
+    if (cs2_enabled() && rec && rec->ExceptionCode == STATUS_ACCESS_VIOLATION)
+    {
+        if (first_chance) cs2_av(0, 0, 0);
+        if (status == DBG_CONTINUE || status == DBG_EXCEPTION_HANDLED) cs2_av(3, 0, 0);
+    }
 
     if (status == DBG_CONTINUE || status == DBG_EXCEPTION_HANDLED)
         return NtContinue( context, FALSE );
@@ -2824,6 +2833,11 @@ NTSTATUS WINAPI NtRaiseException( EXCEPTION_RECORD *rec, CONTEXT *context, BOOL 
         ERR_(seh)("Unhandled exception code %x flags %x addr %p\n",
                   rec->ExceptionCode, rec->ExceptionFlags, rec->ExceptionAddress );
 
+    if (cs2_enabled() && rec->ExceptionCode == STATUS_ACCESS_VIOLATION)
+        cs2_av_at(cs2_enabled(), HandleToULong(NtCurrentTeb()->ClientId.UniqueThread),
+                  CS_SECOND_CHANCE, (uintptr_t)rec->ExceptionAddress,
+                  rec->NumberParameters >= 1 ? (unsigned)rec->ExceptionInformation[0] : 99,
+                  rec->NumberParameters >= 2 ? (uintptr_t)rec->ExceptionInformation[1] : 0);
     NtTerminateProcess( NtCurrentProcess(), rec->ExceptionCode );
     return STATUS_SUCCESS;
 }

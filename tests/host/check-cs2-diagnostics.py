@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Drive the real Wine window, DXMT frame mark, FG completion and log adapters."""
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
@@ -18,6 +19,7 @@ prelude = r'''
 #include <pthread.h>
 #include "CS2Startup.h"
 #include "CS2Diagnostics.h"
+#include "../../../build/ntdll-unix/cs2_crash.h"
 #define UIApplicationWillResignActiveNotification @"inactive"
 #define UIApplicationDidBecomeActiveNotification @"active"
 #define WINIOS_WS_MINIMIZE 0x20000000
@@ -25,6 +27,11 @@ prelude = r'''
 #define WINIOS_CENSUS_IMAGE 264
 typedef void *HWND;
 static double now = 100;
+#define CS2_CLOCK() ((uint64_t)(now*1e9))
+#include "../../../build/ntdll-unix/cs2_crash.c"
+#undef INC
+#undef GET
+#undef SET
 static int reads, owner = 0x2cc, minimized, game;
 static double winios_now_mono(void) { return now; }
 static size_t os_proc_available_memory(void) { reads++; return 700UL << 20; }
@@ -68,7 +75,70 @@ static struct cs2_startup csWindows[16];
     code:MTLCommandBufferErrorOutOfMemory userInfo:@{NSLocalizedDescriptionKey:@"private"}]; }
 @end
 '''
-production = (source[source.index('static pthread_mutex_t diagLock'):source.index('int winios_cs2_current(')]
+unix = native / '../../../build/ntdll-unix'
+vm = (unix/'virtual_ios.c').read_text()
+proc = (unix/'process_ios.c').read_text()
+loader = (unix/'loader_ios.c').read_text()
+assert loader.index('cs2_debug(p->str, p->len)') < loader.index('ios_log_throttle_drop( p->str')
+assert 'cs2_end_child(cs2_child_ticket[i], peb, (unsigned)status)' in proc
+assert 'cs2_terminate((unsigned)exit_code)' in proc
+assert 'CS_SECOND_CHANCE' in (unix/'thread_ios.c').read_text() and 'cs2_av_at' in (unix/'thread_ios.c').read_text()
+# Build 154 path: segv -> setup_raise -> prepare after FEX reconstruct (PE->unix).
+crash = (unix/'cs2_crash.c').read_text()
+assert 'CS_USER_DISPATCH' in crash and 'refine an earlier USER_DISPATCH' in crash
+assert 'if (!candidate.image)' in crash
+assert 'unixcall_ios_cs2_av_note' in crash
+sig = (unix/'signal_arm64_ios.c').read_text()
+assert 'CS_USER_DISPATCH' in sig
+pe = Path('wine/dlls/ntdll/signal_arm64ec.c').read_text()
+assert 'pResetToConsistentState' in pe and 'unix_ios_cs2_av_note' in pe
+assert pe.index('pResetToConsistentState) pResetToConsistentState') < pe.index('WINE_UNIX_CALL( unix_ios_cs2_av_note')
+uh = Path('wine/dlls/ntdll/unixlib.h').read_text()
+assert 'unix_ios_cs2_av_note' in uh and 'ios_cs2_av_note_params' in uh
+assert 'ios_wrap_14' in loader and 'unixcall_ios_cs2_av_note' in loader
+# Offline: skip unresolved host PC, record guest RIP, refine without bumping faults.
+import subprocess, tempfile, os
+off = Path(__file__).resolve().parent / 'cs2_refine_offline.c'
+assert off.is_file(), off
+with tempfile.TemporaryDirectory() as td:
+    exe = os.path.join(td, 'cs2_refine_offline')
+    subprocess.check_call(['clang', '-O0', '-Wall', '-Werror', str(off), '-o', exe])
+    out = subprocess.check_output([exe], text=True)
+    assert 'PASS cs2 refine offline' in out, out
+mapping = vm[vm.index('#define IOS_JIT_MAX_MAPPINGS'):vm.index('/* JIT pool head bump allocator')]
+mapping += r'''
+typedef unsigned short WCHAR;
+typedef struct { unsigned Length; WCHAR *Buffer; } UNICODE_STRING;
+typedef struct { void *Peb; struct { unsigned UniqueProcess,UniqueThread; } ClientId; } TEB;
+static TEB fake = {(void *)7,{0x2d0,0x2cc}};
+static TEB *NtCurrentTeb(void){ return &fake; }
+#define HandleToULong(x) (x)
+#define IOS_CHILD_PATH 260
+#define IOS_CHILD_SLOTS 4
+static struct { char name[64],path[260]; double started; int used,noted; void *peb; } ios_child_slots[4];
+static pthread_mutex_t ios_child_lock=PTHREAD_MUTEX_INITIALIZER;
+static int ios_child_untracked,ios_child_slot_current;
+static double ios_child_now(void){return now;}
+''' + proc[proc.index('static uint64_t cs2_child_ticket'):proc.index('static double ios_child_now(')] + proc[proc.index('static void ios_child_path_text'):proc.index('static void ios_child_slot_release')] + r'''
+static void boot(const char *path) {
+    WCHAR w[300]; for(unsigned i=0;i<strlen(path);i++) w[i]=path[i];
+    memset(ios_child_slots,0,sizeof ios_child_slots);
+    ios_child_slot_current=ios_child_slot_take(&(UNICODE_STRING){2*strlen(path),w});
+    ios_child_slots[0].peb=fake.Peb;
+    ios_cs2_child_boot();
+}
+''' + vm[vm.index('static int ios_nt_name_has_basename('):vm.index('/* Called by map_image_into_view before the section protections:')] + r'''
+static void mapped(const char *name,unsigned version) {
+    WCHAR w[100]; for(unsigned i=0;i<strlen(name);i++) w[i]=name[i];
+    UNICODE_STRING path={2*strlen(name),w},*nt_name=&path;
+    void *ptr=(void *)0x123400000ull;
+    size_t total_size=0x600000;
+    ios_jit_mappings[0]=(struct ios_jit_mapping){.pe_base=ptr,.size=0x600000,.map_peb=fake.Peb};
+    ios_jit_mapping_count=1;
+    int ios_map_resource_view=0;
+    struct {struct {unsigned TimeDateStamp;} FileHeader;} header={{version}},*nt=&header;
+''' + vm[vm.index('    if (cs2_enabled() && cs2_thread_token()'):vm.index('    /* iOS: data sections were mapped MAP_PRIVATE')] + '\n}\n'
+production = (mapping + source[source.index('static pthread_mutex_t diagLock'):source.index('int winios_cs2_current(')]
               + source[source.index('uint64_t cs2_diag_token('):source.index('@implementation MadeiraWindowMetalLayer')]
               + source[source.index('#define MADEIRA_FRAME_RING'):source.index('/* Up to `max` frame intervals')]
               + fg[fg.index('static void noteFG('):fg.index('static void freeNV12Pool(')])
@@ -155,6 +225,80 @@ int main(void) { @autoreleasepool {
     csWindow(h,0,0,1280,720,1);
     winios_cs2_diag_tick();
     assert(!diagSession && reads == 6);
+    const char *render="wine: Unhandled page fault on read access to 0000000000000008 at address 000000012344A74E (thread 02ec), starting debugger...\n";
+    const char *tier="wine: Unhandled page fault on write access to 0000000000000000 at address 000000012345693F (thread 02ec), starting debugger...\n";
+    const char *config="I 2CC FEX: TSO config tso=true halfbar=false vector=true memcpyset=false rev=ml513\n";
+    unsigned av=0xc0000005;
+    cs2_debug(render,strlen(render));
+    uint64_t old=0;
+    for(int i=0;i<12;i++){
+        now+=10; winios_cs2_begin(1,2);
+        uint64_t t=diagSession;
+        boot("C:\\Steam\\steamwebhelper.exe");
+        boot("D:\\other\\cs2.exe");
+        cs2_debug(tier,strlen(tier));cs2_terminate(av);winios_cs2_diag_tick();
+        assert(!cs2_target_pid());
+        boot("D:\\Private\\Game\\bin\\win64\\CS2.exe");
+        assert(cs2_target_pid()==0x2d0);
+        cs2_debug(config,strlen(config));
+        cs2_leave();
+        cs2_enter((void *)9,0x2d0,0x2ec);
+        cs2_alloc_failed(0xc0000017);cs2_debug(tier,strlen(tier));cs2_terminate(av);
+        cs2_end_child(t,(void *)9,av);
+        cs2_enter(fake.Peb,0x2d0,0x2ec);
+        cs2_gpu_complete(old,1,99999);
+        struct cs2_counts counts;
+        assert(cs2_snapshot_counts(t,&counts) && !counts.faults && !counts.completed && !counts.term_tid &&
+               !counts.exit_seen && !counts.failed[CS_NO_MEMORY] && counts.tso==21);
+        mapped(i==1?"d:\\private\\Tier0.DLL":i==2?"steamclient64.dll":"RenderSystemDX11.dll",i==4?0xabcd:0xabcd+i);
+        if (i==11) ios_jit_mappings[0].cs2_token=old;
+        layer.diagnosticSession=layer.launchSession=t;
+        csWindow(h,0,0,1280,720,1);
+        cs2_diag_pressure(1); cs2_diag_fg(t,CS2_TEXTURE_NIL,0,0);
+        atomic_store(&crashFocus,1);atomic_store(&crashCapture,1);
+        winios_cs2_diag_tick();
+        if (!i) {
+            for(int j=0;j<10000;j++){
+                cs2_alloc_failed(0xc0000018);
+                madeira_frame_mark((__bridge void *)layer);
+                winios_cs2_diag_tick();
+            }
+            cs2_alloc_failed(0xc0000017);cs2_alloc_failed(0xc000012d);cs2_alloc_failed(0xc000009a);
+            for(unsigned k=0;k<4;k++)cs2_graphics(k,0,0);
+            cs2_graphics(4,1500ull<<20,1200ull<<20);
+            old=cs2_gpu_commit();cs2_gpu_commit();cs2_gpu_complete(t,1,782);
+            for(int j=0;j<33;j++) {
+                now+=1;
+                if(j>5) madeira_frame_mark((__bridge void *)layer);
+                winios_cs2_diag_tick();
+            }
+            now+=.012;madeira_frame_mark((__bridge void *)layer);
+            now+=.023;madeira_frame_mark((__bridge void *)layer);
+            now+=.042;madeira_frame_mark((__bridge void *)layer);
+            now+=.075;madeira_frame_mark((__bridge void *)layer);
+            now+=.140;madeira_frame_mark((__bridge void *)layer);
+        }
+        cs2_debug(render,strlen(render)-2);
+        cs2_debug("NOT self private",16);
+        if(i==3) { cs2_av(0,0,0);cs2_av(3,0,0); }
+        else if(i==4) cs2_av(CS_SECOND_CHANCE,0x12344a74f,8);
+        else if(i!=5 && i!=9) cs2_debug(i==1?tier:render,strlen(i==1?tier:render));
+        if(i==6) cs2_debug(tier,strlen(tier));
+        if(i==10) cs2_av(CS_SECOND_CHANCE,0x12344a74e,0);
+        if(i==7) cs2_enter(fake.Peb,0x2d0,0x444);
+        if(i==8) now+=20;
+        unsigned status=i==3?0:av;
+        cs2_terminate(status);
+        if(i!=9) cs2_end_child(t,fake.Peb,status);
+        if(!i) {
+            cs2_gpu_complete(t,1,99999);
+            cs2_debug(tier,strlen(tier));
+            assert(cs2_snapshot_counts(t,&counts) && counts.completed==1 && counts.faults==1);
+        }
+        now+=1;winios_cs2_diag_tick();
+        winios_cs2_diag_end(i!=9,status);winios_cs2_diag_end(1,av);
+        assert(!cs2_enabled());
+    }
 } }
 '''
 with tempfile.TemporaryDirectory(prefix='cs2-diag-') as folder:
@@ -163,7 +307,7 @@ with tempfile.TemporaryDirectory(prefix='cs2-diag-') as folder:
                     '-framework','Foundation','-framework','Metal','-framework','QuartzCore',
                     '-x','objective-c','-','-o',exe],input=prelude+production+main,text=True,check=True)
     result = subprocess.run([exe],text=True,capture_output=True)
-    print(result.stderr)
+    if result.returncode: print(result.stderr)
     result.check_returncode()
     logs = [line for line in result.stderr.splitlines() if line.startswith('[cs2-diag]')]
     assert len(logs) == 16 and 'private' not in result.stderr
@@ -174,3 +318,27 @@ with tempfile.TemporaryDirectory(prefix='cs2-diag-') as folder:
                   'texture_nil=1 cb_errors=0', 'setup_fail=1'):
         assert any(field in line for line in logs), field
     print("PASS real adapters, disabled, Steam and unknown owner ignored, handoff, throttling, stall, FG, exit and reentry")
+    lines=[s for s in result.stderr.splitlines() if s.startswith('[cs2-crash]')]
+    summaries=[s for s in lines if ' summary ' in s]
+    assert len(summaries)==12 and sum('enabled=1' in x for x in lines)==12
+    assert [re.search('signature=([^ ]+)',x)[1] for x in summaries]==[
+        'render-candidate','tier0-candidate','other-module','unknown','render-other-rva',*(['unknown']*5),
+        'different-version','unknown']
+    assert 'previous_host_id=different' in summaries[10] and 'module=unknown' in summaries[11]
+    assert 'result=normal' in summaries[3] and 'result=end-unknown' in summaries[9]
+    assert 'exception_tid=2ec access=read' in summaries[0] and 'owner_tid=2cc' in summaries[0]
+    assert 'wine-second-chance' in summaries[4] and 'fault_count=2' in summaries[6]
+    assert 'pe_stamp_size=0000ABCD-600000' in summaries[0] and 'overwritten=10' in summaries[0], summaries[0]
+    first=lines[:lines.index(summaries[0])]
+    times=[float(re.search(r'history t=([\d.]+)',s)[1]) for s in first if ' history ' in s]
+    assert len(times)==25 and times==sorted(times) and times[-1]-times[0]<=25
+    assert sum(' heartbeat ' in s for s in first)<=8
+    for key in ('stall t=', 'resumed t=', 'bins=1,1,1,1,1 max_ms=140.00','dxgi_queries=1 budget_mib=1500 usage_mib=1200',
+                'gpu_commit=2 gpu_done=1 queue=1 peak=2 gpu_max_us=782', 'focus=1 capture=1', 'raised=1 handled=1',
+                'buffer_nil=1 texture_nil=1 map_null=1 map_error=1 gpu_error=1 conflict=10000 no_memory=1 commit_limit=1 resources=1',
+                'kind=no_memory total=1','fex_tso=1 halfbar=0 vector=1 memcpyset=0'):
+        assert any(key in x for x in lines), key
+    for excluded in ('12344a74','12345693','private','steamclient','not self','hwnd','client=','stack','password','token=','\\'):
+        assert all(excluded not in x.lower() for x in lines)
+    print(*summaries[:2],sep='\n')
+    print("PASS Wine child, stamped DLLs, AV attribution, foreign threads, stale GPU, bounded timeline, privacy and counters")

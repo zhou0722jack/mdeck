@@ -40,6 +40,8 @@
     "check-fex-l1-index.py",
     "check-wine-sync-fastpaths.py",
     "check-steam-alloc-stats.py",
+    "check-cs2-diagnostics.py",
+    "check-cs2-graphics.py",
     "check-steam-surface-stats.py",
     "check-abc-jit-probe.py",
     "check-entry-jit-pool.py",

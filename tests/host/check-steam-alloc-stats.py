@@ -123,6 +123,9 @@ static NTSTATUS ios_sa_NtAllocateVirtualMemory_impl(HANDLE process,PVOID *ret,UL
 static NTSTATUS ios_sa_NtAllocateVirtualMemoryEx_impl(HANDLE process,PVOID *ret,SIZE_T *size,ULONG type,ULONG protect,MEM_EXTENDED_PARAMETER *params,ULONG count) {
     (void)params; (void)count; return body(process,ret,size,type,protect);
 }
+static unsigned cs2_last, cs2_count;
+static int cs2_enabled(void) { return 1; }
+static void cs2_alloc_failed(unsigned status) { cs2_last = status; cs2_count++; }
 /* WRAPPERS */
 static void reset(int choice) {
     assert(!ios_sa_current); mode = choice; attempts = low_calls = full_calls = api_calls = depth = 0;
@@ -162,6 +165,7 @@ int main(void) {
         assert(!ios_sa_total.fallback_failed && ios_sa_total.low.ns == 5000000 && ios_sa_total.fallback.ns == 7000000);
         assert(ios_sa_total.attempt.ns == 12000000 && ios_sa_total.total.ns == 15000000);
         reset(LOW_FALLBACK_FAIL); assert(call(ex) == 0xc0000017u);
+        assert(cs2_last == 0xc0000017u && cs2_count > 0);
         assert(ios_sa_total.fallback_failed == 1 && ios_sa_total.failed == 1 && !ios_sa_total.fallback_success);
         reset(INVALID); assert(call(ex) == 0xc000000du);
         assert(ios_sa_total.failed == 1 && !ios_sa_total.attempts);

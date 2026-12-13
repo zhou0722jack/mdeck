@@ -1,5 +1,7 @@
 # CS2 运行诊断
 
+需要排查两种 `0xC0000005` 异常退出时，见[CS2 崩溃诊断与实机复测](CS2_CRASH_DIAGNOSTICS_ZH_CN.md)。新开关可单独使用。下文介绍原来的运行诊断。
+
 在 `Documents/madeira.cfg` 的第一个分区（通常为 `[steam]`）之前设置全局项。也可在「所有设置」搜索「CS2 运行诊断」。
 
 ```ini

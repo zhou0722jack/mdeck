@@ -272,7 +272,7 @@ print("PASS explicit file removal regenerates current defaults, legacy sources i
 let diag = "env.MADEIRA_CS2_DIAG"
 var bridgeCall = (-1, -1)
 func winios_window_census_enable(_ on: Int) {}
-func winios_cs2_begin(_ active: Int, _ diagnostics: Int) { bridgeCall = (active, diagnostics) }
+func winios_cs2_begin(_ active: Int, _ diagnostics: Int32) { bridgeCall = (active, Int(diagnostics)) }
 enum NativeFrames {
 ''' + launch + r'''
 }
@@ -308,6 +308,29 @@ precondition(read(cfg) == defaults && defaults.components(separatedBy: diag).cou
 precondition(MadeiraConfig.set(diag, "1") && enabled() && !enabled(731))
 precondition(MadeiraConfig.set(diag, "0") && !enabled())
 print("PASS CS2 global 0/1 only, client 730, clean install, 150/151 upgrade and rollback")
+let crash = "env.MADEIRA_CS2_CRASH_DIAG"
+precondition(MadeiraConfig.parse(defaults)[crash] == "0" && defaults.components(separatedBy: crash).count == 2)
+setenv("MADEIRA_CS2_CRASH_DIAG", "1", 1)
+MadeiraConfig.stage(profile: "\(crash) = 1")
+for line in ["", "# \(crash) = 1\r\n", "\(crash) = 1\r\n", "\(crash) = 0\r\n", "\(crash) = true\r\n", "\(crash) = \r\n"] {
+    let tail = "\(diag) = 0\r\n[game.730]\r\n\(crash) = 1\r\n"
+    try write("153", through); try write("153", marker); try write(line + tail, cfg)
+    try install("153")
+    precondition(read(cfg) == line + tail)
+    try install("154")
+    let expected = (line.isEmpty ? "\(crash) = 0\r\n" : line) + tail
+    precondition(read(cfg) == expected)
+    try install("153"); try install("154")
+    precondition(read(cfg) == expected)
+    for id in [nil, 570, 730] as [Int?] {
+        NativeFrames.begin(appID: id, request: UUID())
+        precondition(bridgeCall.1 == (id == 730 && line == "\(crash) = 1\r\n" ? 2 : 0))
+    }
+}
+precondition(MadeiraConfig.set(crash, "1") && MadeiraConfig.set(diag, "1"))
+NativeFrames.begin(appID: 730, request: UUID())
+precondition(bridgeCall.1 == 3)
+print("PASS independent 730 crash switch and 153/154 migration")
 print("PASS install, pending recovery, corruption protection, metadata isolation, edits, concurrency, Steam, game sessions")
 '''
 c = r'''

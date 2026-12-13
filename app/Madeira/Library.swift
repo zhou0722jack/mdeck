@@ -3729,7 +3729,7 @@ struct LibraryGroupedGames<LocalCell: View>: View {
         active = true
         csRequest = appID == 730 ? request : nil
         winios_window_census_enable(1)
-        winios_cs2_begin(csRequest == nil ? 0 : 1, MadeiraConfig.cs2Diagnostics(steamClientAppID: appID) ? 1 : 0)
+        winios_cs2_begin(csRequest == nil ? 0 : 1, MadeiraConfig.cs2DiagnosticFlags(steamClientAppID: appID))
     }
     static func pollCS2(_ launch: DeckSteamLaunchPreparation, manual: Bool = false) {
         guard let csRequest, launch.requestID == csRequest, launch.phase == .waitingForFrame,

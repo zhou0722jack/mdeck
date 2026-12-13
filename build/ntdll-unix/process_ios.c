@@ -76,6 +76,7 @@
 #include "ddk/ntddk.h"
 #include "unix_private.h"
 #include "ios_wow.h"
+#include "cs2_crash.h"
 #ifdef WINE_IOS
 #include "steam_cef_guard.h"
 #include "steam_cef_pools.h"
@@ -468,6 +469,17 @@ static unsigned ios_child_ended_count;   /* ends ever noted; the ring holds the 
 static unsigned ios_child_untracked;
 /* the slot of the child whose boot thread this is (set by ios_child_thread_entry) */
 static _Thread_local int ios_child_slot_current = -1;
+static uint64_t cs2_child_ticket[IOS_CHILD_SLOTS];
+
+void ios_cs2_child_boot(void)
+{
+    int slot = ios_child_slot_current;
+    if (slot < 0 || slot >= IOS_CHILD_SLOTS || !cs2_child_ticket[slot]) return;
+    TEB *teb = NtCurrentTeb();
+    if (teb && teb->Peb == ios_child_slots[slot].peb)
+        cs2_bind(cs2_child_ticket[slot], teb->Peb, HandleToULong(teb->ClientId.UniqueProcess),
+                 HandleToULong(teb->ClientId.UniqueThread));
+}
 
 static double ios_child_now(void)
 {
@@ -566,6 +578,13 @@ static int ios_child_slot_take( const UNICODE_STRING *image )
         ios_child_slots[i].noted = 0;
         memcpy( ios_child_slots[i].name, name, n + 1 );
         ios_child_path_text( ios_child_slots[i].path, image );
+        cs2_child_ticket[i] = 0;
+        uint64_t token = cs2_enabled();
+        if (token && len < IOS_CHILD_PATH && len > sizeof("\\game\\bin\\win64\\cs2.exe") - 1)
+        {
+            const char *suffix = ios_child_slots[i].path + len - (sizeof("\\game\\bin\\win64\\cs2.exe") - 1);
+            if (!strcasecmp(suffix, "\\game\\bin\\win64\\cs2.exe")) cs2_child_ticket[i] = token;
+        }
         slot = i;
         break;
     }
@@ -668,6 +687,7 @@ int ios_child_slot_note_exit( void *peb, int status )
             ios_child_ended[at].started = ios_child_slots[i].started;
             ios_child_ended[at].ended_at = now;
             ios_child_ended[at].status = status;
+            if (cs2_child_ticket[i]) cs2_end_child(cs2_child_ticket[i], peb, (unsigned)status);
             ios_child_slots[i].noted = 1;
             noted = 1;
             break;
@@ -4041,6 +4061,7 @@ NTSTATUS WINAPI NtTerminateProcess( HANDLE handle, LONG exit_code )
 #ifdef WINE_IOS
     if (handle == NtCurrentProcess() || !handle)
     {
+        if (cs2_enabled()) cs2_terminate((unsigned)exit_code);
         TEB *teb = NtCurrentTeb();
         RTL_USER_PROCESS_PARAMETERS *pp = teb && teb->Peb ? teb->Peb->ProcessParameters : NULL;
         extern const SECTION_IMAGE_INFORMATION *ios_cur_image_info(void);

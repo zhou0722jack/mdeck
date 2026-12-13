@@ -78,6 +78,7 @@
 #include <mach/thread_act.h>
 #include <pthread/pthread.h>
 #include <pthread/qos.h>
+#include "cs2_crash.h"
 #include <fcntl.h>
 #endif
 #ifdef HAVE_SYS_PARAM_H
@@ -10455,6 +10456,64 @@ dispatch:
         return 0;
     }
 
+    /* CS2 crash diag: Mach -> KiUserExceptionDispatcher bypasses NtRaiseException.
+     * Record on the exception server using the faulting TEB's tid. Do not alter
+     * rec/state; probe only the known null-read signature and keep judgments. */
+    if (rec.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && cs2_enabled())
+    {
+        uint64_t token = cs2_enabled();
+        uint64_t wine_tid = 0;
+        mach_vm_size_t tgot = 0;
+        if (teb && mach_vm_read_overwrite( mach_task_self(),
+                (mach_vm_address_t)((uintptr_t)teb + 0x48), sizeof(wine_tid),
+                (mach_vm_address_t)&wine_tid, &tgot ) == KERN_SUCCESS &&
+            tgot == sizeof(wine_tid) && wine_tid)
+        {
+            unsigned access = (unsigned)rec.ExceptionInformation[0];
+            uintptr_t fault = (uintptr_t)rec.ExceptionInformation[1];
+            cs2_av_at( token, (unsigned)wine_tid, CS_USER_DISPATCH,
+                       (uintptr_t)rec.ExceptionAddress, access, fault );
+            if (access == EXCEPTION_READ_FAULT && fault == 8)
+            {
+                struct cs2_site probe_site = cs2_wine_site(token, (uintptr_t)rec.ExceptionAddress);
+                uint64_t r8 = state->__x[2], r10 = state->__x[4];
+                if (probe_site.image != CS_RENDER || probe_site.offset != 0x4a74e)
+                    goto cs2_mach_probe_done;
+                unsigned node_link = 99, link_eq = 99, node_page = 3;
+                if (r8 >= 0x10000)
+                {
+                    mach_vm_address_t qa = (mach_vm_address_t)r8;
+                    mach_vm_size_t qs = 0;
+                    vm_region_basic_info_data_64_t qinfo;
+                    mach_msg_type_number_t qcnt = VM_REGION_BASIC_INFO_COUNT_64;
+                    mach_port_t qobj = MACH_PORT_NULL;
+                    kern_return_t kr = mach_vm_region( mach_task_self(), &qa, &qs,
+                        VM_REGION_BASIC_INFO_64, (vm_region_info_t)&qinfo, &qcnt, &qobj );
+                    if (kr != KERN_SUCCESS || r8 < qa || r8 >= qa + qs)
+                        node_page = 2;
+                    else if (qinfo.protection == 0)
+                        node_page = 1;
+                    else if (qinfo.protection & VM_PROT_READ)
+                    {
+                        uint64_t link = 0;
+                        mach_vm_size_t lg = 0;
+                        node_page = 0;
+                        if (mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)r8,
+                                sizeof(link), (mach_vm_address_t)&link, &lg ) == KERN_SUCCESS &&
+                            lg == sizeof(link))
+                        {
+                            node_link = link ? 1 : 0;
+                            link_eq = (link == r10) ? 1 : 0;
+                        }
+                    }
+                }
+                else node_page = 2;
+                cs2_null_probe( token, node_link, link_eq, node_page );
+            cs2_mach_probe_done: ;
+            }
+        }
+    }
+
     SP_sig(&uc) = (ULONG_PTR)frame_addr;
     PC_sig(&uc) = (ULONG_PTR)dispatcher;
     REGn_sig(18, &uc) = thread_teb;
@@ -10793,6 +10852,18 @@ NTSTATUS call_user_exception_dispatcher( EXCEPTION_RECORD *rec, CONTEXT *context
     NTSTATUS status;
 
     ios_log_guest_exception( "dispatch", rec, context->Pc );
+
+    if (cs2_enabled() && rec && rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION)
+    {
+        uint64_t token = cs2_enabled();
+        unsigned tid = HandleToULong( NtCurrentTeb()->ClientId.UniqueThread );
+        unsigned access = rec->NumberParameters >= 1 ? (unsigned)rec->ExceptionInformation[0] : 99;
+        uintptr_t fault = rec->NumberParameters >= 2 ? (uintptr_t)rec->ExceptionInformation[1] : 0;
+        cs2_av_at( token, tid, CS_USER_DISPATCH, (uintptr_t)rec->ExceptionAddress, access, fault );
+        /* CONTEXT x64/R8 map is not always available here. Do not overwrite a
+         * judgment already stored by the reconstructed PE prepare path. */
+    }
+
 
     status = NtSetContextThread( GetCurrentThread(), context );
 

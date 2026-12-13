@@ -57,3 +57,10 @@ when `vram-trim-mb > 0`, coordinating adaptive memory trim with the existing
 footprint/donor budget via `max` (never double-counting or altering physical
 RAM reporting) and preserving the 768 MB floor and `base` cap. Checked by
 `tests/host/check-memory-management.py` and `tests/host/check-framegen.py`.
+
+`0012-cs2-crash.patch` observes local Metal allocations and command buffer
+retirement, D3D11 Map failures and DXGI budget queries. MadeiraCtl ops 40–43
+carry the per-image enable check, nil Map, failed Map and budget/usage in
+bytes. Host attribution is checked again for each event. The ordinary frame
+statistics switch is independent. Run `tests/host/check-cs2-graphics.py`
+for the two Map wrappers, control bridge and repeated patch application.

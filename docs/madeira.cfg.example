@@ -5,6 +5,8 @@
 
 # Steam client App 730 only. Set to 1 before starting CS2 for [cs2-diag] session logs.
 env.MADEIRA_CS2_DIAG = 0
+# Steam 客户端启动 CS2 前设为 1，在主日志查看 [cs2-crash]。仅全局生效。
+env.MADEIRA_CS2_CRASH_DIAG = 0
 
 # memory
 # ml1077 file-backed "swap": guest memory mapped from tmp/madeira-swap.bin, which

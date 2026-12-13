@@ -42,6 +42,7 @@
 #include "CS2Startup.h"
 #include "CS2Look.h"
 #include "CS2Diagnostics.h"
+#include "../../../build/ntdll-unix/cs2_crash.h"
 #include "VulkanLayerGeometry.h"
 #include "WiniosSurfaceStats.h"
 #include "../../../build/ntdll-unix/steam_hotspot.h"
@@ -846,12 +847,17 @@ static unsigned csLogs;
  * main-thread library poll writes logs. No I/O, Wine or UIKit under diagLock. */
 static pthread_mutex_t diagLock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic uint64_t diagSession;
+static atomic_int diagFlags;
+static atomic_int crashFocus, crashCapture;
 struct cs2_window {
     uintptr_t hwnd;
     unsigned pid, tid;
     int x, y, w, h, visible, minimized;
 };
 struct cs2_snapshot {
+    int flags;
+    double firstFrame, firstPresented, maxGap, crashNext;
+    unsigned gaps[5], overflow;
     double start, lastSubmit, lastWindow, lastSetup, lastRelease, lastPressure, lastError, next, heartbeat;
     struct cs2_window windows[16], target;
     unsigned changes, destroyed, submits, width, height, presented;
@@ -864,12 +870,17 @@ static struct cs2_snapshot diag;
 static void diagWindow(uint64_t token, struct cs2_window win) {
     pthread_mutex_lock(&diagLock);
     if (token && token == atomic_load(&diagSession)) {
+        if (diag.flags == 2 && win.pid != cs2_target_pid()) {
+            pthread_mutex_unlock(&diagLock);
+            return;
+        }
         struct cs2_window *slot = NULL;
         for (unsigned i = 0; i < 16; i++) {
             struct cs2_window *w = &diag.windows[i];
             if (w->hwnd == win.hwnd) { slot = w; break; }
             if (!slot && !w->hwnd) slot = w;
         }
+        if (!slot) diag.overflow++;
         if (slot && (slot->hwnd != win.hwnd || slot->pid != win.pid || slot->tid != win.tid ||
                      slot->x != win.x || slot->y != win.y || slot->w != win.w || slot->h != win.h ||
                      slot->visible != win.visible || slot->minimized != win.minimized)) {
@@ -911,6 +922,7 @@ static uint64_t diagLayer(uint64_t token, uintptr_t hwnd, unsigned width, unsign
             if (w.hwnd != hwnd) continue;
             found = token;
             if (presented) {
+                if (!diag.presented && (diag.flags & 2)) diag.firstPresented = winios_now_mono();
                 diag.presented = 1;
                 diag.dirty = 1;
             } else if (width && height) {
@@ -920,8 +932,17 @@ static uint64_t diagLayer(uint64_t token, uintptr_t hwnd, unsigned width, unsign
                 diag.closed = 0;
                 diag.width = width;
                 diag.height = height;
+                double at = winios_now_mono();
+                if (diag.flags & 2) {
+                    if (!diag.submits) diag.firstFrame = at;
+                    else {
+                        double ms = (at - diag.lastSubmit) * 1000;
+                        diag.gaps[ms <= 16.67 ? 0 : ms <= 33.34 ? 1 : ms <= 50 ? 2 : ms <= 100 ? 3 : 4]++;
+                        if (ms > diag.maxGap) diag.maxGap = ms;
+                    }
+                }
                 diag.submits++;
-                diag.lastSubmit = winios_now_mono();
+                diag.lastSubmit = at;
             }
             break;
         }
@@ -992,7 +1013,13 @@ void winios_cs2_begin(int enabled, int diagnostics) {
     csBegan = winios_now_mono();
     if (enabled && diagnostics) {
         pthread_mutex_lock(&diagLock);
-        diag = (struct cs2_snapshot){ .start = csBegan, .pressure = -1 };
+        diag = (struct cs2_snapshot){ .start = csBegan, .pressure = -1, .flags = diagnostics };
+        atomic_store(&diagFlags, diagnostics);
+        if (diagnostics & 2) {
+            atomic_store(&crashFocus, -1);
+            atomic_store(&crashCapture, -1);
+            cs2_arm(csSerial);
+        }
         atomic_store(&diagSession, csSerial);
         pthread_mutex_unlock(&diagLock);
     }
@@ -1087,7 +1114,7 @@ static unsigned positionEpoch;
 static int positionX, positionY;
 
 void winios_look_count(enum look_stage stage) {
-    if (atomic_load_explicit(&diagSession, memory_order_relaxed))
+    if (atomic_load_explicit(&diagFlags, memory_order_relaxed) & 1)
         atomic_fetch_add_explicit(&lookCounts[stage], 1, memory_order_relaxed);
 }
 
@@ -1207,7 +1234,13 @@ unsigned winios_look_poll(int allowed, int automatic, int gc) {
     else if (!epoch) epoch = ++lookSequence;
     atomic_store(&lookEpoch, epoch);
     struct cs2_look s = look;
-    int report = atomic_load(&diagSession) && now >= lookNextLog;
+    int flags = atomic_load(&diagFlags);
+    int report = (flags & 1) && now >= lookNextLog;
+    if ((flags & 2) && cs2_target_pid()) {
+        int focused = s.hwnd && s.pid == cs2_target_pid();
+        atomic_store(&crashFocus, focused);
+        atomic_store(&crashCapture, focused && capture);
+    }
     if (report) lookNextLog = now + 1;
     pthread_mutex_unlock(&lookLock);
     if (report) {
@@ -2492,17 +2525,27 @@ static const char *diagMetalClass(int code) {
     }
 }
 
+#include "CS2CrashReport.h"
+
 static void diagReport(int final, int haveStatus, unsigned status) {
     uint64_t token = atomic_load(&diagSession);
     if (!token) return;
     pthread_mutex_lock(&diagLock);
+    if (token != atomic_load(&diagSession)) { pthread_mutex_unlock(&diagLock); return; }
     double now = winios_now_mono();
     int stalled = diag.submits && now - diag.lastSubmit >= 3;
     int first = !diag.next;
     int due = now >= diag.next && (diag.dirty || stalled != diag.stalled || now >= diag.heartbeat);
     struct cs2_snapshot s = diag;
+    int record = (s.flags & 2) && (final || (now >= s.crashNext && cs2_target_pid()));
+    if (record) {
+        diag.crashNext = now + 1;
+        diag.maxGap = 0;
+        memset(diag.gaps, 0, sizeof diag.gaps);
+    }
     if (final) {
         atomic_store(&diagSession, 0);
+        atomic_store(&diagFlags, 0);
         diag = (struct cs2_snapshot){0};
     } else if (due && s.target.hwnd) {
         diag.next = now + 1;
@@ -2511,6 +2554,11 @@ static void diagReport(int final, int haveStatus, unsigned status) {
         diag.stalled = stalled;
     }
     pthread_mutex_unlock(&diagLock);
+    if (record) {
+        crashSample(token, &s, now, stalled, final, haveStatus, status);
+        if (final) cs2_arm(0);
+    }
+    if (!(s.flags & 1)) return;
     if (!s.target.hwnd && !(final && haveStatus)) return;
     if (!final && !due) return;
     double t = now - s.start;

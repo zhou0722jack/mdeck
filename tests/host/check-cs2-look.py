@@ -32,6 +32,8 @@ static double now=10;
 static double winios_now_mono(void) {return now;}
 static double CACurrentMediaTime(void) {return now;}
 static _Atomic uint64_t diagSession;
+static atomic_int diagFlags, crashFocus, crashCapture;
+static unsigned cs2_target_pid(void){return 0;}
 static HWND window=(HWND)0x6014c;
 static int menu, hidden, nullCursor, pinned, focus=1, valid=1, minimized, game=1;
 static unsigned pid=0x2d0;
@@ -133,7 +135,7 @@ int main(void){
     winios_look_sample(stale,window,pid,123,1,1,1,640,360);
     winios_look_move(e,333,0,1);winios_drain_input();
     assert(!look.hwnd && total==3500);
-    diagSession=1;for(int i=0;i<30;i++)poll();
+    diagSession=1;diagFlags=1;for(int i=0;i<30;i++)poll();
     puts("PASS Wine foreground, ownership, clip, warp, raw, menu, Esc, focus, expiry, stale session, ring and flags");
 }
 '''

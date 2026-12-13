@@ -143,6 +143,7 @@ struct winios_census_window {
  * running census but keeps the windows it knows and only goes on restoring a
  * window first shown minimized, for the rest of the session. */
 void winios_window_census_enable(int on);
+/* diagnostics bits: 1 legacy session logs, 2 bounded crash history. */
 void winios_cs2_begin(int enabled, int diagnostics);
 void winios_look_session(int enabled);
 unsigned winios_look_poll(int allowed, int automatic, int gc);

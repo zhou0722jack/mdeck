@@ -50483,6 +50483,26 @@
         }
       }
     },
+    "CS2 crash diagnostics": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CS2 崩溃诊断"
+          }
+        }
+      }
+    },
+    "Global only. Set to 1 before launching Steam App 730 to record a bounded [cs2-crash] history and exit summary.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅全局配置有效。通过 Steam 启动 CS2（730）前设为 1，在主日志中搜索 [cs2-crash] 查看最近约 24 秒的状态和退出摘要。"
+          }
+        }
+      }
+    },
     "CS2 session diagnostics": {
       "localizations": {
         "zh-Hans": {

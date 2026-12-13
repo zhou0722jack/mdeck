@@ -87,6 +87,8 @@ static void set_reply_data(void *p,int n){memcpy(out.b,p,n);}
 static void set_reply_data_ptr(void *p,int n){set_reply_data(p,n);free(p);}
 static unsigned last_input_time,monotonic_time;
 static _Atomic uint64_t diagSession=1;
+static atomic_int diagFlags=1, crashFocus, crashCapture;
+static unsigned cs2_target_pid(void){return 0;}
 static double winios_now_mono(void){return 10;}
 static double CACurrentMediaTime(void){return 10;}
 struct process { unsigned id; struct rawinput_device *rawinput_mouse,*rawinput_kbd; struct list rawinput_entry; };
