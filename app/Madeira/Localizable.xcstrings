@@ -50417,6 +50417,112 @@
         }
       }
     },
+    "CS2 camera": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CS2 视角"
+          }
+        }
+      }
+    },
+    "Capture camera": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "捕获视角"
+          }
+        }
+      }
+    },
+    "Release pointer": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "释放指针"
+          }
+        }
+      }
+    },
+    "Auto detect": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动判断"
+          }
+        }
+      }
+    },
+    "If turning stops at an edge, capture after entering the match. Esc releases. Ctrl+Alt+P toggles capture. Return here to resume automatic detection.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "进入对局后若转到边缘就停，请点“捕获视角”。按 Esc 释放，Ctrl+Alt+P 切换。也可回到这里点“自动判断”。"
+          }
+        }
+      }
+    },
+    "Camera sensitivity": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "视角灵敏度"
+          }
+        }
+      }
+    },
+    "CS2 session diagnostics": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CS2 运行诊断"
+          }
+        }
+      }
+    },
+    "Global only. Set to 1 before launching Steam App 730 to log window, frame, memory and exit events under [cs2-diag].": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅全局配置有效。通过 Steam 启动 CS2（730）前设为 1，会话日志会用 [cs2-diag] 标记窗口、画面、内存和退出事件。"
+          }
+        }
+      }
+    },
+    "CS2 exited (%@). Check the session log.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CS2 已退出（%@）。请查看会话日志。"
+          }
+        }
+      }
+    },
+    "Restore game window": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "恢复游戏窗口"
+          }
+        }
+      }
+    },
     "Show game view": {
       "localizations": {
         "de": {

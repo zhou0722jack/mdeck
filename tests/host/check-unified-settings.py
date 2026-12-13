@@ -12,6 +12,8 @@ client = (app / 'SteamClient.swift').read_text()
 lan = (app / 'SwiftSteam/Content/SteamLANPeer.swift').read_text()
 architecture = client[client.index('    enum Architecture:'):client.index('    static let installerID')]
 lan_setting = lan[lan.index('enum SteamLANSetting {'):lan.index('/// What a PC')]
+launch = library[library.index('    private static var active = false', library.index('@MainActor enum DeckSteamNativeFrames')):
+                 library.index('    static func pollCS2(')]
 entry = library[library.index('struct LibraryEntry:'):library.index('    var gameConfigText:')]
 entry = entry[:entry.index('    var settingsWindowsPath:')] + entry[entry.index('    var controlOpacity:'):]
 entry += r'''
@@ -267,6 +269,45 @@ precondition(SteamClient.architecture == .x86 && game.text.isEmpty && store.valu
 precondition(read(profiles.appendingPathComponent("old.cfg")) == old)
 for name in preserved { precondition(read(docs.appendingPathComponent(name)) == name) }
 print("PASS explicit file removal regenerates current defaults, legacy sources inactive, login/library/controls/saves preserved")
+let diag = "env.MADEIRA_CS2_DIAG"
+var bridgeCall = (-1, -1)
+func winios_window_census_enable(_ on: Int) {}
+func winios_cs2_begin(_ active: Int, _ diagnostics: Int) { bridgeCall = (active, diagnostics) }
+enum NativeFrames {
+''' + launch + r'''
+}
+func enabled(_ id: Int? = 730) -> Bool {
+    bridgeCall = (-1, -1)
+    NativeFrames.begin(appID: id, request: UUID())
+    precondition(bridgeCall.0 == (id == 730 ? 1 : 0) && [0, 1].contains(bridgeCall.1))
+    return bridgeCall.1 == 1
+}
+precondition(MadeiraConfig.parse(defaults)[diag] == "0" && !enabled())
+let other = "# keep\r\npool = 999\r\n[steam]\r\n\(diag) = 1\r\n[ui]\r\n# end"
+for line in ["", "# \(diag) = 1\r\n", "\(diag) = 1\r\n", "\(diag) = 0\r\n", "\(diag) = true\r\n", "\(diag) = \r\n"] {
+    try write("150", through)
+    try write("150", marker)
+    try write(line + other, cfg)
+    try install("150")
+    precondition(read(cfg) == line + other)
+    setenv("MADEIRA_CS2_DIAG", "1", 1)
+    MadeiraConfig.stage(profile: "\(diag) = 1")
+    precondition(enabled() == (line == "\(diag) = 1\r\n") && !enabled(nil) && !enabled(570))
+    try install("151")
+    let expected = (line.isEmpty ? "\(diag) = 0\r\n" : line) + other
+    precondition(read(cfg) == expected && enabled() == (line == "\(diag) = 1\r\n"))
+    try install("150"); try install("151")
+    precondition(read(cfg) == expected)
+}
+try write(other, cfg)
+try install("150"); try install("151")
+precondition(read(cfg) == other && !enabled())
+try fm.removeItem(at: cfg)
+try install("151")
+precondition(read(cfg) == defaults && defaults.components(separatedBy: diag).count == 2 && !enabled())
+precondition(MadeiraConfig.set(diag, "1") && enabled() && !enabled(731))
+precondition(MadeiraConfig.set(diag, "0") && !enabled())
+print("PASS CS2 global 0/1 only, client 730, clean install, 150/151 upgrade and rollback")
 print("PASS install, pending recovery, corruption protection, metadata isolation, edits, concurrency, Steam, game sessions")
 '''
 c = r'''

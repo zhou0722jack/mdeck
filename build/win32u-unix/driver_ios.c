@@ -550,6 +550,63 @@ int winios_drv_foreground_if_owner( HWND hwnd )
     return 1;
 }
 
+/* Only the owner may run ShowWindow synchronously. Reject popups owned by
+ * another window, disabled modal parents and non-interactive tools. */
+unsigned winios_drv_game_owner( HWND hwnd, unsigned pid )
+{
+    DWORD actual, tid = get_window_thread( hwnd, &actual );
+    if (!tid || actual != pid || NtUserGetAncestor( hwnd, GA_PARENT ) != get_desktop_window() ||
+        NtUserGetWindowRelative( hwnd, GW_OWNER ) ||
+        (get_window_long( hwnd, GWL_STYLE ) & (WS_CHILD | WS_DISABLED)) ||
+        (get_window_long( hwnd, GWL_EXSTYLE ) & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE))) return 0;
+    return tid;
+}
+
+extern int winios_cs2_current( unsigned long long ticket );
+
+/* Called only from the event pump, outside WindowPosChanged. Recheck after
+ * callbacks into the game, which can destroy or replace the window. */
+int winios_drv_restore_game( HWND hwnd, unsigned pid, unsigned long long ticket )
+{
+    struct window_rects r;
+    RECT screen = get_virtual_screen_rect( get_thread_dpi(), MDT_DEFAULT ), overlap;
+    int width = screen.right - screen.left, height = screen.bottom - screen.top;
+    DWORD tid = GetCurrentThreadId();
+    BOOL minimized, resized = FALSE;
+    GUITHREADINFO info = { .cbSize = sizeof(info) };
+
+    if (pid != GetCurrentProcessId() || winios_drv_game_owner( hwnd, pid ) != tid ||
+        !is_window_visible( hwnd ) || width < 320 || height < 200 ||
+        !get_window_rects( hwnd, COORDS_SCREEN, &r, get_thread_dpi() )) return -1;
+    minimized = !!(get_window_long( hwnd, GWL_STYLE ) & WS_MINIMIZE);
+    if (!minimized && intersect_rect( &overlap, &screen, &r.client ) &&
+        overlap.right - overlap.left >= 320 && overlap.bottom - overlap.top >= 200) return 0;
+    if (!winios_cs2_current( ticket )) return -2;
+    if (minimized) NtUserShowWindow( hwnd, SW_RESTORE );
+    if (!winios_cs2_current( ticket ) || winios_drv_game_owner( hwnd, pid ) != tid ||
+        !is_window_visible( hwnd ) || (get_window_long( hwnd, GWL_STYLE ) & WS_MINIMIZE) ||
+        !get_window_rects( hwnd, COORDS_SCREEN, &r, get_thread_dpi() )) return -3;
+    if (!intersect_rect( &overlap, &screen, &r.client ) ||
+        overlap.right - overlap.left < 320 || overlap.bottom - overlap.top < 200)
+    {
+        /* Use Wine client pixels. The upscaled drawable may be much larger. */
+        resized = NtUserSetWindowPos( hwnd, HWND_TOP,
+            screen.left + r.window.left - r.client.left, screen.top + r.window.top - r.client.top,
+            width + r.window.right - r.window.left - (r.client.right - r.client.left),
+            height + r.window.bottom - r.window.top - (r.client.bottom - r.client.top), SWP_NOACTIVATE );
+    }
+    if (!winios_cs2_current( ticket ) || winios_drv_game_owner( hwnd, pid ) != tid ||
+        !is_window_visible( hwnd ) || (get_window_long( hwnd, GWL_STYLE ) & WS_MINIMIZE)) return -4;
+    if (NtUserGetForegroundWindow() != hwnd) set_foreground_window( hwnd, FALSE, TRUE );
+    if (!winios_cs2_current( ticket ) || winios_drv_game_owner( hwnd, pid ) != tid) return -5;
+    winios_click_focus( hwnd, "cs2 startup" );
+    NtUserGetGUIThreadInfo( tid, &info );
+    dprintf( 2, "[cs2-window] owner restore=%d resize=%d foreground=%d focus=%d\n",
+             minimized, resized, NtUserGetForegroundWindow() == hwnd,
+             info.hwndFocus && NtUserGetAncestor( info.hwndFocus, GA_ROOT ) == hwnd );
+    return 1;
+}
+
 /* Opt-in for engines which draw and read mouse positions in monitor pixels
  * while leaving their initial small HWND unchanged. Keep normal windowed
  * games alone; the app queues this only for MADEIRA_DIRECT_WINDOW_SIZE=1. */
@@ -1011,11 +1068,65 @@ static void ios_tiny_window_poll(void)
 
 #include "steam_installer_ios.h"
 
+/* Sample foreground input, not the last WM_WINE_SETCURSOR (which can
+ * belong to the window under the pointer, including Steam). Only call
+ * win32u functions here on a Wine thread. Never hold app locks across them. */
+extern unsigned long long winios_look_probe(void);
+extern void winios_look_sample(unsigned long long, HWND, unsigned, unsigned, int, int,
+                               int, int, int);
+extern int winios_look_image(const char *);
+int winios_drv_look_front(unsigned hwnd, unsigned pid)
+{
+    HWND fg = NtUserGetForegroundWindow();
+    DWORD actual;
+    return hwnd && wine_server_user_handle(fg) == hwnd && get_window_thread(fg, &actual) && actual == pid;
+}
+static void ios_look_poll(void)
+{
+    unsigned long long ticket = winios_look_probe();
+    if (!ticket) return;
+    DWORD saved = RtlGetLastWin32Error(), pid = 0, tid;
+    HWND hwnd = NtUserGetForegroundWindow();
+    GUITHREADINFO info = { .cbSize = sizeof(info) };
+    CURSORINFO cursor = { .cbSize = sizeof(cursor) };
+    struct window_rects r;
+    char image[MAX_PATH + 8];
+    RECT clip;
+    int cx, cy, confined;
+    if (!hwnd || !(tid = get_window_thread(hwnd, &pid)) ||
+        winios_drv_game_owner(hwnd, pid) != tid || !is_window_visible(hwnd) ||
+        (get_window_long(hwnd, GWL_STYLE) & WS_MINIMIZE) ||
+        !NtUserGetGUIThreadInfo(tid, &info) || info.hwndActive != hwnd ||
+        !info.hwndFocus || NtUserGetAncestor(info.hwndFocus, GA_ROOT) != hwnd ||
+        (info.flags & (GUI_INMENUMODE | GUI_INMOVESIZE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE)) ||
+        !get_window_rects(hwnd, COORDS_SCREEN, &r, get_thread_dpi()) ||
+        r.client.right - r.client.left < 320 || r.client.bottom - r.client.top < 200 ||
+        !winios_drv_process_image(pid, image, sizeof(image)) ||
+        !NtUserGetCursorInfo(&cursor) || !NtUserGetClipCursor(&clip) ||
+        hwnd != NtUserGetForegroundWindow() || winios_drv_game_owner(hwnd, pid) != tid)
+        winios_look_sample(ticket, NULL, 0, 0, 0, 0, 0, 0, 0);
+    else
+    {
+        cx = (r.client.left + r.client.right) / 2;
+        cy = (r.client.top + r.client.bottom) / 2;
+        confined = clip.left <= cx && clip.right >= cx && clip.top <= cy && clip.bottom >= cy &&
+                   clip.right - clip.left <= 8 && clip.bottom - clip.top <= 8;
+        RECT screen = get_virtual_screen_rect(get_thread_dpi(), MDT_DEFAULT);
+        winios_look_sample(ticket, hwnd, pid, tid, cx >= screen.left && cx < screen.right && cy >= screen.top && cy < screen.bottom && winios_look_image(image),
+                           !(cursor.flags & CURSOR_SHOWING) || !cursor.hCursor,
+                           confined, cx, cy);
+    }
+    RtlSetLastWin32Error(saved);
+}
+
 /* pProcessEvents: runs on every message poll of a wine thread (message_ios.c
  * process_driver_events), so a window's own thread gets here right after it
  * was shown. */
 static BOOL winios_drv_process_events( DWORD mask )
 {
+    extern void winios_cs2_pump( unsigned tid );
+    winios_cs2_pump( GetCurrentThreadId() );
+    ios_look_poll();
     if (winios_desktop_mode() && winios_note_desktop_ready)
     {
         static const WCHAR ready[] = {'M','D','e','c','k','D','e','s','k','t','o','p','R','e','a','d','y',0};

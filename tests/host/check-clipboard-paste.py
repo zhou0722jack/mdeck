@@ -59,7 +59,7 @@ bridge = (app / 'Winios/Winios.m').read_text()
 queue = bridge[bridge.index('#define WINIOS_RING_SIZE'):bridge.index('static void winios_game_cursor_touch(int x, int y);')]
 driver = (root / 'build/win32u-unix/driver_ios.c').read_text()
 text_driver = driver[driver.index('static void winios_text_key('):driver.index('/* [winios-tree]')]
-drain_input = bridge[bridge.index('static BOOL winios_drain_input(void)'):bridge.index('BOOL winios_pProcessEvents(DWORD mask)')]
+drain_input = bridge[bridge.index('static BOOL winios_drain_input(void)'):bridge.index('BOOL winios_pProcessEvents(__unused DWORD mask)')]
 c = r'''
 #include <assert.h>
 #include <pthread.h>
@@ -91,6 +91,7 @@ static int send_hardware_message(void *window, int flags, const INPUT *input, in
 '''+text_driver+queue+r'''
 static void winios_drv_post_key(unsigned short vk, unsigned int flags) { winios_text_key(vk, flags); }
 static void winios_drv_post_mouse(int x, int y, unsigned int flags, unsigned int data, void *hwnd) {}
+static int lookDeliver(unsigned epoch) { return 0; }
 '''+drain_input+r'''
 static void drain(void) {
     while (g_input_q.tail != g_input_q.head) {

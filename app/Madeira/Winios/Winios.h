@@ -143,6 +143,17 @@ struct winios_census_window {
  * running census but keeps the windows it knows and only goes on restoring a
  * window first shown minimized, for the rest of the session. */
 void winios_window_census_enable(int on);
+void winios_cs2_begin(int enabled, int diagnostics);
+void winios_look_session(int enabled);
+unsigned winios_look_poll(int allowed, int automatic, int gc);
+void winios_look_choice(int mode);
+void winios_look_move(unsigned epoch, int dx, int dy);
+/* Independent of first-frame handoff. Main thread, once per library poll. */
+void winios_cs2_diag_tick(void);
+void winios_cs2_diag_end(int haveStatus, unsigned status);
+/* Main thread: 0 waiting, 1 parked, 2 visible, 3 waiting for output. */
+int winios_cs2_poll(int manual, unsigned long long *identity);
+int madeira_child_report(char *buf, int len);
 
 /* Own installer GUI thread -> host progress layer. percent=-1 is unknown.
  * blocked: 0 normal, 1 unknown page, 2 unexpected folder, 3 control failure,

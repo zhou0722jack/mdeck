@@ -799,9 +799,44 @@ final class MetalBackedView: UIView {
     // Direct touches that began while TouchMouseGate was suppressing stay
     // swallowed until they lift, so a change of the gate never leaves a button held.
     private var tmgSwallowed: Set<ObjectIdentifier> = []
+    private var lookSwipe = CS2Swipe<ObjectIdentifier>()
+    private var surfaceFingers = Set<ObjectIdentifier>()
+
+    func resetLookGesture() {
+        if tmDragTouch != nil || dragActive { winios_pointer(0, 0, F_LUP, 0) }
+        tmResetGesture()
+        touchGeneration += 1
+        dragActive = false
+        dragTouch = nil
+        twoFingerActive = false
+        lookSwipe = CS2Swipe()
+        // Do not turn a finger already down into a new drag, tap or jump.
+        tmgSwallowed.formUnion(surfaceFingers)
+        surfaceFingers.removeAll()
+    }
+
+    private func routeLook(_ touches: Set<UITouch>, _ phase: UITouch.Phase) -> Bool {
+        let epoch = HardwareInput.shared.lookEpoch
+        for touch in touches {
+            let id = ObjectIdentifier(touch)
+            if phase == .began { surfaceFingers.insert(id) }
+            if phase == .ended || phase == .cancelled { surfaceFingers.remove(id) }
+            guard epoch != 0, touch.type == .direct else { continue }
+            switch phase {
+            case .began: lookSwipe.begin(id, at: touch.location(in: self))
+            case .moved:
+                let d = lookSwipe.move(id, to: touch.location(in: self), gain: InputSettings.shared.sensRel)
+                winios_look_move(epoch, d.dx, d.dy)
+            case .ended, .cancelled: lookSwipe.end(id)
+            default: break
+            }
+        }
+        return epoch != 0
+    }
     /// Returns the touches that should still be handled (nil = nothing left).
     private func tmgFilter(_ touches: Set<UITouch>, _ phase: UITouch.Phase) -> Set<UITouch>? {
         if phase == .began {
+            for t in touches { tmgSwallowed.remove(ObjectIdentifier(t)) }
             _ = TouchMouseGate.mode   // logs the mode once
             guard TouchMouseGate.suppressing(touchpad: touchPointerMode, desktop: desktopMode) else { return touches }
             let direct = touches.filter { $0.type == .direct }
@@ -823,6 +858,7 @@ final class MetalBackedView: UIView {
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         if HardwareInput.shared.interceptTouches(touches, event, .began) { return }
         guard let touches = tmgFilter(touches, .began) else { return }
+        if routeLook(touches, .began) { return }
         if touchPointerMode { touchModeBegan(touches); return }
         guard desktopMode else {
             guard let t = touches.first else { return }
@@ -858,7 +894,7 @@ final class MetalBackedView: UIView {
                   !self.movedBeyondSlop, !self.twoFingerActive,
                   // ml643: in mouse-look the finger is the CAMERA, not a pointer.
                   // Holding still to line up a shot must not press the mouse.
-                  !InputSettings.shared.relative else { return }
+                  !HardwareInput.shared.surfaceRelative else { return }
             self.dragActive = true
             self.dragTouch = t
             self.postPointer(self.F_LDOWN)
@@ -870,6 +906,7 @@ final class MetalBackedView: UIView {
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         if HardwareInput.shared.interceptTouches(touches, event, .moved) { return }
         guard let touches = tmgFilter(touches, .moved) else { return }
+        if routeLook(touches, .moved) { return }
         if touchPointerMode { touchModeMoved(touches, event); return }
         guard desktopMode else {
             guard let t = touches.first else { return }
@@ -926,7 +963,7 @@ final class MetalBackedView: UIView {
          * slides left, so a target to the RIGHT of the crosshair is pulled onto it
          * by dragging RIGHT. That is the same sign as a mouse. Negate both terms
          * for content-drag (finger-follows-world) feel. */
-        if InputSettings.shared.relative {
+        if HardwareInput.shared.surfaceRelative {
             let sens = CGFloat(InputSettings.shared.sensRel)
             relCarryX += dx * sens
             relCarryY += dy * sens
@@ -952,6 +989,7 @@ final class MetalBackedView: UIView {
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         if HardwareInput.shared.interceptTouches(touches, event, .ended) { return }
         guard let touches = tmgFilter(touches, .ended) else { return }
+        if routeLook(touches, .ended) { return }
         if touchPointerMode { touchModeEnded(touches, event); return }
         guard desktopMode else {
             guard let t = touches.first else { return }
@@ -963,7 +1001,7 @@ final class MetalBackedView: UIView {
         if twoFingerActive {
             if activeTouches(event).isEmpty {
                 if !twoFingerMoved && now - twoFingerStartTime < 0.40
-                    && !InputSettings.shared.relative {   // ml643: see touchesBegan
+                    && !HardwareInput.shared.surfaceRelative {   // ml643: see touchesBegan
                     postPointer(F_RDOWN)
                     postPointer(F_RUP)
                 }
@@ -986,7 +1024,7 @@ final class MetalBackedView: UIView {
         // stationary release before the 0.5s drag threshold = click.
         // ml643: NOT in relative mode — every small aim adjustment would fire the
         // weapon. Left/right click are on-screen buttons there instead.
-        if !movedBeyondSlop && now - touchStartTime < 0.5 && !InputSettings.shared.relative {
+        if !movedBeyondSlop && now - touchStartTime < 0.5 && !HardwareInput.shared.surfaceRelative {
             fputs("[trackpad] ended: click\n", stderr)
             postPointer(F_LDOWN)
             postPointer(F_LUP)
@@ -996,6 +1034,7 @@ final class MetalBackedView: UIView {
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         if HardwareInput.shared.interceptTouches(touches, event, .cancelled) { return }
         guard let touches = tmgFilter(touches, .cancelled) else { return }
+        if routeLook(touches, .cancelled) { return }
         if touchPointerMode { touchModeCancelled(touches); return }
         guard desktopMode else {
             guard let t = touches.first else { return }
@@ -1562,7 +1601,7 @@ struct ContentView: View {
                 if let message { steamPreparation.fail(message) }
             }
             .onChange(of: steamPreparation.presented) { _, visible in
-                if !visible {
+                if !visible && !steamPreparation.presented {
                     DeckSteamNativeFrames.end()
                     if jitRequest != nil {
                         launchAfterJIT = nil; jitRequest = nil; jitAttempt = nil
@@ -2758,7 +2797,9 @@ struct ContentView: View {
         }
         library.begin(entry, remember: entry.steamClientAppID == nil, request: steamRequest)
         if let steamRequest, steamPreparation.sessionStarted(entry.id, request: steamRequest),
-           SteamClient.owns(entry) { DeckSteamNativeFrames.begin() }
+           SteamClient.owns(entry) {
+            DeckSteamNativeFrames.begin(appID: entry.steamClientAppID, request: steamRequest)
+        }
         TouchControlsHost.attach()
         runWineFullSequence(profile: entry)
     }

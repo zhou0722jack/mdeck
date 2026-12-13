@@ -8,6 +8,7 @@
 
 #import <Foundation/Foundation.h>
 #import "MemoryHostProtocol.h"
+#import "Winios/CS2Diagnostics.h"
 #import <signal.h>
 
 int madeira_donor_pool_add(unsigned int entry, unsigned long long size);
@@ -48,7 +49,9 @@ static void MPStartPressureSource(void) {
                                     dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
     dispatch_source_set_event_handler(source, ^{
         unsigned long level = dispatch_source_get_data(source);
-        madeira_donor_pool_set_pressure(level & DISPATCH_MEMORYPRESSURE_CRITICAL ? 2 : level & DISPATCH_MEMORYPRESSURE_WARN ? 1 : 0);
+        int pressure = level & DISPATCH_MEMORYPRESSURE_CRITICAL ? 2 : level & DISPATCH_MEMORYPRESSURE_WARN ? 1 : 0;
+        madeira_donor_pool_set_pressure(pressure);
+        cs2_diag_pressure(pressure);
     });
     dispatch_resume(source);
 }

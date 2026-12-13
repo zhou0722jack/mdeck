@@ -1022,6 +1022,8 @@ OVERLAY = {
                         "stayed at \"Preparing to Install...\" after its work was done. A timer that has waited "
                         "100 ms now goes before such a paint. 0: the strict order, as before. Read once per app run."},
     # madeira-bcd: lean periodic diagnostics (build/ntdll-unix/server_ios.c, virtual_ios.c).
+    "env.MADEIRA_CS2_DIAG": {"category": "Debugging / logs", "title": "CS2 session diagnostics", "kind": "bool", "default": "0",
+                "note": "Global only. Set to 1 before launching Steam App 730 to log window, frame, memory and exit events under [cs2-diag]."},
     "env.MADEIRA_LEAN_DIAG": {"category": "Debugging / logs", "title": "Lean diagnostics (no thread-suspending samplers)",
                 "kind": "bool", "default": "0",
                 "sources": ["build/ntdll-unix/server_ios.c", "build/ntdll-unix/virtual_ios.c"],

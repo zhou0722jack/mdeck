@@ -78,14 +78,18 @@ final class TouchControlsModel {
     func hitsInteractive(_ p: CGPoint, in bounds: CGRect, topBar: Bool = true) -> Bool { p.x < 50 }
 }
 class JITCoordinator { static let shared = JITCoordinator(); var showSetup = false }
-class DeckSteamLaunchPreparation { static let shared = DeckSteamLaunchPreparation(); var presented = false }
+class DeckSteamLaunchPreparation { static let shared = DeckSteamLaunchPreparation(); var presented = false; var requestID: UUID? }
 class LogStore {
     static let shared = LogStore()
     var notes = [String]()
     func log(_ text: String) { notes.append(text) }
     func setDisplayActive(_ value: Bool) {}
 }
-struct LibraryEntry { let id: UUID; var desktop: Bool? }
+struct LibraryEntry { let id: UUID; var desktop: Bool?; var steamClientAppID: Int? }
+enum DeckSteamNativeFrames {
+    static var ends = 0
+    static func end() { ends += 1 }
+}
 struct Transaction { var disablesAnimations = false }
 func withTransaction(_ transaction: Transaction, _ body: () -> Void) { body() }
 enum SteamClient { static func owns(_ entry: LibraryEntry) -> Bool { true } }
@@ -127,13 +131,16 @@ final class LibraryModel {
         let live = game.windows.last as! ControlsWindow
         precondition(live !== first && first.isHidden && first.rootViewController == nil && !live.canBecomeKey)
         let session = UUID(), request = UUID()
-        model.activeEntry = LibraryEntry(id: session)
+        loading.requestID = request
+        model.activeEntry = LibraryEntry(id: session, steamClientAppID: 730)
         model.current = session; model.launchRequest = request; model.startingJIT = session
         model.preparing = model.activeEntry; model.launching = true
         precondition(!model.revealSession(request: UUID(), session: session, manual: true))
         precondition(!model.revealSession(request: request, session: UUID(), manual: false))
         precondition(model.startingScreen)
+        precondition(DeckSteamNativeFrames.ends == 0)
         precondition(model.revealSession(request: request, session: session, manual: true))
+        precondition(DeckSteamNativeFrames.ends == 1)
         precondition(!model.startingScreen && !model.launchSlow && !model.launchLogs && model.startingJIT == nil)
         precondition(live.hitTest(web, with: nil) != nil)
         loading.presented = false

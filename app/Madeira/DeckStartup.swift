@@ -199,6 +199,33 @@ struct DeckSteamFrame: Equatable {
     var metal = false
 }
 
+// Wine keeps ended children across launches. Require the current run's
+// observed live image and an exit later than that observation.
+struct CS2ExitWatch {
+    private var livePath: String?
+    private var observed: TimeInterval?
+    mutating func check(_ report: String, now: TimeInterval) -> UInt32? {
+        var exit: UInt32?
+        for row in report.split(separator: "\n") {
+            let fields = row.split(separator: "\t")
+            guard fields.first != "T", fields.first != "U" else { return nil }
+            guard let image = fields.last else { continue }
+            let path = DeckSteamFrameRules.path(String(image))
+            guard path.hasSuffix("\\game\\bin\\win64\\cs2.exe") else { continue }
+            if fields.count == 4 && fields[0] == "R" {
+                observed = now
+                livePath = path
+                return nil
+            }
+            if fields.count == 6 && fields[0] == "E", path == livePath,
+               let observed, let age = Double(fields[3]), age >= 0, age <= now - observed + 0.1 {
+                exit = UInt32(fields[2], radix: 16)
+            }
+        }
+        return exit
+    }
+}
+
 enum DeckSteamFrameRules {
     private static let steamAndSystemHelpers: Set<String> = [
         "steam.exe", "steamwebhelper.exe",
@@ -323,6 +350,9 @@ struct DeckSteamSetupStatus {
     private var waitingSince = Date()
     private var waitingVisibleSince: Date?
     private var firstFrameSeenAt: Date?
+    private var gameWindow: UInt64?
+    private var gameSubmittedAt: Date?
+    @Published private(set) var canRestoreGame = false
     private(set) var revealID: UUID?
     var canRetry: Bool { launch != nil && session == nil }
     var awaitingClientImage: Bool {
@@ -463,6 +493,9 @@ struct DeckSteamSetupStatus {
         guard presented, phase == .starting, request == nil || request == requestID else { return false }
         session = id
         waitingSince = date
+        gameWindow = nil
+        gameSubmittedAt = nil
+        canRestoreGame = false
         waitingVisibleSince = nil
         firstFrameSeenAt = nil
         phase = installer ? .installing : .waitingForFrame
@@ -529,6 +562,37 @@ struct DeckSteamSetupStatus {
             guard !slow, date.timeIntervalSince(waitingSince) >= Self.frameSlowAfter else { return }
             slow = true
             error = slowMessage
+        }
+    }
+
+    func observeCS2(request: UUID, token: UInt64, state: Int, at date: Date = .now) {
+        guard presented, !closing, requestID == request, phase == .waitingForFrame,
+              kind == .steamGame, session != nil else { return }
+        if gameWindow != token {
+            gameWindow = token
+            gameSubmittedAt = nil
+            firstFrameSeenAt = nil
+            canRestoreGame = false
+        }
+        if state != 1 && canRestoreGame { canRestoreGame = false }
+        if state == 2 && token != 0 {
+            noteFrameSeenAndRevealIfReady(at: date, logMessage: "[steam-loading] CS2 target visible and presented")
+            return
+        }
+        firstFrameSeenAt = nil
+        if (state == 1 || state == 3) && token != 0 {
+            if gameSubmittedAt == nil { gameSubmittedAt = date }
+            if let gameSubmittedAt, date.timeIntervalSince(gameSubmittedAt) >= 8, !slow {
+                canRestoreGame = state == 1
+                slow = true
+                LogStore.shared.log("[steam-loading] CS2 submitted, waiting for visible output")
+            }
+            if state == 1 && slow && !canRestoreGame { canRestoreGame = true }
+        }
+        // Steam sign-in and other prompts remain reachable even without a game HWND.
+        if !slow && date.timeIntervalSince(waitingSince) >= 30 {
+            slow = true
+            LogStore.shared.log("[steam-loading] CS2 manual view available")
         }
     }
 
@@ -1327,13 +1391,23 @@ struct DeckSteamPreparationView: View {
                     }
                 } else if launch.phase != .components || launch.skipComponents || !preparation.running {
                     let runningActions = HStack(spacing: 14) {
+                        if launch.canRestoreGame && launch.phase == .waitingForFrame {
+                            Button("Restore game window") {
+                                guard actionRequest == launch.requestID else { return }
+                                DeckSteamNativeFrames.pollCS2(launch, manual: true)
+                            }.buttonStyle(DeckButtonStyle(primary: true))
+                        }
                         if launch.slow {
                             Button("Show game view") { launch.showSession(request: actionRequest) }.buttonStyle(DeckButtonStyle())
                         }
                         ShareLink(item: LogStore.shared.logURL) { Label("Share log", systemImage: "square.and.arrow.up") }
                             .buttonStyle(DeckButtonStyle())
                         Button("Cancel") {
-                            if library.current != nil { launch.closeRequested(); library.requestQuit() }
+                            if library.current != nil {
+                                launch.closeRequested()
+                                DeckSteamNativeFrames.end()
+                                library.requestQuit()
+                            }
                             else { launch.returnToLibrary() }
                         }.buttonStyle(DeckButtonStyle())
                     }
@@ -1379,6 +1453,10 @@ struct DeckSteamPreparationView: View {
         }
         .task(id: launch.phase) {
             if launch.phase == .waitingForFrame { launch.waitingStageShown() }
+            if launch.phase == .revealing, let id = launch.revealID {
+                try? await Task.sleep(for: .seconds(2))
+                if !Task.isCancelled { launch.completeReveal(id) }
+            }
         }
         .task {
             var loaded = DeckSteamLocalCovers.images()

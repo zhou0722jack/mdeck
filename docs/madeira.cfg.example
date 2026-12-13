@@ -3,6 +3,9 @@
 # Keys are the old file names without 'madeira-' and '.txt'.
 # Environment exports: env.NAME = value. DXMT options: dxmt = a=b;c=d.
 
+# Steam client App 730 only. Set to 1 before starting CS2 for [cs2-diag] session logs.
+env.MADEIRA_CS2_DIAG = 0
+
 # memory
 # ml1077 file-backed "swap": guest memory mapped from tmp/madeira-swap.bin, which
 # iOS does not charge to the jetsam footprint. OFF unless swap-mb >= 64 (MB cap).

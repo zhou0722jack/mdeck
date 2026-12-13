@@ -428,6 +428,24 @@ static void dx11FormatsAndRoundingTest(void) {
         finishTest(rb);
         [readback getBytes:got bytesPerRow:4 fromRegion:MTLRegionMake2D(160, 100, 1, 1) mipmapLevel:0];
         assert(got[0] == 64 && got[1] == 128 && got[2] == 192 && got[3] == 255);
+        if (bi == 2) {
+            unsigned prior = g_fg->epoch;
+            madeira_fg_release_memory();
+            assert(!g_fg && !madeira_fg_acquire_offscreen_drawable(layer));
+            uint8_t black[4] = {0};
+            [layer.output.texture replaceRegion:MTLRegionMake2D(320, 200, 1, 1)
+                                    mipmapLevel:0 withBytes:black bytesPerRow:4];
+            cb = commandBuffer();
+            assert(madeira_fsr_encode_spatial_scale((id)cb, native, srgbBackbuffer, oddUpscaled, nil) == 1);
+            assert(madeira_fg_hook_present((id)cb, (id)layer.output, 0, 120) == 0);
+            finishTest(cb);
+            assert(g_fg && g_fg->epoch != prior && g_fg->deferredUpscale && g_fg->fgMode == 2);
+            assert(madeira_fg_acquire_offscreen_drawable(layer));
+            [layer.output.texture getBytes:got bytesPerRow:4 fromRegion:MTLRegionMake2D(320, 200, 1, 1) mipmapLevel:0];
+            assert(abs((int)got[0] - 64) <= 2 && abs((int)got[1] - 128) <= 2 &&
+                   abs((int)got[2] - 192) <= 2 && got[3] == 255);
+            printf("Adaptive MetalFX after memory release: first frame pixel and rearm PASS\n");
+        }
     }
     setenv("MADEIRA_UPSCALE_BACKEND", "nearest", 1);
 

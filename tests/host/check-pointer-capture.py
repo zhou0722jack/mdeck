@@ -59,6 +59,8 @@ final class HardwareInput {
     var pointerOver = true
     var baseFocused = true
     var pointerLocked = false
+    var lookSession = false
+    var lookEpoch: UInt32 = 0
     var lockedByUs = false
     var autoLockSuppressed = false
     func setPointerLocked(_ on: Bool, byUs: Bool, why: String) {
@@ -115,6 +117,29 @@ for condition in 0..<6 {
 }
 
 // A desktop game can stop issuing cursor reports while it reads raw motion.
+let cs = reset(desktop: true)
+cs.lookSession = true
+cs.mousePath = .gcmouse
+cs.pointerOver = false
+cs.cursorState = (1, 0)
+cs.updateAutoLock()
+assert(!cs.pointerLocked && cs.cursorShownForRoute)
+cs.lookEpoch = 7
+cs.cursorState = (1, 1)
+cs.updateAutoLock()
+assert(cs.pointerLocked && !cs.cursorShownForRoute)
+cs.followDesktopCursor(900, 10, sync: true)
+assert(pointerPackets.isEmpty)
+cs.baseFocused = false
+cs.updateAutoLock()
+assert(!cs.pointerLocked)
+cs.baseFocused = true
+cs.mousePath = .uikit
+cs.updateAutoLock()
+assert(!cs.pointerLocked)
+cs.lookEpoch = 0
+assert(cs.cursorShownForRoute)
+
 let desktop = reset(desktop: true)
 desktop.cursorState = (1, 0)
 desktop.cursorHiddenSince = 1

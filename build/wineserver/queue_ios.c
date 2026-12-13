@@ -2282,6 +2282,10 @@ static void dispatch_rawinput_message( struct desktop *desktop, struct rawinput_
  * nothing here changes what any program receives. The app function is weak: a
  * build without it reports nothing. */
 extern void winios_direct_cursor_reader( unsigned int flags ) __attribute__((weak));
+/* Report facts only. Bind them to the foreground client that requested
+ * them, even when Steam and the game share a virtual desktop. */
+extern void winios_look_signal(unsigned pid, unsigned hwnd, int raw, int warp,
+                               int x, int y) __attribute__((weak));
 
 static void madeira_report_mouse_reader( struct desktop *desktop, struct thread *foreground )
 {
@@ -2297,6 +2301,14 @@ static void madeira_report_mouse_reader( struct desktop *desktop, struct thread 
     if ((hook = get_first_global_hook( desktop, WH_MOUSE_LL )) && hook->process == foreground->process)
         flags |= 2;   /* WINIOS_READER_LL_HOOK */
     winios_direct_cursor_reader( flags );
+    if (winios_look_signal && desktop->foreground_input)
+    {
+        /* Full-monitor clipping may be synthesized by Wine. Count only
+         * an explicit client clip together with a registered mouse. */
+        int clip = (desktop->clip_flags & (SET_CURSOR_CLIP | SET_CURSOR_FSCLIP)) == SET_CURSOR_CLIP;
+        winios_look_signal(foreground->process->id, desktop->foreground_input->shared->active,
+                           (flags & 1) ? 1 : raw && clip ? 2 : 0, 0, 0, 0);
+    }
 }
 
 /* queue a hardware message for a mouse event */
@@ -4191,6 +4203,13 @@ DECL_HANDLER(set_cursor)
     reply->new_x       = desktop_shm->cursor.x;
     reply->new_y       = desktop_shm->cursor.y;
     reply->new_clip    = desktop_shm->cursor.clip;
+    if (winios_look_signal && desktop->foreground_input == input &&
+        (req->flags & (SET_CURSOR_POS | SET_CURSOR_CLIP | SET_CURSOR_NOCLIP)))
+        winios_look_signal(current->process->id, input_shm->active,
+                           (req->flags & SET_CURSOR_NOCLIP) ? 0 :
+                           (req->flags & SET_CURSOR_CLIP) && !(req->flags & SET_CURSOR_FSCLIP) &&
+                           current->process->rawinput_mouse ? 2 : -1,
+                           !!(req->flags & SET_CURSOR_POS), req->x, req->y);
     reply->last_change = desktop_shm->cursor.last_change;
 }
 

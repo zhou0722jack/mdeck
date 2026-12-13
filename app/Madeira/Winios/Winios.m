@@ -26,6 +26,7 @@
 #import <Metal/Metal.h>
 #include "WiniosCursor.h"
 #import <os/log.h>
+#import <os/proc.h>
 #include <stdarg.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -38,6 +39,9 @@
 /* The window census struct is shared with Swift through this header;
  * including it here keeps both sides' definitions the same. */
 #include "Winios.h"
+#include "CS2Startup.h"
+#include "CS2Look.h"
+#include "CS2Diagnostics.h"
 #include "VulkanLayerGeometry.h"
 #include "WiniosSurfaceStats.h"
 #include "../../../build/ntdll-unix/steam_hotspot.h"
@@ -605,6 +609,7 @@ static void winios_remove_layer(HWND hwnd);   /* compositor, below */
  * normal session never pays a lookup. */
 #define WINIOS_WS_VISIBLE    0x10000000u
 #define WINIOS_WS_MINIMIZE   0x20000000u
+static _Atomic uint64_t csSession;
 #define WINIOS_WS_CAPTION    0x00C00000u   /* WS_BORDER | WS_DLGFRAME */
 
 extern int winios_drv_census_owner(HWND hwnd, unsigned int *pid, unsigned int *style);
@@ -824,6 +829,355 @@ int winios_note_desktop_ready(void *hwnd) {
  * fullscreen game pauses without focus): a taskbar click also brings the
  * window to the front, which its own thread does from its event pump
  * (g_restore_foreground, winios_pProcessEvents). */
+/* This route is armed only while the Steam App 730 loading UI owns input.
+ * Keep a separate list: Steam may exhaust the general census before CS2
+ * creates its swapchain. Never call Wine or UIKit under this lock. */
+extern unsigned winios_drv_game_owner(HWND, unsigned);
+extern int winios_drv_restore_game(HWND, unsigned, unsigned long long);
+static pthread_mutex_t csLock = PTHREAD_MUTEX_INITIALIZER;
+static atomic_uint csPendingThread;
+static atomic_int csPaused;
+static struct cs2_startup csWindows[16];
+static uint64_t csSerial;
+static double csBegan;
+static unsigned csLogs;
+
+/* The loading UI can disarm repair long before the game exits. Only the
+ * main-thread library poll writes logs. No I/O, Wine or UIKit under diagLock. */
+static pthread_mutex_t diagLock = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic uint64_t diagSession;
+struct cs2_window {
+    uintptr_t hwnd;
+    unsigned pid, tid;
+    int x, y, w, h, visible, minimized;
+};
+struct cs2_snapshot {
+    double start, lastSubmit, lastWindow, lastSetup, lastRelease, lastPressure, lastError, next, heartbeat;
+    struct cs2_window windows[16], target;
+    unsigned changes, destroyed, submits, width, height, presented;
+    int dirty, stalled, closed, pressure, metalCode, mode;
+    unsigned warnings, pressureWarn, pressureCritical;
+    unsigned setups, failed, memory, idle, modeChanges, replaced, textureNil, errors, epoch;
+};
+static struct cs2_snapshot diag;
+
+static void diagWindow(uint64_t token, struct cs2_window win) {
+    pthread_mutex_lock(&diagLock);
+    if (token && token == atomic_load(&diagSession)) {
+        struct cs2_window *slot = NULL;
+        for (unsigned i = 0; i < 16; i++) {
+            struct cs2_window *w = &diag.windows[i];
+            if (w->hwnd == win.hwnd) { slot = w; break; }
+            if (!slot && !w->hwnd) slot = w;
+        }
+        if (slot && (slot->hwnd != win.hwnd || slot->pid != win.pid || slot->tid != win.tid ||
+                     slot->x != win.x || slot->y != win.y || slot->w != win.w || slot->h != win.h ||
+                     slot->visible != win.visible || slot->minimized != win.minimized)) {
+            *slot = win;
+            diag.changes++;
+            diag.lastWindow = winios_now_mono();
+            diag.dirty = 1;
+            if (!diag.submits || diag.target.hwnd == win.hwnd) {
+                diag.target = win;
+                diag.closed = 0;
+            }
+        }
+    }
+    pthread_mutex_unlock(&diagLock);
+}
+
+static void diagDestroy(uint64_t token, uintptr_t hwnd) {
+    pthread_mutex_lock(&diagLock);
+    if (token && token == atomic_load(&diagSession)) {
+        for (unsigned i = 0; i < 16; i++) {
+            if (diag.windows[i].hwnd != hwnd) continue;
+            diag.windows[i] = (struct cs2_window){0};
+            if (diag.target.hwnd == hwnd) diag.closed = 1;
+            diag.destroyed++;
+            diag.lastWindow = winios_now_mono();
+            diag.dirty = 1;
+        }
+    }
+    pthread_mutex_unlock(&diagLock);
+}
+
+static uint64_t diagLayer(uint64_t token, uintptr_t hwnd, unsigned width, unsigned height, int presented) {
+    if (!token || token != atomic_load(&diagSession) || !hwnd) return 0;
+    uint64_t found = 0;
+    pthread_mutex_lock(&diagLock);
+    if (token == atomic_load(&diagSession)) {
+        for (unsigned i = 0; i < 16; i++) {
+            struct cs2_window w = diag.windows[i];
+            if (w.hwnd != hwnd) continue;
+            found = token;
+            if (presented) {
+                diag.presented = 1;
+                diag.dirty = 1;
+            } else if (width && height) {
+                if (diag.target.hwnd != hwnd || width != diag.width || height != diag.height)
+                    diag.dirty = 1;
+                diag.target = w;
+                diag.closed = 0;
+                diag.width = width;
+                diag.height = height;
+                diag.submits++;
+                diag.lastSubmit = winios_now_mono();
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&diagLock);
+    return found;
+}
+
+void cs2_diag_fg(uint64_t token, enum cs2_fg_event event, unsigned epoch, int detail) {
+    if (!token || token != atomic_load(&diagSession)) return;
+    pthread_mutex_lock(&diagLock);
+    if (token == atomic_load(&diagSession)) {
+        diag.dirty = 1;
+        double now = winios_now_mono();
+        switch (event) {
+            case CS2_SETUP: diag.setups++; diag.epoch = epoch; diag.mode = detail; diag.lastSetup = now; break;
+            case CS2_SETUP_FAILED: diag.failed++; break;
+            case CS2_RELEASE_MEMORY: diag.memory++; diag.lastRelease = now; break;
+            case CS2_RELEASE_IDLE: diag.idle++; diag.lastRelease = now; break;
+            case CS2_RELEASE_MODE: diag.modeChanges++; diag.lastRelease = now; break;
+            case CS2_REPLACE: diag.replaced++; diag.lastRelease = now; break;
+            case CS2_TEXTURE_NIL: diag.textureNil++; break;
+            case CS2_METAL_ERROR:
+                diag.errors++; diag.metalCode = detail; diag.lastError = now; break;
+        }
+    }
+    pthread_mutex_unlock(&diagLock);
+}
+
+void cs2_diag_pressure(int level) {
+    uint64_t token = atomic_load(&diagSession);
+    if (!token) return;
+    pthread_mutex_lock(&diagLock);
+    if (token == atomic_load(&diagSession) && diag.target.hwnd) {
+        diag.lastPressure = winios_now_mono();
+        if (level == 3) diag.warnings++;
+        else {
+            diag.pressure = level;
+            if (level == 1) diag.pressureWarn++;
+            if (level == 2) diag.pressureCritical++;
+        }
+        diag.dirty = 1;
+    }
+    pthread_mutex_unlock(&diagLock);
+}
+
+static void diagReport(int final, int haveStatus, unsigned status);
+void winios_cs2_diag_tick(void) { diagReport(0, 0, 0); }
+void winios_cs2_diag_end(int haveStatus, unsigned status) { diagReport(1, haveStatus, status); }
+
+void winios_cs2_begin(int enabled, int diagnostics) {
+    if (enabled) winios_cs2_diag_end(0, 0);
+    static dispatch_once_t once;
+    if (enabled) dispatch_once(&once, ^{
+        NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+        [nc addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:nil
+                    usingBlock:^(__unused NSNotification *n) {
+            atomic_store(&csPaused, 1);
+            atomic_store(&csPendingThread, 0);
+        }];
+        [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil
+                    usingBlock:^(__unused NSNotification *n) { atomic_store(&csPaused, 0); }];
+    });
+    pthread_mutex_lock(&csLock);
+    memset(csWindows, 0, sizeof(csWindows));
+    atomic_store(&csPendingThread, 0);
+    atomic_store(&csSession, enabled ? ++csSerial : 0);
+    csBegan = winios_now_mono();
+    if (enabled && diagnostics) {
+        pthread_mutex_lock(&diagLock);
+        diag = (struct cs2_snapshot){ .start = csBegan, .pressure = -1 };
+        atomic_store(&diagSession, csSerial);
+        pthread_mutex_unlock(&diagLock);
+    }
+    csLogs = 0;
+    pthread_mutex_unlock(&csLock);
+    if (enabled) fprintf(stderr, "[cs2-window] armed app=730\n");
+}
+
+static int winios_census_image(unsigned int pid, char out[WINIOS_CENSUS_IMAGE]);
+static void csWindow(HWND hwnd, int x, int y, int w, int h, int visible) {
+    uint64_t session = atomic_load(&csSession);
+    uint64_t token = atomic_load(&diagSession);
+    unsigned pid, style, tid;
+    if ((!session && !token) || !winios_drv_census_owner(hwnd, &pid, &style)) return;
+    char image[WINIOS_CENSUS_IMAGE] = {0};
+    int known = session ? winios_census_image(pid, image) : winios_drv_process_image(pid, image, sizeof(image));
+    if (!known || !cs2_image(image) ||
+        !(tid = winios_drv_game_owner(hwnd, pid))) return;
+    if (token) diagWindow(token, (struct cs2_window){(uintptr_t)hwnd, pid, tid, x, y, w, h,
+                                                    visible, !!(style & WINIOS_WS_MINIMIZE)});
+    if (!session) return;
+    pthread_mutex_lock(&csLock);
+    if (session == atomic_load(&csSession)) {
+        struct cs2_startup *slot = NULL;
+        for (unsigned i = 0; i < 16; i++) {
+            if (csWindows[i].hwnd == (uintptr_t)hwnd) { slot = &csWindows[i]; break; }
+            if (!slot && !csWindows[i].hwnd) slot = &csWindows[i];
+        }
+        if (slot) {
+            if (!slot->hwnd || slot->pid != pid || slot->tid != tid)
+                *slot = (struct cs2_startup){ .hwnd=(uintptr_t)hwnd, .pid=pid, .tid=tid,
+                                              .ticket=++csSerial, .began=csBegan };
+            slot->parked = (style & WINIOS_WS_VISIBLE) &&
+                ((style & WINIOS_WS_MINIMIZE) || x + w <= 0 || y + h <= 0 || w < 320 || h < 200);
+            slot->usable = visible && (style & WINIOS_WS_VISIBLE) && !slot->parked;
+            if (!slot->parked) slot->pending = 0;
+            if (csLogs++ < 12)
+                fprintf(stderr, "[cs2-window] pid=%x hwnd=%p wine-px=%d,%d %dx%d min=%d visible=%d\n",
+                        pid, hwnd, x, y, w, h, !!(style & WINIOS_WS_MINIMIZE), visible);
+        }
+    }
+    pthread_mutex_unlock(&csLock);
+}
+
+int winios_cs2_current(unsigned long long ticket) {
+    if (atomic_load(&csPaused)) return 0;
+    int current = 0;
+    pthread_mutex_lock(&csLock);
+    for (unsigned i = 0; i < 16; i++)
+        if (csWindows[i].ticket == ticket && csWindows[i].busy) current = 1;
+    pthread_mutex_unlock(&csLock);
+    return current;
+}
+
+void winios_cs2_pump(unsigned tid) {
+    if (!tid || atomic_load_explicit(&csPendingThread, memory_order_relaxed) != tid || atomic_load(&csPaused)) return;
+    pthread_mutex_lock(&csLock);
+    atomic_store(&csPendingThread, 0);
+    for (unsigned i = 0; i < 16; i++) {
+        struct cs2_startup *s = &csWindows[i];
+        if (!cs2_claim(s, winios_now_mono(), tid)) continue;
+        struct cs2_startup job = *s;
+        pthread_mutex_unlock(&csLock);
+        char image[WINIOS_CENSUS_IMAGE] = {0};
+        int rc = winios_drv_process_image(job.pid, image, sizeof(image)) && cs2_image(image)
+            ? winios_drv_restore_game((HWND)job.hwnd, job.pid, job.ticket) : -6;
+        fprintf(stderr, "[cs2-window] hwnd=%p attempt=%u manual=%d result=%d\n",
+                (HWND)job.hwnd, job.attempts, job.manual, rc);
+        pthread_mutex_lock(&csLock);
+        if (s->ticket == job.ticket) {
+            s->busy = 0;
+            s->next = winios_now_mono() + 3;
+        }
+        break;
+    }
+    pthread_mutex_unlock(&csLock);
+}
+
+/* Capture lives longer than loading and is independent of logging. Wine
+ * polls at most 20 times/sec. An old poll cannot apply to a new window. */
+static pthread_mutex_t lookLock = PTHREAD_MUTEX_INITIALIZER;
+static struct cs2_look look;
+static _Atomic uint64_t lookTicket, lookDue;
+static uint64_t lookSerial;
+static _Atomic unsigned lookEpoch;
+static unsigned lookSequence;
+static double lookNextLog;
+static int lookOverride = -1; /* main thread: -1 follows compositor */
+static void lookCursor(int mode);
+
+static void lookReset(int enabled) {
+    look = (struct cs2_look){ .ticket = enabled ? ++lookSerial : 0 };
+    atomic_store(&lookEpoch, 0);
+    atomic_store(&lookTicket, look.ticket);
+    atomic_store(&lookDue, 0);
+}
+
+void winios_look_session(int enabled) {
+    pthread_mutex_lock(&lookLock);
+    lookReset(enabled);
+    lookNextLog = 0;
+    pthread_mutex_unlock(&lookLock);
+    lookCursor(-1);
+}
+
+unsigned long long winios_look_probe(void) {
+    uint64_t ticket = atomic_load(&lookTicket);
+    if (!ticket) return 0;
+    uint64_t due = atomic_load(&lookDue), now = winios_now_mono() * 1e9;
+    if (now < due || !atomic_compare_exchange_strong(&lookDue, &due, now + 50000000)) return 0;
+    pthread_mutex_lock(&lookLock);
+    if (look.ticket != ticket) ticket = 0;
+    else {
+        look.ticket = ticket = ++lookSerial;
+        atomic_store(&lookTicket, ticket);
+    }
+    pthread_mutex_unlock(&lookLock);
+    return ticket;
+}
+
+int winios_look_image(const char *image) { return cs2_image(image); }
+
+void winios_look_sample(unsigned long long ticket, HWND hwnd, unsigned pid, unsigned tid,
+                        int target, int hidden, int pinned, int cx, int cy) {
+    pthread_mutex_lock(&lookLock);
+    if (ticket && ticket == look.ticket) {
+        double now = winios_now_mono();
+        if (look.hwnd && (!target || look.hwnd != (uintptr_t)hwnd || look.pid != pid ||
+                          look.tid != tid || now - look.sample > .5)) {
+            lookReset(1);
+        }
+        look_observe(&look, look.ticket, now, (unsigned)(uintptr_t)hwnd, pid, tid,
+                     target, hidden, pinned, cx, cy);
+        if (!hidden && !look.manual) atomic_store(&lookEpoch, 0);
+    }
+    pthread_mutex_unlock(&lookLock);
+}
+
+void winios_look_signal(unsigned pid, unsigned hwnd, int raw, int warp, int x, int y) {
+    uint64_t ticket = atomic_load(&lookTicket);
+    if (!ticket) return;
+    pthread_mutex_lock(&lookLock);
+    if (ticket == look.ticket) look_signal(&look, winios_now_mono(), pid, hwnd, raw, warp, x, y);
+    pthread_mutex_unlock(&lookLock);
+}
+
+void winios_look_choice(int mode) {
+    pthread_mutex_lock(&lookLock);
+    if (look.hwnd && winios_now_mono() - look.sample <= .5) {
+        look.manual = mode > 0;
+        look.suppress = mode < 0;
+        if (mode < 0) atomic_store(&lookEpoch, 0);
+    }
+    pthread_mutex_unlock(&lookLock);
+}
+
+unsigned winios_look_poll(int allowed, int automatic, int gc) {
+    pthread_mutex_lock(&lookLock);
+    double now = winios_now_mono();
+    if (look.hwnd && now - look.sample > .5) lookReset(1);
+    int capture = 0;
+    const char *reason = look_reason(&look, now, allowed, automatic, &capture);
+    unsigned epoch = atomic_load(&lookEpoch);
+    if (!capture) epoch = 0;
+    else if (!epoch) epoch = ++lookSequence;
+    atomic_store(&lookEpoch, epoch);
+    struct cs2_look s = look;
+    int report = atomic_load(&diagSession) && now >= lookNextLog;
+    if (report) lookNextLog = now + 1;
+    pthread_mutex_unlock(&lookLock);
+    if (report) fprintf(stderr, "[cs2-diag] input reason=%s focus=%d hidden=%d pin=%d raw=%d center=%d gc=%d capture=%d\n",
+                        reason, !!s.hwnd, s.hidden, s.pinned, s.raw, s.centered, gc, capture);
+    lookCursor(s.hwnd ? capture : -1);
+    return epoch;
+}
+
+extern int winios_drv_look_front(unsigned hwnd, unsigned pid);
+static int lookDeliver(unsigned epoch) {
+    pthread_mutex_lock(&lookLock);
+    struct cs2_look s = look;
+    pthread_mutex_unlock(&lookLock);
+    return epoch && epoch == atomic_load(&lookEpoch) && winios_now_mono() - s.sample <= .5 &&
+           winios_drv_look_front(s.hwnd, s.pid) && epoch == atomic_load(&lookEpoch);
+}
+
 static _Atomic(uintptr_t) g_restore_foreground;
 static int winios_restore_born_minimized_enabled(void) {
     static int enabled = -1;
@@ -865,7 +1219,7 @@ static int winios_census_image(unsigned int pid, char out[WINIOS_CENSUS_IMAGE]) 
         }
     }
     pthread_mutex_lock(&g_census_lock);
-    if (g_census_images_n < WINIOS_CENSUS_IMAGES) {
+    if ((known || !atomic_load(&csSession)) && g_census_images_n < WINIOS_CENSUS_IMAGES) {
         g_census_images[g_census_images_n].pid = pid;
         g_census_images[g_census_images_n].known = known;
         memcpy(g_census_images[g_census_images_n].image, out, WINIOS_CENSUS_IMAGE);
@@ -917,7 +1271,7 @@ static void winios_census_note_frame(HWND hwnd, int x, int y, int w, int h, int 
         memcpy(e->steam_title, title, sizeof(title));
         if (shown) e->shown_once = 1;
         else if ((style & WINIOS_WS_VISIBLE) && (style & WINIOS_WS_MINIMIZE) && !e->shown_once && !e->restore_sent &&
-                 winios_restore_born_minimized_enabled()) {
+                 !atomic_load(&csSession) && winios_restore_born_minimized_enabled()) {
             e->restore_sent = 1;
             born_minimized = 1;
         }
@@ -1012,6 +1366,19 @@ int winios_window_census(struct winios_census_window *out, int max) {
 }
 
 void winios_pDestroyWindow(HWND hwnd) {
+    if (atomic_load(&lookTicket)) {
+        pthread_mutex_lock(&lookLock);
+        if (look.hwnd == (uintptr_t)hwnd) lookReset(1);
+        pthread_mutex_unlock(&lookLock);
+    }
+    uint64_t token = atomic_load(&diagSession);
+    if (token) diagDestroy(token, (uintptr_t)hwnd);
+    if (atomic_load(&csSession)) {
+        pthread_mutex_lock(&csLock);
+        for (unsigned i = 0; i < 16; i++)
+            if (csWindows[i].hwnd == (uintptr_t)hwnd) csWindows[i] = (struct cs2_startup){0};
+        pthread_mutex_unlock(&csLock);
+    }
     WLOG("pDestroyWindow hwnd=%p", hwnd);
     winios_surface_stats_forget(hwnd);
     uintptr_t pending = (uintptr_t)hwnd;
@@ -1147,6 +1514,7 @@ static void winios_request_game_size(void *hwnd, int cw, int ch) {
 #define WINIOS_EV_MOUSE 0
 #define WINIOS_EV_KEY   1
 #define WINIOS_EV_TEXT  2
+#define WINIOS_EV_LOOK  3
 #define KEYEVENTF_KEYUP 0x0002
 static _Atomic int g_winios_drain_lean;
 typedef struct {
@@ -1202,6 +1570,21 @@ static int winios_drain_text(const winios_input_event_t *e) {
 static void winios_q_push_ev(unsigned int type, int x, int y, unsigned int flags, unsigned int data) {
     pthread_mutex_lock(&g_input_q.lock);
     unsigned int next = (g_input_q.head + 1) % WINIOS_RING_SIZE;
+    if (type == WINIOS_EV_LOOK) {
+        unsigned used = (g_input_q.head + WINIOS_RING_SIZE - g_input_q.tail) % WINIOS_RING_SIZE;
+        if (used >= WINIOS_RING_SIZE - 16) {
+            /* Preserve button-up capacity during a burst. Coalesce only
+             * adjacent relative motion from this capture. */
+            winios_input_event_t *last = &g_input_q.buf[(g_input_q.head + WINIOS_RING_SIZE - 1) % WINIOS_RING_SIZE];
+            if (last->type == type && last->data == data &&
+                last->x >= -30000 && last->x <= 30000 && last->y >= -30000 && last->y <= 30000) {
+                last->x += x;
+                last->y += y;
+            }
+            pthread_mutex_unlock(&g_input_q.lock);
+            return;
+        }
+    }
     if (next != g_input_q.tail) {
         g_input_q.buf[g_input_q.head] = (winios_input_event_t){type, x, y, flags, data};
         g_input_q.head = next;
@@ -1212,6 +1595,11 @@ static void winios_q_push_ev(unsigned int type, int x, int y, unsigned int flags
 }
 
 static void winios_game_cursor_touch(int x, int y);   /* cursor section, below */
+
+void winios_look_move(unsigned epoch, int dx, int dy) {
+    if (epoch && epoch == atomic_load(&lookEpoch) && (dx || dy))
+        winios_q_push_ev(WINIOS_EV_LOOK, dx, dy, MOUSEEVENTF_MOVE, epoch);
+}
 
 /* Public C entry points for Swift / UIKit gesture handlers.
  * Coordinates are in iOS view-local pixels; we scale to a fixed
@@ -1241,6 +1629,7 @@ void winios_post_touch_up(int x, int y) {
 /* Key press bridge. vk = Windows virtual-key code, down = 1 for press,
  * 0 for release. Queued like mouse events; drained in pProcessEvents. */
 void winios_post_key(int vk, int down) {
+    if (vk == 0x1b && down && atomic_load(&lookTicket)) winios_look_choice(-1);
     winios_q_push_ev(WINIOS_EV_KEY, vk, 0, down ? 0 : KEYEVENTF_KEYUP, 0);
 }
 
@@ -1272,6 +1661,13 @@ static BOOL winios_drain_input(void) {
             }
             drained = TRUE;
             continue; /* Clipboard contents must not enter the input log. */
+        }
+        if (e.type == WINIOS_EV_LOOK) {
+            if (lookDeliver(e.data)) {
+                winios_drv_post_mouse(e.x, e.y, e.flags, 0, NULL);
+                drained = TRUE;
+            }
+            continue;
         }
         if (e.type != WINIOS_EV_KEY) {
             static unsigned drain_n;
@@ -2001,10 +2397,93 @@ extern id<CAMetalDrawable> madeira_fg_acquire_offscreen_drawable(CAMetalLayer *l
 
 @interface MadeiraWindowMetalLayer : CAMetalLayer
 @property (nonatomic) uintptr_t madeiraHwnd;
+@property (nonatomic) uint64_t launchSession;
+@property (nonatomic) uint64_t diagnosticSession;
+@property (atomic) BOOL gameSubmitted;
+@property (atomic) BOOL gamePresented;
+@property (nonatomic) unsigned launchChecks;
+@property (nonatomic) BOOL raised;
 - (void)madeiraSetWindowHidden:(BOOL)hidden;
 - (BOOL)madeiraWindowHidden;
 - (nullable id<CAMetalDrawable>)madeiraRealNextDrawable;
 @end
+
+uint64_t cs2_diag_token(CAMetalLayer *layer) {
+    if (!atomic_load(&diagSession) || ![layer isKindOfClass:MadeiraWindowMetalLayer.class]) return 0;
+    MadeiraWindowMetalLayer *ml = (id)layer;
+    return diagLayer(ml.diagnosticSession, ml.madeiraHwnd, 0, 0, 0);
+}
+
+static double diagTime(double timestamp, double start) {
+    return timestamp ? timestamp - start : -1;
+}
+
+static const char *diagMetalClass(int code) {
+    switch (code) {
+        case MTLCommandBufferErrorTimeout: return "timeout";
+        case MTLCommandBufferErrorPageFault: return "page_fault";
+        case MTLCommandBufferErrorOutOfMemory: return "out_of_memory";
+        case MTLCommandBufferErrorInvalidResource: return "invalid_resource";
+        default: return "other";
+    }
+}
+
+static void diagReport(int final, int haveStatus, unsigned status) {
+    uint64_t token = atomic_load(&diagSession);
+    if (!token) return;
+    pthread_mutex_lock(&diagLock);
+    double now = winios_now_mono();
+    int stalled = diag.submits && now - diag.lastSubmit >= 3;
+    int first = !diag.next;
+    int due = now >= diag.next && (diag.dirty || stalled != diag.stalled || now >= diag.heartbeat);
+    struct cs2_snapshot s = diag;
+    if (final) {
+        atomic_store(&diagSession, 0);
+        diag = (struct cs2_snapshot){0};
+    } else if (due && s.target.hwnd) {
+        diag.next = now + 1;
+        diag.heartbeat = now + 5;
+        diag.dirty = 0;
+        diag.stalled = stalled;
+    }
+    pthread_mutex_unlock(&diagLock);
+    if (!s.target.hwnd && !(final && haveStatus)) return;
+    if (!final && !due) return;
+    double t = now - s.start;
+    if (first) fprintf(stderr, "[cs2-diag] t=%.3f enabled=1 app=730\n", t);
+    struct cs2_window w = s.target;
+    if (w.hwnd) {
+        const char *phase = s.closed ? "destroyed" : !s.submits ? "waiting" : stalled ? "stall" :
+            s.stalled ? "resumed" : "submitted";
+        fprintf(stderr, "[cs2-diag] t=%.3f %s pid=%x owner_tid=%x hwnd=0x%llx client=%d,%d,%dx%d visible=%d min=%d "
+                "closed=%d changes=%u destroyed=%u window_t=%.3f drawable=%ux%u submits=%u gap_s=%.3f presented_seen=%u\n",
+                t, phase, w.pid, w.tid, (unsigned long long)w.hwnd, w.x, w.y, w.w, w.h, w.visible, w.minimized,
+                s.closed, s.changes, s.destroyed, diagTime(s.lastWindow, s.start), s.width, s.height, s.submits,
+                s.submits ? now - s.lastSubmit : -1, s.presented);
+        MadeiraWindowMetalLayer *layer = (id)g_metal_layers[@(w.hwnd)];
+        id<MTLDevice> dev = !s.closed && [layer isKindOfClass:MadeiraWindowMetalLayer.class] &&
+            layer.diagnosticSession == token ? layer.device : nil;
+        task_vm_info_data_t info;
+        mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+        long long footprint = -1;
+        if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) == KERN_SUCCESS &&
+            count >= TASK_VM_INFO_REV1_COUNT) footprint = info.phys_footprint >> 20;
+        fprintf(stderr, "[cs2-diag] t=%.3f host_available_mib=%lld footprint_mib=%lld metal_alloc_mib=%lld "
+                "metal_recommended_mib=%lld pressure=%d warnings=%u warn=%u critical=%u pressure_t=%.3f fg_mode=%d epoch=%u "
+                "setup=%u setup_fail=%u setup_t=%.3f release_memory=%u idle=%u mode_change=%u replaced=%u release_t=%.3f "
+                "texture_nil=%u cb_errors=%u last_mtl_code=%d class=%s error_t=%.3f\n",
+                t, (long long)(os_proc_available_memory() >> 20), footprint,
+                dev ? (long long)(dev.currentAllocatedSize >> 20) : -1,
+                dev ? (long long)(dev.recommendedMaxWorkingSetSize >> 20) : -1,
+                s.pressure, s.warnings, s.pressureWarn, s.pressureCritical, diagTime(s.lastPressure, s.start),
+                s.mode, s.epoch, s.setups,
+                s.failed, diagTime(s.lastSetup, s.start), s.memory, s.idle, s.modeChanges, s.replaced,
+                diagTime(s.lastRelease, s.start), s.textureNil, s.errors, s.metalCode,
+                s.errors ? diagMetalClass(s.metalCode) : "none", diagTime(s.lastError, s.start));
+    }
+    if (final && haveStatus) fprintf(stderr, "[cs2-diag] t=%.3f exit status=0x%08X exit_tid=unknown\n", t, status);
+    else if (final) fprintf(stderr, "[cs2-diag] t=%.3f end status=unknown\n", t);
+}
 
 @implementation MadeiraWindowMetalLayer {
     int _windowHidden;                /* __atomic: set on the main thread, read on DXMT's */
@@ -2028,7 +2507,20 @@ extern id<CAMetalDrawable> madeira_fg_acquire_offscreen_drawable(CAMetalLayer *l
                     (double)self.contentsScale, hud ? hud.UTF8String : "default");
         }
     }
-    return [super nextDrawable];
+    id<CAMetalDrawable> drawable = [super nextDrawable];
+    uint64_t session = self.launchSession;
+    if (session && session == atomic_load(&csSession) && !self.gamePresented &&
+        drawable.texture.width >= 320 && drawable.texture.height >= 200) {
+        __weak MadeiraWindowMetalLayer *weakLayer = self;
+        [drawable addPresentedHandler:^(id<MTLDrawable> frame) {
+            if (frame.presentedTime > 0 && session == atomic_load(&csSession)) {
+                weakLayer.gamePresented = YES;
+                if (session == atomic_load(&diagSession))
+                    diagLayer(session, weakLayer.madeiraHwnd, 0, 0, 1);
+            }
+        }];
+    }
+    return drawable;
 }
 - (nullable id<CAMetalDrawable>)nextDrawable {
     unsigned long long interval = winios_hidden_present_interval_ns();
@@ -2075,6 +2567,15 @@ void madeira_frame_mark(const void *layer) {
     if (on < 0) { const char *e = getenv("MADEIRA_FRAME_TIMES"); on = !(e && e[0] == '0'); }   /* 0: no frame-time marks; the overlay's graph and 1% cells stay empty */
     if (!layer) return;
     id l = (__bridge id)layer;
+    uint64_t token = atomic_load(&diagSession);
+    if ((atomic_load(&csSession) || token) && [l isKindOfClass:[MadeiraWindowMetalLayer class]]) {
+        MadeiraWindowMetalLayer *window = l;
+        CGSize size = window.drawableSize;
+        if (token && window.diagnosticSession == token)
+            diagLayer(token, window.madeiraHwnd, (unsigned)size.width, (unsigned)size.height, 0);
+        if (window.launchSession && window.launchSession == atomic_load(&csSession) && size.width >= 320 && size.height >= 200)
+            window.gameSubmitted = YES;
+    }
     if ([l isKindOfClass:[MadeiraWindowMetalLayer class]] && [(MadeiraWindowMetalLayer *)l madeiraWindowHidden]) return;
     if (madeira_proc_qos_note_present || madeira_fsr_note_present_size) {
         uint32_t w = 0, h = 0;
@@ -2254,6 +2755,8 @@ CAMetalLayer *winios_metal_layer_for_hwnd(void *hwnd) {
             CALayer *win = winios_layer_for(hwnd, true);
             MadeiraWindowMetalLayer *wml = [MadeiraWindowMetalLayer layer];
             wml.madeiraHwnd = (uintptr_t)hwnd;
+            wml.launchSession = atomic_load(&csSession);
+            wml.diagnosticSession = atomic_load(&diagSession);
             [wml madeiraSetWindowHidden:win.hidden];
             ml = wml;
             ml.anchorPoint = CGPointMake(0, 0);
@@ -2363,6 +2866,7 @@ void winios_window_frame(HWND hwnd, int x, int y, int w, int h, int visible,
     winios_request_game_size(hwnd, cw, ch);
     /* Here, not in the block below: the census asks win32u about the window,
      * which needs this Wine thread. No-op unless the app turned it on. */
+    if (atomic_load(&csSession) || atomic_load(&diagSession)) csWindow(hwnd, cx, cy, cw, ch, visible);
     winios_census_note_frame(hwnd, x, y, w, h, visible);
     winios_surface_stats_window(hwnd, w, h, visible);
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -2393,6 +2897,61 @@ void winios_window_frame(HWND hwnd, int x, int y, int w, int h, int visible,
         winios_swap_layer_note(key, "window frame");
         winios_game_cursor_refresh();
     });
+}
+
+int winios_cs2_poll(int manual, unsigned long long *identity) {
+    uint64_t session = atomic_load(&csSession);
+    if (!session || !NSThread.isMainThread || UIApplication.sharedApplication.applicationState != UIApplicationStateActive)
+        return 0;
+    for (NSNumber *key in g_metal_layers) {
+        MadeiraWindowMetalLayer *ml = (id)g_metal_layers[key];
+        if (![ml isKindOfClass:MadeiraWindowMetalLayer.class] || ml.launchSession != session ||
+            !ml.gameSubmitted) continue;
+        CALayer *win = g_layers[key];
+        BOOL attached = g_compositor_view.window && !g_compositor_view.hidden &&
+            win.superlayer == g_compositor_view.layer && !win.hidden && win.opacity > 0 &&
+            ml.superlayer == win && !ml.hidden && !ml.madeiraWindowHidden && ml.opacity > 0;
+        CGRect frame = attached ? [win convertRect:ml.frame toLayer:g_compositor_view.layer] : CGRectZero;
+        CGRect clip = CGRectIntersection(frame, g_compositor_view.bounds);
+        BOOL visible = attached && !CGRectIsEmpty(clip) && clip.size.width >= frame.size.width / 2 &&
+            clip.size.height >= frame.size.height / 2 && ml.drawableSize.width >= 320 && ml.drawableSize.height >= 200;
+        BOOL presented = ml.gamePresented;
+        double now = winios_now_mono();
+        uintptr_t hwnd = ml.madeiraHwnd;
+        struct cs2_startup job = {0};
+        int state = 0;
+        pthread_mutex_lock(&csLock);
+        for (unsigned i = 0; i < 16; i++) {
+            struct cs2_startup *s = &csWindows[i];
+            if (s->hwnd != hwnd || !hwnd || session != atomic_load(&csSession)) continue;
+            state = cs2_poll(s, now, 1, presented, visible, manual);
+            job = *s;
+            if (s->pending) atomic_store(&csPendingThread, s->tid);
+            break;
+        }
+        pthread_mutex_unlock(&csLock);
+        if (!state) continue;
+        if (identity) *identity = job.ticket;
+        if (job.usable && job.attempts && !ml.raised && attached && visible) {
+            // Wine supplied fresh client pixels via WindowPosChanged. Use
+            // its normal desktop input transform and keep MetalFX's output size.
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            winios_place_metal_layer(key);
+            [g_compositor_view.layer addSublayer:win];
+            [CATransaction commit];
+            winios_sync_metal_hidden(key, win);
+            winios_game_cursor_refresh();
+            ml.raised = YES;
+        }
+        unsigned check = ++ml.launchChecks;
+        if (check <= 5 || check == 12 || check == 30 || check == 60 || manual)
+            fprintf(stderr, "[cs2-window] layer hwnd=%p parked=%d visible=%d shown=%d pending=%d pt=%.0fx%.0f drawable-px=%.0fx%.0f state=%d\n",
+                    (HWND)hwnd, job.parked, visible, presented, job.pending, ml.bounds.size.width,
+                    ml.bounds.size.height, ml.drawableSize.width, ml.drawableSize.height, state);
+        return state == 1 && (!job.parked || job.manual || job.seen) ? 3 : state;
+    }
+    return 0;
 }
 
 int winios_window_has_visible_frame(unsigned long long hwnd) {
@@ -2898,6 +3457,12 @@ int winios_surface_present(HWND hwnd, int dx, int dy, int dw, int dh,
  * ============================================================ */
 
 static CALayer *g_cursor_layer;
+static BOOL desktopHidden;
+static void lookCursor(int mode) {
+    if (mode == lookOverride) return;
+    lookOverride = mode;
+    if (!g_comp_game) g_cursor_layer.hidden = mode < 0 ? desktopHidden : mode;
+}
 
 static UIImage *winios_cursor_image(void) {
     static UIImage *img;
@@ -2961,6 +3526,7 @@ static CGSize winios_cursor_pixel_size(void) {
 static void winios_forget_cursor_layer(void) {
     [g_cursor_layer removeFromSuperlayer];
     g_cursor_layer = nil;
+    desktopHidden = NO;
     g_cur_w = g_cur_h = g_cur_hx = g_cur_hy = 0;
     g_game_cursor_seen = NO;
     g_game_cursor_prog_hidden = NO;
@@ -2978,6 +3544,7 @@ static void winios_ensure_cursor_layer(void) {
     g_cursor_layer.bounds = CGRectMake(0, 0, img.size.width, img.size.height);
     g_cursor_layer.magnificationFilter = kCAFilterNearest;
     if (g_comp_game) g_cursor_layer.hidden = YES;   /* winios_game_cursor_refresh shows it */
+    else g_cursor_layer.hidden = lookOverride < 0 ? desktopHidden : lookOverride;
     [g_compositor_view.layer addSublayer:g_cursor_layer];
 }
 
@@ -3082,7 +3649,8 @@ void winios_cursor_show(int show) {
             winios_game_cursor_refresh();
             return;
         }
-        if (g_cursor_layer) g_cursor_layer.hidden = !show;
+        desktopHidden = !show;
+        if (g_cursor_layer) g_cursor_layer.hidden = lookOverride < 0 ? desktopHidden : lookOverride;
     });
 }
 

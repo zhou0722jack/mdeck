@@ -43,7 +43,11 @@ assert "bounds.width / client.width" in overlay and "bounds.height / client.heig
 assert "* kx" in overlay and "* ky" in overlay
 
 harness = r'''
+func L(_ s: String) -> String { s }
+struct UIScreen { static let main = UIScreen(); let scale: CGFloat = 1 }
+struct UIWindow { let screen = UIScreen.main }
 class UIView {
+    var window: UIWindow? = nil
     var bounds = CGRect(x: 0, y: 0, width: 1180, height: 820)
 }
 final class MetalBackedView: UIView {

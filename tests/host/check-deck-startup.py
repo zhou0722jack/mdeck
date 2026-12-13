@@ -521,6 +521,43 @@ import Foundation
             precondition(!launch.presented)
         }
         precondition(handoffs == [true, true, true, true, false, true])
+        for manual in [false, true] {
+            let previous = expected
+            launch.request(target: target, installer: false, kind: .steamGame, skipComponents: true) { expected = $0 }
+            launch.beginPreparation()
+            precondition(launch.sessionStarted(live, request: expected, at: fast))
+            launch.waitingStageShown(at: fast)
+            launch.observeCS2(request: previous, token: 9, state: 2, at: fast)
+            launch.observeCS2(request: expected, token: 7, state: 1, at: fast)
+            launch.observeCS2(request: expected, token: 7, state: 1, at: fast.addingTimeInterval(9))
+            precondition(launch.canRestoreGame && launch.slow && launch.phase == .waitingForFrame)
+            launch.showSession(request: previous)
+            precondition(launch.phase == .waitingForFrame)
+            if manual {
+                launch.showSession(request: expected)
+            } else {
+                for (t, id, state) in [(10,7,2), (11,8,2), (12,8,1), (13,8,2)] {
+                    launch.observeCS2(request: expected, token: UInt64(id), state: state,
+                                      at: fast.addingTimeInterval(Double(t)))
+                    precondition(launch.phase == .waitingForFrame)
+                }
+                launch.observeCS2(request: expected, token: 8, state: 2, at: fast.addingTimeInterval(14))
+            }
+            precondition(launch.phase == .revealing && handoffs.last == manual)
+            launch.completeReveal(launch.revealID!)
+        }
+        print("PASS: CS2 manual and automatic handoff, replaced windows, stale request and interrupted frame")
+        var watch = CS2ExitWatch()
+        let gamePath = "D:\\Game\\bin\\win64\\CS2.exe"
+        let running = "R\t0\t120.0\t" + gamePath
+        let ended = "E\t0\tc0000005\t0.3\t132.1\t" + gamePath
+        precondition(watch.check(ended, now: 100) == nil)
+        precondition(watch.check(running, now: 101) == nil)
+        precondition(watch.check("E\t0\tc0000005\t46.0\t1.0\t" + gamePath, now: 102) == nil)
+        precondition(watch.check(ended + "\nT", now: 103) == nil)
+        precondition(watch.check(ended + "\n" + running, now: 104) == nil)
+        precondition(watch.check(ended + "\nR\t0\t140.0\tSteam.exe", now: 105) == 0xc0000005)
+        print("PASS: 136 exit distinguished from a stalled or incomplete live session")
         for length: CGFloat in [150, 320, 744, 1024, 1366] {
             for fraction: Double in [-9, 0.92, 1.9, .nan, .infinity] {
                 let center = HUDLayout.axis(length, 48, 18, 6, fraction, -6)

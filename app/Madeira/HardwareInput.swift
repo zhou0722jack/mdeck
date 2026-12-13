@@ -661,6 +661,28 @@ enum AutoLock {
     }
 }
 
+/// Only the finger that began this stroke may move it. A lift discards
+/// both its origin and its sub-count remainder.
+struct CS2Swipe<ID: Hashable> {
+    private var finger: ID?
+    private var last = CGPoint(x: 0, y: 0)
+    private var carry = MotionCarry()
+    mutating func begin(_ id: ID, at point: CGPoint) {
+        guard finger == nil else { return }
+        finger = id
+        last = point
+        carry.reset()
+    }
+    mutating func move(_ id: ID, to point: CGPoint, gain: Double) -> (dx: Int32, dy: Int32) {
+        guard finger == id else { return (0, 0) }
+        defer { last = point }
+        return carry.add(Double(point.x - last.x), Double(point.y - last.y), gain: gain)
+    }
+    mutating func end(_ id: ID) {
+        if finger == id { finger = nil }
+    }
+}
+
 // MARK: - Device glue
 
 final class HardwareInput: ObservableObject {
@@ -747,6 +769,55 @@ final class HardwareInput: ObservableObject {
     /// The iOS system pointer is hidden and pinned, and GCMouse deltas keep
     /// arriving at the screen edges. See `PointerLock`.
     @Published private(set) var pointerLocked = false
+    private var lookTimer: Timer?
+    private(set) var lookEpoch: UInt32 = 0
+    private var motionEpoch: UInt32 = 0 // under motionLock
+    private var lookSession = false
+    var surfaceRelative: Bool { lookSession ? lookEpoch != 0 : InputSettings.shared.relative }
+    private var lookPaused = false
+
+    func cs2Session(_ enabled: Bool) {
+        guard enabled || lookSession else { return }
+        lookTimer?.invalidate()
+        lookTimer = nil
+        let wasActive = lookSession
+        lookSession = enabled && Self.enabled && Self.mouseRoutingEnabled
+        if wasActive { releaseAll("CS2 ended") }
+        winios_look_session(lookSession ? 1 : 0)
+        lookPaused = false
+        changeLook(0)
+        setPointerLocked(false, byUs: false, why: "session")
+        guard lookSession else { refreshFocus("CS2 end"); return }
+        let timer = Timer(timeInterval: 0.06, repeats: true) { [weak self] _ in
+            self?.refreshFocus("CS2")
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        lookTimer = timer
+        refreshFocus("CS2 start")
+    }
+
+    func cs2Choice(_ mode: Int32) {
+        guard lookSession else { return }
+        winios_look_choice(mode)
+        refreshFocus("CS2 choice")
+    }
+
+    func cs2MenuChanged() {
+        if lookSession { refreshFocus("CS2 menu") }
+    }
+
+    private func changeLook(_ epoch: UInt32) {
+        guard epoch != lookEpoch else { return }
+        lookEpoch = epoch
+        MainActor.assumeIsolated { MetalBackedView.keyboardTarget?.resetLookGesture() }
+        lastAbsolute = nil
+        motionLock.lock()
+        motionEpoch = epoch
+        if lookSession { route = .blocked }
+        carry.reset()
+        desktopCursorSynced = false
+        motionLock.unlock()
+    }
     /// iPhone: a mouse enumerated but nothing came out of it in 10 s. Raised
     /// once per session, dismissable, cleared the instant a delta lands.
     @Published private(set) var assistiveTouchHint = false
@@ -1034,11 +1105,20 @@ final class HardwareInput: ObservableObject {
         installTouchObserver()
         let base = computeBaseFocus()
         let keyboard = base && !typingElsewhere() && !libraryTypingOwnsKeys
+        if lookSession {
+            let library = LibraryModel.shared
+            let allowed = keyboard && !library.menu && !library.launching &&
+                !MainActor.assumeIsolated { DeckSteamLaunchPreparation.shared.presented } && Self.desktopMode
+            if !allowed && !lookPaused && !library.menu { winios_look_choice(0) }
+            lookPaused = !allowed
+            let auto = Self.autoLockEnabled && !Self.hiddenCursorAbsolute
+            changeLook(winios_look_poll(allowed ? 1 : 0, auto ? 1 : 0, gcDeltaSeen ? 1 : 0))
+        }
         // iPhone: the AssistiveTouch pointer's hover ends whenever it stops
         // against a screen edge, while GCMouse deltas keep coming; following
         // hover there dropped mouse-look at every edge. Clicks decide instead.
         let over = hoverSeen && !Self.isPhone ? pointerOver : clickFocus.onGame
-        let mouse = base && (!Self.focusEnabled || pointerLocked || over || !gameButtons.isEmpty)
+        let mouse = base && (lookEpoch != 0 || !Self.focusEnabled || pointerLocked || over || !gameButtons.isEmpty)
         baseFocused = base
         updateButtonPolling(active: Self.mouseRoutingEnabled && appActive && mouseConnected)
         if keyboard != keyboardFocused {
@@ -1275,8 +1355,9 @@ final class HardwareInput: ObservableObject {
             return
         }
         mouse.handlerQueue = mouseQueue
-        m.mouseMovedHandler = { [weak self] _, dx, dy in
-            self?.moved(Double(dx), Double(dy))
+        m.mouseMovedHandler = { [weak self] profile, dx, dy in
+            guard let self, !Self.mouseRoutingEnabled || self.rawProfiles.values.contains(where: { $0 === profile }) else { return }
+            self.moved(Double(dx), Double(dy))
         }
         if Self.mouseRoutingEnabled {
             let device = ObjectIdentifier(mouse)
@@ -1352,6 +1433,7 @@ final class HardwareInput: ObservableObject {
         // UIKit-less state is "no mouse".
         mouseConnected = !remaining.isEmpty || uikitSeen
         if remaining.isEmpty {
+            if lookSession { winios_look_choice(-1) }
             gcDeltaSeen = false
             gcButtonSeen = false
             attachedMice.removeAll()
@@ -1440,6 +1522,8 @@ final class HardwareInput: ObservableObject {
         var first = false, wake = false
         motionLock.lock()
         let r = route
+        let epoch = motionEpoch
+        let lookMove = epoch == 0 ? nil : carry.add(dx, -dy, gain: InputSettings.shared.sensMouse)
         if dx != 0 || dy != 0 {
             lastGCDeltaAt = now
             if !gcDeltaLive { gcDeltaLive = true; first = true }
@@ -1447,10 +1531,12 @@ final class HardwareInput: ObservableObject {
         }
         motionLock.unlock()
         // Post before the main hop: the delta is the thing with a deadline.
-        if r == .relative { postMotion(dx, -dy) }
+        if let lookMove { winios_look_move(epoch, lookMove.dx, lookMove.dy) }
+        else if r == .relative { postMotion(dx, -dy) }
         if first || wake {
             let isFirst = first
             DispatchQueue.main.async { [weak self] in
+                guard self?.attachedMice.isEmpty == false else { return }
                 if isFirst { self?.firstGCDelta() }
                 self?.setMouseInUse(true)
             }
@@ -1648,7 +1734,8 @@ final class HardwareInput: ObservableObject {
     // MARK: - route, drawn cursor and automatic lock
 
     private var cursorShownForRoute: Bool {
-        PointerPolicy.cursorShown(desktop: Self.desktopMode, directEnabled: Self.directCursorEnabled,
+        if lookSession { return lookEpoch == 0 }
+        return PointerPolicy.cursorShown(desktop: Self.desktopMode, directEnabled: Self.directCursorEnabled,
                                   reports: cursorState.reports, shown: cursorState.shown != 0,
                                   routingEnabled: Self.mouseRoutingEnabled, relative: InputSettings.shared.relative,
                                   hiddenAbsolute: Self.hiddenCursorAbsolute)
@@ -1657,6 +1744,11 @@ final class HardwareInput: ObservableObject {
     private func updateRoute() {
         let r = PointerPolicy.route(focused: mouseFocused, hover: hoverSeen, locked: pointerLocked,
                                     cursorShown: cursorShownForRoute, absoluteAllowed: Self.absoluteEnabled)
+        if lookSession && r == currentRoute {
+            motionLock.lock()
+            route = r
+            motionLock.unlock()
+        }
         if r != currentRoute {
             currentRoute = r
             if r != .absolute { lastAbsolute = nil }
@@ -1719,6 +1811,11 @@ final class HardwareInput: ObservableObject {
     }
 
     private func updateAutoLock() {
+        if lookSession {
+            let want = lookEpoch != 0 && baseFocused && mousePath == .gcmouse && Self.pointerLockAvailable
+            setPointerLocked(want, byUs: true, why: "CS2 capture")
+            return
+        }
         guard Self.autoLockEnabled, !Self.hiddenCursorAbsolute,
               (Self.mouseRoutingEnabled ? Self.directCursorEnabled : directCursorLive),
               Self.pointerLockAvailable, mousePath == .gcmouse else {
@@ -1934,6 +2031,14 @@ final class HardwareInput: ObservableObject {
         noteUIKitPointer()
         setMouseInUse(true)
         guard currentRoute == .relative else { return }
+        if lookEpoch != 0 {
+            motionLock.lock()
+            guard !gcDeltaLive else { motionLock.unlock(); return }
+            let d = carry.add(Double(dx), Double(dy), gain: InputSettings.shared.sensMouse)
+            motionLock.unlock()
+            winios_look_move(lookEpoch, d.dx, d.dy)
+            return
+        }
         postMotion(Double(dx), Double(dy))
     }
 
@@ -1976,6 +2081,10 @@ final class HardwareInput: ObservableObject {
     /// The lock button and Ctrl+Alt+P. Releasing an automatic lock keeps it
     /// off until the program's cursor next changes visibility.
     func togglePointerLock(why: String = "toggle") {
+        if lookSession {
+            cs2Choice(lookEpoch == 0 ? 1 : -1)
+            return
+        }
         if pointerLocked {
             if lockedByUs { autoLockSuppressed = true }
             setPointerLocked(false, byUs: false, why: why)

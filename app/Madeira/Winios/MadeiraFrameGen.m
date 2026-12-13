@@ -1,6 +1,7 @@
 // One GPU pipeline shared by all presentation APIs. No CPU waits on GPU work.
 #import "MadeiraFrameGen.h"
 #import "MadeiraFSR1.h"
+#import "CS2Diagnostics.h"
 #import <CoreVideo/CoreVideo.h>
 #import <MetalFX/MetalFX.h>
 #import <VideoToolbox/VideoToolbox.h>
@@ -16,6 +17,10 @@
 #include <unistd.h>
 
 // Both source files also link as standalone host executables.
+#if !TARGET_OS_IOS
+#define cs2_diag_token(layer) 0
+#define cs2_diag_fg(token, event, epoch, detail) ((void)(event), (void)(detail))
+#endif
 extern int madeira_fsr_take_deferred(id<MTLCommandBuffer>, MadeiraFSRDeferredUpscale *) __attribute__((weak));
 extern int madeira_fsr_has_deferred(id<MTLCommandBuffer>) __attribute__((weak));
 extern int madeira_fsr_is_upscaling_active(void) __attribute__((weak));
@@ -777,6 +782,8 @@ id<CAMetalDrawable> madeira_fg_acquire_offscreen_drawable(CAMetalLayer *layer) {
     }
     if (!tex) {
         pthread_mutex_unlock(&g_offscreen_mu);
+        uint64_t token = cs2_diag_token(layer);
+        if (token) cs2_diag_fg(token, CS2_TEXTURE_NIL, 0, 0);
         return nil;
     }
     g_offscreen_busy[pick] = true;
@@ -942,6 +949,7 @@ static inline void fg_atomic_store_double(_Atomic uint64_t *p, double v) {
     MadeiraFGDisplayLinkDriver *displayDriver;
 #endif
     __weak CAMetalLayer *layer;
+    uint64_t diagnosticSession;
     NSUInteger width, height, inWidth, inHeight, outWidth, outHeight, lumaStep;
     BOOL deferredUpscale;
     MTLPixelFormat format;
@@ -950,6 +958,17 @@ static inline void fg_atomic_store_double(_Atomic uint64_t *p, double v) {
     unsigned long long frames, generated, fast, slow, cap, nodraw;
 }
 @end
+
+static void noteFG(MadeiraFGState *s, enum cs2_fg_event event) {
+    if (s && s->diagnosticSession) cs2_diag_fg(s->diagnosticSession, event, s->epoch, s->fgMode);
+}
+
+static inline void noteCommandError(MadeiraFGState *s, id<MTLCommandBuffer> cb) {
+    if (!s->diagnosticSession || cb.status != MTLCommandBufferStatusError) return;
+    NSError *error = cb.error;
+    int code = [error.domain isEqualToString:MTLCommandBufferErrorDomain] ? (int)error.code : -1;
+    cs2_diag_fg(s->diagnosticSession, CS2_METAL_ERROR, s->epoch, code);
+}
 
 static void freeNV12Pool(MadeiraFGState *s) {
     if (!s) return;
@@ -1310,15 +1329,18 @@ void madeira_fg_release_memory(void) {
     MadeiraFGState *old = nil;
     pthread_mutex_lock(&g_fg_mu);
     old = g_fg;
+    noteFG(old, CS2_RELEASE_MEMORY);
     g_fg = nil;
     atomic_fetch_add(&g_epoch, 1);
     atomic_store(&g_pending_reset_history, 0);
     atomic_store_explicit(&g_gpu_meter_auto_fg, 0, memory_order_relaxed);
     atomic_store_explicit(&g_auto_active_submode, -1, memory_order_relaxed);
     atomic_store_explicit(&g_hud_fg_engine, MADEIRA_FG_ENGINE_OFF, memory_order_relaxed);
+    // Serialize disarm with setup. Otherwise a new state's first Present
+    // can re-arm the layer between unlock and clear and lose its binding.
+    clearOffscreenPool(YES);
     pthread_mutex_unlock(&g_fg_mu);
     syncGpuMeterEnabled();
-    clearOffscreenPool(YES);
     clearFallbackScaler();
     stopDisplayLink(old);
     releaseVTResources(old);
@@ -1380,6 +1402,7 @@ static void ensureMemoryWarningObserver(void) {
                         object:nil
                          queue:nil
                     usingBlock:^(__unused NSNotification *note) {
+            cs2_diag_pressure(3);
             madeira_fg_release_memory();
         }];
     });
@@ -1403,9 +1426,9 @@ void madeira_fg_reset_session(void) {
     atomic_store_explicit(&g_hud_fg_presented, 0, memory_order_relaxed);
     atomic_store_explicit(&g_hud_fg_generated, 0, memory_order_relaxed);
     atomic_store_explicit(&g_hud_fg_engine, MADEIRA_FG_ENGINE_OFF, memory_order_relaxed);
+    clearOffscreenPool(YES);
     pthread_mutex_unlock(&g_fg_mu);
     syncGpuMeterEnabled();
-    clearOffscreenPool(YES);
     clearFallbackScaler();
     stopDisplayLink(old);
     releaseVTResources(old);
@@ -1420,14 +1443,15 @@ void madeira_fg_set_live_enabled(int enabled) {
     old = g_fg;
     g_fg = nil;
     atomic_fetch_add(&g_epoch, 1);
+    noteFG(old, CS2_RELEASE_MODE);
     atomic_store(&g_pending_reset_history, 0);
     atomic_store_explicit(&g_gpu_meter_auto_fg, (modeVal == 5) ? 1 : 0, memory_order_relaxed);
     if (modeVal != 5) atomic_store_explicit(&g_auto_active_submode, -1, memory_order_relaxed);
     if (modeVal <= 0) atomic_store_explicit(&g_hud_fg_engine, MADEIRA_FG_ENGINE_OFF, memory_order_relaxed);
     NSArray<CAMetalLayer *> *layers = g_layers.allObjects;
+    clearOffscreenPool(!isAdaptiveMode(modeVal));
     pthread_mutex_unlock(&g_fg_mu);
     syncGpuMeterEnabled();
-    clearOffscreenPool(!isAdaptiveMode(modeVal));
     clearFallbackScaler();
     stopDisplayLink(old);
     releaseVTResources(old);
@@ -1499,6 +1523,7 @@ static id<MTLRenderPipelineState> nv12PresentPipeline(MadeiraFGState *s, MTLPixe
 static MadeiraFGState *setup(id<MTLCommandBuffer> cb, CAMetalLayer *layer, id<MTLTexture> src, int fgMode, unsigned epoch) {
     MadeiraFGState *s = [MadeiraFGState new];
     s->device = cb.device; s->queue = cb.commandQueue; s->layer = layer;
+    s->diagnosticSession = cs2_diag_token(layer);
     s->width = src.width; s->height = src.height; s->format = fgNonSrgbFormat(src.pixelFormat);
     s->outWidth = src.width; s->outHeight = src.height;
     s->inWidth = src.width; s->inHeight = src.height;
@@ -2347,6 +2372,7 @@ static void renderAdaptiveTickVT(MadeiraFGState *state, double sampleNow) {
     }
     atomic_fetch_add_explicit(&state->dispGpuInFlight, 1, memory_order_acq_rel);
     [dispCb addCompletedHandler:^(id<MTLCommandBuffer> finished) {
+        noteCommandError(state, finished);
         double us = (finished.GPUEndTime - finished.GPUStartTime) * 1e6;
         if (finished.status == MTLCommandBufferStatusCompleted && us > 0 && us < 100000) {
             uint64_t old = atomic_load_explicit(&state->dispGpuUsEma, memory_order_relaxed);
@@ -2531,6 +2557,7 @@ static void renderAdaptiveTickMfx(MadeiraFGState *state, double sampleNow) {
     }
     atomic_fetch_add_explicit(&state->dispGpuInFlight, 1, memory_order_acq_rel);
     [dispCb addCompletedHandler:^(id<MTLCommandBuffer> finished) {
+        noteCommandError(state, finished);
         double us = (finished.GPUEndTime - finished.GPUStartTime) * 1e6;
         if (finished.status == MTLCommandBufferStatusCompleted && us > 0 && us < 100000) {
             uint64_t old = atomic_load_explicit(&state->dispGpuUsEma, memory_order_relaxed);
@@ -2772,6 +2799,7 @@ static void renderAdaptiveTick(MadeiraFGState *state, double sampleNow) {
     }
     atomic_fetch_add_explicit(&state->dispGpuInFlight, 1, memory_order_acq_rel);
     [dispCb addCompletedHandler:^(id<MTLCommandBuffer> finished) {
+        noteCommandError(state, finished);
         double us = (finished.GPUEndTime - finished.GPUStartTime) * 1e6;
         if (finished.status == MTLCommandBufferStatusCompleted && us > 0 && us < 100000) {
             uint64_t old = atomic_load_explicit(&state->dispGpuUsEma, memory_order_relaxed);
@@ -3346,6 +3374,8 @@ static int presentAdaptiveLocked(MadeiraFGState *s, id<MTLCommandBuffer> cb, id<
     unsigned epoch = s->epoch;
     id<MTLCommandBuffer> readyCb = flowCb ?: cb;
     [readyCb addCompletedHandler:^(id<MTLCommandBuffer> finished) {
+        noteCommandError(state, finished);
+        if (cb != finished) noteCommandError(state, cb);
         // The GPU event orders ingest before flow; the producer's CPU completion
         // notification may lag behind this queue's notification.
         BOOL ok = (finished.status == MTLCommandBufferStatusCompleted &&
@@ -3713,6 +3743,7 @@ static int presentVT2xLocked(MadeiraFGState *s, id<MTLCommandBuffer> cb, id<CAMe
         id<MTLSharedEvent> ingestEvent = s->vtIngestEvent;
         [cb encodeSignalEvent:ingestEvent value:ingestVal];
         [cb addCompletedHandler:^(id<MTLCommandBuffer> finished) {
+            noteCommandError(completedState, finished);
             // CPU error-safety signal prevents vtQueue from ever deadlocking on vtIngestEvent.
             if (finished.status == MTLCommandBufferStatusError && ingestEvent.signaledValue < ingestVal)
                 ingestEvent.signaledValue = ingestVal;
@@ -3747,6 +3778,7 @@ static int presentVT2xLocked(MadeiraFGState *s, id<MTLCommandBuffer> cb, id<CAMe
         unsigned epoch = s->epoch;
         double vtSubmitWall = CACurrentMediaTime();
         [vtCb addCompletedHandler:^(id<MTLCommandBuffer> finished) {
+            noteCommandError(completedState, finished);
             if (decoupled && finished.status == MTLCommandBufferStatusError && doneEvent.signaledValue < doneVal)
                 doneEvent.signaledValue = doneVal;
             if (finished.status == MTLCommandBufferStatusCompleted) {
@@ -3959,9 +3991,15 @@ static int presentLocked(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable,
         g_fg->width != src.width || g_fg->height != src.height || g_fg->format != normFmt ||
         g_fg->deferredUpscale != (def != NULL) || g_fg->outWidth != outW || g_fg->outHeight != outH) {
         if (outOld) *outOld = g_fg;
+        noteFG(g_fg, CS2_REPLACE);
         clearOffscreenPool(NO); // setup re-arms only an actual Adaptive state.
         unsigned newEpoch = atomic_fetch_add(&g_epoch, 1) + 1;
         g_fg = setup(cb, layer, src, fgMode, newEpoch);
+        if (g_fg) noteFG(g_fg, CS2_SETUP);
+        else {
+            uint64_t token = cs2_diag_token(layer);
+            if (token) cs2_diag_fg(token, CS2_SETUP_FAILED, newEpoch, fgMode);
+        }
         if (g_fg) {
             g_fg->outWidth = outW;
             g_fg->outHeight = outH;
@@ -4009,6 +4047,7 @@ static int presentLocked(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable,
         unsigned epoch = atomic_load(&g_epoch);
         MadeiraFGState *completedState = s;
         [cb addCompletedHandler:^(id<MTLCommandBuffer> finished) {
+            noteCommandError(completedState, finished);
             if (finished.status == MTLCommandBufferStatusCompleted) {
                 double gStart = finished.GPUStartTime, gEnd = finished.GPUEndTime;
                 double gDur = gEnd - gStart;
@@ -4290,7 +4329,9 @@ int madeira_fg_hook_present(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawabl
     int result = 0;
     MadeiraFGState *released = nil;
     MadeiraFGState *replaced = nil;
+    enum cs2_fg_event releaseEvent = CS2_RELEASE_IDLE;
     if (!madeira_fg_hook_enabled()) {
+        releaseEvent = CS2_RELEASE_MODE;
         atomic_store_explicit(&g_hud_fg_engine, MADEIRA_FG_ENGINE_OFF, memory_order_relaxed);
         if (g_fg) {
             released = g_fg;
@@ -4316,15 +4357,16 @@ int madeira_fg_hook_present(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawabl
             atomic_store(&g_pending_reset_history, 0);
         }
     }
-    pthread_mutex_unlock(&g_fg_mu);
     if (released) {
+        noteFG(released, releaseEvent);
         if (released->fgMode == 5) {
             atomic_store_explicit(&g_gpu_meter_auto_fg, 0, memory_order_relaxed);
             atomic_store_explicit(&g_auto_active_submode, -1, memory_order_relaxed);
-            syncGpuMeterEnabled();
         }
         clearOffscreenPool(YES);
     }
+    pthread_mutex_unlock(&g_fg_mu);
+    if (released && released->fgMode == 5) syncGpuMeterEnabled();
     stopDisplayLink(replaced);
     stopDisplayLink(released);
     releaseVTResources(replaced);

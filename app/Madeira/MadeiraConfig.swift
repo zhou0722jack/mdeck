@@ -428,7 +428,13 @@ enum MadeiraConfig {
         let key: String
         let value: String
     }
-    static let defaultAdditions: [DefaultAddition] = []
+    static let defaultAdditions: [DefaultAddition] = [
+        .init(introducedIn: 151, scope: .global, key: "env.MADEIRA_CS2_DIAG", value: "0")
+    ]
+
+    static func cs2Diagnostics(steamClientAppID: Int?) -> Bool {
+        steamClientAppID == 730 && MadeiraConfig.get("env.MADEIRA_CS2_DIAG") == "1"
+    }
 
     #if !os(iOS) // Historical standalone fixtures only; the app installs one complete document.
     @discardableResult
@@ -628,6 +634,7 @@ enum MadeiraConfig {
         for (key, value) in runtimeDefaults { if let value { lines.append("\(key) = \(value)") } }
         lines.append(cpuDefaultsMarker)
         for (key, value) in cpuDefaults + cpuDefaultsSeedIfAbsent { lines.append("\(key) = \(value)") }
+        for item in defaultAdditions where item.scope == .global { lines.append("\(item.key) = \(item.value)") }
         return PerformanceLogSettings.text(lines.joined(separator: "\n"), enabled: false)
             + "\n[steam]\n" + steam + "\n[entry]\n# JSON values, e.g. fpsMode = 1\n[ui]\n"
     }

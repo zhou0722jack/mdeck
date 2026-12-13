@@ -1184,8 +1184,12 @@ final class LibraryModel: ObservableObject {
     }
     @Published var current: UUID?
     private var launchRequest: UUID?
+    private var csExitWatch: CS2ExitWatch?
+    private var csReportRequest: UUID?
     @Published var activeEntry: LibraryEntry?
-    @Published var menu = false
+    @Published var menu = false {
+        didSet { if oldValue != menu { HardwareInput.shared.cs2MenuChanged() } }
+    }
     @Published var performance = false
     @Published var liveLogs = false
     @Published var fpsMode = 1
@@ -1939,7 +1943,11 @@ final class LibraryModel: ObservableObject {
     /// Dock start): it is neither added to the library nor stamped as played.
     /// `dock`: the game a Madeira Dock start launches (DockStartScreen).
     func begin(_ entry: LibraryEntry, remember: Bool = true, dock: DockGame? = nil, request: UUID? = nil) {
+        winios_cs2_diag_end(0, 0)
         launchRequest = request
+        csExitWatch = entry.steamClientAppID == 730 ? CS2ExitWatch() : nil
+        HardwareInput.shared.cs2Session(csExitWatch != nil)
+        csReportRequest = nil
         menuButtonRect = .zero; performanceRect = .zero
         menuOwner = nil; performanceOwner = nil
         wine_exit_status_reset()
@@ -2007,6 +2015,31 @@ final class LibraryModel: ObservableObject {
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.poll() }
     }
     private func poll() {
+        if csExitWatch != nil { winios_cs2_diag_tick() }
+        if csExitWatch != nil, let request = launchRequest, csReportRequest == nil, !quitRequested {
+            csReportRequest = request
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                var bytes = [CChar](repeating: 0, count: 32768)
+                _ = madeira_child_report(&bytes, 32768)
+                let report = String(cString: bytes)
+                let now = ProcessInfo.processInfo.systemUptime
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.launchRequest == request, self.csReportRequest == request else { return }
+                    self.csReportRequest = nil
+                    guard !self.quitRequested, let status = self.csExitWatch?.check(report, now: now) else { return }
+                    self.csExitWatch = nil
+                    HardwareInput.shared.cs2Session(false)
+                    winios_cs2_diag_end(1, status)
+                    DeckSteamNativeFrames.end()
+                    let code = String(format: "0x%08X", status)
+                    LogStore.shared.log("[cs2-window] target exited status=\(code)")
+                    let message = status == 0 ? L("The game has closed.") : LF("CS2 exited (%@). Check the session log.", code)
+                    self.sessionMessage = message
+                    let loading = DeckSteamLaunchPreparation.shared
+                    if loading.requestID == request { loading.fail(message) }
+                }
+            }
+        }
         let dockStart = DockStartScreen.shared
         if dockStart.active {
             // A Dock start: the desktop's own frames (explorer, the host's console window)
@@ -2017,7 +2050,13 @@ final class LibraryModel: ObservableObject {
             let steamLoading = DeckSteamLaunchPreparation.shared
             TouchControlsHost.restore()
             guard let entry = activeEntry, steamLoading.presented else { return false }
-            if SteamClient.owns(entry) {
+            if SteamClient.owns(entry), entry.steamClientAppID == 730 {
+                if steamLoading.phase == .waitingForFrame && !steamLoading.closing {
+                    DeckSteamNativeFrames.pollCS2(steamLoading)
+                } else {
+                    DeckSteamNativeFrames.end()
+                }
+            } else if SteamClient.owns(entry) {
                 steamLoading.observe(DeckSteamNativeFrames.snapshot())
             } else {
                 let ready = entry.desktop == true
@@ -2092,8 +2131,10 @@ final class LibraryModel: ObservableObject {
     }
     @MainActor func revealSession(request: UUID, session: UUID, manual: Bool) -> Bool {
         guard current == session, let entry = activeEntry, entry.id == session,
+              entry.steamClientAppID != 730 || request == DeckSteamLaunchPreparation.shared.requestID,
               preparing == nil || preparing?.id == session,
               !launching || launchRequest == request else { return false }
+        if entry.steamClientAppID == 730 { DeckSteamNativeFrames.end() }
         if manual { showGameView(reason: "manual") }
         else if SteamClient.owns(entry) { showGameView(reason: "steam-target-first-frame") }
         else { showGameView(reason: entry.desktop == true ? "desktop-ready-frame" : "launch-target-first-frame") }
@@ -2160,6 +2201,8 @@ final class LibraryModel: ObservableObject {
     }
     func requestQuit() {
         LibraryKeyboard.hide()
+        winios_cs2_diag_end(0, 0)
+        HardwareInput.shared.cs2Session(false)
         quitRequested = true
         if quitRequestedAt == nil { quitRequestedAt = Date() }
         // Steam follows the ordinary session exit path.
@@ -2227,6 +2270,8 @@ final class LibraryModel: ObservableObject {
         sessionSettingsBase = try? entry.fields()
     }
     private func finish() {
+        HardwareInput.shared.cs2Session(false)
+        winios_cs2_diag_end(0, 0)
         madeira_config_end()
         if sawProcess, let next = steamRunRequest() { restartNotice = next }
         else if sawProcess, let report = exitReport() { error = report }
@@ -3678,10 +3723,25 @@ struct LibraryGroupedGames<LocalCell: View>: View {
 /// and swapchain allocation alone cannot finish an interactive Steam start.
 @MainActor enum DeckSteamNativeFrames {
     private static var active = false
-    static func begin() { active = true; winios_window_census_enable(1) }
+    private static var csRequest: UUID?
+    static func begin(appID: Int?, request: UUID) {
+        active = true
+        csRequest = appID == 730 ? request : nil
+        winios_window_census_enable(1)
+        winios_cs2_begin(csRequest == nil ? 0 : 1, MadeiraConfig.cs2Diagnostics(steamClientAppID: appID) ? 1 : 0)
+    }
+    static func pollCS2(_ launch: DeckSteamLaunchPreparation, manual: Bool = false) {
+        guard let csRequest, launch.requestID == csRequest, launch.phase == .waitingForFrame,
+              !launch.closing, launch.kind == .steamGame else { return }
+        var token: UInt64 = 0
+        let state = winios_cs2_poll(manual ? 1 : 0, &token)
+        launch.observeCS2(request: csRequest, token: token, state: Int(state))
+    }
     static func end() {
         guard active else { return }
         active = false
+        csRequest = nil
+        winios_cs2_begin(0, 0)
         winios_window_census_enable(0)
     }
     static func snapshot() -> [DeckSteamFrame] {
@@ -7801,6 +7861,7 @@ struct RuntimeMemorySyncSettings: View {
 
 struct LibraryPointerSettings: View {
     @ObservedObject private var input = InputSettings.shared
+    var camera = false
     /// Absolute, Relative or Touch; `touchMode` and `relative` stay mutually exclusive.
     private var mode: Binding<String> {
         Binding(get: { input.touchMode ? "touch" : (input.relative ? "relative" : "absolute") }, set: { value in
@@ -7809,12 +7870,14 @@ struct LibraryPointerSettings: View {
         })
     }
     var body: some View {
-        Picker("Pointer mode", selection: mode) {
+        if !camera {
+            Picker("Pointer mode", selection: mode) {
             Text("Absolute").tag("absolute"); Text("Relative").tag("relative"); Text("Touch").tag("touch")
-        }.pickerStyle(.segmented)
-        Text(input.touchMode ? L("Tap the screen to position and click. Hold and move to drag. Two fingers: right click or scroll.")
+            }.pickerStyle(.segmented)
+            Text(input.touchMode ? L("Tap the screen to position and click. Hold and move to drag. Two fingers: right click or scroll.")
              : (input.relative ? L("Drag to send relative mouse movement for mouse-look. Tap to click.") : L("Drag the pointer like a trackpad. Tap to click.")))
             .font(.caption).foregroundStyle(.secondary)
+        }
         // A Bluetooth or USB mouse does nothing on iPhone until AssistiveTouch
         // is on (iOS routes pointer devices only through it); nothing says so.
         if UIDevice.current.userInterfaceIdiom == .phone {
@@ -7822,7 +7885,12 @@ struct LibraryPointerSettings: View {
                 .font(.caption).foregroundStyle(.secondary)
         }
         LabeledContent("Touch sensitivity") {
-            DeckLiquidGlassSlider(value: input.relative ? $input.sensRel : $input.sensAbs, in: 0.1...8)
+            DeckLiquidGlassSlider(value: !camera && input.relative ? $input.sensRel : $input.sensAbs, in: 0.1...8)
+        }
+        if camera {
+            LabeledContent("Camera sensitivity") {
+                DeckLiquidGlassSlider(value: $input.sensRel, in: 0.1...8)
+            }
         }
     }
 }
@@ -8645,7 +8713,17 @@ struct LibraryHUD: View {
                 Button("Process core scheduler", systemImage: "cpu") { procQosPage = true }
                 Divider()
                 Text("Mouse & pointer").font(.headline)
-                LibraryPointerSettings()
+                if model.activeEntry?.steamClientAppID == 730 {
+                    Text("CS2 camera").font(.subheadline)
+                    HStack {
+                        Button("Capture camera") { HardwareInput.shared.cs2Choice(1); model.menu = false }
+                        Button("Release pointer") { HardwareInput.shared.cs2Choice(-1); model.menu = false }
+                        Button("Auto detect") { HardwareInput.shared.cs2Choice(0); model.menu = false }
+                    }.buttonStyle(.bordered).controlSize(.small)
+                    Text("If turning stops at an edge, capture after entering the match. Esc releases. Ctrl+Alt+P toggles capture. Return here to resume automatic detection.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                LibraryPointerSettings(camera: model.activeEntry?.steamClientAppID == 730)
                 Divider()
                 Toggle("Performance overlay", isOn: $model.performance)
                 if model.performance {
