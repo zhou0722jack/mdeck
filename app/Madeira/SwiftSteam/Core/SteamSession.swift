@@ -9,7 +9,7 @@
 
 import Foundation
 
-/// Manages the authenticated Steam session: login, heartbeat, reconnection, message routing.
+/// Manages the authenticated Steam session: on-demand login, heartbeat and message routing.
 @Observable
 @MainActor
 class SteamSession {
@@ -27,17 +27,20 @@ class SteamSession {
 
     // MARK: - Internal State
 
-    private let connection = SteamConnection()
+    private var connection = SteamConnection()
     let serverList = CMServerList()
     private var sessionID: Int32 = 0
     private var heartbeatInterval: Int32 = 30  // seconds
     private var heartbeatTask: Task<Void, Never>?
-    private var reconnectTask: Task<Void, Never>?
-    private var reconnectAttempts = 0
-    private let maxReconnectAttempts = 5
+    // All callers on this account wait for the same authenticated result.
+    private var flight: UUID?
+    private var attempt: UUID?
+    private var loginTask: Task<Void, Never>?
+    private var deadline: Task<Void, Never>?
+    private var waiters: [UUID: CheckedContinuation<Void, Error>] = [:]
+    private var abortLogon: ((Error) -> Void)?
+    private var retired = false
     private var idleDisconnectTask: Task<Void, Never>?
-    private var pendingLogonCancel: (() -> Void)?
-    private let automaticallyReconnect: Bool
     /// How long to stay connected after the last activity before auto-disconnecting (seconds)
     private let idleTimeout: TimeInterval = 60
     private var jobIDCounter: UInt64 = 0
@@ -57,122 +60,138 @@ class SteamSession {
     /// some CM servers.
     private static let preLogonSteamID: UInt64 = 76561197960265728
 
-    init(automaticallyReconnect: Bool = true) { self.automaticallyReconnect = automaticallyReconnect }
-
     // MARK: - Lifecycle
 
-    /// Connect and authenticate using stored tokens (auto-login)
-    func connectAndLogin(credentialsOverride: (accountName: String, refreshToken: String)? = nil) async throws {
-        guard !isSuspended else { throw SteamError.disconnected }
-        guard connectionState == .disconnected || connectionState == .reconnecting else { return }
-
-        connectionState = .connecting
-
-        do {
-            // Set up message and disconnect handlers
-            await connection.setMessageHandler { [weak self] data in
-                Task { @MainActor [weak self] in
-                    self?.handleMessage(data)
-                }
-            }
-            await connection.setDisconnectHandler { [weak self] error in
-                Task { @MainActor [weak self] in
-                    self?.handleDisconnect(error: error)
-                }
-            }
-
-            // Capture the license list Steam pushes right after logon.
-            // Registered before connecting so the handler can never miss it.
-            licenseListBox.reset()
-            registerHandler(for: .clientLicenseList) { [weak self] message in
-                guard let self else { return }
-                do {
-                    let list = try CMsgClientLicenseList.deserialize(from: message.body)
-                    let packageIDs = list.licenses.map { $0.packageID }
-                    SteamLog.trace("ClientLicenseList: parsed \(packageIDs.count) packages (body \(message.body.count)B, eresult=\(list.eresult))")
-                    self.licenseListBox.set(packageIDs)
-                } catch {
-                    SteamLog.trace("ClientLicenseList deserialize FAILED (body \(message.body.count)B): \(error)")
-                }
-            }
-
-            // Connect via WebSocket (wss://) — TLS handles encryption, no ChannelEncrypt needed
-            try await connection.connect()
-            connectionState = .connected
-
-            // Send ClientHello — required after channel encryption is established.
-            let helloData = SteamMessageCodec.encodeClientMessage(
-                eMsg: .clientHello,
-                body: CMsgClientHello().serialize(),
-                steamID: Self.preLogonSteamID,
-                sessionID: 0
-            )
-            try await connection.send(helloData)
-            SteamLog.trace("Sent ClientHello (\(helloData.count) bytes)")
-
-            // Try to log in with stored tokens, retrying up to 2 different servers on timeout/redirect
-            if let tokens = credentialsOverride ?? SteamSignIn.credentialsForDock() {
-                var lastError: Error = SteamError.connectionTimeout
-                var loggedIn = false
-                for attempt in 1...2 {
-                    do {
-                        if attempt > 1 {
-                            SteamLog.trace("Logon attempt \(attempt)/2 — reconnecting to different CM server")
-                            try await connection.reconnect()
-                            connectionState = .connected
-                            let helloRetry = SteamMessageCodec.encodeClientMessage(
-                                eMsg: .clientHello,
-                                body: CMsgClientHello().serialize(),
-                                steamID: Self.preLogonSteamID,
-                                sessionID: 0
-                            )
-                            try await connection.send(helloRetry)
-                            SteamLog.trace("Sent ClientHello to new server (attempt \(attempt))")
-                        }
-                        guard !isSuspended else { throw SteamError.disconnected }
-                        try await loginWithToken(accessToken: tokens.refreshToken, accountName: tokens.accountName)
-                        loggedIn = true
-                        break
-                    } catch SteamError.connectionFailed(let reason) where reason == "TryAnotherCM" {
-                        SteamLog.trace("TryAnotherCM on attempt \(attempt) — will try different server")
-                        lastError = SteamError.connectionFailed("TryAnotherCM")
-                    } catch SteamError.connectionTimeout {
-                        SteamLog.trace("Timeout on attempt \(attempt) — will try different server")
-                        lastError = SteamError.connectionTimeout
-                    }
-                }
-                if !loggedIn {
-                    throw lastError
-                }
-            }
-        } catch {
-            connectionState = .disconnected
-            throw error
-        }
+    func ensureConnected() async throws {
+        try await connectAndLogin()
     }
 
-    /// Connect on demand if not already connected/authenticated.
-    /// Call this before any operation that needs the CM connection.
-    func ensureConnected() async throws {
-        guard !isSuspended else { throw SteamError.disconnected }
-        guard connectionState != .authenticated else {
+    /// A verifier uses a separate session. Never join an unrelated override
+    /// to a login in progress or satisfy it from a previously logged-in socket.
+    func connectAndLogin(credentialsOverride: (accountName: String, refreshToken: String)? = nil) async throws {
+        try Task.checkCancellation()
+        guard !isSuspended, !retired else { throw SteamError.disconnected }
+        if credentialsOverride != nil && (flight != nil || connectionState != .disconnected) {
+            throw SteamError.disconnected
+        }
+        if flight == nil, connectionState == .authenticated, steamID != 0 {
             resetIdleTimer()
             return
         }
-        guard connectionState != .connecting else {
-            // Already connecting — wait briefly for it to finish
-            for _ in 0..<40 {
-                try await Task.sleep(nanoseconds: 500_000_000)
-                if connectionState == .authenticated { return }
-                if connectionState == .disconnected { break }
+        let socket = connection
+        let waiter = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                waiters[waiter] = continuation
+                guard flight == nil else {
+                    SteamLog.event("[steam-demand] cm=join")
+                    return
+                }
+                let id = UUID()
+                flight = id
+                connectionState = .connecting
+                SteamLog.event("[steam-demand] cm=connect")
+                deadline = Task { [weak self] in
+                    // Covers directory, socket, hello, both logons and CM failover.
+                    do { try await Task.sleep(nanoseconds: 65_000_000_000) } catch { return }
+                    guard let self, self.flight == id else { return }
+                    SteamLog.event("[steam-demand] cm=deadline")
+                    self.disconnect(reason: SteamError.connectionTimeout)
+                }
+                loginTask = Task {
+                    do {
+                        try await self.authenticate(id, override: credentialsOverride)
+                        guard self.flight == id else { return }
+                        guard self.connectionState == .authenticated, self.steamID != 0 else {
+                            throw SteamError.disconnected
+                        }
+                        SteamLog.event("[steam-demand] cm=ready")
+                        self.finishLogin(.success(()))
+                    } catch {
+                        guard self.flight == id else { return }
+                        SteamLog.event("[steam-demand] cm=failed")
+                        self.disconnect(reason: error)
+                    }
+                }
             }
-            if connectionState != .authenticated {
-                throw SteamError.connectionTimeout
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self, let removed = self.waiters.removeValue(forKey: waiter) else { return }
+                removed.resume(throwing: CancellationError())
+                if self.waiters.isEmpty { self.disconnect() }
             }
-            return
         }
-        try await connectAndLogin()
-        resetIdleTimer()
+        try Task.checkCancellation()
+        guard connection === socket, !isSuspended, !retired, connectionState == .authenticated, steamID != 0 else {
+            throw SteamError.disconnected
+        }
+    }
+
+    private func finishLogin(_ result: Result<Void, Error>) {
+        flight = nil
+        deadline?.cancel()
+        deadline = nil
+        loginTask = nil
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending.values { waiter.resume(with: result) }
+    }
+
+    private func authenticate(_ id: UUID, override: (accountName: String, refreshToken: String)?) async throws {
+        let socket = connection
+        func current() throws {
+            try Task.checkCancellation()
+            guard flight == id, !isSuspended, !retired else { throw SteamError.disconnected }
+        }
+        try current()
+        for number in 1...2 {
+            let generation = UUID()
+            attempt = generation
+            licenseListBox.reset()
+            connectionState = .connecting
+            if number == 1 { try await socket.connect() }
+            else { try await socket.reconnect() }
+            try current()
+            await socket.setMessageHandler { [weak self] data in
+                Task { @MainActor [weak self] in
+                    guard let self, self.attempt == generation else { return }
+                    self.handleMessage(data)
+                }
+            }
+            await socket.setDisconnectHandler { [weak self] error in
+                Task { @MainActor [weak self] in
+                    guard let self, self.attempt == generation else { return }
+                    self.handleDisconnect(error: error)
+                }
+            }
+            try current()
+            registerHandler(for: .clientLicenseList) { [weak self] message in
+                guard let self, self.attempt == generation else { return }
+                do {
+                    let list = try CMsgClientLicenseList.deserialize(from: message.body)
+                    self.licenseListBox.set(list.licenses.map { $0.packageID })
+                } catch {
+                    SteamLog.trace("ClientLicenseList deserialize failed")
+                }
+            }
+            connectionState = .connected
+            SteamLog.event("[steam-demand] cm=socket attempt=\(number)")
+            let hello = SteamMessageCodec.encodeClientMessage(eMsg: .clientHello, body: CMsgClientHello().serialize(),
+                                                             steamID: Self.preLogonSteamID, sessionID: 0)
+            try await socket.send(hello)
+            try current()
+            guard let tokens = override ?? SteamSignIn.credentialsForDock() else { throw SteamError.invalidCredentials }
+            do {
+                SteamLog.event("[steam-demand] cm=authenticate")
+                try await loginWithToken(accessToken: tokens.refreshToken, accountName: tokens.accountName)
+                return
+            } catch SteamError.connectionFailed(let reason) where number == 1 && reason == "TryAnotherCM" {
+                SteamLog.event("[steam-demand] cm=redirect")
+            } catch SteamError.connectionTimeout where number == 1 {
+                SteamLog.event("[steam-demand] cm=logon-timeout")
+            }
+            try current()
+        }
     }
 
     /// The owned package IDs from the license list Steam pushes after logon.
@@ -204,6 +223,7 @@ class SteamSession {
     /// always tears down so a half-connected session can still be cleaned
     /// up.
     func disconnectGracefully() async {
+        let socket = connection
         if connectionState == .authenticated {
             let logoffData = SteamMessageCodec.encodeClientMessage(
                 eMsg: .clientLogOff,
@@ -211,9 +231,10 @@ class SteamSession {
                 steamID: steamID,
                 sessionID: sessionID
             )
-            try? await connection.send(logoffData)
+            try? await socket.send(logoffData)
         }
-        disconnect()
+        if socket === connection { disconnect() }
+        await socket.disconnect()
     }
 
     /// Stops the session for the length of a game session: logs off, closes the
@@ -221,6 +242,7 @@ class SteamSession {
     /// and refuses to connect until `resume()`. A second logon for the same
     /// account would otherwise log one of the two out.
     func suspend() async {
+        let connection = self.connection
         isSuspended = true
         await disconnectGracefully()
         await connection.disconnect()
@@ -229,25 +251,12 @@ class SteamSession {
     func resume() { isSuspended = false }
 
     /// Log in using the refresh token from the auth flow.
-    /// Despite the field name, CM logon takes the client refresh token
-    /// (client + derive audiences). A web access token cannot replace it.
-    /// Single-resume guard for the logon continuation. The logon response,
-    /// ClientLoggedOff, the send-error path, and the 20s timeout can each reach
-    /// the continuation; without this the timeout double-resumed and crashed
-    /// (CheckedContinuation traps on a second resume). Exactly one resume wins.
-    private final class LogonResumeGuard: @unchecked Sendable {
-        private let lock = NSLock()
-        private var done = false
-        func claim() -> Bool {
-            lock.lock(); defer { lock.unlock() }
-            if done { return false }
-            done = true
-            return true
-        }
-    }
-
-    func loginWithToken(accessToken: String, accountName: String) async throws {
-        guard await connection.isConnected else {
+    /// NOTE: Despite the parameter name, CM logon requires the *refresh* token (audience: "renew"),
+    /// not the access token (audience: "web"). The CMsgClientLogon.access_token field accepts both,
+    /// but only the refresh token establishes a CM session.
+    private func loginWithToken(accessToken: String, accountName: String) async throws {
+        let socket = connection
+        guard await socket.isConnected, socket === connection, !Task.isCancelled else {
             throw SteamError.disconnected
         }
 
@@ -272,31 +281,27 @@ class SteamSession {
         // ClientLogonResponse (EMsg 5515) is NOT job-correlated — it's an unsolicited push.
         // Register a one-time handler that resolves the continuation when the response arrives.
         // Also handle legacy EMsg 751 (old CMsgClientLogOnResponse numbering).
-        let resumeOnce = LogonResumeGuard()
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            // All resume paths funnel through these so the continuation resumes
-            // at most once, even if a handler and the timeout fire together.
-            let resumeReturning: () -> Void = {
-                if resumeOnce.claim() { continuation.resume(returning: ()) }
-            }
-            let resumeThrowing: (Error) -> Void = { error in
-                if resumeOnce.claim() { continuation.resume(throwing: error) }
-            }
-
-            let cleanupHandlers = { [weak self] in
+            // All callbacks run on MainActor. Only the winning callback may
+            // remove handlers. A previous attempt's timer must be a no-op.
+            var done = false
+            var timer: Task<Void, Never>?
+            let claim = { [weak self] () -> Bool in
+                guard !done else { return false }
+                done = true
+                timer?.cancel()
+                self?.abortLogon = nil
                 self?.messageHandlers.removeValue(forKey: EMsg.clientLogonResponse.rawValue)
                 self?.messageHandlers.removeValue(forKey: 751)
                 self?.messageHandlers.removeValue(forKey: EMsg.clientLoggedOff.rawValue)
-                self?.pendingLogonCancel = nil
+                return true
             }
-            pendingLogonCancel = {
-                cleanupHandlers()
-                resumeThrowing(CancellationError())
+            let fail: (Error) -> Void = { error in
+                if claim() { continuation.resume(throwing: error) }
             }
-
+            abortLogon = fail
             let handleLogonResponse: (SteamMessageCodec.IncomingMessage) -> Void = { [weak self] message in
-                guard let self else { return }
-                cleanupHandlers()
+                guard let self, claim() else { return }
 
                 let eResultCode: UInt32
                 let heartbeatSecs: Int32
@@ -310,13 +315,13 @@ class SteamSession {
                         heartbeatSecs = logonResponse.heartbeatSeconds > 0 ? logonResponse.heartbeatSeconds : 30
                         outCellID = logonResponse.cellID
                     } catch {
-                        resumeThrowing(error)
+                        continuation.resume(throwing: error)
                         return
                     }
                 } else {
                     // EMsg 751: legacy non-protobuf format. Body = [4 bytes EResult as UInt32 LE][...]
                     guard message.body.count >= 4 else {
-                        resumeThrowing(SteamError.invalidMessage)
+                        continuation.resume(throwing: SteamError.invalidMessage)
                         return
                     }
                     eResultCode = message.body.withUnsafeBytes {
@@ -331,12 +336,12 @@ class SteamSession {
                 // TryAnotherCM (48): server is overloaded, need to connect to a different server
                 if eResultCode == EResult.tryAnotherCM.rawValue {
                     SteamLog.trace("Server says TryAnotherCM — will reconnect to different CM server")
-                    resumeThrowing(SteamError.connectionFailed("TryAnotherCM"))
+                    continuation.resume(throwing: SteamError.connectionFailed("TryAnotherCM"))
                     return
                 }
 
                 guard let result = EResult(rawValue: eResultCode), result.isSuccess else {
-                    resumeThrowing(SteamError.logonDenied(eResultCode))
+                    continuation.resume(throwing: SteamError.logonDenied(eResultCode))
                     return
                 }
 
@@ -352,65 +357,53 @@ class SteamSession {
                         await connection.disconnect()
                     }
                     SteamLog.trace("Logon completed during a game session: logged off again")
-                    resumeThrowing(SteamError.disconnected)
+                    continuation.resume(throwing: SteamError.disconnected)
                     return
                 }
 
+                guard message.header.steamid != 0 else {
+                    continuation.resume(throwing: SteamError.invalidMessage)
+                    return
+                }
                 self.steamID = message.header.steamid
                 self.sessionID = message.header.clientSessionid
                 self.heartbeatInterval = heartbeatSecs
                 self.cellID = outCellID
                 self.connectionState = .authenticated
-                self.reconnectAttempts = 0
                 SteamLog.trace("Authenticated")
                 self.startHeartbeat()
                 self.resetIdleTimer()
-                resumeReturning()
+                continuation.resume()
             }
 
             messageHandlers[EMsg.clientLogonResponse.rawValue] = handleLogonResponse
             messageHandlers[751] = handleLogonResponse  // Legacy EMsg numbering
 
-            // Also catch immediate rejection via ClientLoggedOff
             messageHandlers[EMsg.clientLoggedOff.rawValue] = { _ in
-                cleanupHandlers()
-                SteamLog.trace("Got ClientLoggedOff during logon")
-                resumeThrowing(SteamError.authenticationFailed("Server sent ClientLoggedOff during logon"))
+                fail(SteamError.authenticationFailed("Server sent ClientLoggedOff during logon"))
             }
-
             Task {
-                do {
-                    guard !isSuspended else { throw SteamError.disconnected }
-                    try await connection.send(logonData)
-                    SteamLog.trace("Sent ClientLogon, waiting for response")
-                } catch {
-                    cleanupHandlers()
-                    resumeThrowing(error)
-                }
+                guard !done else { return }
+                do { try await socket.send(logonData) }
+                catch { fail(error) }
             }
-
-            // 20-second timeout — if server doesn't respond after 20s, try different CM.
-            // The resume guard (not a messageHandlers TOCTOU check) is what prevents a
-            // double-resume if the logon response landed at the same moment.
-            Task {
-                try? await Task.sleep(nanoseconds: 20_000_000_000)
-                cleanupHandlers()
-                if resumeOnce.claim() {
-                    SteamLog.trace("ClientLogon timed out after 20s: no response from the server")
-                    continuation.resume(throwing: SteamError.connectionTimeout)
-                }
+            timer = Task {
+                do { try await Task.sleep(nanoseconds: 20_000_000_000) } catch { return }
+                fail(SteamError.connectionTimeout)
             }
         }
     }
 
-    /// Disconnect and clean up
-    func disconnect() {
-        pendingLogonCancel?()
-        pendingLogonCancel = nil
+    func disconnect() { disconnect(reason: SteamError.disconnected) }
+
+    private func disconnect(reason: Error) {
+        attempt = nil
+        loginTask?.cancel()
+        abortLogon?(reason)
+        finishLogin(.failure(reason))
+        licenseListBox.reset()
         heartbeatTask?.cancel()
         heartbeatTask = nil
-        reconnectTask?.cancel()
-        reconnectTask = nil
         idleDisconnectTask?.cancel()
         idleDisconnectTask = nil
 
@@ -424,11 +417,13 @@ class SteamSession {
         }
         pendingPICSJobs.removeAll()
 
-        Task {
-            await connection.disconnect()
-        }
-
+        // Detach before scheduling cleanup. Even an immediate retry gets
+        // its own transport and cannot be closed by the old task.
+        let socket = connection
+        connection = SteamConnection()
+        Task { await socket.disconnect() }
         connectionState = .disconnected
+        cellID = 0
         steamID = 0
         sessionID = 0
         SteamLog.trace("Session disconnected")
@@ -437,6 +432,7 @@ class SteamSession {
     /// Log off and disconnect. The stored sign-in is left alone: signing out
     /// goes through `SteamSignIn.signOut()`.
     func logoff() {
+        retired = true
         // Send logoff message (best-effort)
         if connectionState == .authenticated {
             let logoffData = SteamMessageCodec.encodeClientMessage(
@@ -445,7 +441,7 @@ class SteamSession {
                 steamID: steamID,
                 sessionID: sessionID
             )
-            Task {
+            Task { [connection] in
                 try? await connection.send(logoffData)
             }
         }
@@ -481,25 +477,33 @@ class SteamSession {
             jobID: jobID
         )
 
-        return try await withCheckedThrowingContinuation { continuation in
-            pendingJobs[jobID] = continuation
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                pendingJobs[jobID] = continuation
 
-            Task {
-                do {
-                    try await connection.send(data)
-                } catch {
-                    if pendingJobs.removeValue(forKey: jobID) != nil {
-                        continuation.resume(throwing: error)
+                Task { [connection] in
+                    do {
+                        guard pendingJobs[jobID] != nil else { return }
+                        try await connection.send(data)
+                    } catch {
+                        if pendingJobs.removeValue(forKey: jobID) != nil {
+                            continuation.resume(throwing: error)
+                        }
+                    }
+                }
+
+                // Timeout
+                Task {
+                    try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                    if let cont = pendingJobs.removeValue(forKey: jobID) {
+                        cont.resume(throwing: SteamError.connectionTimeout)
                     }
                 }
             }
-
-            // Timeout
-            Task {
-                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-                if let cont = pendingJobs.removeValue(forKey: jobID) {
-                    cont.resume(throwing: SteamError.connectionTimeout)
-                }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.pendingJobs.removeValue(forKey: jobID)?.resume(throwing: CancellationError())
             }
         }
     }
@@ -522,29 +526,37 @@ class SteamSession {
             jobID: jobID
         )
 
-        return try await withCheckedThrowingContinuation { continuation in
-            pendingPICSJobs[jobID] = PICSAccumulator(messages: [], continuation: continuation)
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                pendingPICSJobs[jobID] = PICSAccumulator(messages: [], continuation: continuation)
 
-            Task {
-                do {
-                    try await connection.send(data)
-                } catch {
-                    if pendingPICSJobs.removeValue(forKey: jobID) != nil {
-                        continuation.resume(throwing: error)
+                Task { [connection] in
+                    do {
+                        guard pendingPICSJobs[jobID] != nil else { return }
+                        try await connection.send(data)
+                    } catch {
+                        if pendingPICSJobs.removeValue(forKey: jobID) != nil {
+                            continuation.resume(throwing: error)
+                        }
+                    }
+                }
+
+                // Timeout — return partial results if any arrived, otherwise error
+                Task {
+                    try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                    if let acc = pendingPICSJobs.removeValue(forKey: jobID) {
+                        if acc.messages.isEmpty {
+                            acc.continuation.resume(throwing: SteamError.connectionTimeout)
+                        } else {
+                            acc.continuation.resume(returning: acc.messages)
+                        }
                     }
                 }
             }
-
-            // Timeout — return partial results if any arrived, otherwise error
-            Task {
-                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-                if let acc = pendingPICSJobs.removeValue(forKey: jobID) {
-                    if acc.messages.isEmpty {
-                        acc.continuation.resume(throwing: SteamError.connectionTimeout)
-                    } else {
-                        acc.continuation.resume(returning: acc.messages)
-                    }
-                }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.pendingPICSJobs.removeValue(forKey: jobID)?.continuation.resume(throwing: CancellationError())
             }
         }
     }
@@ -565,6 +577,18 @@ class SteamSession {
         body: Data,
         timeout: TimeInterval = 10
     ) async throws -> (eresult: Int32, body: Data) {
+        let response = try await serviceResponse(method: method, body: body, timeout: timeout)
+        return (response.header.eresult, response.body)
+    }
+
+    func callServiceMethodWithPresence(method: SteamServiceMethod, body: Data, timeout: TimeInterval) async throws
+        -> (eresult: Int32, hasEResult: Bool, body: Data) {
+        let response = try await serviceResponse(method: method, body: body, timeout: timeout)
+        return (response.header.eresult, response.header.hasEResult, response.body)
+    }
+
+    private func serviceResponse(method: SteamServiceMethod, body: Data, timeout: TimeInterval) async throws
+        -> SteamMessageCodec.IncomingMessage {
         resetIdleTimer()
         let jobID = nextJobID()
 
@@ -580,27 +604,41 @@ class SteamSession {
             body: body
         )
 
-        let response: SteamMessageCodec.IncomingMessage = try await withCheckedThrowingContinuation { continuation in
-            pendingJobs[jobID] = continuation
+        let response: SteamMessageCodec.IncomingMessage = try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                pendingJobs[jobID] = continuation
 
-            Task {
-                do {
-                    try await connection.send(data)
-                } catch {
-                    // disconnect(), the response or the timeout may have resumed it already.
+                Task {
+                    do {
+                        guard pendingJobs[jobID] != nil else { return }
+                        try await connection.send(data)
+                    } catch {
+                        // disconnect(), the response or the timeout may have resumed it already.
+                        if let cont = pendingJobs.removeValue(forKey: jobID) {
+                            cont.resume(throwing: error)
+                        }
+                    }
+                }
+
+                // Timeout
+                Task {
+                    try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
                     if let cont = pendingJobs.removeValue(forKey: jobID) {
-                        cont.resume(throwing: error)
+                        cont.resume(throwing: SteamError.connectionTimeout)
                     }
                 }
             }
-
-            // Timeout
-            Task {
-                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-                if let cont = pendingJobs.removeValue(forKey: jobID) {
-                    cont.resume(throwing: SteamError.connectionTimeout)
-                }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.pendingJobs.removeValue(forKey: jobID)?.resume(throwing: CancellationError())
             }
+        }
+        try Task.checkCancellation()
+        if method == .steamPipeServers {
+            guard response.rawEMsg == EMsg.serviceMethodResponse.rawValue,
+                  response.header.targetJobName.isEmpty || response.header.targetJobName == method.rawValue
+            else { throw SteamError.invalidMessage }
         }
 
         if response.header.eresult != 1 {
@@ -610,7 +648,7 @@ class SteamSession {
                 SteamLog.trace("\(method.rawValue) header eresult=\(response.header.eresult)")
             }
         }
-        return (response.header.eresult, response.body)
+        return response
     }
 
     /// A unified-service notification (a method that returns NoResponse):
@@ -672,7 +710,7 @@ class SteamSession {
         // Every received message, when tracing.
         SteamLog.trace("← \(Self.messageName(message.rawEMsg)) (\(message.body.count) bytes)" +
               (message.header.jobidTarget != UInt64.max ? " jobTarget=\(message.header.jobidTarget)" : "") +
-              (!message.header.targetJobName.isEmpty ? " method=\(message.header.targetJobName)" : ""))
+              (SteamServiceMethod(rawValue: message.header.targetJobName).map { " method=\($0.rawValue)" } ?? ""))
 
         // Handle multi-message containers
         if message.rawEMsg == EMsg.multi.rawValue {
@@ -812,52 +850,12 @@ class SteamSession {
         }
     }
 
-    // MARK: - Reconnection
-
     private func handleDisconnect(error: Error?) {
         guard connectionState != .disconnected else { return }
-
-        let wasAuthenticated = connectionState == .authenticated
-        connectionState = .reconnecting
-        heartbeatTask?.cancel()
-
-        SteamLog.trace("Connection lost\(error.map { ": \($0.localizedDescription)" } ?? "")")
-
-        if automaticallyReconnect && !isSuspended && wasAuthenticated && reconnectAttempts < maxReconnectAttempts {
-            attemptReconnect()
-        } else {
-            connectionState = .disconnected
-        }
+        SteamLog.event("[steam-demand] cm=lost")
+        // Release all pending jobs. The next explicit request reconnects.
+        disconnect(reason: error ?? SteamError.disconnected)
     }
-
-    private func attemptReconnect() {
-        reconnectTask = Task { [weak self] in
-            guard let self else { return }
-
-            // Exponential backoff: 1s, 2s, 4s, 8s, 16s
-            let delay = pow(2.0, Double(reconnectAttempts))
-            reconnectAttempts += 1
-
-            SteamLog.trace("Reconnecting in \(Int(delay))s (attempt \(reconnectAttempts)/\(maxReconnectAttempts))")
-            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-
-            guard !Task.isCancelled else { return }
-
-            do {
-                try await connectAndLogin()
-                SteamLog.trace("Reconnected successfully")
-            } catch {
-                SteamLog.trace("Reconnection failed: \(error)")
-                if reconnectAttempts < maxReconnectAttempts {
-                    attemptReconnect()
-                } else {
-                    connectionState = .disconnected
-                    SteamLog.trace("Max reconnection attempts reached")
-                }
-            }
-        }
-    }
-
 }
 
 extension SteamSession: SteamCMSession {}

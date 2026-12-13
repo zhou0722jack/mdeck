@@ -39,14 +39,11 @@ enum SteamLANSetting {
     static let hostKey = "madeira.steam.lanPeerHost"
     static let clientIDKey = "madeira.steam.lanClientID"
 
-    /// Off until turned on; on for an install that already had a PC address
-    /// (decided once, so clearing the address later does not turn it off).
+    /// A configured PC implies enabled only when the switch is absent.
     static var enabled: Bool {
         get {
-            if ConfigPreferences.standard.object(forKey: enabledKey) == nil {
-                ConfigPreferences.standard.set(!host.isEmpty, forKey: enabledKey)
-            }
-            return ConfigPreferences.standard.bool(forKey: enabledKey)
+            guard let value = ConfigPreferences.standard.object(forKey: enabledKey) else { return !host.isEmpty }
+            return value as? Bool ?? false
         }
         set { ConfigPreferences.standard.set(newValue, forKey: enabledKey) }
     }
@@ -64,7 +61,11 @@ enum SteamLANSetting {
         get { (ConfigPreferences.standard.string(forKey: hostKey) ?? "").trimmingCharacters(in: .whitespaces) }
         set {
             let value = newValue.trimmingCharacters(in: .whitespaces)
-            if value.isEmpty { ConfigPreferences.standard.removeObject(forKey: hostKey) }
+            if value.isEmpty {
+                // Preserve the inferred switch when the user clears a fixed address.
+                if !host.isEmpty && ConfigPreferences.standard.object(forKey: enabledKey) == nil { enabled = true }
+                ConfigPreferences.standard.removeObject(forKey: hostKey)
+            }
             else { ConfigPreferences.standard.set(value, forKey: hostKey) }
         }
     }

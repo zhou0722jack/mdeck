@@ -23,7 +23,7 @@ private final class SteamWebSocketDelegate: NSObject, URLSessionWebSocketDelegat
     ) {
         // This is the ground truth — what protocol the server actually agreed to.
         // If nil, the server did not echo "steamdataport" in its 101 response.
-        SteamLog.trace("WS handshake complete — server protocol: \(`protocol` ?? "(none, server did not echo)")")
+        SteamLog.trace("WS handshake complete — steamdataport=\(`protocol` == "steamdataport" ? 1 : 0)")
     }
 
     func urlSession(
@@ -32,8 +32,7 @@ private final class SteamWebSocketDelegate: NSObject, URLSessionWebSocketDelegat
         didCloseWith closeCode: URLSessionWebSocketTask.CloseCode,
         reason: Data?
     ) {
-        let reasonStr = reason.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-        SteamLog.trace("WS server closed — code: \(closeCode.rawValue) reason: \"\(reasonStr)\"")
+        SteamLog.trace("WS server closed — code: \(closeCode.rawValue)")
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
@@ -113,7 +112,7 @@ actor SteamConnection {
 
     private func connect(to server: CMServerList.CMServer) async throws {
         currentEndpoint = server.endpoint
-        SteamLog.trace("Connecting to CM: \(server.url)")
+        SteamLog.trace("Connecting to CM")
 
         // Build a custom URLSession with our delegate so we can observe the WS handshake.
         // The delegate tells us what protocol the server actually negotiated.
@@ -164,7 +163,7 @@ actor SteamConnection {
         case .success(let message):
             switch message {
             case .data(let data): messageHandler?(data)
-            case .string(let text): SteamLog.trace(LF("unexpected text frame (%@ bytes)", String(describing: (text.utf8.count))))
+            case .string(let text): SteamLog.trace("unexpected text frame (\(text.utf8.count) bytes)")
             @unknown default: break
             }
             scheduleReceive(task)
@@ -214,8 +213,8 @@ actor SteamConnection {
         let endpoint = currentEndpoint
         clearTransport()
         currentEndpoint = endpoint // reconnect() must still mark the disconnected CM as failed
-        if let error {
-            SteamLog.trace("Connection lost: \(error.localizedDescription)")
+        if error != nil {
+            SteamLog.trace("Connection lost")
         } else {
             SteamLog.trace("Connection closed cleanly")
         }

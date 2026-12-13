@@ -310,11 +310,14 @@ assert 'Self.xboxDefault' in function(presets, 'var defaultPending: Bool {'), 't
 
 model = content[content.index('final class TouchControlsModel'):content.index('/// Click-through EXCEPT')]
 assert 'ControlPresetsModel.shared.editingEnded(baseline: editBaseline, zoneBaseline: editZoneBaseline)' in model
-assert 'needsDefaultLayout = !FileManager.default.fileExists(atPath: Self.url.path)' in model, 'default only without a file'
+assert 'needsDefaultLayout = ConfigPreferences.standard.data("controls") == nil' in model
+fallback = function(model, 'func showDefaultLayout(')
+assert fallback.index('loading = true') < fallback.index('controls = layout') < fallback.index('layoutID = id') < fallback.index('loading = false')
 assert 'var layout: String?' in model, 'older controls files still decode'
 ended = function(presets, 'func editingEnded(baseline: [TouchControl], zoneBaseline: [GestureZone]) {')
 assert ended.index('guard Self.enabled else { return }') < ended.index('s.overwrite(id: id'), 'write-back is switchable'
 default = function(presets, 'func applyDefaultIfNeeded(screen: ControlPresetScreen) {')
+assert 'm.showDefaultLayout(' in default and 'load(' not in default and 'zones =' not in default
 assert 'm.controls.isEmpty' in default and 'm.needsDefaultLayout = false' in default, 'applied once, never over controls'
 assert 'Self.touchPad' in function(presets, 'var defaultPending: Bool {'), 'no controller default without touch XInput'
 overlay = function(content, 'struct TouchControlsOverlay: View {')

@@ -135,6 +135,11 @@ struct ProtobufDecoder {
 
     var isAtEnd: Bool { offset >= data.count }
 
+    mutating func advanceChecked(_ length: Int) throws {
+        guard length >= 0, length <= data.count - offset else { throw SteamError.invalidMessage }
+        offset += length
+    }
+
     mutating func readVarint() throws -> UInt64 {
         var result: UInt64 = 0
         var shift: UInt64 = 0
@@ -147,10 +152,10 @@ struct ProtobufDecoder {
             }
             shift += 7
             if shift >= 64 {
-                throw SteamError.protobufError(L("Varint too long"))
+                throw SteamError.protobufError("Varint too long")
             }
         }
-        throw SteamError.protobufError(L("Unexpected end of data reading varint"))
+        throw SteamError.protobufError("Unexpected end of data reading varint")
     }
 
     mutating func readTag() throws -> (fieldNumber: UInt32, wireType: ProtoWireType)? {
@@ -158,9 +163,13 @@ struct ProtobufDecoder {
         let tag = try readVarint()
         let wireTypeRaw = UInt8(tag & 0x7)
         guard let wireType = ProtoWireType(rawValue: wireTypeRaw) else {
-            throw SteamError.protobufError(LF("Unknown wire type: %@", String(describing: (wireTypeRaw))))
+            throw SteamError.protobufError("Unknown wire type: \(wireTypeRaw)")
         }
-        return (fieldNumber: UInt32(tag >> 3), wireType: wireType)
+        // Tags come from the network: a field number past 32 bits must throw, not trap.
+        guard let fieldNumber = UInt32(exactly: tag >> 3) else {
+            throw SteamError.protobufError("Field number out of range")
+        }
+        return (fieldNumber: fieldNumber, wireType: wireType)
     }
 
     /// A length prefix, checked against the bytes that remain. Lengths come
@@ -168,7 +177,7 @@ struct ProtobufDecoder {
     mutating func readLength() throws -> Int {
         let length = try readVarint()
         guard length <= UInt64(data.count - offset) else {
-            throw SteamError.protobufError(L("Length past end of data"))
+            throw SteamError.protobufError("Length past end of data")
         }
         return Int(length)
     }
@@ -176,7 +185,7 @@ struct ProtobufDecoder {
     mutating func readBytes() throws -> Data {
         let length = try readLength()
         guard offset + length <= data.count else {
-            throw SteamError.protobufError(L("Unexpected end of data reading bytes"))
+            throw SteamError.protobufError("Unexpected end of data reading bytes")
         }
         let bytes = data[offset..<offset + length]
         offset += length
@@ -186,14 +195,14 @@ struct ProtobufDecoder {
     mutating func readString() throws -> String {
         let bytes = try readBytes()
         guard let str = String(data: bytes, encoding: .utf8) else {
-            throw SteamError.protobufError(L("Invalid UTF-8 string"))
+            throw SteamError.protobufError("Invalid UTF-8 string")
         }
         return str
     }
 
     mutating func readFixed32() throws -> UInt32 {
         guard offset + 4 <= data.count else {
-            throw SteamError.protobufError(L("Unexpected end of data reading fixed32"))
+            throw SteamError.protobufError("Unexpected end of data reading fixed32")
         }
         let value = data[offset..<offset + 4].withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }
         offset += 4
@@ -202,7 +211,7 @@ struct ProtobufDecoder {
 
     mutating func readFixed64() throws -> UInt64 {
         guard offset + 8 <= data.count else {
-            throw SteamError.protobufError(L("Unexpected end of data reading fixed64"))
+            throw SteamError.protobufError("Unexpected end of data reading fixed64")
         }
         let value = data[offset..<offset + 8].withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }
         offset += 8
@@ -221,7 +230,7 @@ struct ProtobufDecoder {
             offset += 4
         }
         guard offset <= data.count else {
-            throw SteamError.protobufError(L("Skip went past end of data"))
+            throw SteamError.protobufError("Skip went past end of data")
         }
     }
 }
@@ -236,6 +245,8 @@ struct CMsgProtoBufHeader {
     var jobidTarget: UInt64 = UInt64.max
     var targetJobName: String = ""
     var eresult: Int32 = 0
+    // Receive-only metadata. Preserve the historical zero default and encoding.
+    private(set) var hasEResult = false
 
     func serialize() -> Data {
         var encoder = ProtobufEncoder()
@@ -267,7 +278,9 @@ struct CMsgProtoBufHeader {
             case 10: header.jobidSource = try decoder.readFixed64()
             case 11: header.jobidTarget = try decoder.readFixed64()
             case 12: header.targetJobName = try decoder.readString()
-            case 13: header.eresult = Int32(truncatingIfNeeded: try decoder.readVarint())
+            case 13:
+                header.eresult = Int32(truncatingIfNeeded: try decoder.readVarint())
+                header.hasEResult = true
             default: try decoder.skip(wireType: tag.wireType)
             }
         }

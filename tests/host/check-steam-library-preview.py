@@ -34,6 +34,10 @@ final class DeckSteamLaunchPreparation {
     static let shared = DeckSteamLaunchPreparation()
     func recordLaunchOrigin(_ rect: CGRect) {}
 }
+final class LibraryCoverCache {
+    static let shared = LibraryCoverCache()
+    func requestArtwork(_ appID: Int, backdrop: Bool) {}
+}
 struct SteamGameArtwork: View { let appID: Int; var backdrop = false; var body: some View { Color.gray } }
 struct SteamDownloadStatus: View { let download: SteamOwnedLibrary.Download; var body: some View { Color.clear } }
 struct LibraryDetail: View { let entry: LibraryEntry; let play: (LibraryEntry) -> Void; var body: some View { Color.clear } }
@@ -53,9 +57,33 @@ enum LaunchArgumentText { static func valid(_ text: String) -> Bool { true } }
 '''
 main = r'''
 import Foundation
+final class Intercept: URLProtocol {
+    static var calls = 0
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        Self.calls += 1
+        client?.urlProtocol(self, didFailWithError: URLError(.timedOut))
+    }
+    override func stopLoading() {}
+}
 @main struct Check {
-    static func main() throws {
+    static func main() async throws {
+        URLCache.shared = URLCache(memoryCapacity: 2_000_000, diskCapacity: 0, diskPath: nil)
+        precondition(URLProtocol.registerClass(Intercept.self))
         let data = Data(#"{"570":{"success":true,"data":{"short_description":"<b>你好</b> &amp; Steam","developers":["Valve"],"publishers":["Valve"],"screenshots":[{"path_full":"https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/570/test.jpg"},{"path_full":"http://shared.fastly.steamstatic.com/x.jpg"},{"path_full":"https://steamstatic.com.evil.example/x.jpg"}]}}}"#.utf8)
+        do { _ = try await SteamStorePreview.load(appID:570); preconditionFailure("cold preview") }
+        catch { precondition(Intercept.calls == 0) }
+        let url = URL(string:"https://store.steampowered.com/api/appdetails?appids=570&l=schinese&filters=basic,screenshots")!
+        var request = URLRequest(url:url)
+        request.setValue("application/json",forHTTPHeaderField:"Accept")
+        let reply = HTTPURLResponse(url:url,statusCode:200,httpVersion:"HTTP/1.1",headerFields:nil)!
+        URLCache.shared.storeCachedResponse(CachedURLResponse(response:reply,data:data),for:request)
+        let local = try await SteamStorePreview.load(appID:570)
+        precondition(Intercept.calls == 0 && local.summary == "你好 & Steam")
+        do { _ = try await SteamStorePreview.load(appID:570,refresh:true); preconditionFailure("manual") }
+        catch { precondition(Intercept.calls == 1) }
+        print("PASS: production preview cache miss/hit HTTP=0, explicit load HTTP=1 intercepted locally")
         let preview = try SteamStorePreview.decode(data, appID: 570)
         precondition(preview.summary == "你好 & Steam" && preview.screenshots.count == 1)
         precondition(preview.developers == ["Valve"])
@@ -85,9 +113,9 @@ with tempfile.TemporaryDirectory(prefix='mdeck-library-preview-') as tmp:
     subprocess.run(['xcrun', 'swiftc', '-parse-as-library', str(dependencies), str(model), str(check), '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
     settings_file = folder / 'Settings.swift'
-    settings_file.write_text('import SwiftUI\n' + settings)
+    settings_file.write_text((APP / 'MadeiraApp.swift').read_text().split('\n@main')[0] + '\n' + settings)
     sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
     subprocess.run(['xcrun', 'swiftc', '-typecheck', '-sdk', sdk, '-target', 'arm64-apple-ios18.0',
-                    str(dependencies), str(APP / 'SteamLibraryPreview.swift'), str(settings_file)], check=True)
+                    str(dependencies), str(APP / 'SteamLibraryPreview.swift'), str(APP / 'MadeiraConfig.swift'), str(settings_file)], check=True)
 print('PASS: native Steam preview, screenshot sheet and global launch controls typecheck against iOS SDK')
 print('No network requests, Wine, IPA build or device execution.')

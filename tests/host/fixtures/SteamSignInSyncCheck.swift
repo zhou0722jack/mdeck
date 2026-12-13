@@ -83,7 +83,7 @@ enum SteamConnectionState { case disconnected, authenticated }
     var connectionState = SteamConnectionState.disconnected
     private var suspended = false
     private var ownsWait = false
-    init(automaticallyReconnect: Bool = true) { precondition(!automaticallyReconnect) }
+    init() {}
     func connectAndLogin(credentialsOverride: (accountName: String, refreshToken: String)? = nil) async throws {
         ownsWait = CMVerifierFixture.mode == .hold
         defer { ownsWait = false }
@@ -227,8 +227,15 @@ extension SteamClientSignInSync {
         precondition(SteamClientPendingStore.values.count == 1 && CMVerifierFixture.calls == 0)
         current.testDispose(); UIApplication.shared.applicationState = .active
         current = SteamClientSignInSync(); sync = current; current.start(); await settle()
-        precondition(current.phase == .synced && SteamSignIn.saved != nil)
-        print("PASS: a protected pending transfer survives app restart and validates without launching Windows again")
+        NotificationCenter.default.post(name: UIApplication.didBecomeActiveNotification, object: nil)
+        await settle()
+        precondition(current.hasPendingAuthorization && CMVerifierFixture.calls == 0 && SteamSignIn.saved == nil)
+        let resumedClient = root.appendingPathComponent(SteamClient.clientDirectory + "/Steam.exe")
+        try Data([0x4d, 0x5a]).write(to: resumedClient)
+        current.rereadInstalledSignIn(); await settle()
+        precondition(current.phase == .synced && SteamSignIn.saved != nil && CMVerifierFixture.calls == 1)
+        try FileManager.default.removeItem(at: resumedClient)
+        print("PASS: a protected pending transfer survives app restart and validates only on explicit reread after restart")
 
         current = fresh(); SteamSignIn.canStore = false
         let old = token(label: "older_native_fixture"); SteamSignIn.saved = ("fixture_user", old, "")
@@ -352,12 +359,16 @@ extension SteamClientSignInSync {
         let loading = Task { await library.refreshLibrary(interactive: false) }
         await settle(); precondition(library.fetcher.waiting != nil)
         SteamSignIn.saved = ("new_fixture", "", "")
+        let oldFetcher = library.fetcher, oldSession = library.session, oldDownload = library.downloader
         library.testAccountChanged()
-        library.fetcher.waiting?.resume(returning: [.init(appID: 1, name: "old fixture")])
-        library.fetcher.waiting = nil
+        oldFetcher.waiting?.resume(returning: [.init(appID: 1, name: "old fixture")])
+        oldFetcher.waiting = nil
         await loading.value; await settle()
         precondition(library.owned.map(\.name) == ["new fixture"] && library.writes == [["new fixture"]])
-        precondition(library.session.logoffs == 1 && library.paused == [1] && library.resumeAfterSession.isEmpty)
+        precondition(library.downloader !== oldDownload && library.fetcher !== oldFetcher && library.session !== oldSession)
+        precondition(library.downloader.session === library.session && library.resumeAfterBackgroundIDs.isEmpty)
+        precondition(AccountLibraryCheck.SteamWorkshopModel.shared.stops == 1)
+        precondition(oldSession.logoffs == 1 && library.paused == [1] && library.resumeAfterSession.isEmpty)
         print("PASS: an old account's delayed library response cannot enter the new account's library or cache")
         precondition(SteamOwnedLibrary.shared.leases == 0)
     }

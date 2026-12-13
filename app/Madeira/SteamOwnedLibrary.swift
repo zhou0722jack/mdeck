@@ -37,7 +37,7 @@ struct SteamOwnedGame: Codable, Identifiable, Hashable, Sendable {
     var headerImage: String?
     var parentID: Int?
     /// Steam's launch configuration, for "Start with: The game" (SteamDirectStart);
-    /// nil in older caches, which then ask Steam once (SteamOwnedLibrary.launchOptions).
+    /// nil in older caches until a manual refresh or an explicit launch.
     var launches: [SteamLaunchOption]?
     /// Steam API language names the game supports and those it has language
     /// depots for (SteamAppInfo.languages, DepotInfo.language); nil in older caches.
@@ -312,6 +312,8 @@ final class SteamOwnedLibrary: ObservableObject {
         enum State: Equatable { case queued, active, paused, failed(String) }
         var state: State
         var progress = SteamDownloadProgress()
+        var stage: String?
+        var latest = false
     }
     @Published private(set) var downloads: [Int: Download] = [:]
     private var queue: [Int] = []
@@ -321,16 +323,16 @@ final class SteamOwnedLibrary: ObservableObject {
     private var resumeAfterSession = Set<Int>()
     /// Downloads paused because iOS ended Madeira's background time.
     private var resumeAfterBackgroundIDs = Set<Int>()
+    private var restartAfterPause: Int?
 
-    private let session = SteamSession()
-    var downloadCell: UInt32 { session.cellID }
+    private var session = SteamSession()
     /// The app's connection is closed while a game session (or Madeira Dock) holds the account.
-    private lazy var gate = SteamConnectionGate(close: { [session] in await session.suspend() },
-                                                reopen: { [session] in session.resume() })
+    private lazy var gate = SteamConnectionGate(close: { [weak self] in await self?.session.suspend() },
+                                                reopen: { [weak self] in self?.session.resume() })
     private lazy var fetcher = SteamLibraryFetcher(session: session)
     private lazy var downloader = DepotDownloader(session: session)
     private var started = false
-    private var lastLibraryRefreshAttempt: Date?
+    private var refreshAfterSignIn = false
     /// Which account the cached list belongs to: a SHA-256 of the account name,
     /// so the cache file holds no name.
     private var cachedAccount: String?
@@ -356,6 +358,7 @@ final class SteamOwnedLibrary: ObservableObject {
     private var targets: [Int: String] = (UserDefaults.standard.dictionary(forKey: "steam-install-targets") as? [String: String] ?? [:])
         .reduce(into: [:]) { if let id = Int($1.key) { $0[id] = $1.value } }
     private func setTarget(_ appID: Int, _ library: String?) {
+        if let old = targets[appID], old != library { forgetInstall(appID) }
         targets[appID] = library
         UserDefaults.standard.set(Dictionary(uniqueKeysWithValues: targets.map { (String($0.key), $0.value) }), forKey: Self.targetsKey)
     }
@@ -373,8 +376,9 @@ final class SteamOwnedLibrary: ObservableObject {
 
     // MARK: Lifecycle
 
-    /// Called when the library shows the Steam section. Reads the cached list
-    /// and refreshes it when it is older than six hours; once per app run.
+    private struct PlaytimeCache: Codable { let account: String; let entries: [Int: SteamPlaytime] }
+
+    /// Startup and scene activation have no network side effects.
     func start() {
         guard Self.enabled, !started else { return }
         started = true
@@ -385,63 +389,91 @@ final class SteamOwnedLibrary: ObservableObject {
         signedIn = SteamSignIn.isSignedIn
         if signedIn { loadCaches() }
         SteamLog.event("[steam-library] start signed-in=\(signedIn ? 1 : 0) cached=\(owned.count)")
-        if signedIn { refreshIfStale() }
-    }
-
-    private func refreshIfStale() {
-        if Date().timeIntervalSince(libraryUpdated ?? .distantPast) > 6 * 3600 {
-            refreshAfterForeground()
-        } else {
-            Task { await refreshPlaytime() }   // playtime changes more often than the library
-        }
-    }
-
-    /// An offline first load stays eligible when the app returns to the foreground.
-    /// Reserve the attempt before scheduling it, so repeated activation callbacks
-    /// cannot queue more requests while the first task is waiting to run.
-    func refreshAfterForeground() {
-        guard Self.enabled, signedIn, !refreshing, !inSession else { return }
-        let now = Date()
-        guard now.timeIntervalSince(libraryUpdated ?? .distantPast) > 6 * 3600,
-              now.timeIntervalSince(lastLibraryRefreshAttempt ?? .distantPast) >= 60 else { return }
-        lastLibraryRefreshAttempt = now
-        Task { await refreshLibrary(interactive: false) }
     }
 
     /// Sign-in was stored or removed (SteamSignIn.didChange).
     private func signInChanged() {
         let now = SteamSignIn.isSignedIn
         guard now != signedIn || (now && Self.accountKey(SteamSignIn.accountName) != cachedAccount) else { return }
-        accountRevision = UUID()
-        for id in Array(downloads.keys) { pause(id) }
-        resumeAfterSession.removeAll(); queue.removeAll()
-        session.logoff()
-        clearCaches()
-        owned = []; libraryUpdated = nil; playtime = [:]; downloads = [:]
+        // Win64 can replace a signed-in account directly. End the old library
+        // lifetime before handing a different account to the Madeira flow.
+        refreshAfterSignIn = now
+        if signedIn {
+            accountRevision = UUID()
+            if now {
+                for id in Array(downloads.keys) { pause(id) }
+                session.logoff()
+                clearCaches()
+                downloads = [:]
+            }
+            resumeAfterBackgroundIDs.removeAll()
+            resumeAfterSession.removeAll()
+            queue.removeAll()
+            SteamWorkshopModel.shared.stopForSession()
+        }
         signedIn = now
         if !now {
+            for id in Array(downloads.keys) { pause(id) }
+            session.logoff()
+            clearCaches()
+            owned = []; libraryUpdated = nil; playtime = [:]; downloads = [:]
             SteamLog.event("[steam-library] signed out: list cleared")
         } else {
+            owned = []; libraryUpdated = nil; playtime = [:]
             cachedAccount = Self.accountKey(SteamSignIn.accountName)
-            Task { await refreshLibrary(interactive: true) }
+            session = SteamSession()
+            fetcher = SteamLibraryFetcher(session: session)
+            downloader = DepotDownloader(session: session)
+            loadCaches()
+            refreshForSignInIfReady()
+        }
+    }
+
+    // The Windows handoff can finish inside the exclusive game-session gate.
+    // Only an actual sign-in event can set this flag.
+    private func refreshForSignInIfReady() {
+        guard refreshAfterSignIn, signedIn, !inSession, !refreshing else { return }
+        refreshAfterSignIn = false
+        let revision = accountRevision
+        Task {
+            guard accountRevision == revision else { return }
+            await refreshLibrary(interactive: true)
         }
     }
 
     private func loadCaches() {
         let account = Self.accountKey(SteamSignIn.accountName)
         cachedAccount = account
+        guard account != nil else { return }
         if let data = try? Data(contentsOf: Self.cacheURL), data.count <= 64 << 20,
            let cache = try? JSONDecoder().decode(Cache.self, from: data), cache.version == 2, cache.account == account {
-            owned = cache.games; libraryUpdated = cache.updated
+            var seen = Set<Int>()
+            owned = cache.games.filter { MadeiraDock.validAppID($0.id) && seen.insert($0.id).inserted }
+            libraryUpdated = cache.updated
         }
-        if !owned.isEmpty, let data = try? Data(contentsOf: Self.playtimeURL), data.count <= 16 << 20,
-           let cached = try? JSONDecoder().decode([Int: SteamPlaytime].self, from: data) {
-            playtime = cached
+        if let data = try? Data(contentsOf: Self.playtimeURL), data.count <= 16 << 20 {
+            if let cached = try? JSONDecoder().decode(PlaytimeCache.self, from: data), cached.account == account {
+                playtime = cached.entries
+            } else if !owned.isEmpty, let legacy = try? JSONDecoder().decode([Int: SteamPlaytime].self, from: data) {
+                // Older releases stored a separate dictionary beside a matching library.
+                let known = Set(owned.map(\.id))
+                playtime = legacy.filter { id, _ in known.contains(id) }
+            }
         }
+        restoreProgress()
+        SteamLog.event("[steam-demand] library=local playtime=\(playtime.count) partial=\(downloads.count)")
     }
 
     private func clearCaches() {
+        candidates.removeAll()
         cachedAccount = nil
+        cloudBaseline = nil
+        branchesRead.removeAll()
+        dlcNames.removeAll()
+        cloud.removeAll()
+        cloudAudited = false
+        error = nil
+        SteamWorkshopModel.shared.clearAccount()
         DockOffline.clear()   // the offline notes belonged to that account
         try? FileManager.default.removeItem(at: Self.cacheURL)
         try? FileManager.default.removeItem(at: Self.playtimeURL)
@@ -449,21 +481,17 @@ final class SteamOwnedLibrary: ObservableObject {
 
     // MARK: Library
 
-    /// `interactive` refreshes (sign-in, the Refresh button) tell the user
-    /// about failures; the automatic one only logs transient ones, so an
-    /// offline start does not raise an alert.
+    /// Triggered by the Refresh button, pull-to-refresh or active sign-in.
     func refreshLibrary(interactive: Bool = true) async {
         guard Self.enabled, signedIn, !refreshing, !inSession else { return }
-        lastLibraryRefreshAttempt = Date()
         refreshing = true
         let requestRevision = accountRevision
         defer {
             refreshing = false
-            if accountRevision != requestRevision, signedIn, !inSession {
-                Task { await refreshLibrary(interactive: false) }
-            }
+            refreshForSignInIfReady()
         }
         do {
+            SteamLog.event("[steam-demand] network=library-refresh")
             let apps = try await fetcher.fetchOwnedApps()
             guard accountRevision == requestRevision, signedIn, !inSession else { return }
             var ownedDLC: [UInt32: SteamAppInfo] = [:]
@@ -474,6 +502,9 @@ final class SteamOwnedLibrary: ObservableObject {
             libraryUpdated = Date()
             cachedAccount = Self.accountKey(SteamSignIn.accountName)
             writeCache()
+            cacheInstallCandidates(apps)
+            restoreProgress()
+            LibraryCoverCache.shared.refreshMissingArtwork()
             SteamLog.event("[steam-library] owned apps=\(apps.count) windows-installable=\(games.count) dlc=\(ownedDLC.count)")
             await refreshPlaytime()
         } catch {
@@ -492,15 +523,20 @@ final class SteamOwnedLibrary: ObservableObject {
     /// DLC names by app ID, asked of Steam once per DLC while the app runs.
     private var dlcNames: [Int: String] = [:]
 
+    func cachedDLCNames(_ ids: [Int], gameAppID: Int) -> [Int: String] {
+        var result: [Int: String] = [:]
+        for item in game(gameAppID)?.dlc ?? [] { result[item.id] = item.name }
+        for id in ids { result[id] = dlcNames[id] ?? game(id)?.name ?? result[id] }
+        return result
+    }
+
     /// The names of DLC apps (Game details › Steam › Installed DLC): known ones at
     /// once, the others asked of Steam (signed in, no session running), at most 32,
     /// in one request; any still unnamed take the name of their depot in the
     /// game's own app info.
     func names(ofDLC ids: [Int], gameAppID: Int) async -> [Int: String] {
-        var result: [Int: String] = [:]
-        for id in ids {
-            if let name = dlcNames[id] ?? game(id)?.name { result[id] = name }
-        }
+        let revision = accountRevision
+        var result = cachedDLCNames(ids, gameAppID: gameAppID)
         let missing = ids.filter { result[$0] == nil && $0 > 0 && $0 <= Int(UInt32.max) }.prefix(32)
         guard !missing.isEmpty else { return result }
         guard Self.enabled, signedIn, !inSession else {
@@ -509,7 +545,7 @@ final class SteamOwnedLibrary: ObservableObject {
         }
         func keep(_ id: Int, _ name: String) {
             let name = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
-            guard !name.isEmpty, result[id] == nil else { return }
+            guard accountRevision == revision, !name.isEmpty, result[id] == nil else { return }
             dlcNames[id] = name
             result[id] = name
         }
@@ -518,30 +554,32 @@ final class SteamOwnedLibrary: ObservableObject {
                 keep(Int(info.appID), info.name)
             }
         } catch {
-            SteamLog.event("[steam-dlc] DLC app info failed: \(error)")
+            SteamLog.event("[steam-dlc] DLC app info failed reason=\(Self.reason(error))")
         }
+        guard revision == accountRevision else { return [:] }
         if missing.contains(where: { result[$0] == nil }), gameAppID > 0, gameAppID <= Int(UInt32.max) {
             do {
                 for depot in try await fetcher.fetchAppInfo(appID: UInt32(gameAppID))?.depots ?? [] {
                     if let dlc = depot.dlcAppID { keep(Int(dlc), depot.name) }
                 }
             } catch {
-                SteamLog.event("[steam-dlc] game app info failed: \(error)")
+                SteamLog.event("[steam-dlc] game app info failed reason=\(Self.reason(error))")
             }
         }
         SteamLog.event("[steam-dlc] names asked=\(missing.count) found=\(missing.filter { result[$0] != nil }.count)")
         return result
     }
 
-    /// Steam's launch configuration for an owned app, for "Start with: The game"
-    /// (SteamDirectStart): from the cached library, else asked of Steam once over the
-    /// app's own connection (signed in, no session running) and kept in the cache.
-    /// nil when it cannot be had; the Program picker then decides.
-    func launchOptions(appID: Int) async -> [SteamLaunchOption]? {
-        if let cached = game(appID)?.launches, cached.allSatisfy({ $0.index != nil }) { return cached }
+    /// Cards and detail views only consult the library. The launch action
+    /// can fill in missing configuration for old records.
+    func launchOptions(appID: Int, allowNetwork: Bool = false) async -> [SteamLaunchOption]? {
+        let cached = game(appID)?.launches
+        guard allowNetwork, cached?.allSatisfy({ $0.index != nil }) != true else { return cached }
+        let revision = accountRevision
         guard Self.enabled, signedIn, !inSession, appID > 0, appID <= Int(UInt32.max) else { return nil }
         do {
-            guard let info = try await fetcher.fetchAppInfo(appID: UInt32(appID)) else { return nil }
+            guard let info = try await fetcher.fetchAppInfo(appID: UInt32(appID)),
+                  accountRevision == revision else { return nil }
             if let index = owned.firstIndex(where: { $0.id == appID }) {
                 owned[index].launches = info.launches
                 writeCache()
@@ -585,9 +623,11 @@ final class SteamOwnedLibrary: ObservableObject {
             guard accountRevision == requestRevision, signedIn, !inSession else { return }
             playtime = parsed
             try? FileManager.default.createDirectory(at: Self.supportFolder, withIntermediateDirectories: true)
-            try? JSONEncoder().encode(parsed).write(to: Self.playtimeURL, options: .atomic)
+            if let account = cachedAccount {
+                try? JSONEncoder().encode(PlaytimeCache(account: account, entries: parsed))
+                    .write(to: Self.playtimeURL, options: .atomic)
+            }
             SteamLog.event("[steam-playtime] apps=\(parsed.count)")
-            await auditCloudSaves()
         } catch {
             SteamLog.event("[steam-playtime] unavailable reason=\(Self.reason(error))")
         }
@@ -614,11 +654,11 @@ final class SteamOwnedLibrary: ObservableObject {
 
     /// Downloads one Workshop item's content into its folder (DepotDownloader).
     func downloadWorkshopItem(appID: UInt32, itemID: UInt64, manifestGID: UInt64, into folder: URL, journalDir: URL,
-                              progress: @escaping (SteamDownloadProgress) -> Void) async throws -> UInt64 {
+                              record: @escaping (UInt64) throws -> Void, progress: @escaping (SteamDownloadProgress) -> Void) async throws -> UInt64 {
         guard workshopReady else { throw SteamError.disconnected }
         try await session.ensureConnected()
         return try await downloader.installWorkshopItem(appID: appID, itemID: itemID, manifestGID: manifestGID,
-                                                        into: folder, journalDir: journalDir, progress: progress)
+                                                        into: folder, journalDir: journalDir, record: record, progress: progress)
     }
 
     // MARK: Steam Cloud (docs/STEAM_CLOUD.md)
@@ -1070,8 +1110,8 @@ final class SteamOwnedLibrary: ObservableObject {
 
     // MARK: Upload and quit
 
-    /// A game cannot be closed from Madeira, so its saves otherwise reach the
-    /// cloud only at the next app start. The session menu's "Upload saves and
+    /// A game cannot be closed from Madeira. Its saves can be synced on
+    /// demand or before the next launch. The session menu's "Upload saves and
     /// close Madeira" sends them now: the app takes the account back from the
     /// session's client, uploads what changed on this device, and the app quits.
     /// Nothing is downloaded while the game runs. `env.MADEIRA_STEAM_CLOUD_QUIT = 0`
@@ -1173,15 +1213,11 @@ final class SteamOwnedLibrary: ObservableObject {
             // Madeira Dock may still hold the account (dockEnded() releases it).
             guard gate.reopen(sessionRunning: false) else { return }
             inSession = false
-            if signedIn && libraryUpdated == nil {
-                Task { await refreshLibrary(interactive: false) }
-            }
+            refreshForSignInIfReady()
             let resume = resumeAfterSession.sorted()
             resumeAfterSession.removeAll()
             for id in resume { install(id) }
             if !resume.isEmpty { SteamLog.event("[steam-depot] resumed after a game session count=\(resume.count)") }
-            // Steam records the session's playtime when the game ends.
-            Task { try? await Task.sleep(nanoseconds: 5_000_000_000); await self.refreshPlaytime() }
         }
     }
 
@@ -1275,25 +1311,28 @@ final class SteamOwnedLibrary: ObservableObject {
 
     // MARK: Branches
 
-    /// Apps whose branch list was read again this run (refreshBranches).
+    /// Explicit branch refreshes only. A failed read can be retried.
     private var branchesRead = Set<Int>()
 
-    /// Reads a game's branches from Steam once per run (signed in, no session
-    /// running), so Version lists a beta added since the library was cached.
     func refreshBranches(_ appID: Int) async {
         guard Self.enabled, signedIn, !inSession, appID > 0, appID <= Int(UInt32.max),
               branchesRead.insert(appID).inserted else { return }
+        let revision = accountRevision
+        defer { if accountRevision == revision { branchesRead.remove(appID) } }
         do {
-            guard let info = try await fetcher.fetchAppInfo(appID: UInt32(appID)),
+            guard let info = try await fetcher.fetchAppInfo(appID: UInt32(appID)), accountRevision == revision,
                   let index = owned.firstIndex(where: { $0.id == appID }) else { return }
-            if owned[index].branches != info.branches {
+            forgetInstall(appID, keepProgress: true)
+            candidates[appID] = (info, Date())
+            if owned[index].branches != info.branches || owned[index].buildID != Int(info.buildID) {
+                owned[index].buildID = Int(info.buildID)
                 owned[index].branches = info.branches
                 writeCache()
             }
             SteamLog.event("[steam-branch] app=\(appID) branches=\(info.branches.count) private=\(info.branches.filter(\.passwordRequired).count)")
         } catch {
-            branchesRead.remove(appID)
-            handleSessionError(error, context: "branch", report: false)
+            guard accountRevision == revision else { return }
+            handleSessionError(error, context: "branch")
         }
     }
 
@@ -1320,26 +1359,153 @@ final class SteamOwnedLibrary: ObservableObject {
         }
     }
 
+    // MARK: Local installation inventory
+
+    private var candidates: [Int: (info: SteamAppInfo, fetched: Date)] = [:]
+    private var lastProgressSave = Date.distantPast
+
+    private func cacheInstallCandidates(_ apps: [SteamAppInfo]) {
+        candidates.removeAll()
+        for info in apps.lazy.filter(\.installableOnWindows).prefix(256) {
+            candidates[Int(info.appID)] = (info, libraryUpdated ?? Date())
+        }
+    }
+
+    private func installFile(_ id: Int, progress: Bool = false) -> URL? {
+        guard let account = cachedAccount else { return nil }
+        let suffix = progress ? "progress" : "info"
+        return Self.supportFolder.appendingPathComponent("SteamInstalls", isDirectory: true)
+            .appendingPathComponent("\(account)-\(id).\(suffix)")
+    }
+
+    private func forgetInstall(_ id: Int, keepProgress: Bool = false) {
+        candidates[id] = nil
+        if let file = installFile(id) { try? FileManager.default.removeItem(at: file) }
+        if !keepProgress, let file = installFile(id, progress: true) { try? FileManager.default.removeItem(at: file) }
+    }
+
+    private func restoreProgress() {
+        let known = Set(owned.map(\.id)).union(SteamGamesModel.shared.games.map(\.id))
+        for (id, target) in targets where known.contains(id) && downloads[id] == nil {
+            guard MadeiraDock.validAppID(id), SteamInstallPaths.isManaged(library: target),
+                  let root = try? ExternalDrives.nativeURL(target),
+                  DepotDownloader.hasPartialDownload(appID: UInt32(id), steamApps: root) else { continue }
+            var saved = Download(state: .paused)
+            if let url = installFile(id, progress: true),
+               let record = SteamInstallCache.read(SteamInstallCache.Progress.self, from: url),
+               record.path == SteamInstallCache.location(target, root), record.done <= record.total,
+               record.total <= UInt64(Int64.max) {
+                saved.progress.totalBytes = record.total
+                saved.progress.doneBytes = record.done
+            }
+            // A journal is a hint, never proof of completion or ownership.
+            downloads[id] = saved
+        }
+    }
+
+    private func saveProgress(_ id: Int, path: Data) {
+        guard let value = downloads[id]?.progress, value.totalBytes > 0,
+              let url = installFile(id, progress: true) else { return }
+        let record = SteamInstallCache.Progress(path: path, total: value.totalBytes, done: value.doneBytes)
+        SteamInstallCache.write(record, to: url)
+        lastProgressSave = Date()
+    }
+
+    private func installInfo(_ id: Int, target: String, root: URL, revision: UUID) async throws -> SteamAppInfo {
+        guard let file = installFile(id), let account = cachedAccount else { throw SteamError.disconnected }
+        let game = game(id)
+        let branch = SteamBranch.chosen(id)
+        let location = SteamInstallCache.location(target, root)
+        let selection = SteamInstallCache.Selection(account: account, app: id, path: location,
+            branch: branch, language: SteamLanguage.download(for: UInt32(id)), dlcEnabled: Self.dlcEnabled,
+            disabled: SteamDLC.offApps(id).sorted(), owned: (game?.dlc ?? []).map(\.id).sorted(),
+            advertised: game?.buildID(branch: branch), libraryDate: libraryUpdated)
+        let latest = downloads[id]?.latest == true
+        let manifestFolder = downloader.manifestCacheFolder
+        downloads[id]?.stage = "正在检查本地版本、清单和下载进度…"
+        let inventory = await Task.detached(priority: .userInitiated) {
+            SteamInstallCache.inventory(selection, file: file, root: root, manifests: manifestFolder)
+        }.value
+        try Task.checkCancellation()
+        func checkSelection() throws {
+            guard accountRevision == revision, signedIn, !inSession, library(for: id) == target,
+                  branch == SteamBranch.chosen(id), selection.language == SteamLanguage.download(for: UInt32(id)),
+                  selection.disabled == SteamDLC.offApps(id).sorted(), selection.dlcEnabled == Self.dlcEnabled,
+                  selection.libraryDate == libraryUpdated, selection.advertised == self.game(id)?.buildID(branch: branch)
+            else { throw CancellationError() }
+        }
+        try checkSelection()
+        SteamLog.event("[steam-demand] local installed=\(inventory.installed == nil ? 0 : 1) journals=\(inventory.journals) manifests=\(inventory.manifests)")
+        if let hit = inventory.hit, !latest {
+            SteamLog.event("[steam-demand] metadata=hit")
+            downloads[id]?.stage = "已读取本地安装资料，正在确认下载许可…"
+            return hit
+        }
+
+        // A failed request for a newer version must not fall back to an old
+        // target when the player retries.
+        if latest { try? FileManager.default.removeItem(at: file) }
+        let info: SteamAppInfo
+        let fetched: Date
+        let began = Date()
+        if let seed = candidates[id], SteamInstallCache.fresh(seed.fetched),
+           seed.info.buildID > 0, Int(seed.info.buildID) == game?.buildID,
+           !latest || (inventory.installed ?? 0) < (selection.advertised ?? 0) {
+            SteamLog.event("[steam-demand] metadata=library")
+            downloads[id]?.stage = "已读取游戏库版本，正在检查共享内容和许可…"
+            info = try await fetcher.resolveInstallInfo(seed.info)
+            fetched = seed.fetched
+        } else {
+            SteamLog.event("[steam-demand] network=\(latest ? "latest-version" : "missing-or-stale-metadata")")
+            downloads[id]?.stage = latest ? "正在联网确认最新版本…" : "本地资料不足，正在向 Steam 查询这个游戏…"
+            candidates[id] = nil
+            guard let result = try await fetcher.fetchInstallInfo(appID: UInt32(id)) else {
+                throw SteamError.appInfoNotFound(UInt32(id))
+            }
+            info = result
+            fetched = began
+        }
+        try Task.checkCancellation()
+        guard revision == accountRevision, info.appID == UInt32(id), !inSession else { throw CancellationError() }
+        try checkSelection()
+        if let record = SteamInstallCache(selection, info: info, fetched: fetched, installed: inventory.installed) {
+            SteamInstallCache.write(record, to: file)
+            downloads[id]?.latest = false
+        }
+        return info
+    }
+
     func hasPartialDownload(_ appID: Int) -> Bool {
-        DepotDownloader.hasPartialDownload(appID: UInt32(appID), steamApps: steamApps(for: appID))
+        let target = library(for: appID)
+        guard MadeiraDock.validAppID(appID), SteamInstallPaths.isManaged(library: target),
+              let root = try? ExternalDrives.nativeURL(target) else { return false }
+        return DepotDownloader.hasPartialDownload(appID: UInt32(appID), steamApps: root)
     }
 
     /// Installs or updates a game: queues it and starts when nothing else downloads.
     /// `library` picks where a new download goes; nil keeps the earlier choice
     /// (or the default from Settings › External drives).
-    func install(_ appID: Int, library: String? = nil) {
-        guard Self.enabled else { return }
+    func install(_ appID: Int, library: String? = nil, latest: Bool = false) {
+        guard Self.enabled, MadeiraDock.validAppID(appID) else { return }
         guard !deleting.contains(appID), GameMover.shared.moving == nil else { error = "Wait for the file operation to finish."; return }
         guard signedIn else { error = L("Sign in to Steam to download games."); return }
-        if active?.id == appID || queue.contains(appID) { return }
+        if let active, active.id == appID {
+            if active.task.isCancelled { restartAfterPause = appID }
+            return
+        }
+        guard !queue.contains(appID) else { return }
         let installed = SteamGamesModel.shared.games.first(where: { $0.id == appID })?.library
         let target = ExternalInstallTarget.select(existing: targets[appID], installed: installed, requested: library, fallback: Self.installLibrary)
         guard SteamInstallPaths.isManaged(library: target) else { error = L("The install library is invalid."); return }
         setTarget(appID, target)
-        if inSession {
-            resumeAfterSession.insert(appID); downloads[appID] = Download(state: .paused); return
-        }
         var item = downloads[appID] ?? Download(state: .queued)
+        item.latest = item.latest || latest
+        if inSession {
+            resumeAfterSession.insert(appID)
+            item.state = .paused
+            downloads[appID] = item
+            return
+        }
         item.state = .queued
         downloads[appID] = item
         queue.append(appID)
@@ -1348,6 +1514,7 @@ final class SteamOwnedLibrary: ObservableObject {
     }
 
     func pause(_ appID: Int) {
+        if restartAfterPause == appID { restartAfterPause = nil }
         if let current = active, current.id == appID {
             current.task.cancel()
         } else if let index = queue.firstIndex(of: appID) {
@@ -1355,6 +1522,7 @@ final class SteamOwnedLibrary: ObservableObject {
             downloads[appID]?.state = .paused
         }
         resumeAfterSession.remove(appID)
+        resumeAfterBackgroundIDs.remove(appID)
     }
 
     /// Stops a download. A first-time install also loses its partial files;
@@ -1385,7 +1553,7 @@ final class SteamOwnedLibrary: ObservableObject {
     /// already on disk by its SHA-1 before fetching it.
     func repair(_ appID: Int) {
         SteamLog.event("[steam-repair] app=\(appID) requested=1")
-        install(appID)
+        install(appID, latest: true)
     }
 
     /// Removes an install that Madeira's downloads own (its library folder is
@@ -1444,7 +1612,19 @@ final class SteamOwnedLibrary: ObservableObject {
     }
 
     private func run(_ appID: Int) async {
+        let revision = accountRevision
         var outcome = SteamDownloadBackground.Outcome.paused
+        var progressPath: Data?
+        defer {
+            if revision == accountRevision, let progressPath { saveProgress(appID, path: progressPath) }
+            active = nil
+            let restart = restartAfterPause == appID && revision == accountRevision && downloads[appID] != nil
+            restartAfterPause = nil
+            SteamDownloadBackground.shared.downloadEnded(appID: appID, name: game(appID)?.name ?? L("Steam game"),
+                                                         outcome: outcome, queueEmpty: queue.isEmpty)
+            if restart { install(appID) }
+            pump()
+        }
         do {
             // The chosen drive is unplugged: fail rather than fill this device.
             let library = library(for: appID)
@@ -1454,34 +1634,62 @@ final class SteamOwnedLibrary: ObservableObject {
             if let name = ExternalDrives.driveName(library: library), !ExternalDrives.isConnected(name) {
                 throw SteamDriveMissing(name: name)
             }
-            guard var info = try await fetcher.fetchInstallInfo(appID: UInt32(appID)) else {
-                throw SteamError.appInfoNotFound(UInt32(appID))
-            }
+            try Task.checkCancellation()
+            let steamApps = try ExternalDrives.nativeURL(library, write: true)
+            let common = try ExternalDrives.nativeURL(library + "/common", write: true)
+            _ = try ExternalDrives.nativeURL(library + "/downloading/\(appID)", write: true)
+            let path = SteamInstallCache.location(library, steamApps)
+            progressPath = path
+            lastProgressSave = .distantPast
+            var info = try await installInfo(appID, target: library, root: steamApps, revision: revision)
+            try Task.checkCancellation()
+            guard revision == accountRevision else { throw CancellationError() }
             // Owned DLC comes along unless the player turned it off (SteamDLC);
             // with the switch off, none does.
             info.dlcOff = Self.dlcEnabled ? SteamDLC.offApps(appID) : Set(info.knownDLC)
             // The depots of the DLC apps the account owns count as owned too: a
             // package often lists the DLC app but not its depots (New Vegas's
             // Courier's Stash). Steam still refuses a key for anything not owned.
-            let ownedApps = Self.dlcEnabled ? Set((game(appID)?.dlc ?? []).map { UInt32($0.id) }) : []
+            let ownedApps = Self.dlcEnabled ? Set((game(appID)?.dlc ?? []).compactMap { UInt32(exactly: $0.id) }) : []
             let dlcDepots = Set(info.depots.filter { $0.dlcAppID.map { ownedApps.contains($0) } ?? false }.map(\.depotID))
             // The version the player picked (SteamBranch); a beta code is checked with Steam again.
             try await fetcher.applyBranch(&info, branch: SteamBranch.chosen(appID), code: SteamBranch.code(appID))
-            let steamApps = try ExternalDrives.nativeURL(library, write: true)
-            let common = try ExternalDrives.nativeURL(library + "/common", write: true)
+            try Task.checkCancellation()
+            guard revision == accountRevision, library == self.library(for: appID),
+                  path == SteamInstallCache.location(library, try ExternalDrives.nativeURL(library, write: true)) else {
+                throw CancellationError()
+            }
             _ = try ExternalDrives.nativeURL(library + "/common/" + SteamInstallFiles.safeFolderName(info.installDir.isEmpty ? "app_\(appID)" : info.installDir), write: true)
-            _ = try ExternalDrives.nativeURL(library + "/downloading/\(appID)", write: true)
             try FileManager.default.createDirectory(at: common, withIntermediateDirectories: true)
-            SteamLog.event("[steam-depot] install app=\(appID) library=\(library)")
+            SteamLog.event("[steam-depot] install app=\(appID) external=\(library.hasPrefix("External/"))")
+            if session.steamID == 0 {
+                SteamLog.event("[steam-demand] network=depot-authorization")
+                downloads[appID]?.stage = "正在连接 Steam 确认下载许可…"
+            } else {
+                SteamLog.event("[steam-demand] cm=reuse")
+            }
             let folder = try await downloader.install(info, steamApps: steamApps,
                                                       ownedDepots: { [weak self] in
                 let licensed = try? await self?.fetcher.ownedDepotIDs()
                 return licensed.map { $0.union(dlcDepots) } ?? (dlcDepots.isEmpty ? nil : dlcDepots)
             }) { [weak self] progress in
-                self?.downloads[appID]?.progress = progress
+                guard let self, self.accountRevision == revision, !Task.isCancelled else { return }
+                if progress.phase == .preparing, progress.step != .start {
+                    self.downloads[appID]?.stage = progress.step == .files ? "正在预分配文件空间…" : "正在校验清单，缺少时从 Steam 加载…"
+                } else if progress.phase != .preparing {
+                    self.downloads[appID]?.stage = nil
+                }
+                if progress.totalBytes > 0 || self.downloads[appID]?.progress.totalBytes == 0 {
+                    self.downloads[appID]?.progress = progress
+                }
+                if progress.phase == .downloading, Date().timeIntervalSince(self.lastProgressSave) > 3 {
+                    self.saveProgress(appID, path: path)
+                }
                 SteamDownloadBackground.shared.progress(progress)
             }
+            guard accountRevision == revision else { return }
             downloads[appID] = nil
+            if let file = installFile(appID, progress: true) { try? FileManager.default.removeItem(at: file) }
             // A new library on a drive is listed for Dock and Valve's client.
             if library.hasPrefix("External/") { ExternalDrives.shared.refreshSteam() }
             // The install record is written last: the game is now "installed" for Dock, and it
@@ -1501,9 +1709,22 @@ final class SteamOwnedLibrary: ObservableObject {
             SteamGamesModel.shared.refresh()
             outcome = .completed
         } catch {
+            guard revision == accountRevision else { return }
+            downloads[appID]?.stage = nil
             if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
                 if downloads[appID] != nil { downloads[appID]?.state = .paused }
                 SteamLog.event("[steam-depot] paused app=\(appID)")
+            } else if let pause = error as? DepotDownloader.MainlandPause {
+                downloads[appID]?.state = .paused
+                self.error = pause.errorDescription
+            } else if let probe = error as? DepotDownloader.MainlandProbeResult {
+                downloads[appID]?.state = .paused
+                self.error = probe.message
+            } else if case SteamError.checksumMismatch = error {
+                let message = "本地文件校验未通过，进度已保留。点继续重新检查，只补缺少或损坏的部分。"
+                downloads[appID]?.state = .failed(message)
+                SteamLog.event("[steam-depot] failed app=\(appID) reason=checksum")
+                outcome = .failed(message)
             } else if case SteamError.logonDenied = error {
                 downloads[appID]?.state = .failed(SteamSignIn.message(error))
                 handleSessionError(error, context: "depot")
@@ -1522,10 +1743,6 @@ final class SteamOwnedLibrary: ObservableObject {
                 outcome = .failed(SteamSignIn.message(error))
             }
         }
-        active = nil
-        SteamDownloadBackground.shared.downloadEnded(appID: appID, name: game(appID)?.name ?? L("Steam game"),
-                                                     outcome: outcome, queueEmpty: queue.isEmpty)
-        pump()
     }
 
     // MARK: Messages
@@ -1549,6 +1766,152 @@ final class SteamOwnedLibrary: ObservableObject {
         case let url as URLError: return "url-\(url.code.rawValue)"
         default: return String(describing: type(of: error))
         }
+    }
+}
+
+/// Local product data, never a licence. Keep this allow-list separate from
+/// SteamAppInfo so future fields cannot silently enter the disk cache.
+struct SteamInstallCache: Codable {
+    struct Selection: Codable, Equatable {
+        let account: String
+        let app: Int
+        let path: Data
+        let branch: String
+        let language: String
+        let dlcEnabled: Bool
+        let disabled: [UInt32]
+        let owned: [Int]
+        let advertised: Int?
+        let libraryDate: Date?
+    }
+
+    struct Progress: Codable {
+        let path: Data
+        let total, done: UInt64
+    }
+
+    struct Inventory {
+        var installed: Int?
+        var journals = 0
+        var manifests = 0
+        var hit: SteamAppInfo?
+    }
+
+    let selection: Selection
+    let fetched: Date
+    let installed: Int?
+    let build: UInt32
+    let name, folder, platforms: String
+    let type: SteamAppInfo.AppType
+    let free: Bool
+    let flags: SteamAppInfo.FreeMetadata
+    let depots: [SteamAppInfo.DepotInfo]
+    let owners: [UInt32: SteamAppInfo.SharedOwner]
+    let languages: Set<String>
+    let branches: [SteamAppInfo.Branch]
+    let dlc: [UInt32]
+
+    init?(_ selection: Selection, info: SteamAppInfo, fetched: Date, installed: Int?) {
+        guard info.appID == UInt32(exactly: selection.app), info.branch == SteamAppInfo.publicBranch,
+              info.installableOnWindows, info.buildID > 0, !info.name.isEmpty,
+              info.depots.count <= 4096, info.sharedOwners.count <= 64,
+              selection.branch == SteamAppInfo.publicBranch ||
+                info.branches.contains(where: { $0.name == selection.branch && $0.buildID > 0 && !$0.passwordRequired })
+        else { return nil }
+        self.selection = selection
+        self.installed = installed
+        self.fetched = fetched
+        build = info.buildID
+        name = info.name
+        folder = info.installDir
+        platforms = info.oslist
+        type = info.type
+        free = info.freeToDownload
+        flags = info.freeMetadata
+        depots = info.depots.map { source in
+            var value = source
+            value.manifests = source.manifests.filter { $0.key == "public" || $0.key == selection.branch }
+            return value
+        }
+        owners = info.sharedOwners
+        languages = info.languages
+        branches = info.branches.filter { $0.name == selection.branch && !$0.passwordRequired }
+        dlc = info.dlcList
+    }
+
+    /// Expiry is measured from Steam's response, never extended by a hit.
+    static func fresh(_ date: Date, now: Date = Date()) -> Bool {
+        (0..<6 * 3600.0).contains(now.timeIntervalSince(date))
+    }
+
+    static func location(_ target: String, _ root: URL) -> Data {
+        // The iOS container's UUID can change on upgrade. Internal paths
+        // are drive-relative. External targets must also match the mount.
+        let suffix = target.hasPrefix("External/") ? root.resolvingSymlinksInPath().standardizedFileURL.path : ""
+        return Data(SHA256.hash(data: Data((target + "|" + suffix).utf8)))
+    }
+
+    static func inventory(_ selection: Selection, file: URL, root: URL, manifests: URL?) -> Inventory {
+        let id = selection.app
+        var result = Inventory(installed: SteamInstallFiles.buildID(appID: id, steamApps: root))
+        let directory = root.appendingPathComponent("downloading/\(id)")
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        result.journals = names.filter { $0.hasPrefix("depot_") && $0.hasSuffix(".journal") }.count
+        let files = manifests.flatMap { try? FileManager.default.contentsOfDirectory(atPath: $0.path) } ?? []
+        let cached = Set(files.compactMap { name -> String? in
+            let parts = name.split(separator: "_")
+            guard parts.count == 3, name.hasSuffix(".manifest") else { return nil }
+            return "\(parts[0])_\(parts[1])"
+        })
+        guard let record = read(Self.self, from: file), record.selection == selection,
+              fresh(record.fetched), let app = UInt32(exactly: id),
+              record.build > 0, record.installed == result.installed,
+              !record.depots.isEmpty, record.depots.count <= 4096,
+              record.depots.allSatisfy({ $0.depotID > 0 && $0.manifests.values.allSatisfy { $0 > 0 } }),
+              Set(record.depots.map(\.depotID)).count == record.depots.count else { return result }
+        var info = SteamAppInfo(appID: app, name: record.name, type: record.type,
+                                installDir: record.folder, oslist: record.platforms)
+        info.buildID = record.build
+        info.freeToDownload = record.free
+        info.freeMetadata = record.flags
+        info.depots = record.depots
+        info.sharedOwners = record.owners
+        info.languages = record.languages
+        info.branches = record.branches
+        info.dlcList = record.dlc
+        guard info.installableOnWindows, selection.branch == "public" ||
+                info.branches.contains(where: { $0.name == selection.branch && $0.buildID > 0 && !$0.passwordRequired })
+        else { return result }
+        info.branch = selection.branch
+        let expected = info.installDepots() + info.redistDepots()
+        guard !expected.isEmpty,
+              expected.allSatisfy({ d in
+                  guard d.manifestID(selection.branch) != nil else { return false }
+                  guard let owner = d.fromApp, owner != app else { return true }
+                  return info.sharedOwners[owner] != nil
+              }) else { return result }
+        result.manifests = expected.filter { depot in
+            cached.contains("\(depot.depotID)_\(depot.manifestID(selection.branch) ?? 0)")
+        }.count
+        info.branch = SteamAppInfo.publicBranch
+        result.hit = info
+        return result
+    }
+
+    // The checksum only detects damage. Keys, manifest authentication and
+    // content hashes remain mandatory in the downloader.
+    static func read<T: Decodable>(_ type: T.Type, from file: URL) -> T? {
+        guard let handle = try? FileHandle(forReadingFrom: file) else { return nil }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: (8 << 20) + 1), data.count > 32, data.count <= 8 << 20,
+              data.prefix(32).elementsEqual(SHA256.hash(data: data.dropFirst(32))) else { return nil }
+        return try? JSONDecoder().decode(type, from: data.dropFirst(32))
+    }
+
+    static func write<T: Encodable>(_ record: T, to file: URL) {
+        guard let data = try? JSONEncoder().encode(record), data.count + 32 <= 8 << 20 else { return }
+        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? (Data(SHA256.hash(data: data)) + data).write(to: file, options: .atomic)
     }
 }
 

@@ -419,6 +419,17 @@ enum SteamPerformancePreset {
 enum MadeiraConfig {
     static let fileName = "madeira.cfg"
 
+    /// Append only genuinely new defaults after 137. Used by both new installs
+    /// and upgrades. Never materialize inherited values in individual games.
+    struct DefaultAddition {
+        enum Scope: String { case global, steam, entry, ui, compat, steamEntry = "steam.entry", steamCompat = "steam.compat" }
+        let introducedIn: Int
+        let scope: Scope
+        let key: String
+        let value: String
+    }
+    static let defaultAdditions: [DefaultAddition] = []
+
     #if !os(iOS) // Historical standalone fixtures only; the app installs one complete document.
     @discardableResult
     static func installPerformanceLogDefaults(at destination: URL? = MadeiraConfig.url) -> Bool {
@@ -825,49 +836,150 @@ final class SettingsFile: @unchecked Sendable {
         }
     }
 
-    /// Only the main app calls this, before constructing models. A pending
-    /// transaction ID in both files disambiguates a crash just after rename.
-    func install(build: String, support: URL, defaults: String, legacy: [String: Any]) throws {
+    /// Keep all original bytes, including repeated headers, mixed line endings
+    /// and a missing final newline. SettingsDocument.serialized normalizes them.
+    private func adding(_ additions: [MadeiraConfig.DefaultAddition], to source: String) throws -> String {
+        guard !additions.isEmpty else { return source }
+        let newline = source.first(where: \.isNewline).map(String.init) ?? "\n"
+        var scope = "global"
+        var starts = [scope: source.startIndex]
+        var occupied = [String: Set<String>]()
+        for raw in source.split(whereSeparator: \.isNewline) {
+            var line = raw.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("[") {
+                scope = String(line.dropFirst().dropLast())
+                starts[scope] = raw.endIndex == source.endIndex ? raw.endIndex : source.index(after: raw.endIndex)
+                continue
+            }
+            // A commented assignment opts out too, even in a repeated section.
+            if line.hasPrefix("#") { line = String(line.drop(while: { $0 == "#" || $0.isWhitespace })) }
+            if let eq = line.firstIndex(of: "=") {
+                occupied[scope, default: []].insert(line[..<eq].trimmingCharacters(in: .whitespaces))
+            }
+        }
+        var batches = [String: String]()
+        for item in additions {
+            let name = item.scope.rawValue, key = item.key
+            guard !key.isEmpty, !key.hasPrefix("#"), !key.hasPrefix("["), !key.contains("="),
+                  key == key.trimmingCharacters(in: .whitespaces),
+                  !key.contains(where: \.isNewline), !item.value.contains(where: \.isNewline)
+            else { throw CocoaError(.fileWriteInapplicableStringEncoding) }
+            guard occupied[name, default: []].insert(key).inserted else { continue }
+            batches[name, default: ""] += "\(key) = \(item.value)" + newline
+        }
+        guard !batches.isEmpty else { return source }
+        var result = "", cursor = source.startIndex
+        for (name, start) in starts.sorted(by: { $0.value < $1.value }) {
+            guard let batch = batches.removeValue(forKey: name) else { continue }
+            result += source[cursor..<start]
+            if start == source.endIndex, !source.isEmpty, source.last?.isNewline != true { result += newline }
+            result += batch
+            cursor = start
+        }
+        result += source[cursor...]
+        for name in batches.keys.sorted() {
+            if !result.isEmpty, result.last?.isNewline != true { result += newline }
+            result += "[\(name)]" + newline + batches[name]!
+        }
+        return result
+    }
+
+    /// Only the main app calls this, before constructing models. A missing
+    /// build marker is never permission to regenerate an existing file.
+    func install(build: String, support: URL, defaults: String, legacy: [String: Any],
+                 additions: [MadeiraConfig.DefaultAddition] = MadeiraConfig.defaultAdditions) throws {
         lock.lock(); defer { stamp = nil; lock.unlock() }
         blocked = true
         let fm = FileManager.default, docs = url.deletingLastPathComponent()
-        let root = support.appendingPathComponent("SettingsBackups")
         let marker = support.appendingPathComponent("settings-build")
+        let through = support.appendingPathComponent("settings-defaults-through")
         let journal = support.appendingPathComponent("settings-pending")
         try fm.createDirectory(at: support, withIntermediateDirectories: true)
         try fm.createDirectory(at: docs, withIntermediateDirectories: true)
-        let previous = fm.fileExists(atPath: marker.path) ? try String(contentsOf: marker, encoding: .utf8) : nil
-        if previous == build {
-            if !fm.fileExists(atPath: url.path) { try defaults.write(to: url, atomically: true, encoding: .utf8) }
-            let existing = try String(contentsOf: url, encoding: .utf8)
-            guard valid(existing) else { throw CocoaError(.fileReadCorruptFile) }
-            blocked = false; return
+        guard let current = Int(build.split(separator: "/").last ?? "") else { throw CocoaError(.fileReadCorruptFile) }
+        let rev = revision
+        var info = stat()
+        let exists = lstat(url.path, &info) == 0
+        if exists {
+            guard info.st_mode & S_IFMT == S_IFREG, !rev.isEmpty else { throw CocoaError(.fileReadUnknown) }
+        } else if errno != ENOENT || !rev.isEmpty { throw CocoaError(.fileReadUnknown) }
+        let data = exists ? try Data(contentsOf: url) : Data(defaults.utf8)
+        let bom = Data([0xef, 0xbb, 0xbf])
+        let prefix = data.starts(with: bom) ? bom : Data()
+        guard let source = String(bytes: data.dropFirst(prefix.count), encoding: .utf8), valid(source) else {
+            throw CocoaError(.fileReadCorruptFile)
         }
-        if fm.fileExists(atPath: journal.path),
-           let pending = try? String(contentsOf: journal, encoding: .utf8), pending.hasPrefix(build + ":"),
-           let current = try? String(contentsOf: url, encoding: .utf8), current.hasPrefix("# install \(pending)\n") {
-            try build.write(to: marker, atomically: true, encoding: .utf8)
-            try? fm.removeItem(at: journal); blocked = false; return
+
+        // 135–137 shared one baseline. Keep a high-water mark across
+        // downgrades, including additions skipped because a user supplied them.
+        let previous = try? String(contentsOf: marker, encoding: .utf8)
+        let prior = previous?.split(separator: "/").last.flatMap { Int($0) } ?? 137
+        var applied = max(137, prior)
+        let savedThrough: String?
+        do { savedThrough = try String(contentsOf: through, encoding: .utf8) }
+        catch CocoaError.fileReadNoSuchFile { savedThrough = nil }
+        if let savedThrough {
+            guard let saved = Int(savedThrough) else { throw CocoaError(.fileReadCorruptFile) }
+            applied = max(applied, saved)
         }
-        let id = UUID().uuidString, token = build + ":" + id
-        let dest = root.appendingPathComponent(id)
-        let names = ["madeira.cfg", "madeira-input.json", "madeira-controls.json", "madeira-gesture-zones.json",
+        // Old "build:uuid" reset journals are inert. A new journal identifies
+        // the staged inode, which survives rename even if marker writes fail.
+        if exists, let pending = try? String(contentsOf: journal, encoding: .utf8) {
+            let parts = pending.split(separator: ":")
+            if parts.count == 3, parts[0] == "add", parts[1] == String(info.st_ino), let target = Int(parts[2]) {
+                applied = max(applied, target)
+            }
+        }
+        let due = additions.filter { $0.introducedIn > (exists ? applied : 137) && $0.introducedIn <= current }
+        let output = try adding(due, to: source)
+        if !exists || output != source {
+            guard valid(output) else { throw CocoaError(.fileReadCorruptFile) }
+            if exists { try backup(support: support, legacy: legacy) }
+            let stage = support.appendingPathComponent(".madeira-\(UUID().uuidString).tmp")
+            defer { try? fm.removeItem(at: stage) }
+            try (prefix + Data(output.utf8)).write(to: stage, options: .withoutOverwriting)
+            var staged = stat()
+            guard stat(stage.path, &staged) == 0 else { throw CocoaError(.fileWriteUnknown) }
+            try "add:\(staged.st_ino):\(max(current, applied))".write(to: journal, atomically: true, encoding: .utf8)
+            guard revision == rev else { throw CocoaError(.fileWriteUnknown) }
+            #if canImport(Darwin)
+            let flags = exists ? UInt32(0) : UInt32(RENAME_EXCL)
+            guard renamex_np(stage.path, url.path, flags) == 0 else { throw CocoaError(.fileWriteUnknown) }
+            #else
+            if exists {
+                guard rename(stage.path, url.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
+            } else {
+                // Exclusive creation also protects dangling links and files
+                // created by another process after our absence check.
+                try fm.linkItem(at: stage, to: url)
+            }
+            #endif
+        }
+        let high = String(max(current, applied))
+        if savedThrough != high {
+            try high.write(to: through, atomically: true, encoding: .utf8)
+        }
+        if previous != build { try build.write(to: marker, atomically: true, encoding: .utf8) }
+        if (try? fm.attributesOfItem(atPath: journal.path)[.type] as? FileAttributeType) == .typeRegular {
+            try fm.removeItem(at: journal)
+        }
+        blocked = false
+    }
+
+    private func backup(support: URL, legacy: [String: Any]) throws {
+        let fm = FileManager.default, docs = url.deletingLastPathComponent()
+        let dest = support.appendingPathComponent("SettingsBackups").appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: dest, withIntermediateDirectories: true)
+        try fm.copyItem(at: url, to: dest.appendingPathComponent("madeira.cfg"))
+        let names = ["madeira-input.json", "madeira-controls.json", "madeira-gesture-zones.json",
                      "madeira-library.json", "madeira-env.txt", "madeira-dxmt.txt"] + MadeiraConfig.legacyKeys.map { "madeira-\($0).txt" }
         let sources = names.map { docs.appendingPathComponent($0) } + [support.appendingPathComponent("GameConfigs")]
-        let rev = revision
         for file in sources where fm.fileExists(atPath: file.path) {
-            try fm.createDirectory(at: dest, withIntermediateDirectories: true)
             try fm.copyItem(at: file, to: dest.appendingPathComponent(file.lastPathComponent))
         }
         if !legacy.isEmpty {
-            try fm.createDirectory(at: dest, withIntermediateDirectories: true)
             let data = try PropertyListSerialization.data(fromPropertyList: legacy, format: .binary, options: 0)
             try data.write(to: dest.appendingPathComponent("preferences.plist"), options: .atomic)
         }
-        try token.write(to: journal, atomically: true, encoding: .utf8)
-        guard rev == revision else { throw CocoaError(.fileWriteUnknown) }
-        try ("# install \(token)\n" + defaults).write(to: url, atomically: true, encoding: .utf8)
-        try build.write(to: marker, atomically: true, encoding: .utf8)
-        try? fm.removeItem(at: journal); blocked = false
     }
 }

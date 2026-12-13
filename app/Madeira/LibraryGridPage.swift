@@ -291,6 +291,9 @@ struct LibraryGridPageModel: Equatable {
             add(.fixed(.header(id: "steam", title: L("Steam"), count: installed.count,
                                collapse: collapsible ? "installed" : nil, collapsed: inputs.hideInstalled)))
             if SteamGamesRules.showsSignIn(library: libraryEnabled, signedIn: account.signedIn) { add(.fixed(.signIn)) }
+            if signedIn && !account.refreshing && !installed.isEmpty && owned.isEmpty {
+                add(.fixed(.note(id: "steam", text: L("Pull down to load your Steam library."))))
+            }
             if SteamOwnedLibrary.cloudEnabled, !account.cloudUndecided.isEmpty {
                 let names = account.cloudUndecided.compactMap { id in model.games.first { $0.id == id }?.name }
                 add(.fixed(.cloudNotice(LF("Steam Cloud: %@ %@ saves that differ from this device's. Open the game's details to choose which to keep.", String(describing: (names.joined(separator: ", "))), String(describing: (names.count == 1 ? "has" : "have"))))))

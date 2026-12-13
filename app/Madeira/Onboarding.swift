@@ -76,76 +76,70 @@ struct SteamSettingsSection: View {
 }
 
 struct SteamCDNSettingsRows: View {
-    @State private var settings = SteamCDNSettings()
-    @State private var choosingRegion = false
-    @State private var failed = false
+    @State private var settings = SteamRegionSetting()
+    @State private var choosing = false
+    @State private var saveFailed = false
 
     var body: some View {
-        LabeledContent("下载地区") {
-            Button { choosingRegion = true } label: {
-                HStack {
-                    Text(settings.regionLabel).multilineTextAlignment(.trailing)
-                    Image(systemName: "chevron.right").font(.caption)
-                }
-            }.buttonStyle(.borderless)
+        Button { choosing = true } label: {
+            LabeledContent("下载地区", value: settings.regionLabel)
         }
-        .sheet(isPresented: $choosingRegion, onDismiss: { settings = SteamCDNSettings() }) {
+        .onAppear { settings = SteamRegionSetting() }
+        .sheet(isPresented: $choosing, onDismiss: { settings = SteamRegionSetting() }) {
             SteamRegionPicker(selection: settings.cell)
         }
-        .onAppear { settings = SteamCDNSettings() }
-        .onReceive(NotificationCenter.default.publisher(for: SettingsFile.changed)) { _ in settings = SteamCDNSettings() }
-        Stepper("分块并发：\(settings.chunks)", value: Binding(
-            get: { settings.chunks }, set: {
-                failed = !SteamCDNSettings.save(chunks: $0)
-                settings = SteamCDNSettings()
-            }
-        ), in: SteamCDNSettings.range)
-        Toggle("国内节点兼容下载", isOn: Binding(
-            get: { settings.publicChunks }, set: {
-                failed = !SteamCDNSettings.save(publicChunks: $0)
-                settings = SteamCDNSettings()
-            }
-        ))
-        Text("优先 HTTPS。仅当所在地区没有 HTTPS 节点时，允许指定国内节点用 HTTP 传输无需凭证的公开游戏分块。分块会校验，网络可见分块标识。关闭后仅用 HTTPS。下次下载或续传生效。")
-            .font(.footnote).foregroundStyle(.secondary)
-        if failed { Text("无法写入 madeira.cfg，请重试。").foregroundStyle(.red) }
-    }
-}
-
-struct SteamConnectivityTest: View {
-    @State private var running = false
-    @State private var lines: [String] = []
-    var body: some View {
-        Button {
-            if !running { lines = [] }
-            running.toggle()
-        } label: {
-            HStack {
-                Label(running ? "取消连通性测试" : "测试 Steam 下载连通性", systemImage: "network")
-                if running { Spacer(); ProgressView() }
-            }
+        Text("仅影响 mdeck 下载。下一次安装、更新或暂停后继续时生效。实际服务器由 Steam 分配。")
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+        Picker("内容下载模式", selection: Binding(
+            get: { settings.mode },
+            set: { mode in
+                saveFailed = !SteamRegionSetting.save(mode: mode)
+                settings = SteamRegionSetting()
+            })) {
+            Text("仅使用中国大陆内容节点").tag(SteamRegionSetting.Mode.mainland)
+            Text("仅验证中国大陆内容节点").tag(SteamRegionSetting.Mode.probe)
+            Text("普通下载（允许境外和局域网）").tag(SteamRegionSetting.Mode.ordinary)
         }
-        .task(id: running) {
-            guard running else { return }
-            defer { if !Task.isCancelled { running = false } }
-            do {
-                let report = try await SteamDownloadDiagnostic.test(automatic: SteamOwnedLibrary.shared.downloadCell)
-                try Task.checkCancellation()
-                lines = report
-            } catch {
-                if !Task.isCancelled { lines = ["暂时无法完成测试，请检查网络后重试。"] }
-            }
+        if settings.restricted {
+            Text(settings.probe
+                 ? (settings.mainlandAllowHTTP
+                    ? "只验证一个已授权仓库的清单和一个分块（优先 HTTPS，允许大陆 HTTP 授权节点），随后暂停，不写入安装记录。工坊暂停。要实际安装，请切回仅使用中国大陆内容节点。"
+                    : "只验证一个免费公开仓库的清单和一个分块，随后暂停。工坊暂停。要实际安装，请切回仅使用中国大陆内容节点。")
+                 : "默认实际安装和更新，包括付费游戏、DLC、共享运行库和工坊仓库。没有可信清单或合规分块时暂停并保留进度。工坊直链无法核实来源，将暂停。")
+                .font(.footnote)
+            Toggle("允许大陆节点使用 HTTP 授权下载", isOn: Binding(
+                get: { settings.mainlandAllowHTTP },
+                set: { enabled in
+                    saveFailed = !SteamRegionSetting.save(mainlandAllowHTTP: enabled)
+                    settings = SteamRegionSetting()
+                }))
+            Text(settings.mainlandAllowHTTP
+                 ? "账号登录凭据、Refresh Token 与 32 字节仓库解密密钥全程仅走加密 CM 通道，绝不通过 HTTP 发送。HTTP 仅向三个中国大陆节点发送短期 CDN 下载令牌、清单请求码并接收加密内容，所有文件落盘前均做本地 AES 解密与 SHA-1 校验。关闭后回退为仅允许 HTTPS 授权模式。"
+                 : "已关闭 HTTP 授权下载：仅允许大陆 HTTPS 节点接收授权令牌与清单请求码，HTTP 仅传明确免令牌的免费公开加密块。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            Text("按 Steam 目录、大陆地区表和指定域名筛选，无法独立确认物理机房。请选上海等大陆地区。不使用境外备用节点、代理或局域网。登录和控制服务不受限制。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        } else {
+            Text("普通下载可能访问境外内容节点和局域网。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            Toggle("优先使用 Steam 国内节点", isOn: Binding(
+                get: { settings.regional },
+                set: { enabled in
+                    saveFailed = !SteamRegionSetting.save(regional: enabled)
+                    settings = SteamRegionSetting()
+                }))
+            Text("仅用于 Steam 允许免令牌下载的免费游戏公开分块。国内节点优先用 HTTPS。仅支持 HTTP 时只传加密分块，网络可见域名、仓库编号和分块哈希。校验失败或不符合条件时自动改用常规 HTTPS。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
         }
-        .onDisappear { running = false }
-        if running || !lines.isEmpty {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("按 CS2（730）的地区规则查询 Steam 目录，检查 HTTPS 节点响应。无需登录，不能据此判断授权或实际下载速度。")
-                    .foregroundStyle(.secondary)
-                ForEach(lines.indices, id: \.self) { index in
-                    Text(verbatim: lines[index]).textSelection(.enabled)
-                }
-            }.font(.footnote).fixedSize(horizontal: false, vertical: true)
-        }
+        if saveFailed { Text("设置未保存，请检查可用空间。").foregroundStyle(.red) }
+        Text("Madeira 原版下载使用 8 路并发，只有普通模式可使用 16 路局域网传输。")
+            .font(.footnote)
+            .foregroundStyle(.secondary)
     }
 }
 
@@ -158,7 +152,7 @@ private struct SteamRegionPicker: View {
     @State private var failed = false
 
     private func save(_ value: String) {
-        if SteamCDNSettings.save(cell: value) { dismiss() } else { failed = true }
+        if SteamRegionSetting.save(cell: value) { dismiss() } else { failed = true }
     }
 
     var body: some View {
@@ -168,7 +162,7 @@ private struct SteamRegionPicker: View {
                 Section {
                     Button { save("") } label: {
                         HStack {
-                            Text("自动")
+                            Text("自动 · 跟随 Steam 登录地区")
                             Spacer()
                             if selection == nil { Image(systemName: "checkmark") }
                         }
@@ -177,9 +171,9 @@ private struct SteamRegionPicker: View {
                         HStack {
                             TextField("1 至 4294967295", text: $draft).keyboardType(.numberPad)
                             Button("保存") { save(draft) }.buttonStyle(.borderless)
-                                .disabled(SteamCDNSettings.number(draft) == nil)
+                                .disabled(SteamRegionSetting.number(draft) == nil)
                         }
-                        if !draft.isEmpty && SteamCDNSettings.number(draft) == nil {
+                        if !draft.isEmpty && SteamRegionSetting.number(draft) == nil {
                             Text("请输入 1 至 4294967295 的整数，不带前导零。")
                                 .foregroundStyle(.secondary).font(.footnote)
                         }

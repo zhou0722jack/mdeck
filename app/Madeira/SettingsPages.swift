@@ -191,7 +191,6 @@ struct SettingsPageView: View {
         case .appearance: appearance
         case .advanced:
             Section {
-                SteamConnectivityTest()
                 LogAnalyzerLink()
                 AddressSpaceScanLink()
                 // ClaudeHelp.swift: the fixes guide, logs and madeira.cfg to a chat.

@@ -209,7 +209,8 @@ private enum SteamClientPendingStore {
                 if fingerprint != self.importedFingerprint { self.signOut() }
             }
         })
-        wake()
+        // A saved transfer remains available for an explicit reread. Cold
+        // launch and returning to the foreground must not start a CM login.
     }
     /// A user explicitly starts Steam/a desktop again after signing out in App.
     func beginSteamSession() {
@@ -349,7 +350,7 @@ private enum SteamClientPendingStore {
         wake()
     }
     private func wake() {
-        guard SteamSignIn.flag("MADEIRA_STEAM_SIGNIN_SYNC", default: true),
+        guard phase != .idle, SteamSignIn.flag("MADEIRA_STEAM_SIGNIN_SYNC", default: true),
               !UserDefaults.standard.bool(forKey: suppressedKey), !pending.isEmpty else { return }
         if timer == nil {
             timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
@@ -418,7 +419,7 @@ private enum SteamClientPendingStore {
         }
         let (candidate, account) = selection, attempt = revision
         let before = SteamSignIn.credentialsForDock()?.refreshToken
-        let cm = SteamSession(automaticallyReconnect: false)
+        let cm = SteamSession()
         verifier = cm
         phase = .validating
         SteamLog.event("[steam-signin-sync] validating client authorization with Steam CM")

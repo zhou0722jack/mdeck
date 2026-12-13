@@ -81,11 +81,12 @@ def block(source, start_marker):
 
 # ---------------------------------------------------------------- Part A
 library_swift = [
-    'SwiftSteam/Content/SteamCDN.swift',
     'SteamInstall.swift', 'SteamOwnedLibrary.swift', 'SteamDownloadBackground.swift', 'SteamGames.swift',
     'SwiftSteam/Core/CMServerList.swift', 'SwiftSteam/Core/LicenseListBox.swift', 'SwiftSteam/Core/SteamCMSession.swift',
     'SwiftSteam/Core/SteamConnection.swift', 'SwiftSteam/Core/SteamMessageCodec.swift', 'SwiftSteam/Core/SteamProtocol.swift',
     'SwiftSteam/Core/SteamSession.swift', 'SwiftSteam/Content/ContentDecryptor.swift', 'SwiftSteam/Content/DepotDownloader.swift',
+    'SwiftSteam/Content/SteamDownloadRegion.swift', 'SwiftSteam/Content/SteamCDNLog.swift',
+    'SwiftSteam/Content/SteamRegionalCDN.swift', 'SwiftSteam/Content/SteamPipeServer.swift',
     'SwiftSteam/Content/DepotManifest.swift', 'SwiftSteam/Content/SteamLANPeer.swift', 'SwiftSteam/Library/SteamAppInfo.swift',
     'SwiftSteam/Library/SteamLibraryFetcher.swift', 'SwiftSteam/Install/AppManifestWriter.swift']
 c_files = ['SwiftSteam/chunk_zip.c', 'SwiftSteam/chunk_zip.h', 'SwiftSteam/lzma_shim.c', 'SwiftSteam/lzma_shim.h',
@@ -211,15 +212,40 @@ settings_page = (app / 'SettingsPages.swift').read_text()
 settings_rows = (app / 'Onboarding.swift').read_text()
 library = (app / 'Library.swift').read_text()
 require('Section("下载") { SteamCDNSettingsRows() }' in settings_page and 'SteamCDNSettingsRows()' in settings_rows
-        and 'LabeledContent("下载地区")' in settings_rows and 'SteamRegionPicker(selection: settings.cell)' in settings_rows
-        and 'SteamDownloadRegion.search(query)' in settings_rows and 'save(String(region.id))' in settings_rows
-        and 'save("")' in settings_rows and 'SteamCDNSettings.save(cell: value)' in settings_rows
-        and 'save(draft)' in settings_rows and 'SettingsFile.changed' in settings_rows
+        and '跟随 Steam 登录地区' in settings_rows and '8 路并发' in settings_rows
+        and 'SteamRegionPicker(selection: settings.cell)' in settings_rows
+        and 'SteamRegionSetting.save(cell: value)' in settings_rows and 'SteamDownloadRegion.search(query)' in settings_rows
+        and 'SteamCDNSettingsRows()' in block(settings_rows, 'struct SteamSettingsSection: View')
+        and 'SteamSettingsSection {' in block(settings_rows, 'struct SteamAccountSettingsView: View')
+        and '下一次安装、更新或暂停后继续时生效' in settings_rows
+        and not any(x in settings_rows + settings_page + library for x in
+                    ('SteamConnectivityTest', 'SteamCDNSettings.save', '国内节点兼容下载'))
         and 'SteamDownloadRegions.json in Resources */,' in project
         and 'SteamAccountSettingsView()' in (app / 'DeckSteamCatalog.swift').read_text()
         and 'SteamAccountSettingsView()' in library and 'isSteamGlobal, deckSelectedPage == .display' in library
         and 'Section("下载") { SteamCDNSettingsRows() }' in library,
-        'Steam settings and both account sheets share the same region menu, automatic reset and config refresh')
+        'Steam settings and both account sheets share the automatic, searchable and custom region picker')
+import plistlib
+domains = ('dl.steam.clngaa.com', 'st.dl.eccdnx.com', 'xz.pphimalayanrt.com')
+require(plistlib.loads(info.encode())['NSAppTransportSecurity'] ==
+        {'NSExceptionDomains': {name: {'NSExceptionAllowsInsecureHTTPLoads': True} for name in domains}}
+        and downloader.count('let region = SteamRegionSetting()') == 2 and
+        downloader.count('GetServersForSteamPipe/v1/?cell_id=') == 1 and
+        'SteamRegionSetting.save(regional: enabled)' in settings_rows and
+        'SteamRegionSetting.save(mainlandAllowHTTP: enabled)' in settings_rows and
+        '允许大陆节点使用 HTTP 授权下载' in settings_rows and
+        'madeira.steam.mainlandAllowHTTPToken' in sources['SwiftSteam/Content/SteamDownloadRegion.swift'] and
+        'RegionalManifestTransport.shared.fetch' in downloader and
+        'RegionalChunkTransport.shared.fetch' in downloader and 'sha1(data) == chunk.sha' in downloader and
+        'concurrentChunks' not in downloader, 'exact ATS exceptions, shared switch and checked regional chunks')
+require(owned_text.count('downloader.install(info, steamApps: steamApps') == 1 and
+        'private lazy var downloader = DepotDownloader(session: session)' in owned_text and
+        'queue.append(appID)' in block(owned_text, 'func install(_ appID: Int') and
+        'await self.run(appID)' in block(owned_text, 'private func pump()') and
+        'directory = try await contentServers(appID: app.appID, region: region, log: log)' in downloader and
+        'session.logoff()' in owned_text and 'fetcher = SteamLibraryFetcher(session: session)' in block(owned_text, 'func signInChanged(') and
+        'downloader = DepotDownloader(session: session)' in block(owned_text, 'func signInChanged('),
+        'production queue and pump use the tested DepotDownloader.install entry point')
 require('SteamLog.event("[steam-depot] install begin' in downloader and 'depot-key refused' in downloader, 'the download logs App IDs and depot IDs')
 require(not re.search(r'LibraryFlags|MADEIRA_STEAM_[A-Z_]+', downloader), 'the downloader has no switches of its own')
 require('app.installDepots(ownedDLC: ownedDLC)' in downloader and 'dlcAppID: dlcApps[plan.depotID]' in downloader,
@@ -343,6 +369,8 @@ class Depot:
             name = f['name'].encode()
             shown = base64.b64encode(steam_encrypt(self.key, name + b'\0')) if self.encrypt_names else name
             body = f_bytes(1, shown) + f_varint(2, f['size']) + f_varint(3, f['flags'])
+            digest = bytes(20) if f['name'] == 'empty-sentinel.txt' else hashlib.sha1(f['data']).digest()
+            body += f_bytes(5, digest)
             for sha, offset, ulen, clen, crc in f['chunks']:
                 body += f_bytes(6, f_bytes(1, sha) + f_fixed32(2, crc) + f_varint(3, offset) + f_varint(4, ulen) + f_varint(5, clen))
             out += f_bytes(1, body)
@@ -581,7 +609,11 @@ nonisolated(unsafe) private var events: [String] = []
 private let logLock = NSLock()
 var loggedEvents: [String] { logLock.lock(); defer { logLock.unlock() }; return events }
 enum SteamLog {
-    static func trace(_ m: @autoclosure () -> String) {}
+    static func trace(_ m: @autoclosure () -> String) {
+        #if BUILD144
+        event("[steam-trace] " + m())
+        #endif
+    }
     static func event(_ m: String) { logLock.lock(); events.append(m); logLock.unlock() }
 }
 enum SteamSignIn {
@@ -618,29 +650,46 @@ func le(_ v: UInt32) -> [UInt8] { [UInt8(v & 0xff), UInt8(v >> 8 & 0xff), UInt8(
 /// A logged-on connection whose answers are scripted from the fixture.
 @MainActor final class ScriptedSession: SteamCMSession {
     var cellID: UInt32 = 7
+    #if BUILD145
+    var cmCalls = [Data]()
+    var cmReply: (() async throws -> (Int32, Bool, Data))?
+    #endif
     var steamID: UInt64 = 76561197960265728 + 4242
     var licenses: [UInt32] = []
+    var unknown = Set<UInt32>(), omitted = Set<UInt32>()
+    var packageRequests: [[UInt32]] = []
+    var packageTimeout = false
     var packageBuffers: [UInt32: Data] = [:]
     var appInfo: [UInt32: String] = [:]
     var keys: [UInt32: Data] = [:]
     var refused: Set<UInt32> = []
     var requestCode: UInt64 = 0
+    var codeResult: Int32 = 1
     var authToken = ""
     var publicHosts = Set<String>()
     var emptyAnswer = false
+    var duplicateExpiry = false
     var refusePublic = false
+    var scriptedAuth: ((UInt32, String) async throws -> (Int32?, Data))?
+    var scriptedTLS: ((UInt32, String) async throws -> (Int32?, Data))?
     var keyRequests: [(depot: UInt32, app: UInt32)] = []
     var codeRequests: [(app: UInt32, depot: UInt32, gid: UInt64)] = []
     var authRequests: [(depot: UInt32, host: String, app: UInt32)] = []
     var picsAppRequests: [[UInt32]] = []
     var connects = 0
+    var effectiveConnections = 0, playtimeRequests = 0, offline = false
+    var unavailable = Set<UInt32>()
     /// Beta codes Steam accepts: code -> (branch, hex key) entries; private
     /// depot sections by "branch hexkey"; the branch each request code named.
     var betaCodes: [String: [(String, String)]] = [:]
     var privateSections: [String: Data] = [:]
     var branchRequests: [String] = []
 
-    func ensureConnected() async throws { connects += 1 }
+    func ensureConnected() async throws {
+        connects += 1
+        if offline { throw SteamError.connectionTimeout }
+        if steamID == 0 { effectiveConnections += 1; steamID = 76561197960265728 + 4242 }
+    }
     func awaitLicenseList(timeout: TimeInterval) async throws -> [UInt32] { licenses }
 
     private func message(_ body: Data) -> SteamMessageCodec.IncomingMessage {
@@ -714,8 +763,15 @@ func le(_ v: UInt32) -> [UInt8] { [UInt8(v & 0xff), UInt8(v >> 8 & 0xff), UInt8(
     func sendAndWaitPICS(eMsg: EMsg, body: Data, timeout: TimeInterval) async throws -> [SteamMessageCodec.IncomingMessage] {
         var out = ProtobufEncoder()
         let packages = try ids(body, field: 1, sub: 1), apps = try ids(body, field: 2, sub: 1)
+        if !packages.isEmpty {
+            packageRequests.append(packages)
+            if packageTimeout { throw SteamError.connectionTimeout }
+        }
         if !apps.isEmpty { picsAppRequests.append(apps) }
+        if !unavailable.isDisjoint(with: apps) { throw SteamError.connectionTimeout }
         for p in packages {
+            if unknown.contains(p) { out.writeUInt32(fieldNumber: 4, value: p); continue }
+            if omitted.contains(p) { continue }
             var t = ProtobufEncoder(); t.writeUInt32(fieldNumber: 1, value: p); t.writeBytes(fieldNumber: 5, value: packageBuffers[p] ?? Data())
             out.writeSubmessage(fieldNumber: 3, value: t.data)
         }
@@ -727,13 +783,36 @@ func le(_ v: UInt32) -> [UInt8] { [UInt8(v & 0xff), UInt8(v >> 8 & 0xff), UInt8(
         }
         return [message(out.data)]
     }
-    func callServiceMethodWithResult(method: SteamServiceMethod, body: Data, timeout: TimeInterval) async throws -> (eresult: Int32, body: Data) {
+    func callServiceMethodWithPresence(method: SteamServiceMethod, body: Data, timeout: TimeInterval) async throws -> (eresult: Int32, hasEResult: Bool, body: Data) {
+        #if BUILD145
+        if method == .steamPipeServers {
+            require(timeout == 6 && method.rawValue == "ContentServerDirectory.GetServersForSteamPipe#1", "CM method and deadline")
+            cmCalls.append(body)
+            return try await cmReply?() ?? (1, true, Data())
+        }
+        #endif
         let answer = try await callServiceMethod(method: method, body: body, timeout: timeout)
-        return (refusePublic && method == .getCDNAuthToken && timeout == 4 ? 15 : 1, answer)
+        if method == .getManifestRequestCode { return (codeResult, true, answer) }
+        if method == .getCDNAuthToken, let last = authRequests.last,
+           let script = (timeout == 4 ? scriptedAuth : (scriptedTLS ?? (FixtureNetwork.edges.contains(last.host) ? scriptedAuth : nil))) {
+            let pair = try await script(last.depot, last.host)
+            return (pair.0 ?? 0, pair.0 != nil, pair.1)
+        }
+        return (refusePublic && method == .getCDNAuthToken && timeout == 4 ? 15 : 1, true, answer)
+    }
+    func callServiceMethodWithResult(method: SteamServiceMethod, body: Data, timeout: TimeInterval) async throws -> (eresult: Int32, body: Data) {
+        let response = try await callServiceMethodWithPresence(method: method, body: body, timeout: timeout)
+        return (response.eresult, response.body)
     }
     func callServiceMethod(method: SteamServiceMethod, body: Data, timeout: TimeInterval) async throws -> Data {
         var d = ProtobufDecoder(body); var out = ProtobufEncoder()
         switch method {
+        case .getOwnedGames:
+            playtimeRequests += 1
+            var game = ProtobufEncoder()
+            game.writeUInt32(fieldNumber: 1, value:730)
+            game.writeUInt32(fieldNumber: 4, value:38)
+            out.writeSubmessage(fieldNumber: 2, value:game.data)
         case .getManifestRequestCode:
             var app: UInt32 = 0, depot: UInt32 = 0, gid: UInt64 = 0
             while let tag = try d.readTag() {
@@ -755,6 +834,7 @@ func le(_ v: UInt32) -> [UInt8] { [UInt8(v & 0xff), UInt8(v >> 8 & 0xff), UInt8(
                 else { try d.skip(wireType: tag.wireType) }
             }
             authRequests.append((depot, host, app))
+            if publicHosts.contains(host), duplicateExpiry { return Data([10, 0, 16, 0, 16, 0]) }
             if publicHosts.contains(host) { return emptyAnswer ? Data() : Data([0x0a, 0]) }
             out.writeString(fieldNumber: 1, value: authToken == "scoped" ? "fixture-\(steamID)-\(host)-\(app)-\(depot)" : authToken)
         default: throw SteamError.invalidMessage
@@ -1113,10 +1193,28 @@ func packageBuffer(apps: [UInt32], depots: [UInt32]) -> Data {
     require(session.picsAppRequests.flatMap { $0 }.sorted() == [9500, 9501, 9503], "product info was asked for every app of the packages")
     let licensedDepots = try await fetcher.ownedDepotIDs()
     require(licensedDepots == [9502, 9504], "depot ids of the licenses")
+    session.unavailable = [228980]
+    session.appInfo[730] = #""appinfo" { "common" { "name" "Fixture" "type" "Game" "IsFreeApp" "1" } "depots" { "731" { "manifests" { "public" "3" } } "228988" { "depotfromapp" "228980" "sharedinstall" "1" } } }"#
+    do { _ = try await fetcher.fetchInstallInfo(appID: 730); require(false, "optional owner transport failure") }
+    catch { require(error as? SteamError == .connectionTimeout && session.picsAppRequests.filter { $0 == [228980] }.count == 1,
+                    "upstream propagates optional owner transport timeouts") }
+    session.appInfo[730] = session.appInfo[730]!.replacingOccurrences(of: #""sharedinstall" "1""#, with: "")
+    do { _ = try await fetcher.fetchInstallInfo(appID: 730); require(false, "required content cannot be skipped") }
+    catch { require(error as? SteamError == .connectionTimeout && session.picsAppRequests.filter { $0 == [228980] }.count == 2,
+                    "required owner timeout is returned without metadata replay") }
+    let missing = try await fetcher.fetchInstallInfo(appID: 731)
+    require(missing == nil, "explicit PICS unknown is missing rather than a timeout")
+    session.appInfo[730] = #""appinfo" { "common" { "name" "Fixture" "type" "Game" } "depots" { "731" { "manifests" { "public" "3" } } "9101" { "depotfromapp" "9100" "manifests" { "public" "9" } } "9201" { "depotfromapp" "9200" "manifests" { "public" "10" } } } }"#
+    session.appInfo[9100] = gameVDF("Owner1", "Game", "windows")
+    session.appInfo[9200] = gameVDF("Owner2", "Game", "windows")
+    let shared = try await fetcher.fetchInstallInfo(appID: 730)
+    require(shared?.sharedOwners.count == 2 && session.picsAppRequests.suffix(2) == [[9100], [9200]], "owners resolved separately in order")
+    session.appInfo[9200] = nil
+    let direct = try await fetcher.fetchInstallInfo(appID: 730)
+    require(direct?.sharedOwners.count == 1 && direct?.installDepots().count == 3, "direct manifests remain usable without the optional owner record")
 }
 
 @MainActor func install(_ fx: [String: Any], phase: String) async throws {
-    if phase == "refused" || phase == "token-refresh" { require(SteamCDNSettings.save(chunks: 1), "serial refusal fixture") }
     let tmp = URL(fileURLWithPath: fx["tmp"] as! String)
     let drive = tmp.appendingPathComponent("drive_c")
     let steamApps = SteamInstallPaths.steamApps(drive: drive)
@@ -1226,7 +1324,19 @@ func packageBuffer(apps: [UInt32], depots: [UInt32]) -> Data {
         guard args.count >= 3, let raw = FileManager.default.contents(atPath: args[2]),
               let fx = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] else { print("FAIL: fixture"); exit(2) }
         do {
-            if args[1] == "cdn" { try await cdnChecks(fx) }
+            #if BUILD146
+            if args[1] != "cdn" { require(SteamRegionSetting.save(mode: .ordinary), "explicit ordinary mode for upstream parity") }
+            #endif
+            #if BUILD149
+            if args[1] == "demand" {
+                try await SteamDemandModel.runChecks(fx)
+                if failures != 0 { exit(1) }
+                print("PASS: demand phase")
+                return
+            }
+            #endif
+            if args[1] == "parity" { try await parityChecks(fx) }
+            else if args[1] == "cdn" { try await cdnChecks(fx) }
             else if args[1] == "units" { try await units(fx) } else { try await install(fx, phase: args[1]) }
         } catch {
             print("FAIL: \(args[1]) threw \(error)"); failures += 1
@@ -1241,6 +1351,28 @@ func packageBuffer(apps: [UInt32], depots: [UInt32]) -> Data {
 
 # ---------------------------------------------------------------- Part B driver
 owned_source = sources['SteamOwnedLibrary.swift']
+# The comparison build uses the upstream downloader, PICS, metadata and install
+# sources with the same synthetic transport and the same test-only UI stubs.
+reference = os.environ.get('MADEIRA_REFERENCE')
+baseline143 = os.environ.get('MADEIRA_BUILD143')
+baseline144 = os.environ.get('MADEIRA_BUILD144')
+baseline = baseline144 or baseline143 or os.environ.get('MADEIRA_BUILD142')
+assert not (baseline and reference)
+comparison_app = app
+if baseline:
+    # Extract just these production sources from the pre-change snapshot.
+    comparison_app = Path(baseline).resolve() / 'app/Madeira'
+    downloader = (comparison_app / 'SwiftSteam/Content/DepotDownloader.swift').read_text()
+    assert ('regional metadata type=' if baseline143 or baseline144 else 'not-public-game') in downloader
+    assert ('RegionalAuthObservation' in downloader) == bool(baseline144)
+if reference:
+    repo = Path(reference).resolve()
+    assert subprocess.check_output(['git', '-C', repo, 'rev-parse', 'HEAD'], text=True).strip() == 'fbad430410b4075192166172447c859714726de9'
+    comparison_app = repo / 'app/Madeira'
+    downloader = (comparison_app / 'SwiftSteam/Content/DepotDownloader.swift').read_text()
+closure = block((comparison_app / 'SteamOwnedLibrary.swift').read_text(), 'ownedDepots: { [weak self] in')
+CHECKS += (root / 'tests/host/fixtures/SteamLicenseParity.swift').read_text().replace('/* OWNED_DEPOTS */', closure)
+
 owned_game = owned_source[owned_source.index('struct SteamOwnedGame:'):owned_source.index('// MARK: - Playtime')]
 playtime_source = owned_source[owned_source.index('// MARK: - Playtime'):owned_source.index('// MARK: - Model')]
 reason = block(owned_source, 'static func reason(_ error: Error) -> String')
@@ -1257,8 +1389,23 @@ if sys.platform != 'darwin':
     for hint in ('        _ = fcntl(fd, F_NOCACHE, 1)\n', '        _ = fcntl(fd, F_RDAHEAD, 1)\n'):
         downloader_host = downloader_host.replace(hint, '')
 # No HTTPS request can leave the process. Only loopback goes to the real URLSession.
-assert downloader_host.count('try await http.data(for:') == 1
-downloader_host = downloader_host.replace('try await http.data(for:', 'try await FixtureNetwork.load(http, request:')
+content_request = 'try await http.data(from: url)' if reference else 'try await http.data(from: url, delegate: metrics)'
+assert downloader_host.count(content_request) == 1
+downloader_host = downloader_host.replace(content_request, 'try await FixtureNetwork.load(http, request: URLRequest(url: url))')
+directory_request = 'try await Self.http.data(from: url)' if reference else 'try await Self.http.data(from: url, delegate: CDNRequestMetrics())'
+if baseline144 or not (reference or baseline):
+    directory_request = 'try await Self.http.data(for: request, delegate: metrics)'
+assert downloader_host.count(directory_request) == 1
+downloader_host = downloader_host.replace(directory_request,
+    'try await FixtureNetwork.load(Self.http, request: URLRequest(url: url))' if reference or (baseline and not baseline144) else
+    'try await FixtureNetwork.load(Self.http, request: request)')
+assert 'http.data(' not in downloader_host
+downloader_host = downloader_host.replace('private nonisolated static func checkFile(', 'nonisolated static func checkFile(')
+# Substitute discovery and PC transport only. Keep the production task group, retry, validation and writes.
+downloader_host = downloader_host.replace('guard SteamLANSetting.enabled else {',
+    'if let mock = FixtureNetwork.peer { return mock }\n        guard SteamLANSetting.enabled else {')
+downloader_host = downloader_host.replace('try await peer.fetch(depotID: plan.depotID, sha: chunk.sha)',
+    'try await FixtureNetwork.peerChunk(depot: plan.depotID, sha: chunk.shaHex)')
 fetcher_source = sources['SwiftSteam/Library/SteamLibraryFetcher.swift']
 require('encoder.writeString(fieldNumber: 4, value: branch)' in downloader and 'branch: depot.hasOwnManifest(app.branch) ? app.branch : nil' in downloader
         and 'buildID: app.branchBuildID' in downloader and 'betaKey: app.branch' in downloader,
@@ -1312,19 +1459,57 @@ try:
     (work / 'MadeiraConfig.swift').write_text((app / 'MadeiraConfig.swift').read_text().replace(
         'FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first',
         'URL(fileURLWithPath: CommandLine.arguments[2]).deletingLastPathComponent().appendingPathComponent("Documents")'))
-    cdn_source = (steam / 'Content/SteamCDN.swift').read_text()
-    marker = 'session = URLSession(configuration: config, delegate: self, delegateQueue: nil)'
-    assert cdn_source.count(marker) == 1
-    (work / 'SteamCDN.swift').write_text(cdn_source.replace(marker, 'config.protocolClasses = [PublicFixtureProtocol.self]\n        ' + marker))
-    production = [work / 'MadeiraConfig.swift', work / 'SteamCDN.swift', root / 'tests/host/fixtures/SteamCDNCheck.swift',
+    production = [work / 'MadeiraConfig.swift', root / 'tests/host/fixtures/SteamCDNCheck.swift',
                   steam / 'Proto/SteamProtoMessages.swift', steam / 'Core/SteamError.swift', steam / 'Core/SteamProtocol.swift',
                   steam / 'Core/SteamMessageCodec.swift', steam / 'Core/SteamCMSession.swift',
                   steam / 'Content/ContentDecryptor.swift', steam / 'Content/DepotManifest.swift', steam / 'Content/SteamLANPeer.swift',
                   steam / 'Library/SteamAppInfo.swift', steam / 'Library/SteamLibraryFetcher.swift',
                   steam / 'Install/AppManifestWriter.swift', app / 'SteamInstall.swift', app / 'SteamKeyValues.swift', app / 'ExternalStorage.swift', app / 'Localization.swift']
+    if reference:
+        production = [comparison_app / path.relative_to(app) if path.is_relative_to(app / 'SwiftSteam')
+                      or path.name in ('SteamInstall.swift', 'SteamKeyValues.swift') else path for path in production]
+    else:
+        if baseline:
+            production = [comparison_app / path.relative_to(app) if path.is_relative_to(steam)
+                          and (comparison_app / path.relative_to(app)).is_file() else path for path in production]
+            modules += ['-D', 'BUILD144' if baseline144 else 'BUILD143' if baseline143 else 'BUILD142']
+        else:
+            modules += ['-D', 'BUILD144', '-D', 'BUILD145', '-D', 'BUILD146', '-D', 'BUILD148', '-D', 'BUILD149']
+            # Inject partial and failing reads only in the synthetic verification case.
+            assert downloader_host.count('pread(fd, $0.baseAddress! + blockLength') == 1
+            downloader_host = downloader_host.replace('pread(fd, $0.baseAddress! + blockLength',
+                                                      'FixtureRead.read(fd, $0.baseAddress! + blockLength')
+            (work / 'downloader.swift').write_text(downloader_host)
+            # Execute real model methods, including the production queue, library fetcher,
+            # download, journal and file publication. Substitute the device dependencies only.
+            model = owned_source[owned_source.index('@MainActor\nfinal class SteamOwnedLibrary'):owned_source.index('    // MARK: Steam Workshop')]
+            model += '''
+    var branchesRead = Set<Int>(), deleting = Set<Int>()
+    var cloudBaseline: Int?, cloud = [Int: Int](), cloudAudited = false
+'''
+            model += owned_source[owned_source.index('    // MARK: Game sessions'):owned_source.index('    // MARK: Branches')]
+            model += owned_source[owned_source.index('    // MARK: Local installation inventory'):owned_source.index('    /// Stops a download.')]
+            model += owned_source[owned_source.index('    private func pump()'):]
+            model = model.replace('SteamOwnedLibrary', 'SteamDemandModel').replace('UserDefaults.standard', 'isolatedDefaults')
+            model = model.replace('FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]', 'sandbox')
+            model = model.replace('DockOffline.clear()', '()')
+            fixture_model = (root / 'tests/host/fixtures/SteamDemandCheck.swift').read_text()
+            (work / 'demand.swift').write_text(fixture_model.replace('/* PRODUCTION */', model))
+            production.append(work / 'demand.swift')
+            direct = block((app / 'SteamWorkshop.swift').read_text(), 'private nonisolated static func downloadFile(')
+            assert direct.count('URLSession.shared.download(from: url)') == 1
+            direct = direct.replace('private nonisolated', 'nonisolated').replace('URLSession.shared.download(from: url)', 'FixtureNetwork.direct(url)')
+            (work / 'direct.swift').write_text('import Foundation\nenum WorkshopDirect {\n' + direct + '}\n')
+            production += [steam / 'Content/SteamPipeServer.swift', app / 'SteamWorkshopFiles.swift', work / 'direct.swift']
+        content = comparison_app / 'SwiftSteam/Content'
+        regional = (content / 'SteamRegionalCDN.swift').read_text()
+        assert regional.count('let config = URLSessionConfiguration.ephemeral') == 1
+        (work / 'SteamRegionalCDN.swift').write_text(regional.replace('let config = URLSessionConfiguration.ephemeral',
+            'let config = URLSessionConfiguration.ephemeral\n        config.protocolClasses = [RegionalProtocol.self]'))
+        production += [content / 'SteamDownloadRegion.swift', content / 'SteamCDNLog.swift', work / 'SteamRegionalCDN.swift']
     exe = work / 'check'
     shutil.copyfile(app / 'SteamDownloadRegions.json', work / 'SteamDownloadRegions.json')
-    build = subprocess.run([SWIFTC, '-parse-as-library', '-swift-version', '5', '-sanitize=address', '-g', '-o', str(exe),
+    build = subprocess.run([SWIFTC, '-parse-as-library', '-swift-version', '5', '-sanitize=address', '-g', '-D', 'REFERENCE' if reference else 'MDECK', '-o', str(exe),
                             '-import-objc-header', str(work / 'decoders.h'),
                             str(work / 'stubs.swift'), str(work / 'checks.swift'), str(work / 'dock.swift'), str(work / 'owned.swift'),
                             str(work / 'downloader.swift')] + modules + [str(x) for x in production] + objects +
@@ -1375,21 +1560,81 @@ try:
                    hosts=[dead.url, flaky.url, good.url], requestCode=state.request_code, auth=state.auth,
                    gid1=gid1, gid2=gid2, gidShared=gid_shared, tmp=str(work / 'root'))
 
-    run('units', fixture)
+    if not reference: run('units', fixture)
     cdn_depots = {}
-    for i in range(1, 6):
-        depot = Depot(i, KEY_MAIN, [dict(name='overlap.bin', data=data(4000, i), chunks=[('zstd', 4000)]),
-                                    dict(name=f'part-{i}.bin', data=data(3000, i), chunks=[('lzma', 3000)])])
-        meta = f_varint(1, i) + f_varint(2, i)
-        packet = struct.pack('<II', 0x71F617D0, len(depot.payload())) + depot.payload()
-        packet += struct.pack('<II', 0x1F4812BE, len(meta)) + meta
-        packet += struct.pack('<II', 0x1B81B817, 3) + b'\x0a\x01\x01' + struct.pack('<I', 0x32C415AB)
+    def build_meta(depot_id, gid, depot_obj, encrypted=True, override_orig=None, override_comp=None):
+        orig = sum(f['size'] for f in depot_obj.files) if override_orig is None else override_orig
+        unique_map = {}
+        for f in depot_obj.files:
+            for sha, _, _, clen, _ in f['chunks']:
+                unique_map[sha] = clen
+        comp = sum(unique_map.values()) if override_comp is None else override_comp
+        return (f_varint(4, 1 if encrypted else 0) + f_varint(5, orig) +
+                f_varint(6, comp) + f_varint(7, len(unique_map)) +
+                f_varint(1, depot_id) + f_varint(2, gid))
+    def build_packet(depot_obj, meta_bytes):
+        pl = depot_obj.payload()
+        pkt = struct.pack('<II', 0x71F617D0, len(pl)) + pl
+        pkt += struct.pack('<II', 0x1F4812BE, len(meta_bytes)) + meta_bytes
+        pkt += struct.pack('<II', 0x1B81B817, 3) + b'\x0a\x01\x01' + struct.pack('<I', 0x32C415AB)
+        return pkt
+    for i in [1, 2, 3, 4, 5, 7, 731, 732, 736, 737, 738, 900, 901, 902, 228988, 228990, 2347770, 2347771, 2347774, 2347779]:
+        entries = [dict(name='overlap.bin', data=data(4000, i), chunks=[('zstd', 4000)]),
+                   dict(name=f'part-{i}.bin', flags=0x80 if i == 7 else 0,
+                        data=data(3000, i), chunks=[('lzma', 3000)])]
+        if i == 900:
+            # Include an empty file, a directory, and a shared-chunk duplicate file to verify deduplicated cb_disk_compressed
+            shared_bytes = data(4000, 900)
+            entries += [dict(name='empty_dir', flags=0x40),
+                        dict(name='zero.txt', data=b''),
+                        dict(name='empty-sentinel.txt', data=b''),
+                        dict(name='dup_overlap.bin', data=shared_bytes, chunks=[('zstd', 4000)])]
+        depot = Depot(i, KEY_MAIN, entries)
+        packet = build_packet(depot, build_meta(i, i, depot, encrypted=True))
         cdn_depots[str(i)] = dict(manifest=packet.hex(), chunks={k: v.hex() for k, v in depot.chunks.items()})
-    speed = Depot(6, KEY_MAIN, [dict(name='speed.bin', data=data(24 * 4096, 6), chunks=[('zstd', 4096)] * 24)])
-    cdn_depots['6'] = dict(manifest=speed.payload().hex(), chunks={k: v.hex() for k, v in speed.chunks.items()})
-    run('cdn', dict(fixture, tmp=str(work / 'cdn'), redirect=redirect.url, depots=cdn_depots,
-                    expected=data(4000, 5).hex(), part=data(3000, 1).hex()))
-    require(state.redirect_hits == 0, 'the production session refuses to forward any request across origins')
+    # Cross-GID update manifest for depot 731 (GID 7312)
+    depot731_v2 = Depot(731, KEY_MAIN, [dict(name='overlap.bin', data=data(4000, 731), chunks=[('zstd', 4000)]),
+                                        dict(name='part-731.bin', data=data(3000, 7312), chunks=[('lzma', 3000)])])
+    pkt731_v2 = build_packet(depot731_v2, build_meta(731, 7312, depot731_v2, encrypted=True))
+    cdn_depots['731_v2'] = dict(manifest=pkt731_v2.hex(), chunks={k: v.hex() for k, v in depot731_v2.chunks.items()})
+    # Tampered manifests for integrity tests: bad encrypted filename & mismatched cb_disk_original
+    bad_name_depot = Depot(900, KEY_MAIN, [dict(name='plain_unencrypted_not_aes.bin', data=data(3000, 900), chunks=[('lzma', 3000)])], encrypt_names=False)
+    bad_name_pkt = build_packet(bad_name_depot, build_meta(900, 900, bad_name_depot, encrypted=True))
+    bad_size_depot = Depot(900, KEY_MAIN, [dict(name='part-900.bin', data=data(3000, 900), chunks=[('lzma', 3000)])], encrypt_names=True)
+    bad_size_pkt = build_packet(bad_size_depot, build_meta(900, 900, bad_size_depot, encrypted=True, override_orig=99999))
+    cdn_depots['bad_filename'] = dict(manifest=bad_name_pkt.hex(), chunks={})
+    cdn_depots['bad_size'] = dict(manifest=bad_size_pkt.hex(), chunks={})
+    speed_bytes = random.Random(6).randbytes(24 * 4096)
+    speed = Depot(6, KEY_MAIN, [dict(name='speed.bin', data=speed_bytes, chunks=[('zstd', 4096)] * 24)])
+    packet = build_packet(speed, build_meta(6, 6, speed, encrypted=True))
+    cdn_depots['6'] = dict(manifest=packet.hex(), chunks={k: v.hex() for k, v in speed.chunks.items()})
+    collisions = {}
+    for offset in range(0, 24 * 4096, 4096):
+        part = speed.files[0]['data'][offset:offset+4096]
+        changed = bytearray(part)
+        k = next(i for i in range(100) if changed[i] < 255 and changed[i+1] >= 2 and changed[i+2] < 255)
+        changed[k] += 1
+        changed[k+1] -= 2
+        changed[k+2] += 1
+        assert adler(changed) == adler(part) and changed != part
+        sha = hashlib.sha1(part).hexdigest()
+        altered = steam_encrypt(KEY_MAIN, container('zstd', bytes(changed)))
+        assert len(altered) == len(speed.chunks[sha])
+        collisions[sha] = altered.hex()
+    cdn_depots['6']['collision'] = collisions
+    if not reference and not baseline:
+        run('demand', dict(fixture, tmp=str(work / 'demand'), depots=cdn_depots))
+        if os.environ.get('MADEIRA_DEMAND_ONLY') == '1':
+            sys.exit(1 if failures else 0)
+    run('parity', dict(fixture, tmp=str(work / 'parity'), depots=cdn_depots))
+    if reference:
+        sys.exit(1 if failures else 0)
+    run('cdn', dict(fixture, tmp=str(work / 'cdn'), strictSpeed=speed_bytes.hex(), redirect=redirect.url, depots=cdn_depots,
+                    basePart=data(3000, 2347770).hex(), dlcPart=data(3000, 2347779).hex(),
+                    expected=data(4000, 5).hex(), part=data(3000, 1).hex(), speed=speed_bytes.hex()))
+    if baseline:
+        sys.exit(1 if failures else 0)
+    require(state.redirect_hits > 0, 'the upstream URLSession follows synthetic loopback redirects')
 
     # ---- an install that is interrupted: chunks were finished, no install record yet
     root_dir = work / 'root'

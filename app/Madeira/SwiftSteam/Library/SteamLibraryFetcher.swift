@@ -46,6 +46,7 @@ class SteamLibraryFetcher {
         // Playable types only: games, demos and applications. This leaves out
         // DLC, soundtracks and tools (redistributables, runtimes, SDKs, servers).
         // The owned DLC are kept aside for their games' downloads (SteamDLC).
+        ownedDepotCache = nil
         let games = appInfos.filter { $0.type.isPlayable }
         ownedDLC = appInfos.filter { $0.type == .dlc }
         SteamLog.trace("\(games.count) of \(appInfos.count) apps are playable (game/demo/application), \(ownedDLC.count) DLC")
@@ -107,7 +108,15 @@ class SteamLibraryFetcher {
     /// grants access: every later content request still goes to Valve.
     func fetchInstallInfo(appID: UInt32) async throws -> SteamAppInfo? {
         try Task.checkCancellation()
-        guard var app = try await fetchAppInfo(appID: appID) else { return nil }
+        guard let app = try await fetchAppInfo(appID: appID) else { return nil }
+        return try await resolveInstallInfo(app)
+    }
+
+    /// A recent library read already supplied the game's public PICS entry.
+    /// Fetch only missing owners, using the same validation as a cold install.
+    func resolveInstallInfo(_ source: SteamAppInfo) async throws -> SteamAppInfo {
+        let appID = source.appID
+        var app = source
         try Task.checkCancellation()
         var owners: [UInt32: SteamAppInfo] = [appID: app]
         var visited: Set<UInt32> = [appID], references = Set<String>()
@@ -123,9 +132,9 @@ class SteamLibraryFetcher {
         while let (id, depotID) = pending.popLast() {
             try Task.checkCancellation()
             if !references.insert("\(id):\(depotID)").inserted { continue }
-            guard references.count <= 1024 else { throw SteamFileError.invalid(L("Too many shared content references.")) }
+            guard references.count <= 1024 else { throw SteamFileError.invalid("Too many shared content references.") }
             if visited.insert(id).inserted {
-                guard visited.count <= 32 else { throw SteamFileError.invalid(L("Too many shared content dependencies.")) }
+                guard visited.count <= 32 else { throw SteamFileError.invalid("Too many shared content dependencies.") }
                 owners[id] = try await fetchAppInfo(appID: id)
             }
             if let source = owners[id]?.depots.first(where: { $0.depotID == depotID }),
@@ -147,7 +156,7 @@ class SteamLibraryFetcher {
         let resolved = app.inheritDepots(from: owners)
         let missing = app.depots.filter { eligible($0) && $0.fromApp != nil && $0.publicManifestID == nil }
         SteamLog.event("[steam-shared] app=\(appID) owners=\(visited.count - 1) resolved=\(resolved) missing=\(missing.count)")
-        guard missing.isEmpty else { throw SteamFileError.invalid(L("Steam did not provide required shared content metadata. Refresh and retry the download.")) }
+        guard missing.isEmpty else { throw SteamFileError.invalid("Steam did not provide required shared content metadata. Refresh and retry the download.") }
         // The direct owner of each selected shared depot, for its install
         // record. Metadata only; Valve still decides access and launch readiness.
         let redist = app.redistDepots().filter { $0.publicManifestID != nil }
@@ -440,11 +449,14 @@ enum VDFParser {
     /// a quoted string (for example a launch argument `/Name=\"Two Words\"`); read
     /// verbatim, such a string ends early and every later section, the depots
     /// among them, is lost.
-    static func parseTextVDF(from data: Data) -> [String: Any] {
+    // Preserve the ordinary last-value dictionary. Callers making a public
+    // content decision must also know if a duplicate or truncation was lost.
+    static func parseTextVDF(from data: Data, onAmbiguity: () -> Void = {}) -> [String: Any] {
         guard let text = String(data: data, encoding: .utf8) else { return [:] }
         let scalars = Array(text.unicodeScalars)
         var i = 0
-        let n = scalars.count
+        // A PICS app buffer may have a trailing C string terminator.
+        let n = scalars.last == "\0" ? scalars.count - 1 : scalars.count
 
         func skipWhitespaceAndComments() {
             while i < n {
@@ -480,6 +492,7 @@ enum VDFParser {
                     s.unicodeScalars.append(scalars[i])
                     i += 1
                 }
+                if i == n { onAmbiguity() }
                 i += 1 // closing quote
                 return s
             }
@@ -493,24 +506,30 @@ enum VDFParser {
             return s
         }
 
-        func parseSection() -> [String: Any] {
+        func parseSection(nested: Bool) -> [String: Any] {
             var dict: [String: Any] = [:]
             while let key = nextToken() {
-                if key == "}" { break }
-                if key == "{" { continue }
-                guard let value = nextToken() else { break }
+                if key == "}" {
+                    if !nested { onAmbiguity() }
+                    return dict
+                }
+                if key == "{" { onAmbiguity(); continue }
+                guard let value = nextToken() else { onAmbiguity(); break }
+                if dict[key] != nil { onAmbiguity() }
                 if value == "{" {
-                    dict[key] = parseSection()
+                    dict[key] = parseSection(nested: true)
                 } else if value == "}" {
+                    onAmbiguity()
                     break
                 } else {
                     dict[key] = value
                 }
             }
+            if nested { onAmbiguity() }
             return dict
         }
 
-        return parseSection()
+        return parseSection(nested: false)
     }
 
     /// Extract app IDs from a binary VDF package info buffer

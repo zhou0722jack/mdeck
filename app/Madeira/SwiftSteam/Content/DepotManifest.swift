@@ -18,42 +18,13 @@ struct DepotManifest {
     var totalUncompressedSize: UInt64
     var totalCompressedSize: UInt64
     var files: [FileEntry] = []
-    // Set only by the downloader after HTTPS or a verified private cache hit.
-    var trustedForPublicChunks = false
-
-    /// A raw protobuf or a legacy manifest may still be used with HTTPS.
-    /// Public transport also requires a modern envelope identifying this
-    /// exact PICS manifest, with a complete signature section and end marker.
-    static func matchesIdentity(_ data: Data, depot: UInt32, gid: UInt64) throws -> Bool {
-        func word(_ offset: Int) throws -> Int {
-            guard offset + 4 <= data.count else { throw SteamError.invalidMessage }
-            return data.withUnsafeBytes { Int(UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self))) }
-        }
-        guard try word(0) == 0x71F617D0 else { return false }
-        let metadata = try 8 + word(4)
-        guard metadata > 8, try word(metadata) == 0x1F4812BE else { return false }
-        let signature = try metadata + 8 + word(metadata + 4)
-        guard try word(signature) == 0x1B81B817 else { return false }
-        let end = try signature + 8 + word(signature + 4)
-        guard end > signature + 8, end + 4 == data.count, try word(end) == 0x32C415AB else { return false }
-        var decoder = ProtobufDecoder(data.subdata(in: metadata + 8..<signature))
-        var owner: UInt64?, version: UInt64?
-        while let tag = try decoder.readTag() {
-            switch tag.fieldNumber {
-            case 1 where tag.wireType == .varint && owner == nil: owner = try decoder.readVarint()
-            case 2 where tag.wireType == .varint && version == nil: version = try decoder.readVarint()
-            case 1, 2: return false
-            default: try decoder.skip(wireType: tag.wireType)
-            }
-        }
-        return owner == UInt64(depot) && version == gid && gid > 0
-    }
 
     struct FileEntry {
         let filename: String
         let size: UInt64
         let flags: UInt32
         var chunks: [ChunkEntry]
+        var contentSHA: Data?
 
         var isDirectory: Bool { flags & 0x40 != 0 }
     }
@@ -76,9 +47,10 @@ struct DepotManifest {
     /// Parse a depot manifest from binary data. Modern CDN payloads have an
     /// 8-byte binary header before the ContentManifestPayload protobuf, and
     /// filenames may be base64(AES-CBC depot-key) — pass depotKey to decode them.
-    static func parse(depotID: UInt32, manifestGID: UInt64, data: Data, depotKey: Data? = nil) throws -> DepotManifest {
+    static func parse(depotID: UInt32, manifestGID: UInt64, data: Data, depotKey: Data? = nil,
+                      strictFilenames: Bool = false) throws -> DepotManifest {
         guard data.count >= 4 else {
-            throw SteamError.manifestFetchFailed(L("Manifest data too small"))
+            throw SteamError.manifestFetchFailed("Manifest data too small")
         }
 
         // ContentManifestPayload starts with tag 0x0a (field 1, length-delimited).
@@ -88,9 +60,11 @@ struct DepotManifest {
         if data.first == 0x0A {
             payload = data
         } else {
-            guard data.count >= 8 else { throw SteamError.invalidMessage }
-            let len = Int(data[4..<8].withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self)) })
+            let len = data.count >= 8
+                ? Int(data[4..<8].withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self)) })
+                : 0
             let end = (len > 0 && 8 + len <= data.count) ? 8 + len : data.count
+            guard end >= 8 else { throw SteamError.manifestFetchFailed("Manifest data too small") }
             payload = Data(data[8..<end])
         }
 
@@ -102,18 +76,20 @@ struct DepotManifest {
             totalCompressedSize: 0
         )
 
-        try parseManifestPayload(data: Data(payload), manifest: &manifest, depotKey: depotKey)
+        try parseManifestPayload(data: Data(payload), manifest: &manifest, depotKey: depotKey, strictFilenames: strictFilenames)
 
         return manifest
     }
 
     /// Parse the manifest's serialized file list
-    private static func parseManifestPayload(data: Data, manifest: inout DepotManifest, depotKey: Data?) throws {
+    private static func parseManifestPayload(data: Data, manifest: inout DepotManifest, depotKey: Data?,
+                                             strictFilenames: Bool) throws {
         // The manifest is a protobuf message: ContentManifestPayload
         // Field 1 (repeated): ContentManifestPayload.FileMapping
         //   Field 1: filename (string)
         //   Field 2: size (uint64)
         //   Field 3: flags (uint32)
+        //   Field 5: sha_content (bytes)
         //   Field 6 (repeated): ContentManifestPayload.FileMapping.ChunkData
         //     Field 1: sha (bytes, 20)
         //     Field 2: crc (fixed32)
@@ -128,8 +104,12 @@ struct DepotManifest {
         while let tag = try decoder.readTag() {
             switch tag.fieldNumber {
             case 1: // FileMapping
+                guard tag.wireType == .lengthDelimited else { throw SteamError.invalidMessage }
                 let fileData = try decoder.readBytes()
-                if let entry = try parseFileEntry(from: fileData, depotKey: depotKey) {
+                if let entry = try parseFileEntry(from: fileData, depotKey: depotKey, strictFilenames: strictFilenames) {
+                    guard entry.size <= UInt64(Int64.max) - totalUncompressed else {
+                        throw SteamError.manifestFetchFailed("Manifest size is too large")
+                    }
                     totalUncompressed += entry.size
                     for chunk in entry.chunks {
                         totalCompressed += UInt64(chunk.compressedSize)
@@ -148,38 +128,46 @@ struct DepotManifest {
     /// Encrypted filenames are base64'd AES-256-CBC ciphertext (depot key,
     /// embedded IV). Base64 can legitimately contain '/', so don't guard on
     /// separators — attempt the decode and keep it only if the result is sane.
-    private static func decryptFilename(_ name: String, depotKey: Data?) -> String {
+    private static func decryptFilename(_ name: String, depotKey: Data?, strict: Bool) throws -> String {
         let stripped = name.filter { !$0.isWhitespace }
-        func fail(_ why: String) -> String {
+        func fail(_ why: String) throws -> String {
             SteamLog.trace("filename decrypt failed (\(why))")
+            if strict { throw SteamError.decryptionFailed("manifest filename (\(why))") }
             return name
         }
-        guard let depotKey else { return fail(L("no key")) }
-        guard let cipher = Data(base64Encoded: stripped, options: .ignoreUnknownCharacters),
-              cipher.count > 16 else { return fail("b64") }
-        guard let plain = try? ContentDecryptor.decryptChunk(encryptedData: cipher, depotKey: depotKey) else { return fail("aes") }
+        guard let depotKey, depotKey.count == 32 else { return try fail("no key") }
+        let cipherData = strict
+            ? Data(base64Encoded: stripped)
+            : Data(base64Encoded: stripped, options: .ignoreUnknownCharacters)
+        guard let cipher = cipherData, cipher.count >= 32, cipher.count % 16 == 0 else { return try fail("b64") }
+        guard let plain = try? ContentDecryptor.decryptChunk(encryptedData: cipher, depotKey: depotKey) else { return try fail("aes") }
         // Plaintext is NUL-padded after PKCS7 unpadding — strip trailing nulls
         var bytes = plain
         while bytes.last == 0 { bytes.removeLast() }
         guard let decoded = String(data: bytes, encoding: .utf8), !decoded.isEmpty else {
-            return fail("utf8")
+            return try fail("utf8")
         }
-        guard !decoded.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else { return fail("ctrl") }
+        guard !decoded.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else { return try fail("ctrl") }
         return decoded
     }
 
-    private static func parseFileEntry(from data: Data, depotKey: Data?) throws -> FileEntry? {
+    private static func parseFileEntry(from data: Data, depotKey: Data?, strictFilenames: Bool) throws -> FileEntry? {
         var decoder = ProtobufDecoder(data)
         var filename = ""
         var size: UInt64 = 0
         var flags: UInt32 = 0
         var chunks: [ChunkEntry] = []
+        var contentSHA: Data?
 
         while let tag = try decoder.readTag() {
             switch tag.fieldNumber {
             case 1: filename = try decoder.readString()
             case 2: size = try decoder.readVarint()
-            case 3: flags = UInt32(try decoder.readVarint())
+            case 3: flags = UInt32(truncatingIfNeeded: try decoder.readVarint())
+            case 5:
+                guard tag.wireType == .lengthDelimited, contentSHA == nil else { throw SteamError.invalidMessage }
+                contentSHA = try decoder.readBytes()
+                guard contentSHA?.count == 20 || contentSHA?.isEmpty == true else { throw SteamError.invalidMessage }
             case 6: // ChunkData
                 let chunkData = try decoder.readBytes()
                 if let chunk = try parseChunkEntry(from: chunkData) {
@@ -189,13 +177,13 @@ struct DepotManifest {
             }
         }
 
-        guard !filename.isEmpty else { return nil }
+        guard !filename.isEmpty else { throw SteamError.invalidMessage }
 
-        let decoded = decryptFilename(filename, depotKey: depotKey)
+        let decoded = try decryptFilename(filename, depotKey: depotKey, strict: strictFilenames)
         // Normalize path separators (Steam uses backslashes)
         let normalizedFilename = decoded.replacingOccurrences(of: "\\", with: "/")
 
-        return FileEntry(filename: normalizedFilename, size: size, flags: flags, chunks: chunks)
+        return FileEntry(filename: normalizedFilename, size: size, flags: flags, chunks: chunks, contentSHA: contentSHA?.isEmpty == false ? contentSHA : nil)
     }
 
     private static func parseChunkEntry(from data: Data) throws -> ChunkEntry? {
@@ -211,8 +199,8 @@ struct DepotManifest {
             case 1: sha = try decoder.readBytes()
             case 2: crc = try decoder.readFixed32()
             case 3: offset = try decoder.readVarint()
-            case 4: uncompressedSize = UInt32(try decoder.readVarint()) // cb_original
-            case 5: compressedSize = UInt32(try decoder.readVarint())   // cb_compressed
+            case 4: uncompressedSize = UInt32(truncatingIfNeeded: try decoder.readVarint()) // cb_original
+            case 5: compressedSize = UInt32(truncatingIfNeeded: try decoder.readVarint())   // cb_compressed
             default: try decoder.skip(wireType: tag.wireType)
             }
         }

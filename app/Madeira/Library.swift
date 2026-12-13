@@ -2706,10 +2706,8 @@ struct LibraryArtwork: View {
                 Image(uiImage: image).resizable().scaledToFill()
                     .frame(width: geometry.size.width, height: geometry.size.height, alignment: .center).clipped()
             } else if let id = entry.steamID ?? entry.steamAppID {   // a store match, else the Steam game itself
-                AsyncImage(url: backdrop ? SteamCatalog.hero(id) : SteamCatalog.cover(id)) { image in
-                    image.resizable().scaledToFill()
-                        .frame(width: geometry.size.width, height: geometry.size.height, alignment: .center).clipped()
-                } placeholder: { Color.clear }
+                SteamGameArtwork(appID: id, backdrop: backdrop)
+                    .frame(width: geometry.size.width, height: geometry.size.height, alignment: .center).clipped()
             }
         }
         .frame(width: geometry.size.width, height: geometry.size.height)
@@ -3067,15 +3065,13 @@ enum AmbientArtwork {
         var image: UIImage?
         switch item.art {
         case .steam(let appID):
-            for url in SteamGamesRules.artwork(appID: appID, owned: { SteamOwnedLibrary.shared.game($0) }) {
-                if let found = await fetch(url) { image = found; break }
-            }
+            image = LibraryCoverCache.shared.image(for: .steam(appID), pixelWidth: 96)?.image
         case .library(let entry):
             if let name = entry.coverFile {
                 image = UIImage(contentsOfFile: LibraryModel.documents
                     .appendingPathComponent("madeira-art/" + URL(fileURLWithPath: name).lastPathComponent).path)
-            } else if let id = entry.steamID ?? entry.steamAppID, let url = SteamCatalog.cover(id) {
-                image = await fetch(url)
+            } else if let id = entry.steamID ?? entry.steamAppID {
+                image = LibraryCoverCache.shared.image(for: .steam(id), pixelWidth: 96)?.image
             }
         }
         guard let image, image.size.width > 0 else { return nil }
@@ -3087,11 +3083,6 @@ enum AmbientArtwork {
         return small
     }
 
-    private static func fetch(_ url: URL) async -> UIImage? {
-        guard let (data, response) = try? await URLSession.shared.data(from: url),
-              (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
-        return UIImage(data: data)
-    }
 }
 
 /// Whether the app's liquid metal is on: Settings › Appearance › Liquid metal, kept in
@@ -4007,7 +3998,6 @@ struct LibraryView: View {
             if SigningRefresh.enabled, settingsShow("signing", "expires", "refresh", "Apple", "sign-in", "7 days") { SigningSettingsSection() }
             if settingsShow("diagnostics", "extended logging", "logging", "log", "analyze", "checkup", "health", "help", "Claude") {
                 Section {
-                    SteamConnectivityTest()
                     LogAnalyzerLink()
                     AddressSpaceScanLink()
                     // ClaudeHelp.swift: the fixes guide, logs and madeira.cfg to a chat.
@@ -5095,7 +5085,6 @@ private extension LibraryView {
             Group {
                 Section { LibraryStatus() }
                 Section("Diagnostics") {
-                    SteamConnectivityTest()
                     LogAnalyzerLink()
                     AddressSpaceScanLink()
                     ShareLink(item: LogStore.shared.logURL) { Label("Share log", systemImage: "square.and.arrow.up") }
@@ -7269,7 +7258,6 @@ struct SteamSearchView: View {
             .navigationTitle("Find on Steam")
             .searchable(text: $query, prompt: L("Title")).onSubmit(of: .search) { submitted = query }
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
-            .onAppear { submitted = query }
             .task(id: submitted) {
                 guard !submitted.trimmingCharacters(in: .whitespaces).isEmpty else { return }
                 loading = true; error = nil
@@ -10015,7 +10003,8 @@ private struct LaunchFloodShape: Shape {
     private func fetch(_ url: URL?, into keyPath: ReferenceWritableKeyPath<LaunchCurtain, UIImage?>, appID: Int) {
         guard let url else { return }
         Task { [weak self] in
-            guard let fetched = try? await URLSession.shared.data(from: url), let img = UIImage(data: fetched.0),
+            guard let data = URLCache.shared.cachedResponse(for: URLRequest(url: url))?.data,
+                  let img = UIImage(data: data),
                   let self, self.imageAppID == appID else { return }
             self[keyPath: keyPath] = img
             if keyPath == \LaunchCurtain.heroImage, let hv = self.heroView, hv.image == nil { hv.image = img }

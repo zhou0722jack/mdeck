@@ -7,11 +7,11 @@ import UIKit
 //
 // A layout is the landscape editor's `TouchControlsModel.controls`. The user's
 // own layouts ("Custom Layout 1", "Custom Layout 2", ...) are kept app-wide in
-// Documents/madeira-control-presets.json, beside madeira-controls.json, so a
+// Documents/madeira-control-presets.json, beside madeira.cfg, so a
 // device backup carries them. Built-ins ship in code and can be loaded but
 // never changed: there is one, a full XInput layout named "Xbox controller".
 //
-// madeira-controls.json stays the working copy the overlay draws; it records
+// The controls key in [ui] holds the working copy the overlay draws. It records
 // which layout it was loaded from (`TouchControlsModel.layoutID`) so edits made
 // in the editor are written back to that custom layout when editing ends.
 //
@@ -24,9 +24,8 @@ import UIKit
 //
 // Switches (Documents/madeira.cfg `env.NAME = value`, or the environment):
 //   MADEIRA_CONTROL_PRESETS=0        no layout menu, no write-back (default on)
-//   MADEIRA_CONTROLS_XBOX_DEFAULT=1  a user with no controls file gets the
-//                                    built-in once (default OFF: otherwise the
-//                                    built-in is only applied from the menu)
+//   MADEIRA_CONTROLS_XBOX_DEFAULT=1  show a transient built-in when controls
+//                                    are absent (default OFF)
 // ============================================================================
 
 // MARK: - Pure preset state (also compiled by the host regression test)
@@ -414,7 +413,7 @@ final class ControlPresetsModel: ObservableObject {
         return m.layoutID == nil && (!m.controls.isEmpty || !GestureZonesModel.shared.zones.isEmpty)
     }
 
-    /// With MADEIRA_CONTROLS_XBOX_DEFAULT=1, a user with no madeira-controls.json gets the controller layout the
+    /// With MADEIRA_CONTROLS_XBOX_DEFAULT=1, a user with no configured controls gets the controller layout the
     /// first time the landscape overlay appears.
     var defaultPending: Bool {
         TouchControlsModel.shared.needsDefaultLayout && Self.enabled && Self.xboxDefault && Self.touchPad
@@ -449,14 +448,14 @@ final class ControlPresetsModel: ObservableObject {
         return s.landscape
     }
 
-    /// Never over a layout the user already has: only when no controls file existed.
+    /// Keep the fallback transient. Only a chosen layout replaces gesture zones.
     func applyDefaultIfNeeded(screen: ControlPresetScreen) {
         let m = TouchControlsModel.shared
         guard m.needsDefaultLayout else { return }
         let apply = defaultPending && m.controls.isEmpty
         m.needsDefaultLayout = false
-        guard apply else { return }
-        load(ControlPresetLayout.xboxID, screen: screen, reason: "new-user-default")
+        guard apply, let preset = store.preset(ControlPresetLayout.xboxID) else { return }
+        m.showDefaultLayout(ControlPresetStore.layout(of: preset, screen: screen), id: preset.id)
     }
 
     /// Replace the on-screen layout with this one.

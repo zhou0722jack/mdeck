@@ -54,6 +54,7 @@ enum EMsg: UInt32 {
 
 /// Unified-service methods.
 enum SteamServiceMethod: String {
+    case steamPipeServers = "ContentServerDirectory.GetServersForSteamPipe#1"
     case getManifestRequestCode = "ContentServerDirectory.GetManifestRequestCode#1"
     case getCDNAuthToken = "ContentServerDirectory.GetCDNAuthToken#1"
     /// Opens a PC's Steam content server for this account on the local network (SteamLANPeer).

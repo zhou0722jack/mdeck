@@ -45,8 +45,12 @@ struct SteamStorePreview: Codable, Equatable {
     static func load(appID: Int, refresh: Bool = false) async throws -> Self {
         guard MadeiraDock.validAppID(appID) else { throw URLError(.badURL) }
         let url = URL(string: "https://store.steampowered.com/api/appdetails?appids=\(appID)&l=schinese&filters=basic,screenshots")!
-        var request = URLRequest(url: url, cachePolicy: refresh ? .reloadIgnoringLocalCacheData : .returnCacheDataElseLoad, timeoutInterval: 20)
+        var request = URLRequest(url: url, cachePolicy: refresh ? .reloadIgnoringLocalCacheData : .returnCacheDataDontLoad, timeoutInterval: 20)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if !refresh {
+            guard let hit = URLCache.shared.cachedResponse(for: request) else { throw URLError(.resourceUnavailable) }
+            return try decode(hit.data, appID: appID)
+        }
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let response = response as? HTTPURLResponse, response.statusCode == 200 else { throw URLError(.badServerResponse) }
         return try decode(data, appID: appID)
@@ -58,7 +62,7 @@ struct SteamGamePreviewContent: View {
     @State private var preview: SteamStorePreview?
     @State private var failed = false
     @State private var loading = true
-    @State private var retry = 0
+    @State private var onlineImages = false
     @State private var screenshot: PreviewShot?
 
     private struct PreviewShot: Identifiable { let id: URL }
@@ -94,19 +98,28 @@ struct SteamGamePreviewContent: View {
             } else if failed {
                 Text("Game preview is unavailable. You can still start an installed game.")
                     .font(.footnote).foregroundStyle(.secondary)
-                Button("Retry preview") { retry += 1 }
             }
+            Button("联网加载简介、截图和封面") {
+                let requested = appID
+                LibraryCoverCache.shared.requestArtwork(appID, backdrop: false)
+                LibraryCoverCache.shared.requestArtwork(appID, backdrop: true)
+                loading = true
+                Task {
+                    let loaded = try? await SteamStorePreview.load(appID: requested, refresh: true)
+                    guard !Task.isCancelled, requested == appID else { return }
+                    if let loaded { preview = loaded }
+                    failed = loaded == nil
+                    onlineImages = true
+                    loading = false
+                }
+            }.disabled(loading)
         }
-        .task(id: "\(appID)-\(retry)") {
-            loading = true; failed = false; preview = nil
-            do {
-                let loaded = try await SteamStorePreview.load(appID: appID, refresh: retry > 0)
-                try Task.checkCancellation()
-                preview = loaded
-            } catch {
-                guard !Task.isCancelled else { return }
-                failed = true
-            }
+        .task(id: appID) {
+            onlineImages = false
+            failed = false
+            let local = try? await SteamStorePreview.load(appID: appID)
+            guard !Task.isCancelled else { return }
+            preview = local
             loading = false
         }
         .sheet(item: $screenshot) { shot in
@@ -117,11 +130,20 @@ struct SteamGamePreviewContent: View {
         }
     }
 
-    private func storeImage(_ url: URL) -> some View {
-        AsyncImage(url: url) { phase in
-            if let image = phase.image { image.resizable().scaledToFit() }
-            else if phase.error != nil { Image(systemName: "photo").frame(maxWidth: .infinity, maxHeight: .infinity) }
-            else { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
+    @ViewBuilder private func storeImage(_ url: URL) -> some View {
+        if !onlineImages {
+            if let cached = URLCache.shared.cachedResponse(for: URLRequest(url: url)),
+               let image = UIImage(data: cached.data) {
+                Image(uiImage: image).resizable().scaledToFit()
+            } else {
+                Image(systemName: "photo").frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        } else {
+            AsyncImage(url: url) { phase in
+                if let image = phase.image { image.resizable().scaledToFit() }
+                else if phase.error != nil { Image(systemName: "photo").frame(maxWidth: .infinity, maxHeight: .infinity) }
+                else { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
+            }
         }
     }
 }

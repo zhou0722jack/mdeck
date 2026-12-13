@@ -36,7 +36,7 @@ assert 'kSecAttrAccessibleWhenUnlockedThisDeviceOnly' in sync
 assert 'kSecAttrSynchronizable' not in sync
 assert 'C:\\' not in rules  # no guessed cache decryption or hard-coded account data
 assert 'GenerateAccessTokenForApp' not in sync, 'client refresh validation must use CM, not the web endpoint'
-assert 'SteamSession(automaticallyReconnect: false)' in sync
+assert 'let cm = SteamSession()' in sync and 'attemptReconnect' not in (APP / 'SwiftSteam/Core/SteamSession.swift').read_text()
 assert sync.index('guard !windowsRunning else') < sync.index('try await cm.connectAndLogin(')
 assert sync.index('await SteamOwnedLibrary.shared.prepareClientSignInVerification()') < sync.index('try await cm.connectAndLogin(')
 assert sync.index('await cm.suspend()') < sync.index('guard SteamSignIn.store(')
@@ -51,7 +51,8 @@ library = (APP / 'SteamOwnedLibrary.swift').read_text()
 refresh = block(library, '    func refreshLibrary(interactive:')
 assert refresh.index('accountRevision == requestRevision') < refresh.index('owned = games')
 assert 'accountRevision = UUID()' in block(library, '    private func signInChanged()')
-assert 'if signedIn && libraryUpdated == nil' in block(library, '    func sessionChanged(active')
+assert 'refreshForSignInIfReady()' in block(library, '    func sessionChanged(active')
+assert 'guard refreshAfterSignIn, signedIn, !inSession' in library
 playtime = block(library, '    func refreshPlaytime()')
 assert playtime.index('accountRevision == requestRevision') < playtime.index('playtime = parsed')
 
@@ -68,7 +69,8 @@ struct SteamOwnedGame {
     init(_ app: SteamAppInfo, ownedDLC: [UInt32: SteamAppInfo]) { name=app.name }
 }
 @MainActor final class AccountFetcherCheck {
-    var first=true
+    init(session: AccountSessionCheck? = nil) { first = session == nil }
+    var first: Bool
     var waiting: CheckedContinuation<[SteamAppInfo],Never>?
     var ownedDLC:[SteamAppInfo]=[]
     func fetchOwnedApps() async throws -> [SteamAppInfo] {
@@ -81,9 +83,29 @@ struct SteamOwnedGame {
     static let enabled=true,dlcEnabled=false
     var signedIn=true,inSession=false,refreshing=false
     var cachedAccount:String?="old_fixture"
-    var accountRevision=UUID(),lastLibraryRefreshAttempt:Date?,libraryUpdated:Date?
+    var accountRevision=UUID(),refreshAfterSignIn=false,libraryUpdated:Date?
+    func loadCaches(){}
+    func restoreProgress(){}
+    func cacheInstallCandidates(_ apps: [SteamAppInfo]){}
+    final class LibraryCoverCache {
+        static let shared = LibraryCoverCache()
+        func refreshMissingArtwork(){}
+    }
     var owned:[SteamOwnedGame]=[],playtime:[Int:Int]=[:],downloads=[1:1],queue=[1],resumeAfterSession:Set<Int>=[1]
-    let session=AccountSessionCheck(),fetcher=AccountFetcherCheck()
+    typealias SteamSession = AccountSessionCheck
+    typealias SteamLibraryFetcher = AccountFetcherCheck
+    @MainActor final class SteamWorkshopModel {
+        static let shared = SteamWorkshopModel()
+        var stops = 0
+        func stopForSession(){ stops += 1 }
+    }
+    final class DepotDownloader {
+        let session: AccountSessionCheck
+        init(session: AccountSessionCheck) { self.session = session }
+    }
+    var session=AccountSessionCheck(),fetcher=AccountFetcherCheck()
+    lazy var downloader = DepotDownloader(session: session)
+    var resumeAfterBackgroundIDs:Set<Int> = [1]
     var paused:[Int]=[],writes:[[String]]=[]
     static func accountKey(_ name:String?)->String?{name}
     func pause(_ id:Int){paused.append(id)}
@@ -92,7 +114,7 @@ struct SteamOwnedGame {
     func refreshPlaytime() async {}
     func handleSessionError(_ error:Error,context:String,report:Bool){}
     func testAccountChanged(){signInChanged()}
-''' + block(library, '    private func signInChanged()') + '\n' + refresh + '\n}\n'
+''' + block(library, '    private func signInChanged()') + '\n' + block(library, '    private func refreshForSignInIfReady()') + '\n' + refresh + '\n}\n'
     harness.write_text(fixture.replace('// PRODUCTION_MODEL', model).replace('// PRODUCTION_LIBRARY_ACCOUNT_TEST', account_fixture))
     dependencies = [APP / 'SteamKeyValues.swift', APP / 'SwiftSteam/Proto/SteamProtoMessages.swift',
                     APP / 'SwiftSteam/Core/SteamError.swift', APP / 'Localization.swift']

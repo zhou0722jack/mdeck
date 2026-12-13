@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build 135. Compile production Swift and C readers; no app or device needed."""
+"""Exercise the production installer and Swift/C readers in isolated directories."""
 from pathlib import Path
 import os
 import subprocess
@@ -8,6 +8,10 @@ import tempfile
 root = Path(__file__).resolve().parents[2]
 app = root / 'app/Madeira'
 library = (app / 'Library.swift').read_text()
+client = (app / 'SteamClient.swift').read_text()
+lan = (app / 'SwiftSteam/Content/SteamLANPeer.swift').read_text()
+architecture = client[client.index('    enum Architecture:'):client.index('    static let installerID')]
+lan_setting = lan[lan.index('enum SteamLANSetting {'):lan.index('/// What a PC')]
 entry = library[library.index('struct LibraryEntry:'):library.index('    var gameConfigText:')]
 entry = entry[:entry.index('    var settingsWindowsPath:')] + entry[entry.index('    var controlOpacity:'):]
 entry += r'''
@@ -23,10 +27,11 @@ typealias ControlAction = String
 typealias PadAssistSettings = String
 enum ResolutionChoices { static let defaultValue = "1280x720" }
 enum SteamClient {
+''' + architecture + r'''
     static let settingsWindowsExecutable = "C:\\Steam.exe"
     static func owns(_ entry: LibraryEntry) -> Bool { entry.windowsPath == settingsWindowsExecutable }
 }
-''' + entry + r'''
+''' + entry + lan_setting + r'''
 let fm = FileManager.default
 let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
 let docs = root.appendingPathComponent("Documents"), support = root.appendingPathComponent("Support")
@@ -34,8 +39,8 @@ let cfg = docs.appendingPathComponent("madeira.cfg"), marker = support.appending
 precondition(MadeiraConfig.url!.standardizedFileURL.path == cfg.path)
 let store = SettingsFile.shared
 let defaults = MadeiraConfig.defaults(steam: "env.MADEIRA_VRR = 2\n")
-func install(_ build: String = "135", _ legacy: [String: Any] = [:]) throws {
-    try store.install(build: build, support: support, defaults: defaults, legacy: legacy)
+func install(_ build: String = "135", _ legacy: [String: Any] = [:], _ additions: [MadeiraConfig.DefaultAddition] = MadeiraConfig.defaultAdditions) throws {
+    try store.install(build: build, support: support, defaults: defaults, legacy: legacy, additions: additions)
 }
 func write(_ s: String, _ url: URL) throws { try s.write(to: url, atomically: true, encoding: .utf8) }
 func read(_ url: URL) -> String { try! String(contentsOf: url, encoding: .utf8) }
@@ -47,19 +52,30 @@ try write(old, cfg)
 let profiles = support.appendingPathComponent("GameConfigs")
 try fm.createDirectory(at: profiles, withIntermediateDirectories: true)
 try write(old, profiles.appendingPathComponent("old.cfg"))
-let preserved = ["madeira-input.json", "madeira-library.json", "game.sav", "madeira-pool.txt", "madeira-control-presets.json"]
+let preserved = ["madeira-input.json", "madeira-library.json", "game.sav", "madeira-pool.txt", "madeira-control-presets.json", "login.dat"]
 for name in preserved { try write(name, docs.appendingPathComponent(name)) }
 try write("blocked", backups)
-do { try install(); fatalError("expected failed backup") } catch {}
-precondition(read(cfg) == old && read(marker) == "134" && !MadeiraConfig.set("pool", "1"))
+try install()
+precondition(read(cfg) == old && read(marker) == "135" && read(backups) == "blocked")
 try fm.removeItem(at: backups)
-try install("135", ["deck.theme":"old"])
-let backup = try fm.contentsOfDirectory(at: backups, includingPropertiesForKeys: nil).first!
-precondition(read(backup.appendingPathComponent("madeira.cfg")) == old)
-precondition(read(backup.appendingPathComponent("GameConfigs/old.cfg")) == old)
-precondition(fm.fileExists(atPath: backup.appendingPathComponent("preferences.plist").path))
+let preservedCfg = read(cfg)
+try install("136", ["deck.theme":"old"])
+precondition(read(cfg) == preservedCfg && !fm.fileExists(atPath: backups.path))
+let addition = MadeiraConfig.DefaultAddition(introducedIn: 138, scope: .global, key: "new-key", value: "1")
+try write("blocked", backups)
+do { try install("138", [:], [addition]); fatalError("expected failed incremental backup") } catch {}
+precondition(read(cfg) == preservedCfg && read(marker) == "136" && !MadeiraConfig.set("pool", "1"))
+try fm.removeItem(at: backups)
+try install("138", ["deck.theme": "old"], [addition])
+let incrementalBackup = try fm.contentsOfDirectory(at: backups, includingPropertiesForKeys: nil).first!
+precondition(read(incrementalBackup.appendingPathComponent("madeira.cfg")) == preservedCfg)
+precondition(read(incrementalBackup.appendingPathComponent("GameConfigs/old.cfg")) == old)
+precondition(fm.fileExists(atPath: incrementalBackup.appendingPathComponent("preferences.plist").path))
+precondition(!fm.fileExists(atPath: incrementalBackup.appendingPathComponent("login.dat").path))
+precondition(MadeiraConfig.get("new-key") == "1")
+try install("138", [:], [addition]); precondition(MadeiraConfig.get("new-key") == "1")
 for name in preserved { precondition(read(docs.appendingPathComponent(name)) == name) }
-precondition(MadeiraConfig.get("pool") == "1152" && MadeiraConfig.get("env.MADEIRA_VRR") == nil)
+precondition(MadeiraConfig.get("pool") == "777" && MadeiraConfig.get("env.MADEIRA_VRR") == "3")
 precondition(ConfigPreferences.standard.string(forKey: "deck.theme") == nil)
 try write("# keep\r\nunknown = a=b=c\r\npool = 1\r\npool = 2\r\n[steam]\nenv.MADEIRA_VRR = 2\n[ui]\ndeck.theme = \"graphite\"\n", cfg)
 let manual = read(cfg)
@@ -109,26 +125,149 @@ e.settingsBase = try e.fields()
 e.performance = false
 _ = try e.saveSettings()
 precondition(store.values("steam.42.entry")["controls"] == nil && store.values("steam.42.entry")["overlayFields"] == nil)
+let through = support.appendingPathComponent("settings-defaults-through")
+let pending = support.appendingPathComponent("settings-pending")
+func inode() -> UInt64 { (try! fm.attributesOfItem(atPath: cfg.path)[.systemFileNumber] as! NSNumber).uint64Value }
+func bytes() -> Data { try! Data(contentsOf: cfg) }
+func backupCount() -> Int { try! fm.contentsOfDirectory(atPath: backups.path).count }
+precondition(store.update("ui", [("mdeck.steam.architecture", "\"64\""), ("madeira.steam.cellID", "47"),
+    ("madeira.steam.regionalPublicChunks", "false"), ("madeira.steam.contentMode", "ordinary"),
+    ("madeira.steam.mainlandAllowHTTPToken", "false"), ("madeira.steam.concurrentChunks", "1"), ("madeira.steam.lanPeerHost", "\"pc\"")]))
+let original = bytes(), originalID = inode(), originalCount = backupCount()
+try write("135/137", marker)
+try write("137", through)
+try install("138")
+try install("138")
+precondition(bytes() == original && inode() == originalID && backupCount() == originalCount)
+precondition(read(through) == "138" && SteamClient.architecture == .x64 && store.values("ui")["madeira.steam.cellID"] == "47")
+print("PASS direct 137 to 138 and repeated 138 preserve manual file, inode, backups and preferences")
+try install("139"); try install("139")
+precondition(read(through) == "139" && bytes() == original && inode() == originalID && backupCount() == originalCount)
+precondition(store.values("ui")["madeira.steam.concurrentChunks"] == "1" && SteamClient.architecture == .x64)
+print("PASS 138 to 139 and repeated 139 preserve Shanghai, old concurrency, LAN, Win64 and game settings byte for byte")
+try install("140"); try install("140")
+precondition(read(through) == "140" && bytes() == original && inode() == originalID && backupCount() == originalCount)
+precondition(store.values("ui")["madeira.steam.concurrentChunks"] == "1" && SteamClient.architecture == .x64)
+print("PASS 139 to 140 and repeated 140 preserve Shanghai, old concurrency, LAN, Win64 and game settings byte for byte")
+try install("141"); try install("141")
+precondition(read(through) == "141" && bytes() == original && inode() == originalID && backupCount() == originalCount)
+precondition(store.values("ui")["madeira.steam.cellID"] == "47" && SteamClient.architecture == .x64)
+print("PASS 140 to 141 and repeated 141 preserve Shanghai, old concurrency, LAN, Win64 and game settings byte for byte")
+try install("142"); try install("142")
+precondition(read(through) == "142" && bytes() == original && inode() == originalID && backupCount() == originalCount)
+precondition(store.values("ui")["madeira.steam.cellID"] == "47" && SteamClient.architecture == .x64)
+print("PASS 141 to 142 and repeated 142 preserve Shanghai, old concurrency, LAN, Win64 and game settings byte for byte")
+for version in 143...149 {
+    try install(String(version)); try install(String(version))
+    precondition(read(through) == String(version) && bytes() == original && inode() == originalID && backupCount() == originalCount)
+    precondition(store.values("ui")["madeira.steam.cellID"] == "47" && SteamClient.architecture == .x64)
+    precondition(store.values("ui")["madeira.steam.mainlandAllowHTTPToken"] == "false" &&
+                 store.values("ui")["madeira.steam.contentMode"] == "ordinary")
+}
+print("PASS 142 through 149 including 148 to 149 and repeated 149 preserve configuration bytes, inode, backups, manual region and HTTP policy")
+for prior in ["135", "135/135", "135/136", "135/137", "137", "invalid", ""] {
+    try fm.removeItem(at: through)
+    if prior.isEmpty { try fm.removeItem(at: marker) } else { try write(prior, marker) }
+    try write("135/137:stale", pending)
+    try install("137"); try install("137"); try install("136"); try install("138")
+    precondition(SteamClient.architecture == .x64 && SteamLANSetting.enabled)
+    precondition(store.values("ui")["madeira.steam.cellID"] == "47" && store.values("ui")["madeira.steam.regionalPublicChunks"] == "false")
+    precondition(game.values["onlyA"] == "yes" && !LibraryPrefs.avx(game.windowsPath, steam: true))
+    precondition(store.values("steam.42.entry")["arguments"] == "\"--x=a=b\"" && (try! e.reloaded()).fpsMode == 2)
+    precondition(!fm.fileExists(atPath: pending.path) && bytes() == original && inode() == originalID && backupCount() == originalCount)
+}
+print("PASS 135–137 without new metadata, missing/stale markers, upgrade, downgrade, Win64, Shanghai, LAN, game inheritance, no rewrite")
+
+let delta: [MadeiraConfig.DefaultAddition] = [
+    .init(introducedIn: 138, scope: .global, key: "fresh", value: "on"),
+    .init(introducedIn: 138, scope: .global, key: "manual", value: "default"),
+    .init(introducedIn: 138, scope: .global, key: "comment", value: "default"),
+    .init(introducedIn: 139, scope: .steam, key: "fresh", value: "steam"),
+    .init(introducedIn: 139, scope: .steam, key: "manual", value: "default"),
+    .init(introducedIn: 139, scope: .ui, key: "manual", value: "true"),
+    .init(introducedIn: 139, scope: .ui, key: "newUI", value: "false"),
+    .init(introducedIn: 140, scope: .entry, key: "newEntry", value: "42"),
+]
+let first = "pool = 777\r\n# swap-mb = 4096\r\n#comment=1\r\nmanual=\r\nunknown = a=b=c\n"
+let middle = "  [steam]  \r\nmanual=1\n[game.123]\nfresh=custom\n[steam]\r\n"
+let last = "manual=0\r\n[ui]\n"
+let tail = "manual = false\n[steam.42.entry]\narguments = \"a=b\""
+let bom = "\u{feff}"
+try Data((bom + first + middle + last + tail).utf8).write(to: cfg)
+try fm.removeItem(at: through); try fm.removeItem(at: marker)
+try install("139", [:], delta)
+let merged = bom + "fresh = on\r\n" + first + middle + "fresh = steam\r\n" + last + "newUI = false\r\n" + tail
+precondition(bytes() == Data(merged.utf8) && backupCount() == originalCount + 1)
+precondition(MadeiraConfig.get("manual") == "" && MadeiraConfig.get("fresh") == "on")
+precondition(store.values("steam")["manual"] == "0" && store.values("steam")["fresh"] == "steam")
+precondition(store.values("game.123")["fresh"] == "custom" && store.values("steam.42.entry").count == 1)
+let mergedID = inode()
+try install("139", [:], delta)
+precondition(inode() == mergedID && bytes() == Data(merged.utf8))
+// A genuinely new key already supplied by the user is consumed without a write.
+try write("137", through); try write("135/137", marker)
+try write("blocked", pending)
+try install("139", [:], delta)
+precondition(inode() == mergedID && backupCount() == originalCount + 1 && read(through) == "139")
+try write("[steam]\r\n# fresh = steam\r\n[ui]", cfg)
+try fm.removeItem(at: marker)
+try install("137", [:], delta); try install("140", [:], delta)
+precondition(read(cfg) == "[steam]\r\n# fresh = steam\r\n[ui]\r\n[entry]\r\nnewEntry = 42\r\n")
+precondition(MadeiraConfig.get("fresh") == nil && store.values("ui")["newUI"] == nil)
+print("PASS skipped builds, repeated sections, empty, commented and disabled values, BOM, CRLF, missing final newline, deleted keys stay absent")
+
+// Simulate crashes before and after the atomic replacement.
+try write("[ui]", cfg)
+try write("138", through); try write("135/138", marker)
+try write("add:0:139", pending)
+try install("139", [:], delta)
+precondition(store.values("ui")["newUI"] == "false" && store.values("steam")["fresh"] == "steam")
+try write("138", through); try write("135/138", marker)
+try write("add:\(inode()):139", pending)
+let committed = inode()
+try Data("[ui]\n# edited\n".utf8).write(to: cfg)
+precondition(inode() == committed)
+try install("139", [:], delta)
+precondition(inode() == committed && read(cfg) == "[ui]\n# edited\n" && read(through) == "139")
+// Force an actual marker write failure after rename, then restart and finish.
+try fm.removeItem(at: marker)
+try fm.createDirectory(at: marker, withIntermediateDirectories: false)
+do { try install("140", [:], delta); fatalError("expected marker failure") } catch {}
+let renamed = inode(), savedCount = backupCount()
+precondition(read(pending) == "add:\(renamed):140" && read(cfg).hasSuffix("[entry]\nnewEntry = 42\n"))
+precondition(!store.update("ui", [("bad", "1")]))
+try fm.removeItem(at: marker)
+try install("140", [:], delta)
+precondition(inode() == renamed && backupCount() == savedCount && !fm.fileExists(atPath: pending.path))
+try write("135/137:old", pending); try write("# install 135/137:old\npool = 123\n", cfg)
+try install("137")
+precondition(read(cfg) == "# install 135/137:old\npool = 123\n" && !fm.fileExists(atPath: pending.path))
+try write("", cfg)
+let emptyID = inode()
+try install("139")
+precondition(inode() == emptyID && bytes().isEmpty)
 try write("[broken\npool = 77\n", cfg)
 precondition(!MadeiraConfig.set("pool", "88") && read(cfg) == "[broken\npool = 77\n")
-let pending = support.appendingPathComponent("settings-pending")
-try write("136:test", pending); try write("# install 136:test\npool = 123\n", cfg)
-try install("136"); precondition(read(marker) == "136" && MadeiraConfig.get("pool") == "123")
+try write("135:old", pending)
+do { try install("136"); fatalError("expected corrupt input") } catch {}
+precondition(read(cfg) == "[broken\npool = 77\n")
 try Data([0xff,0xff]).write(to: cfg)
 do { try install("136"); fatalError("expected corrupt input") } catch {}
 precondition(!store.update("ui", [("bad", "1")]) && (try! Data(contentsOf: cfg)) == Data([0xff,0xff]))
-try install("137"); precondition(MadeiraConfig.get("pool") == "1152")
-try install("135/136")
-precondition(store.update("ui", [("madeira.steam.cellID", "47"), ("madeira.steam.regionalPublicChunks", "false")]))
-let previous = read(cfg)
-try install("135/137")
-let priorBackups = try fm.contentsOfDirectory(at: backups, includingPropertiesForKeys: nil)
-precondition(priorBackups.contains { (try? String(contentsOf: $0.appendingPathComponent("madeira.cfg"), encoding: .utf8)) == previous })
-precondition(read(marker) == "135/137" && store.values("ui")["madeira.steam.cellID"] == nil)
-precondition(store.values("ui")["madeira.steam.regionalPublicChunks"] == nil)
+do { try install("141", [:], delta); fatalError("corrupt upgrade") } catch {}
+precondition(bytes() == Data([0xff,0xff]) && read(through) == "140")
+try fm.removeItem(at: cfg)
+try fm.createSymbolicLink(at: cfg, withDestinationURL: docs.appendingPathComponent("missing"))
+do { try install("140"); fatalError("dangling link was replaced") } catch {}
+try fm.removeItem(at: cfg)
+try install("139", ["deck.theme":"old"], delta)
+precondition(MadeiraConfig.get("pool") == "1152" && MadeiraConfig.get("fresh") == "on")
+precondition(store.values("steam")["fresh"] == "steam" && store.values("entry")["newEntry"] == nil)
+precondition(SteamClient.architecture == .x86 && game.text.isEmpty && store.values("ui")["deck.theme"] == nil)
+precondition(read(profiles.appendingPathComponent("old.cfg")) == old)
 for name in preserved { precondition(read(docs.appendingPathComponent(name)) == name) }
-print("PASS 135/136 to 135/137 preserves old download settings in backup, resets ui and keeps library, controls and saves")
-print("PASS install, backup failure/retry, recovery, corruption, metadata isolation, edits, concurrency, Steam, game sessions")
+print("PASS explicit file removal regenerates current defaults, legacy sources inactive, login/library/controls/saves preserved")
+print("PASS install, pending recovery, corruption protection, metadata isolation, edits, concurrency, Steam, game sessions")
 '''
 c = r'''
 #include <assert.h>

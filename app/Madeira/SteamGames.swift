@@ -386,8 +386,7 @@ enum SteamDirectStart {
     private static let snapshotKey = "madeiraSteamInstalledSnapshot.v1"
 
     private init() {
-        guard LibraryGridArm.enabled,
-              let data = UserDefaults.standard.data(forKey: Self.snapshotKey),
+        guard let data = UserDefaults.standard.data(forKey: Self.snapshotKey),
               let snapshot = try? JSONDecoder().decode(Snapshot.self, from: data) else { return }
         games = snapshot.games; builds = snapshot.builds; lastCount = snapshot.games.count
     }
@@ -419,12 +418,10 @@ enum SteamDirectStart {
                 self.rescan = false
                 if self.games != found { self.games = found }
                 if self.builds != recorded { self.builds = recorded }
-                if LibraryGridArm.enabled {
-                    let encoder = JSONEncoder(); encoder.outputFormatting = .sortedKeys
-                    if let data = try? encoder.encode(Snapshot(games: found, builds: recorded)),
-                       data != UserDefaults.standard.data(forKey: Self.snapshotKey) {
-                        UserDefaults.standard.set(data, forKey: Self.snapshotKey)
-                    }
+                let encoder = JSONEncoder(); encoder.outputFormatting = .sortedKeys
+                if let data = try? encoder.encode(Snapshot(games: found, builds: recorded)),
+                   data != UserDefaults.standard.data(forKey: Self.snapshotKey) {
+                    UserDefaults.standard.set(data, forKey: Self.snapshotKey)
                 }
                 if self.languages != recordedLanguages { self.languages = recordedLanguages }
                 if self.depots != recordedDepots { self.depots = recordedDepots }
@@ -567,6 +564,9 @@ struct SteamGamesSection: View {
                     }
                     // Saves that differ on the two sides wait for a choice on the game's page.
                     // A line here, not an alert: an alert would close a page that is open.
+                    if signedIn && !steam.refreshing && !installed.isEmpty && steam.owned.isEmpty {
+                        Button("联网加载 Steam 游戏库") { Task { await steam.refreshLibrary() } }
+                    }
                     if SteamOwnedLibrary.cloudEnabled, !steam.cloudUndecided.isEmpty {
                         let names = steam.cloudUndecided.compactMap { id in model.games.first { $0.id == id }?.name }
                         Label(LF("Steam Cloud: %@ %@ saves that differ from this device's. Open the game's details to choose which to keep.", String(describing: (names.joined(separator: ", "))), String(describing: (names.count == 1 ? "has" : "have"))),
@@ -623,7 +623,7 @@ struct SteamGamesSection: View {
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 model.refresh()
-                if libraryEnabled { steam.reconcileSession(); steam.refreshAfterForeground() }
+                if libraryEnabled { steam.reconcileSession() }
             }
         }
         .sheet(item: $selected) { selection in
@@ -729,7 +729,7 @@ struct SteamGameArtwork: View {
                 }
             }
             .onReceive(LibraryCoverCache.shared.batches) { keys in
-                guard keys.contains(expectedVariant) else { return }
+                guard keys.contains(source.key) || keys.contains(expectedVariant) else { return }
                 let current = source
                 if let hit = LibraryCoverCache.shared.image(for: current, pixelWidth: targetPixelWidth) {
                     loaded = hit.image
@@ -935,17 +935,18 @@ struct SteamDownloadStatus: View {
         case .paused: return p.totalBytes > 0 ? LF("Paused at %@%%", String(describing: (Int(p.fraction * 100)))) : "Paused"
         case .failed(let message): return message
         case .active:
+            if let stage = download.stage { return stage }
             switch p.phase {
             case .preparing:
                 switch p.step {
                 case .start: return L("Preparing download…")
-                case .fileList: return L("Getting the game's file list from Steam…")
-                case .files: return L("Looking over the game's files…")
+                case .fileList: return "正在校验清单，缺少时从 Steam 加载…"
+                case .files: return "正在预分配文件空间…"
                 }
             case .checking:
                 let done = p.checkTotal > 0 ? Int(Double(p.checkDone) / Double(p.checkTotal) * 100) : 0
                 return LF("Checking files already there: %@%% · %@ of %@", String(describing: (done)), String(describing: (formatBytes(Int64(p.checkDone)))), String(describing: (formatBytes(Int64(p.checkTotal)))))
-            case .finishing: return L("Finishing…")
+            case .finishing: return "正在核对分块和整文件，请保留下载进度…"
             case .downloading:
                 var parts = ["\(Int(p.fraction * 100))%", LF("%@ of %@", String(describing: (formatBytes(Int64(p.doneBytes)))), String(describing: (formatBytes(Int64(p.totalBytes)))))]
                 // Files already on the drive are checked, not downloaded again.
@@ -1040,6 +1041,10 @@ struct SteamBranchPicker: View {
         let current = SteamBranch.chosen(appID)
         let hasPrivate = branches.contains(where: \.passwordRequired) || !unlocked.isEmpty
         Group {
+            if steam.signedIn {
+                Button("联网刷新版本列表") { Task { await steam.refreshBranches(appID) } }
+                    .disabled(steam.inSession || checking)
+            }
             if branches.count > 1 || current != SteamAppInfo.publicBranch {
                 Picker("Version", selection: Binding(get: { current }, set: { choices.choose(appID, $0) })) {
                     ForEach(options, id: \.name) { Text(Self.label($0)).tag($0.name) }
@@ -1245,6 +1250,8 @@ struct SteamGameSheet: View {
                                 }
                             }
                             if let freeSpace { LabeledContent("Free space there", value: formatBytes(freeSpace)) }
+                            Text("先检查本地进度和清单。缺少版本资料、下载许可或文件时会连接 Steam。")
+                                .font(.footnote).foregroundStyle(.secondary)
                             Text(SteamGameSheet.downloadNote)
                                 .font(.footnote).foregroundStyle(.secondary)
                         }
@@ -1276,7 +1283,6 @@ struct SteamGameSheet: View {
                 partial = steam.hasPartialDownload(appID)
                 freeSpace = SteamOwnedLibrary.drive.appendingPathComponent(target ?? steam.library(for: appID)).freeSpace
             }
-            .task(id: appID) { await steam.refreshBranches(appID) }
             .confirmationDialog("Cancel this download? Downloaded files are deleted.", isPresented: $confirmCancel, titleVisibility: .visible) {
                 Button("Cancel download", role: .destructive) {
                     steam.cancelInstall(appID, installed: games.games.contains { $0.id == appID })
@@ -1417,7 +1423,7 @@ struct SteamCloudSection: View {
             } header: {
                 Text("Steam Cloud")
             } footer: {
-                Text("Syncs when Madeira starts and when this page opens, not while you play. Use Upload saves when you stop. Replaced saves go to Files › Madeira › Steam Cloud Backups.")
+                Text("点“立即同步”或启动游戏时检查云存档。结束游戏时可选择上传并退出。被替换的存档保存在“文件”里的 Madeira › Steam Cloud Backups。")
             }
         }
     }
@@ -1442,7 +1448,6 @@ struct SteamCloudSection: View {
             }
         } else {
             Text("Not synced yet.").foregroundStyle(.secondary)
-                .task { await steam.syncCloud(appID) }
             Button("Sync now") { Task { await steam.syncCloud(appID) } }
         }
     }
@@ -1583,7 +1588,7 @@ struct SteamEntrySection: View {
                 case .paused, .failed: Button("Resume update") { steam.install(appID) }
                 }
             } else if downloads, steam.updateAvailable(appID: appID, installedBuild: games.builds[appID], installedBranch: games.branches[appID]) {
-                Button { steam.install(appID) } label: { Label("Update available — download", systemImage: "arrow.down.circle") }
+                Button { steam.install(appID, latest: true) } label: { Label("Update available — download", systemImage: "arrow.down.circle") }
                     .disabled(!steam.signedIn)
             }
             if managed, let recorded = games.languages[appID] {
@@ -1639,6 +1644,11 @@ struct SteamEntrySection: View {
                     LabeledContent("Installed DLC", value: L("None"))
                 } else {
                     DisclosureGroup {
+                        if steam.signedIn, dlc.contains(where: { dlcNames[$0.id] == nil }) {
+                            Button("联网加载 DLC 名称") {
+                                Task { dlcNames = await steam.names(ofDLC: dlc.map(\.id), gameAppID: appID) }
+                            }.disabled(steam.inSession)
+                        }
                         ForEach(dlc) { item in
                             LabeledContent(dlcNames[item.id] ?? LF("DLC %@", String(describing: (item.id))),
                                            value: item.bytes > 0 ? formatBytes(item.bytes) : "")
@@ -1668,7 +1678,6 @@ struct SteamEntrySection: View {
         }
         .task(id: "\(entry.steamStart ?? "client") \(installed?.installed == true) \(download == nil)") { await resolveProgram() }
         .task(id: "\(installed?.installed == true) \(download == nil) \(games.builds[appID] ?? 0)") { await loadDLC() }
-        .task(id: appID) { if downloads { await steam.refreshBranches(appID) } }
         .confirmationDialog("Uninstall \(entry.title)? Its downloaded files are deleted from where it is installed. Saves stored elsewhere are kept.",
                             isPresented: $confirmUninstall, titleVisibility: .visible) {
             Button("Uninstall", role: .destructive) {
@@ -1715,7 +1724,7 @@ struct SteamEntrySection: View {
         installedDLC = list
         LogStore.shared.log("[steam-dlc] app=\(appID) installed-dlc=\(list.count)")
         guard !list.isEmpty else { return }
-        dlcNames = await steam.names(ofDLC: list.map(\.id), gameAppID: appID)
+        dlcNames = steam.cachedDLCNames(list.map(\.id), gameAppID: appID)
     }
 
     /// "The game": lists the install folder's programs and, unless the user picked one that

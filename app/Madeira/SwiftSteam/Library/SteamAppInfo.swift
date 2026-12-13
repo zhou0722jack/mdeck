@@ -18,7 +18,44 @@ struct SteamAppInfo {
     var depots: [DepotInfo] = []
     var buildID: UInt32 = 0
     var freeToDownload = false
-    var isFreeApp = false
+    // Independent of freeToDownload, which controls the original depot owner.
+    // Only canonical text leaves are evidence. Never log the supplied text.
+    struct FreeMetadata: Codable {
+        enum Flag: String, Codable {
+            case missing, invalid, ambiguous
+            case yes = "1", no = "0"
+
+            init(_ section: [String: Any], _ name: String) {
+                let fields = section.filter { $0.key.lowercased() == name }
+                guard fields.count == 1 else {
+                    self = fields.isEmpty ? .missing : .ambiguous
+                    return
+                }
+                switch fields.first?.value as? String {
+                case "1": self = .yes
+                case "0": self = .no
+                default: self = .invalid
+                }
+            }
+        }
+        var common: Flag = .missing
+        var extended: Flag = .missing
+        var download: Flag = .missing
+        var ambiguous = false
+
+        enum Status: String { case free, negative, missing, invalid, conflict, ambiguous }
+        var status: Status {
+            let flags = [common, extended, download]
+            if ambiguous || flags.contains(.ambiguous) { return .ambiguous }
+            if flags.contains(.invalid) { return .invalid }
+            if flags.contains(.no) { return flags.contains(.yes) ? .conflict : .negative }
+            return flags.contains(.yes) ? .free : .missing
+        }
+    }
+    var freeMetadata = FreeMetadata()
+    var isFreeApp: Bool {
+        freeMetadata.status == .free && (freeMetadata.common == .yes || freeMetadata.extended == .yes)
+    }
     /// Apps owning depots this app installs through `depotfromapp`, so the
     /// install record names them the way Valve's client does.
     var sharedOwners: [UInt32: SharedOwner] = [:]
@@ -96,13 +133,13 @@ struct SteamAppInfo {
         var addPath: String
     }
 
-    struct SharedOwner: Equatable {
+    struct SharedOwner: Equatable, Codable {
         var name: String
         var installDir: String
         var buildID: UInt32
     }
 
-    enum AppType: String {
+    enum AppType: String, Codable {
         case game = "Game"
         case dlc = "DLC"
         case tool = "Tool"
@@ -124,7 +161,7 @@ struct SteamAppInfo {
         }
     }
 
-    struct DepotInfo {
+    struct DepotInfo: Codable {
         var depotID: UInt32
         var name: String = ""
         var maxSize: UInt64 = 0
@@ -150,6 +187,7 @@ struct SteamAppInfo {
         /// `depotfromapp`: the depot belongs to another app, and Valve's client
         /// installs it as that app ("required app N").
         var fromApp: UInt32? = nil
+        var ambiguousOwnership = false
 
         /// Check if depot is for the specified OS
         func supports(os: String) -> Bool {
@@ -348,8 +386,11 @@ struct SteamAppInfo {
 
     /// Parse app info from a PICS text-VDF buffer.
     static func parse(appID: UInt32, from data: Data) -> SteamAppInfo? {
-        let vdf = VDFParser.parseTextVDF(from: data)
-        return parse(appID: appID, from: vdf)
+        var ambiguous = false
+        let vdf = VDFParser.parseTextVDF(from: data) { ambiguous = true }
+        var info = parse(appID: appID, from: vdf)
+        if ambiguous { info?.freeMetadata.ambiguous = true }
+        return info
     }
 
     /// Parse app info from a VDF dictionary
@@ -366,13 +407,31 @@ struct SteamAppInfo {
             appInfo = vdf
         }
 
+        // Multiple wrappers or case aliases cannot establish public content.
+        let wrappers = vdf.keys.filter { $0 == String(appID) || $0.lowercased() == "appinfo" }
+        let sections = appInfo.filter { $0.key.lowercased() == "extended" }
+        info.freeMetadata.ambiguous = wrappers.count > 1 ||
+            (!wrappers.isEmpty && vdf.count != 1) ||
+            appInfo.keys.filter { $0.lowercased() == "common" }.count != 1 || sections.count > 1
+        if let value = sections.first?.value {
+            if let extended = value as? [String: Any] {
+                info.freeMetadata.extended = .init(extended, "isfreeapp")
+            } else {
+                info.freeMetadata.extended = .invalid
+            }
+        }
+
         // Common section
         if let common = appInfo["common"] as? [String: Any] {
             info.name = common["name"] as? String ?? ""
             info.type = AppType(pics: common["type"] as? String ?? "")
             info.oslist = common["oslist"] as? String ?? ""
             info.freeToDownload = (common["freetodownload"] as? String) == "1"
-            info.isFreeApp = (common["isfreeapp"] as? String) == "1"
+            info.freeMetadata.common = .init(common, "isfreeapp")
+            info.freeMetadata.download = .init(common, "freetodownload")
+            if common.keys.filter({ $0.lowercased() == "type" }).count > 1 {
+                info.freeMetadata.ambiguous = true
+            }
             info.workshopVisible = (common["workshop_visible"] as? String) == "1"
             // Artwork names, English first, else any language.
             func asset(_ node: Any?) -> String? {
@@ -495,6 +554,16 @@ struct SteamAppInfo {
             di.isSharedInstall = (depot["sharedinstall"] as? String) == "1"
             if let from = (depot["depotfromapp"] as? String).flatMap(UInt32.init), from != appID {
                 di.fromApp = from
+            }
+            // Never interpret malformed or differently cased restrictions as
+            // a public base depot. Keep the normal selection rules unchanged.
+            di.ambiguousOwnership = depot.keys.contains { key in
+                switch key.lowercased() {
+                case "dlcappid": return key != "dlcappid" || di.dlcAppID == nil
+                case "depotfromapp": return key != "depotfromapp" || depot[key] as? String != String(appID)
+                case "sharedinstall": return key != "sharedinstall" || depot[key] as? String != "0"
+                default: return false
+                }
             }
             if let manifests = depot["manifests"] as? [String: Any] {
                 for (branch, entry) in manifests {

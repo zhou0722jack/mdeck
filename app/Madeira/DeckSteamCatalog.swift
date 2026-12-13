@@ -165,7 +165,7 @@ struct DeckSteamCatalog: View {
             steam.start(); steam.reconcileSession(); games.refresh()
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { games.refresh(); steam.reconcileSession(); steam.refreshAfterForeground() }
+            if phase == .active { games.refresh(); steam.reconcileSession() }
         }
         .onChange(of: steam.signedIn) { _, _ in selected = nil }
         // Progress updates redraw visible cells, but do not re-merge or sort
@@ -304,6 +304,9 @@ struct DeckSteamCatalog: View {
 
     @ViewBuilder private var statusNotices: some View {
         if !steam.signedIn { signInCard }
+        if steam.signedIn && steam.owned.isEmpty && !visible.isEmpty && !steam.refreshing {
+            Button("联网加载 Steam 游戏库") { Task { await refresh() } }.buttonStyle(DeckButtonStyle())
+        }
         if steam.signedIn, let text = clientSignIn.statusText {
             Label(text, systemImage: "arrow.triangle.2.circlepath")
                 .font(.footnote).foregroundStyle(palette.muted)

@@ -8,6 +8,7 @@ final class LogStore: ObservableObject {
     @Published var entries: [LogEntry] = []
 
     private let logFileURL: URL
+    private let appendLock = NSLock()
     private let dateFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss.SSS"
@@ -386,6 +387,8 @@ final class LogStore: ObservableObject {
     /// land in the file alongside Wine/FEX output, picked up by the tail
     /// reader).
     private func appendToFile(_ message: String, level: LogEntry.Level = .info) {
+        // CDN workers, the sampling timer and main-thread messages can overlap.
+        appendLock.lock(); defer { appendLock.unlock() }
         let line = "[\(dateFormatter.string(from: Date()))] [\(level.rawValue)] \(message)\n"
         // Once Wine has pointed stderr at this same file (O_APPEND,
         // WineProcessBridge), write through it. Device logs kept not

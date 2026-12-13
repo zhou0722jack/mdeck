@@ -16,6 +16,12 @@ JIT 方式已选择后，进入 App 即请求/等待该方式；就绪时立即�
 Steam 首页只保留“启动 Steam”；原来的多页新手引导已移除。
 流程说明见 [首次启动与组件准备](docs/STARTUP_ZH_CN.md)。
 
+覆盖安装保留已有 `Documents/madeira.cfg`，只补充新版本首次引入的默认项。
+备份位置、手动重置和新增项登记方法见[配置更新说明](docs/mdeck-runtime-defaults.md)。
+
+Build 146 的原生 Steam 游戏下载默认「仅使用中国大陆内容节点」。在设置 › Steam › 下载中选择下载地区和内容下载模式。
+无可信清单或合规分块来源时会暂停。仅 HTTP 的节点要求令牌时不能下载。详见 [146 交付、限制与复测](docs/BUILD146_DELIVERY_ZH_CN.md)。
+
 详细映射、源码检查和验证限制见
 [原生前端重构说明](docs/NATIVE_FRONTEND_ZH_CN.md)。
 

@@ -35,7 +35,8 @@ struct MadeiraApp: App {
             let legacy = UserDefaults.standard.dictionaryRepresentation().filter { key, _ in
                 names.contains(key) || prefixes.contains(where: key.hasPrefix) || key.hasSuffix("ShowUninstalled")
             }
-            let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "135"
+            // Keep the existing marker format. Only the numeric suffix selects additions.
+            let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "137"
             try SettingsFile.shared.install(build: "135/" + build, support: support,
                 defaults: MadeiraConfig.defaults(steam: GameRecommendations.steamBigPicture.fileText), legacy: legacy)
         } catch {
@@ -69,7 +70,7 @@ struct MadeiraApp: App {
         // Games and downloads keep going when Madeira leaves the screen (BackgroundRun.swift).
         BackgroundRun.shared.start()
         // Read the cached library before the first grid page is built.
-        if LibraryGridArm.enabled, SteamOwnedLibrary.enabled { SteamOwnedLibrary.shared.start() }
+        if SteamOwnedLibrary.enabled { SteamOwnedLibrary.shared.start() }
     }
 
     var body: some Scene {

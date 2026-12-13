@@ -170,7 +170,11 @@ with tempfile.TemporaryDirectory(prefix="madeira-redact-") as tmp:
                     "-I", str(ROOT / "build"), str(tmp / "h.c"), "-o", str(exe)], check=True)
 
     def run(mode, stdin="", extra=()):
-        r = subprocess.run([str(exe), mode, *extra], input=stdin, capture_output=True, text=True)
+        # A large sweep can fill the output pipe while the parent writes the input.
+        with tempfile.TemporaryFile(mode="w+") as source:
+            source.write(stdin)
+            source.seek(0)
+            r = subprocess.run([str(exe), mode, *extra], stdin=source, capture_output=True, text=True)
         if r.returncode or r.stderr:
             raise SystemExit("FAIL: harness (" + mode + ")\n" + r.stderr)
         return r.stdout

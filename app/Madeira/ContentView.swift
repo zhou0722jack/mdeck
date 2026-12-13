@@ -3639,7 +3639,7 @@ struct ContentView: View {
             // Without a choice (no configuration to be had, or no entry whose .exe is on disk:
             // a launcher started through a .bat, say) it is key 0, which every Dock start
             // used before; Dock stops at once if Steam names that entry missing.
-            let options = await SteamOwnedLibrary.shared.launchOptions(appID: game.id)
+            let options = await SteamOwnedLibrary.shared.launchOptions(appID: game.id, allowNetwork: true)
             let installFolder = MadeiraDock.drive.appendingPathComponent(game.library + "/common/" + game.installDir)
             let steamEntry = options.flatMap { SteamDirectStart.choose($0, installFolder: installFolder) }
             let chosen = steamEntry?.launchIndex
@@ -4179,7 +4179,7 @@ final class TouchControlsModel: ObservableObject {
     /// ml1970: the named layout (TouchControlPresets.swift) these controls were
     /// loaded from; nil for controls no layout holds.
     @Published var layoutID: String?            { didSet { save() } }
-    /// ml1970: no controls file existed at launch, so the built-in controller
+    /// No controls were configured at launch, so the built-in controller
     /// layout may be applied once (ControlPresetsModel.applyDefaultIfNeeded).
     var needsDefaultLayout = false
     private var editBaseline: [TouchControl] = []
@@ -4216,6 +4216,13 @@ final class TouchControlsModel: ObservableObject {
             hapticsEnabled = s.haptics ?? true
         }
         needsDefaultLayout = ConfigPreferences.standard.data("controls") == nil
+        loading = false
+    }
+
+    func showDefaultLayout(_ layout: [TouchControl], id: String) {
+        loading = true
+        controls = layout
+        layoutID = id
         loading = false
     }
 

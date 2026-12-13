@@ -20,7 +20,11 @@ enum SteamLog {
         guard tracing else { return }
         // LogStore, not stderr: stderr is only captured into the log once a
         // Wine session starts, and sign-in happens before one.
-        LogStore.shared.log("[steam-trace] " + message())
+        let line = message()
+        // Underlying errors may contain a signed URL or a server-supplied reason.
+        guard !line.contains("://"), !line.contains("auth="),
+              !line.hasPrefix("WS server closed"), !line.hasPrefix("manifest from a content server failed:") else { return }
+        LogStore.shared.log("[steam-trace] " + line)
     }
 
     static func event(_ message: String) {
