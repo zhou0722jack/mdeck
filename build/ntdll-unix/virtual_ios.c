@@ -251,6 +251,46 @@ struct cs2_site cs2_wine_site(uint64_t token, uintptr_t site)
     return (struct cs2_site){0};
 }
 
+int cs2_wine_image_range(uint64_t token, unsigned image_id, uintptr_t *base_out, size_t *size_out)
+{
+    if (!token || !image_id) return 0;
+    for (int i = 0; i < IOS_JIT_MAX_MAPPINGS; i++)
+    {
+        struct ios_jit_mapping *m = &ios_jit_mappings[i];
+        if (__atomic_load_n(&m->cs2_token, __ATOMIC_ACQUIRE) != token) continue;
+        if (__atomic_load_n(&m->cs2_kind, __ATOMIC_RELAXED) != image_id) continue;
+        uintptr_t base = (uintptr_t)__atomic_load_n(&m->pe_base, __ATOMIC_RELAXED);
+        size_t size = __atomic_load_n(&m->size, __ATOMIC_RELAXED);
+        if (!base || !size || size > UINT32_MAX) continue;
+        if (__atomic_load_n(&m->cs2_token, __ATOMIC_ACQUIRE) == token &&
+            base == (uintptr_t)__atomic_load_n(&m->pe_base, __ATOMIC_RELAXED) &&
+            size == __atomic_load_n(&m->size, __ATOMIC_RELAXED))
+        {
+            if (base_out) *base_out = base;
+            if (size_out) *size_out = size;
+            return 1;
+        }
+    }
+    for (int i = 0; i < CS2_NOCOPY_MAX; i++)
+    {
+        struct cs2_nocopy_image *n = &cs2_nocopy[i];
+        if (__atomic_load_n(&n->token, __ATOMIC_ACQUIRE) != token) continue;
+        if (__atomic_load_n(&n->kind, __ATOMIC_RELAXED) != image_id) continue;
+        uintptr_t base = (uintptr_t)__atomic_load_n(&n->base, __ATOMIC_RELAXED);
+        size_t size = __atomic_load_n(&n->size, __ATOMIC_RELAXED);
+        if (!base || !size || size > UINT32_MAX) continue;
+        if (__atomic_load_n(&n->token, __ATOMIC_ACQUIRE) == token &&
+            base == (uintptr_t)__atomic_load_n(&n->base, __ATOMIC_RELAXED) &&
+            size == __atomic_load_n(&n->size, __ATOMIC_RELAXED))
+        {
+            if (base_out) *base_out = base;
+            if (size_out) *size_out = size;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* JIT pool head bump allocator. Owned by mprotect_exec's PE-image copy path
  * (was a function-local static there); file-scope so the S1 per-child
  * ntdll copy allocates from the same cursor instead of guessing pool usage.
@@ -14181,6 +14221,11 @@ static void ios_dead_reclaim_flush_batch( void *futex_queues,
         view->ios_flags |= IOS_VIEW_DEAD_ADVISED;
         if (got)
         {
+#ifdef CS2_CRASH_VM_HOOKS
+            if (cs2_enabled())
+                cs2_vm_note( CS_VM_DEAD_RECLAIM, CS_VMSUB_NONE, (uintptr_t)view->base,
+                             view->size, view->owner_peb, 0 );
+#endif
             (*advised_views)++;
             *advised_bytes += got;
         }
@@ -15941,18 +15986,29 @@ static void ios_alias_release_view( const void *base, size_t size )
  */
 static void delete_view( struct file_view *view ) /* [in] View */
 {
-    if ((view->protect & SEC_IMAGE) && cs2_enabled())
+    if (view->protect & SEC_IMAGE)
     {
         for (int i = 0; i < ios_jit_mapping_count; i++)
-            if (ios_jit_mappings[i].pe_base == view->base)
+            if (ios_jit_mappings[i].pe_base == view->base &&
+                (!view->owner_peb || ios_jit_mappings[i].map_peb == view->owner_peb))
                 __atomic_store_n(&ios_jit_mappings[i].cs2_token, 0, __ATOMIC_RELEASE);
         for (int i = 0; i < CS2_NOCOPY_MAX; i++)
-            if (cs2_nocopy[i].base == view->base)
+            if (cs2_nocopy[i].base == view->base &&
+                (!view->owner_peb || cs2_nocopy[i].peb == view->owner_peb))
             {
                 __atomic_store_n(&cs2_nocopy[i].token, 0, __ATOMIC_RELEASE);
                 cs2_nocopy[i].base = NULL;
+                cs2_nocopy[i].peb = NULL;
             }
     }
+#ifdef CS2_CRASH_VM_HOOKS
+    else if (cs2_enabled())
+    {
+        TEB *cs2_t = NtCurrentTeb();
+        cs2_vm_note( CS_VM_VIEW_DEL, CS_VMSUB_NONE, (uintptr_t)view->base, view->size,
+                     view->owner_peb, cs2_t ? (unsigned)(ULONG_PTR)cs2_t->ClientId.UniqueThread : 0 );
+    }
+#endif
     ios_vh_note( 'd', view );   /* madeira-bcd: view history */
     /* ml989: entered BEFORE any field of `view` is read, so "call never
      * entered" is distinguishable from "died reading the view". */
@@ -24748,6 +24804,15 @@ static void ios_swap_record( char *hs, size_t len, uint64_t off, size_t key )
     ios_swap_ext[ios_swap_n].born = ios_swap_broad ? ios_swap_now_ns() : 0; ios_swap_n++;
     ios_swap_churn_backed( key );   /* ml1226 */
     ios_swap_bytes += len; if (ios_swap_bytes > ios_swap_peak) ios_swap_peak = ios_swap_bytes;
+#ifdef CS2_CRASH_VM_HOOKS
+    if (cs2_enabled())
+    {
+        TEB *cs2_t = NtCurrentTeb();
+        cs2_vm_note( CS_VM_SWAP_BACK, (off & IOS_DONOR_FLAG) ? CS_VMSUB_DONOR : CS_VMSUB_FILE,
+                     (uintptr_t)hs, len, cs2_t ? cs2_t->Peb : NULL,
+                     cs2_t ? (unsigned)(ULONG_PTR)cs2_t->ClientId.UniqueThread : 0 );
+    }
+#endif
 }
 /* ml2021: map [hs, hs+len) from the donor pool in as many pieces as it takes;
  * returns the bytes mapped from the start (0: nothing, the guard or an empty pool). */
@@ -25032,6 +25097,17 @@ static void ios_swap_release_range( void *base, size_t size, int copy_back )
              * fault on the file and the punch behind it. Discard them first: no writeback. */
             if (!copy_back) msync( oa, olen, MS_KILLPAGES );
             ios_swap_give( ooff, olen );
+#ifdef CS2_CRASH_VM_HOOKS
+            if (cs2_enabled())
+            {
+                TEB *cs2_t = NtCurrentTeb();
+                cs2_vm_note( CS_VM_SWAP_REL,
+                             copy_back ? CS_VMSUB_COPYBACK :
+                             ((ooff & IOS_DONOR_FLAG) ? CS_VMSUB_DONOR : CS_VMSUB_FILE),
+                             (uintptr_t)oa, olen, NULL,
+                             cs2_t ? (unsigned)(ULONG_PTR)cs2_t->ClientId.UniqueThread : 0 );
+            }
+#endif
             ios_swap_bytes -= olen;
             if (ios_swap_ext[i].img) ios_swap_img_bytes -= olen;   /* madeira-bcd swap-images */
             ios_swap_releases++;
@@ -25085,6 +25161,14 @@ static int ios_swap_punch_resv( char *lo, size_t len )
             return 0;
         }
         mprotect( lo, len, PROT_READ | PROT_WRITE );
+#ifdef CS2_CRASH_VM_HOOKS
+        if (cs2_enabled())
+        {
+            TEB *cs2_t = NtCurrentTeb();
+            cs2_vm_note( CS_VM_SWAP_PUNCH, CS_VMSUB_FILE, (uintptr_t)lo, len, NULL,
+                         cs2_t ? (unsigned)(ULONG_PTR)cs2_t->ClientId.UniqueThread : 0 );
+        }
+#endif
         if (++ios_swap_holes <= 8 || (ios_swap_holes % 1024) == 0)
             dprintf( 2, "[swap] ml1257 decommit %p+0x%zx punched in place (%llu holes)\n", lo, len, ios_swap_holes );
         return 1;
@@ -25442,6 +25526,69 @@ static int ios_swap_image_map( char *va, size_t len, uint64_t off )
     return 1;
 }
 /* swap-tier core end */
+
+#ifdef CS2_CRASH_VM_HOOKS
+static unsigned char cs2_classify_vprot_byte( unsigned char vp )
+{
+    if (!(vp & VPROT_COMMITTED)) return CS_VPROT_UNCOMMITTED;
+    if (vp & VPROT_GUARD) return CS_VPROT_GUARD;
+    if (vp & VPROT_EXEC) return CS_VPROT_COMMIT_RX;
+    if ((vp & (VPROT_READ | VPROT_WRITE)) == (VPROT_READ | VPROT_WRITE)) return CS_VPROT_COMMIT_RW;
+    if (vp & VPROT_READ) return CS_VPROT_COMMIT_RO;
+    return CS_VPROT_NOACCESS;
+}
+
+static unsigned char cs2_classify_backing_locked( uintptr_t addr, struct file_view *view )
+{
+    if (!view) return CS_BACK_NO_VIEW;
+    if (view->protect & SEC_IMAGE) return CS_BACK_IMAGE;
+    if (view->protect & SEC_FILE) return CS_BACK_FILE_MAP;
+    if (ios_swap_fd >= 0 && ios_swap_n)
+    {
+        const char *p = (const char *)addr;
+        for (unsigned i = 0; i < ios_swap_n; i++)
+        {
+            if (p >= ios_swap_ext[i].va && p < ios_swap_ext[i].va + ios_swap_ext[i].len)
+                return (ios_swap_ext[i].off & IOS_DONOR_FLAG) ? CS_BACK_DONOR : CS_BACK_SWAP_FILE;
+        }
+    }
+    return CS_BACK_ANON;
+}
+
+void cs2_vm_classify_pair( void *owner_peb, uintptr_t node_addr, uintptr_t queue_addr,
+                           struct cs2_vm_class_out *out )
+{
+    if (!out) return;
+    memset( out, 0, sizeof(*out) );
+    if (node_addr >= 0x10000u)
+        out->node_vprot = cs2_classify_vprot_byte( get_page_vprot( (const void *)node_addr ) );
+    if (queue_addr >= 0x10000u)
+        out->queue_vprot = cs2_classify_vprot_byte( get_page_vprot( (const void *)queue_addr ) );
+
+    if (pthread_mutex_trylock( &virtual_mutex ) != 0)
+    {
+        out->node_backing = CS_BACK_LOCK_BUSY;
+        out->queue_backing = CS_BACK_LOCK_BUSY;
+        return;
+    }
+    struct file_view *nv = node_addr >= 0x10000u ? find_view( (const void *)node_addr, 0 ) : NULL;
+    struct file_view *qv = queue_addr >= 0x10000u ? find_view( (const void *)queue_addr, 0 ) : NULL;
+    out->node_backing = cs2_classify_backing_locked( node_addr, nv );
+    out->queue_backing = cs2_classify_backing_locked( queue_addr, qv );
+    if (nv)
+    {
+        unsigned char fl = 0;
+        if (nv->ios_flags & IOS_VIEW_DEAD_ADVISED) fl |= CS_VF_DEAD_ADVISED;
+        if (owner_peb && nv->owner_peb == owner_peb) fl |= CS_VF_OWNER_CS2;
+        else if (nv->owner_peb) fl |= CS_VF_OWNER_OTHER;
+        if (qv && nv == qv) fl |= CS_VF_SAME_VIEW;
+        if (nv->ios_flags & IOS_VIEW_JIT_ALIASED) fl |= CS_VF_JIT_ALIASED;
+        if (nv->ios_flags & IOS_VIEW_THREAD_STACK) fl |= CS_VF_THR_STK;
+        out->node_view_flags = fl;
+    }
+    pthread_mutex_unlock( &virtual_mutex );
+}
+#endif
 
 /* swap-heat: env.MADEIRA_SWAP_HEAT = 1 (census) or 2 (census and
  * filter), opt-in. Horizon Forbidden West on build 531 (2026-10-14) paged in
@@ -27832,6 +27979,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
     }
     if (cs2_enabled() && cs2_thread_token() && !ios_map_resource_view && nt_name && nt_name->Buffer)
     {
+        uint64_t tok = cs2_thread_token();
         unsigned kind = ios_nt_name_has_basename(nt_name, "rendersystemdx11.dll") ? CS_RENDER :
                         ios_nt_name_has_basename(nt_name, "tier0.dll") ? CS_TIER :
                         nt_name->Length ? CS_OTHER_IMAGE : CS_UNKNOWN;
@@ -27842,17 +27990,26 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
             if (m->pe_base != ptr || m->map_peb != NtCurrentTeb()->Peb || m->unmapped) continue;
             __atomic_store_n(&m->cs2_kind, kind, __ATOMIC_RELAXED);
             __atomic_store_n(&m->cs2_stamp, nt->FileHeader.TimeDateStamp, __ATOMIC_RELAXED);
-            __atomic_store_n(&m->cs2_token, cs2_thread_token(), __ATOMIC_RELEASE);
+            __atomic_store_n(&m->cs2_token, tok, __ATOMIC_RELEASE);
             bound = 1;
         }
         if (!bound && total_size && total_size <= UINT32_MAX)
         {
-            int slot = -1;
+            int slot = -1, stale = -1, other = -1;
             for (int i = 0; i < CS2_NOCOPY_MAX; i++)
             {
-                if (cs2_nocopy[i].base == ptr && cs2_nocopy[i].peb == NtCurrentTeb()->Peb) { slot = i; break; }
+                uint64_t cur_tok = __atomic_load_n(&cs2_nocopy[i].token, __ATOMIC_ACQUIRE);
+                if (cur_tok == tok && cs2_nocopy[i].base == ptr && cs2_nocopy[i].peb == NtCurrentTeb()->Peb)
+                {
+                    slot = i;
+                    break;
+                }
                 if (slot < 0 && !cs2_nocopy[i].base) slot = i;
+                else if (stale < 0 && cur_tok != tok) stale = i;
+                else if (other < 0 && cs2_nocopy[i].kind == CS_OTHER_IMAGE) other = i;
             }
+            if (slot < 0) slot = stale;
+            if (slot < 0 && (kind == CS_RENDER || kind == CS_TIER)) slot = other;
             if (slot >= 0)
             {
                 struct cs2_nocopy_image *n = &cs2_nocopy[slot];
@@ -27862,7 +28019,11 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
                 n->peb = NtCurrentTeb()->Peb;
                 n->kind = kind;
                 n->stamp = nt->FileHeader.TimeDateStamp;
-                __atomic_store_n(&n->token, cs2_thread_token(), __ATOMIC_RELEASE);
+                __atomic_store_n(&n->token, tok, __ATOMIC_RELEASE);
+            }
+            else
+            {
+                cs2_note_nocopy_overflow(tok);
             }
         }
     }
@@ -32682,7 +32843,18 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
              * so skipping it is legal. */
             extern uintptr_t ios_jit_anon_alias_lookup(uintptr_t fault_addr);
             if (!ios_jit_anon_alias_lookup( (uintptr_t)base ))
+            {
                 madvise( base, size, MADV_DONTNEED );
+#ifdef CS2_CRASH_VM_HOOKS
+                if (cs2_enabled())
+                {
+                    TEB *cs2_t = NtCurrentTeb();
+                    cs2_vm_note( CS_VM_MEM_RESET, CS_VMSUB_ANON, (uintptr_t)base, size,
+                                 view ? view->owner_peb : (cs2_t ? cs2_t->Peb : NULL),
+                                 cs2_t ? (unsigned)(ULONG_PTR)cs2_t->ClientId.UniqueThread : 0 );
+                }
+#endif
+            }
         }
     }
     else  /* commit the pages */
@@ -37733,6 +37905,20 @@ NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *si
     {
         *addr_ptr = base;
         *size_ptr = size;
+#ifdef CS2_CRASH_VM_HOOKS
+        if (cs2_enabled() && base && ((type & MEM_DECOMMIT) || (type & MEM_RELEASE)))
+        {
+            size_t cs2_sz = size ? size : ((type == MEM_DECOMMIT && view) ? view->size : 0);
+            if (cs2_sz)
+            {
+                TEB *cs2_t = NtCurrentTeb();
+                cs2_vm_note( (type & MEM_DECOMMIT) ? CS_VM_DECOMMIT : CS_VM_RELEASE,
+                             (cs2_sz < host_page_mask + 1) ? CS_VMSUB_SUBPAGE : CS_VMSUB_NONE,
+                             (uintptr_t)base, cs2_sz, cs2_t ? cs2_t->Peb : NULL,
+                             cs2_t ? (unsigned)(ULONG_PTR)cs2_t->ClientId.UniqueThread : 0 );
+            }
+        }
+#endif
 #ifdef WINE_IOS
         if (ios_steam_cef_full_release)
             ios_steam_cef_grant_untrack( (uint64_t)(ULONG_PTR)base );

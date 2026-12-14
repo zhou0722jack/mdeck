@@ -2834,10 +2834,14 @@ NTSTATUS WINAPI NtRaiseException( EXCEPTION_RECORD *rec, CONTEXT *context, BOOL 
                   rec->ExceptionCode, rec->ExceptionFlags, rec->ExceptionAddress );
 
     if (cs2_enabled() && rec->ExceptionCode == STATUS_ACCESS_VIOLATION)
-        cs2_av_at(cs2_enabled(), HandleToULong(NtCurrentTeb()->ClientId.UniqueThread),
-                  CS_SECOND_CHANCE, (uintptr_t)rec->ExceptionAddress,
-                  rec->NumberParameters >= 1 ? (unsigned)rec->ExceptionInformation[0] : 99,
-                  rec->NumberParameters >= 2 ? (uintptr_t)rec->ExceptionInformation[1] : 0);
+    {
+        uint64_t tok = cs2_thread_token();
+        if (tok)
+            cs2_av_at(tok, HandleToULong(NtCurrentTeb()->ClientId.UniqueThread),
+                      CS_SECOND_CHANCE, (uintptr_t)rec->ExceptionAddress,
+                      rec->NumberParameters >= 1 ? (unsigned)rec->ExceptionInformation[0] : 99,
+                      rec->NumberParameters >= 2 ? (uintptr_t)rec->ExceptionInformation[1] : 0);
+    }
     NtTerminateProcess( NtCurrentProcess(), rec->ExceptionCode );
     return STATUS_SUCCESS;
 }
@@ -3358,6 +3362,27 @@ static void set_native_thread_name( HANDLE handle, const UNICODE_STRING *name )
             ERR( "[thr-name] ml810 handle=%p (named by tid=%04x, NOT self) name=\"%s\"\n",
                  handle, (unsigned)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread, nm );
         ios_thread_qos_named( handle, nm );   /* MADEIRA_THREAD_QOS */
+        if (cs2_enabled())
+        {
+            uint64_t cs2_tok = cs2_thread_token();
+            if (cs2_tok)
+            {
+                unsigned cs2_tid = 0;
+                if (ios_terminate_is_self( handle ) || handle == GetCurrentThread() || !handle)
+                    cs2_tid = (unsigned)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread;
+                else
+                {
+                    SERVER_START_REQ( get_thread_info )
+                    {
+                        req->handle = wine_server_obj_handle( handle );
+                        req->access = THREAD_QUERY_LIMITED_INFORMATION;
+                        if (!wine_server_call( req )) cs2_tid = reply->tid;
+                    }
+                    SERVER_END_REQ;
+                }
+                if (cs2_tid) cs2_note_thread_name( cs2_tok, cs2_tid, nm );
+            }
+        }
     }
 #ifdef linux
     unsigned int status;

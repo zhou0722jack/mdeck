@@ -2140,6 +2140,27 @@ void ios_reclaim_note_page( unsigned long long pg )
 {
     unsigned slot = __sync_fetch_and_add( &ios_rr_pages_n, 1 );
     ios_rr_pages[slot % IOS_RRPAGE_MAX] = pg;
+    if (cs2_enabled())
+        cs2_vm_note( CS_VM_RECLAIM_ZERO, CS_VMSUB_NONE, (uintptr_t)pg, 16384u, NULL, 0 );
+}
+
+void cs2_reclaim_check_pair( uintptr_t node_addr, uintptr_t queue_addr, struct cs2_reclaim_out *out )
+{
+    if (!out) return;
+    memset( out, 0, sizeof(*out) );
+    unsigned total = ios_rr_pages_n;
+    unsigned shown = total < IOS_RRPAGE_MAX ? total : IOS_RRPAGE_MAX;
+    unsigned long long npg = (unsigned long long)(node_addr & ~(uintptr_t)16383u);
+    unsigned long long qpg = (unsigned long long)(queue_addr & ~(uintptr_t)16383u);
+    out->total = total;
+    for (unsigned i = 0; i < shown; i++)
+    {
+        unsigned long long pg = ios_rr_pages[i];
+        if (pg >= 0x7000000000ULL && pg < 0x7c00000000ULL) out->guest_n++;
+        else if (pg >= 0x7c00000000ULL && pg < 0x8000000000ULL) out->fex_n++;
+        if (node_addr >= 0x10000u && pg == npg) out->hit_mask |= 1u;
+        if (queue_addr >= 0x10000u && pg == qpg) out->hit_mask |= 2u;
+    }
 }
 
 void ios_reclaim_pages_report( const char *when, unsigned long long fault_addr );
@@ -10457,60 +10478,34 @@ dispatch:
     }
 
     /* CS2 crash diag: Mach -> KiUserExceptionDispatcher bypasses NtRaiseException.
-     * Record on the exception server using the faulting TEB's tid. Do not alter
-     * rec/state; probe only the known null-read signature and keep judgments. */
+     * Verify target CS2 pid + owner PEB before recording on the exception server.
+     * Never alter rec/state; fallback probe never overwrites a post-RtCS T1 probe. */
     if (rec.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && cs2_enabled())
     {
         uint64_t token = cs2_enabled();
-        uint64_t wine_tid = 0;
-        mach_vm_size_t tgot = 0;
-        if (teb && mach_vm_read_overwrite( mach_task_self(),
-                (mach_vm_address_t)((uintptr_t)teb + 0x48), sizeof(wine_tid),
-                (mach_vm_address_t)&wine_tid, &tgot ) == KERN_SUCCESS &&
-            tgot == sizeof(wine_tid) && wine_tid)
+        unsigned target_pid = cs2_target_pid();
+        void *target_owner = cs2_target_owner();
+        uint64_t wine_pid = 0, wine_tid = 0, wine_peb = 0;
+        mach_vm_size_t pgot = 0, tgot = 0, bgot = 0;
+        if (teb && target_pid && target_owner &&
+            mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)((uintptr_t)teb + 0x40),
+                sizeof(wine_pid), (mach_vm_address_t)&wine_pid, &pgot ) == KERN_SUCCESS &&
+            pgot == sizeof(wine_pid) && (unsigned)wine_pid == target_pid &&
+            mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)((uintptr_t)teb + 0x48),
+                sizeof(wine_tid), (mach_vm_address_t)&wine_tid, &tgot ) == KERN_SUCCESS &&
+            tgot == sizeof(wine_tid) && wine_tid &&
+            mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)((uintptr_t)teb + 0x60),
+                sizeof(wine_peb), (mach_vm_address_t)&wine_peb, &bgot ) == KERN_SUCCESS &&
+            bgot == sizeof(wine_peb) && (void *)(uintptr_t)wine_peb == target_owner)
         {
-            unsigned access = (unsigned)rec.ExceptionInformation[0];
-            uintptr_t fault = (uintptr_t)rec.ExceptionInformation[1];
+            unsigned access = rec.NumberParameters >= 1 ? (unsigned)rec.ExceptionInformation[0] : 99;
+            uintptr_t fault = rec.NumberParameters >= 2 ? (uintptr_t)rec.ExceptionInformation[1] : 0;
             cs2_av_at( token, (unsigned)wine_tid, CS_USER_DISPATCH,
                        (uintptr_t)rec.ExceptionAddress, access, fault );
             if (access == EXCEPTION_READ_FAULT && fault == 8)
-            {
-                struct cs2_site probe_site = cs2_wine_site(token, (uintptr_t)rec.ExceptionAddress);
-                uint64_t r8 = state->__x[2], r10 = state->__x[4];
-                if (probe_site.image != CS_RENDER || probe_site.offset != 0x4a74e)
-                    goto cs2_mach_probe_done;
-                unsigned node_link = 99, link_eq = 99, node_page = 3;
-                if (r8 >= 0x10000)
-                {
-                    mach_vm_address_t qa = (mach_vm_address_t)r8;
-                    mach_vm_size_t qs = 0;
-                    vm_region_basic_info_data_64_t qinfo;
-                    mach_msg_type_number_t qcnt = VM_REGION_BASIC_INFO_COUNT_64;
-                    mach_port_t qobj = MACH_PORT_NULL;
-                    kern_return_t kr = mach_vm_region( mach_task_self(), &qa, &qs,
-                        VM_REGION_BASIC_INFO_64, (vm_region_info_t)&qinfo, &qcnt, &qobj );
-                    if (kr != KERN_SUCCESS || r8 < qa || r8 >= qa + qs)
-                        node_page = 2;
-                    else if (qinfo.protection == 0)
-                        node_page = 1;
-                    else if (qinfo.protection & VM_PROT_READ)
-                    {
-                        uint64_t link = 0;
-                        mach_vm_size_t lg = 0;
-                        node_page = 0;
-                        if (mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)r8,
-                                sizeof(link), (mach_vm_address_t)&link, &lg ) == KERN_SUCCESS &&
-                            lg == sizeof(link))
-                        {
-                            node_link = link ? 1 : 0;
-                            link_eq = (link == r10) ? 1 : 0;
-                        }
-                    }
-                }
-                else node_page = 2;
-                cs2_null_probe( token, node_link, link_eq, node_page );
-            cs2_mach_probe_done: ;
-            }
+                cs2_probe_mach_fallback( token, (unsigned)wine_tid, (uintptr_t)rec.ExceptionAddress,
+                                         access, fault, (uintptr_t)state->__x[2],
+                                         (uintptr_t)state->__x[4], (uint64_t)state->__x[1] );
         }
     }
 
@@ -10855,13 +10850,16 @@ NTSTATUS call_user_exception_dispatcher( EXCEPTION_RECORD *rec, CONTEXT *context
 
     if (cs2_enabled() && rec && rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION)
     {
-        uint64_t token = cs2_enabled();
-        unsigned tid = HandleToULong( NtCurrentTeb()->ClientId.UniqueThread );
-        unsigned access = rec->NumberParameters >= 1 ? (unsigned)rec->ExceptionInformation[0] : 99;
-        uintptr_t fault = rec->NumberParameters >= 2 ? (uintptr_t)rec->ExceptionInformation[1] : 0;
-        cs2_av_at( token, tid, CS_USER_DISPATCH, (uintptr_t)rec->ExceptionAddress, access, fault );
-        /* CONTEXT x64/R8 map is not always available here. Do not overwrite a
-         * judgment already stored by the reconstructed PE prepare path. */
+        uint64_t token = cs2_thread_token();
+        if (token)
+        {
+            unsigned tid = HandleToULong( NtCurrentTeb()->ClientId.UniqueThread );
+            unsigned access = rec->NumberParameters >= 1 ? (unsigned)rec->ExceptionInformation[0] : 99;
+            uintptr_t fault = rec->NumberParameters >= 2 ? (uintptr_t)rec->ExceptionInformation[1] : 0;
+            cs2_av_at( token, tid, CS_USER_DISPATCH, (uintptr_t)rec->ExceptionAddress, access, fault );
+        }
+        /* CONTEXT x64/R8 map is not always available here. Same-(tid,site,access)
+         * merges in cs2_av_at preserve any probe stored by T0/T1. */
     }
 
 
@@ -13584,6 +13582,37 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *sigcontext )
 #ifdef WINE_IOS
     ERR("setup_exception for SEGV at pc=%p addr=%p (virtual_handle_fault failed)\n",
         (void*)PC_sig(context), siginfo->si_addr);
+    /* CS2 crash diag T0: capture immediate [r8] + queue snapshot (~1us after
+     * fault, before FEX ResetToConsistentState) using only signal-safe Mach
+     * reads and lock-free atomics. Never alters fault handling. */
+    if (cs2_enabled() && rec.ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
+        rec.NumberParameters >= 2 && rec.ExceptionInformation[0] == EXCEPTION_READ_FAULT &&
+        rec.ExceptionInformation[1] == 8)
+    {
+        uint64_t cs2_tok = cs2_thread_token();
+        if (cs2_tok)
+        {
+            uint64_t st = REGn_sig(28, context), bb = 0, xrip = 0;
+            mach_vm_size_t bg = 0;
+            if (st >= 0x10000u &&
+                mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)st, sizeof(bb),
+                                        (mach_vm_address_t)&bb, &bg ) == KERN_SUCCESS &&
+                bg == sizeof(bb) && bb)
+            {
+                extern uint64_t ios_native_rip_from_hostpc( uint64_t, uint64_t, const char ** );
+                xrip = ios_native_rip_from_hostpc( bb, (uint64_t)PC_sig(context), NULL );
+            }
+            if (xrip)
+            {
+                unsigned cs2_tid = NtCurrentTeb() ? HandleToULong(NtCurrentTeb()->ClientId.UniqueThread) : 0;
+                cs2_probe_t0_segv( cs2_tok, cs2_tid, (uintptr_t)xrip,
+                                   (uintptr_t)rec.ExceptionInformation[1],
+                                   (uintptr_t)REGn_sig(2, context),
+                                   (uintptr_t)REGn_sig(4, context),
+                                   (uint64_t)REGn_sig(1, context) );
+            }
+        }
+    }
     /* Steam S3 (task #29): name the native faulting code + the target
      * memory region so the unhandled-write fault is diagnosable. */
     {
@@ -18305,6 +18334,166 @@ void ios_wait_chain_snapshot( const char *why )
         }
         vm_deallocate( mach_task_self(), (vm_address_t)th, cnt * sizeof(thread_t) );
     }
+}
+
+/* CS2 crash diag: inspect sibling CS2 threads at the moment of the
+ * rendersystemdx11+0x4A74E null-link fault. No threads are suspended and no
+ * raw addresses or register values are retained; only anonymized roles,
+ * match flags (holding node/queue), and allowlisted module+RVA. */
+static unsigned cs2_peer_priority( unsigned char flags )
+{
+    unsigned p = 0;
+    if (flags & CS_PF_HOLDS_NODE) p += 64;
+    if (flags & CS_PF_HOLDS_NODE_NEAR) p += 32;
+    if (flags & CS_PF_IN_POP_FN) p += 24;
+    if (flags & CS_PF_HOLDS_QUEUE) p += 16;
+    if (flags & CS_PF_HOLDS_Q_NEAR) p += 8;
+    if (flags & CS_PF_IN_RENDER) p += 4;
+    if (flags & CS_PF_IN_TIER0) p += 2;
+    return p;
+}
+
+void cs2_peer_threads_probe( uint64_t token, void *owner_peb, unsigned self_tid,
+                             uintptr_t node_addr, uintptr_t queue_addr,
+                             struct cs2_null_diag *diag )
+{
+    thread_act_array_t th = NULL;
+    mach_msg_type_number_t cnt = 0, i;
+    thread_t self;
+    if (!token || !owner_peb || !diag) return;
+    if (task_threads( mach_task_self(), &th, &cnt ) != KERN_SUCCESS) return;
+    self = mach_thread_self();
+    diag->peers_valid = 1;
+
+    for (i = 0; i < cnt; i++)
+    {
+        arm_thread_state64_t st;
+        mach_msg_type_number_t sc = ARM_THREAD_STATE64_COUNT;
+        struct thread_basic_info bi;
+        mach_msg_type_number_t bc = THREAD_BASIC_INFO_COUNT;
+        uint64_t peer_peb = 0, peer_tid = 0;
+        mach_vm_size_t pg = 0, tg = 0;
+        unsigned char flags = 0, run_state = 3, img = CS_UNKNOWN;
+        unsigned rva = 0;
+
+        if (th[i] == self) goto next_peer;
+        if (thread_get_state( th[i], ARM_THREAD_STATE64, (thread_state_t)&st, &sc ) != KERN_SUCCESS)
+            goto next_peer;
+        if (st.__x[18] < 0x10000u || (st.__x[18] & 0xfffu)) goto next_peer;
+        if (mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)(st.__x[18] + 0x60),
+                sizeof(peer_peb), (mach_vm_address_t)&peer_peb, &pg ) != KERN_SUCCESS ||
+            pg != sizeof(peer_peb) || (void *)(uintptr_t)peer_peb != owner_peb)
+            goto next_peer;
+        if (mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)(st.__x[18] + 0x48),
+                sizeof(peer_tid), (mach_vm_address_t)&peer_tid, &tg ) != KERN_SUCCESS ||
+            tg != sizeof(peer_tid) || !peer_tid || (unsigned)peer_tid == self_tid)
+            goto next_peer;
+
+        if (diag->peers_checked < 255) diag->peers_checked++;
+        memset( &bi, 0, sizeof(bi) );
+        if (thread_info( th[i], THREAD_BASIC_INFO, (thread_info_t)&bi, &bc ) == KERN_SUCCESS)
+        {
+            if (bi.run_state == TH_STATE_RUNNING)
+            {
+                run_state = 1;
+                if (diag->peers_running < 255) diag->peers_running++;
+            }
+            else if (bi.run_state == TH_STATE_WAITING) run_state = 2;
+        }
+
+        /* Check peer GPRs for exact/near references to the crashing node or queue. */
+        for (unsigned r = 0; r < 28; r++)
+        {
+            if (r == 18) continue;
+            uint64_t v = st.__x[r];
+            if (node_addr >= 0x10000u)
+            {
+                if (v == (uint64_t)node_addr) flags |= CS_PF_HOLDS_NODE;
+                else if (v > (uint64_t)node_addr && v < (uint64_t)node_addr + 64u)
+                    flags |= CS_PF_HOLDS_NODE_NEAR;
+            }
+            if (queue_addr >= 0x10000u)
+            {
+                if (v == (uint64_t)queue_addr) flags |= CS_PF_HOLDS_QUEUE;
+                else if (v > (uint64_t)queue_addr && v < (uint64_t)queue_addr + 64u)
+                    flags |= CS_PF_HOLDS_Q_NEAR;
+            }
+        }
+
+        /* Resolve guest RIP via FEX state frame if executing JIT code. */
+        if (st.__x[28] >= 0x10000u)
+        {
+            uint64_t bb = 0, rip = 0;
+            mach_vm_size_t bg = 0;
+            if (mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)st.__x[28],
+                    sizeof(bb), (mach_vm_address_t)&bb, &bg ) == KERN_SUCCESS &&
+                bg == sizeof(bb) && bb)
+            {
+                extern uint64_t ios_native_rip_from_hostpc( uint64_t, uint64_t, const char ** );
+                rip = ios_native_rip_from_hostpc( bb, st.__pc, NULL );
+            }
+            if (rip)
+            {
+                struct cs2_site ps = cs2_wine_site( token, (uintptr_t)rip );
+                img = (unsigned char)ps.image;
+                if (ps.image == CS_RENDER)
+                {
+                    rva = ps.offset;
+                    flags |= CS_PF_IN_RENDER;
+                    if (ps.offset >= 0x4a690u && ps.offset < 0x4a7a2u)
+                        flags |= CS_PF_IN_POP_FN;
+                }
+                else if (ps.image == CS_TIER)
+                {
+                    rva = ps.offset;
+                    flags |= CS_PF_IN_TIER0;
+                }
+            }
+        }
+
+        if ((flags & CS_PF_IN_RENDER) && diag->peers_in_render < 255) diag->peers_in_render++;
+        if ((flags & CS_PF_IN_POP_FN) && diag->peers_in_pop_fn < 255) diag->peers_in_pop_fn++;
+        if ((flags & (CS_PF_HOLDS_NODE | CS_PF_HOLDS_NODE_NEAR)) && diag->peers_hold_node < 255)
+            diag->peers_hold_node++;
+        if ((flags & (CS_PF_HOLDS_QUEUE | CS_PF_HOLDS_Q_NEAR)) && diag->peers_hold_queue < 255)
+            diag->peers_hold_queue++;
+
+        if (flags)
+        {
+            unsigned char role = CS_ROLE_WORKER, role_idx = 0xFF;
+            cs2_lookup_role( token, (unsigned)peer_tid, &role, &role_idx );
+            int dst = -1;
+            if (diag->peer_match_n < CS2_PEER_MATCH_MAX)
+            {
+                dst = diag->peer_match_n++;
+            }
+            else
+            {
+                unsigned my_p = cs2_peer_priority( flags ), low_p = my_p;
+                for (unsigned j = 0; j < CS2_PEER_MATCH_MAX; j++)
+                {
+                    unsigned jp = cs2_peer_priority( diag->peer_matches[j].flags );
+                    if (jp < low_p) { low_p = jp; dst = (int)j; }
+                }
+            }
+            if (dst >= 0)
+            {
+                struct cs2_peer_match *pm = &diag->peer_matches[dst];
+                pm->tid = (unsigned)peer_tid;
+                pm->rva = rva;
+                pm->role = role;
+                pm->role_idx = role_idx;
+                pm->run_state = run_state;
+                pm->image = img;
+                pm->flags = flags;
+            }
+        }
+
+next_peer:
+        mach_port_deallocate( mach_task_self(), th[i] );
+    }
+    mach_port_deallocate( mach_task_self(), self );
+    vm_deallocate( mach_task_self(), (vm_address_t)th, cnt * sizeof(thread_t) );
 }
 
 void ios_dump_all_thread_stacks(void)

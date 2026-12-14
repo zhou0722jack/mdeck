@@ -2,6 +2,7 @@
 """Drive the real Wine window, DXMT frame mark, FG completion and log adapters."""
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 
@@ -83,29 +84,117 @@ assert loader.index('cs2_debug(p->str, p->len)') < loader.index('ios_log_throttl
 assert 'cs2_end_child(cs2_child_ticket[i], peb, (unsigned)status)' in proc
 assert 'cs2_terminate((unsigned)exit_code)' in proc
 assert 'CS_SECOND_CHANCE' in (unix/'thread_ios.c').read_text() and 'cs2_av_at' in (unix/'thread_ios.c').read_text()
-# Build 154 path: segv -> setup_raise -> prepare after FEX reconstruct (PE->unix).
+assert 'cs2_note_thread_name' in (unix/'thread_ios.c').read_text()
+# Build 154+ path: segv T0 -> prepare T1 after FEX reconstruct (PE->unix), plus source probes.
 crash = (unix/'cs2_crash.c').read_text()
-assert 'CS_USER_DISPATCH' in crash and 'refine an earlier USER_DISPATCH' in crash
-assert 'if (!candidate.image)' in crash
+assert 'CS_USER_DISPATCH' in crash and 'cs2_probe_t0_segv' in crash and 'cs2_probe_t1_with_io' in crash
+assert 'if (!candidate.image)' in crash and 'probe_pe_vmeta' in crash and 'cs2_vm_note' in crash
 assert 'unixcall_ios_cs2_av_note' in crash
 sig = (unix/'signal_arm64_ios.c').read_text()
-assert 'CS_USER_DISPATCH' in sig
+assert 'CS_USER_DISPATCH' in sig and 'cs2_probe_t0_segv' in sig and 'cs2_peer_threads_probe' in sig
+assert 'cs2_reclaim_check_pair' in sig and 'cs2_target_owner()' in sig
+assert 'cs2_wine_image_range' in vm and 'cs2_vm_classify_pair' in vm and 'cs2_note_nocopy_overflow' in vm
+assert 'CS_VM_DECOMMIT' in vm and 'CS_VM_DEAD_RECLAIM' in vm and 'CS_VM_MEM_RESET' in vm
 pe = Path('wine/dlls/ntdll/signal_arm64ec.c').read_text()
 assert 'pResetToConsistentState' in pe and 'unix_ios_cs2_av_note' in pe
 assert pe.index('pResetToConsistentState) pResetToConsistentState') < pe.index('WINE_UNIX_CALL( unix_ios_cs2_av_note')
 uh = Path('wine/dlls/ntdll/unixlib.h').read_text()
 assert 'unix_ios_cs2_av_note' in uh and 'ios_cs2_av_note_params' in uh
+patch0005 = (native / '../../../build/windows-runtime/patches/0005-cs2-crash-user-dispatch.patch').read_text()
+assert 'unix_ios_cs2_av_note' in patch0005 and 'note.version = 2' in patch0005
 assert 'ios_wrap_14' in loader and 'unixcall_ios_cs2_av_note' in loader
-# Offline: skip unresolved host PC, record guest RIP, refine without bumping faults.
-import subprocess, tempfile, os
+
+# Offline production-linking C checks (runs on both Linux gcc and macOS clang).
+import os
+cc = shutil.which('clang') or shutil.which('gcc') or 'cc'
 off = Path(__file__).resolve().parent / 'cs2_refine_offline.c'
 assert off.is_file(), off
-with tempfile.TemporaryDirectory() as td:
+with tempfile.TemporaryDirectory(prefix='cs2-offline-') as td:
     exe = os.path.join(td, 'cs2_refine_offline')
-    subprocess.check_call(['clang', '-O0', '-Wall', '-Werror', str(off), '-o', exe])
+    subprocess.check_call([cc, '-O2', '-Wall', '-Wextra', '-Werror', str(off), '-lm', '-lpthread', '-o', exe])
     out = subprocess.check_output([exe], text=True)
     assert 'PASS cs2 refine offline' in out, out
+    print(out.strip())
+
+# Production virtual_ios.c nocopy table check: cross-session reclaim + priority eviction + image_range.
 mapping = vm[vm.index('#define IOS_JIT_MAX_MAPPINGS'):vm.index('/* JIT pool head bump allocator')]
+nocopy_body = vm[vm.index('    if (cs2_enabled() && cs2_thread_token()'):vm.index('    /* iOS: data sections were mapped MAP_PRIVATE')]
+nocopy_test = r'''
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+#include <assert.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <limits.h>
+static uint64_t g_nc_clock = 1000000000ull;
+#define CS2_CLOCK() (g_nc_clock)
+#include "cs2_crash.c"
+''' + mapping + r'''
+typedef unsigned short WCHAR;
+typedef struct { unsigned Length; WCHAR *Buffer; } UNICODE_STRING;
+typedef struct { void *Peb; struct { unsigned UniqueProcess, UniqueThread; } ClientId; } TEB;
+static TEB fake_teb = { (void *)0x110b74000ull, { 0x2d0, 0x2d4 } };
+static TEB *NtCurrentTeb(void) { return &fake_teb; }
+static int ios_nt_name_has_basename(const UNICODE_STRING *u, const char *base) {
+    unsigned n = u->Length / 2, m = (unsigned)strlen(base);
+    if (n < m) return 0;
+    if (n > m && u->Buffer[n - m - 1] != '\\' && u->Buffer[n - m - 1] != '/') return 0;
+    for (unsigned i = 0; i < m; i++) {
+        unsigned a = u->Buffer[n - m + i], b = (unsigned char)base[i];
+        if ((a | 32) != (b | 32)) return 0;
+    }
+    return 1;
+}
+static void map_nocopy(const char *name, void *ptr, size_t total_size, unsigned stamp) {
+    WCHAR w[128];
+    unsigned len = (unsigned)strlen(name);
+    for (unsigned i = 0; i < len; i++) w[i] = (WCHAR)name[i];
+    UNICODE_STRING path = { 2 * len, w }, *nt_name = &path;
+    ios_jit_mapping_count = 0;
+    int ios_map_resource_view = 0;
+    struct { struct { unsigned TimeDateStamp; } FileHeader; } header = { { stamp } }, *nt = &header;
+''' + nocopy_body + r'''
+}
+int main(void) {
+    void *peb = fake_teb.Peb;
+    /* Session 1: fill all 128 nocopy slots with CS_OTHER_IMAGE (no delete_view!). */
+    cs2_arm(1);
+    cs2_bind(1, peb, 0x2d0, 0x2d4);
+    for (unsigned i = 0; i < CS2_NOCOPY_MAX; i++)
+        map_nocopy("d:\\game\\other.dll", (void *)(uintptr_t)(0x7300000000ull + (uint64_t)i * 0x100000ull), 0x40000, 0x100 + i);
+    /* 129th CS_OTHER_IMAGE sets nocopy_overflow, but CS_RENDER MUST still evict an OTHER slot! */
+    map_nocopy("d:\\game\\extra.dll", (void *)0x7390000000ull, 0x40000, 0x999);
+    struct cs2_counts c;
+    assert(cs2_snapshot_counts(1, &c) && c.nocopy_overflow == 1);
+    map_nocopy("d:\\game\\rendersystemdx11.dll", (void *)0x73fa090000ull, 0x4b4000, 0xabcd1234);
+    struct cs2_site rs = cs2_wine_site(1, 0x73fa090000ull + 0x4a74eu);
+    assert(rs.image == CS_RENDER && rs.offset == 0x4a74eu && rs.stamp == 0xabcd1234u);
+    uintptr_t rb = 0; size_t rsz = 0;
+    assert(cs2_wine_image_range(1, CS_RENDER, &rb, &rsz) && rb == 0x73fa090000ull && rsz == 0x4b4000u);
+
+    /* Session 2 (after cs2_arm(0) without delete_view!): stale session 1 slots must be reclaimed! */
+    cs2_arm(0);
+    cs2_arm(2);
+    cs2_bind(2, peb, 0x2d0, 0x2d4);
+    for (unsigned i = 0; i < CS2_NOCOPY_MAX - 1; i++)
+        map_nocopy("d:\\game\\other2.dll", (void *)(uintptr_t)(0x7400000000ull + (uint64_t)i * 0x100000ull), 0x40000, 0x200 + i);
+    map_nocopy("d:\\game\\rendersystemdx11.dll", (void *)0x74fa090000ull, 0x4b4000, 0xdeadbeef);
+    assert(cs2_snapshot_counts(2, &c) && c.nocopy_overflow == 0);
+    rs = cs2_wine_site(2, 0x74fa090000ull + 0x4a74eu);
+    assert(rs.image == CS_RENDER && rs.offset == 0x4a74eu && rs.stamp == 0xdeadbeefu);
+    assert(cs2_wine_site(1, 0x73fa090000ull + 0x4a74eu).image == CS_UNKNOWN);
+    puts("PASS cs2 nocopy production slice: cross-session reclaim, priority eviction, image_range");
+    return 0;
+}
+'''
+with tempfile.TemporaryDirectory(prefix='cs2-nocopy-') as td:
+    exe = os.path.join(td, 'cs2_nocopy_test')
+    subprocess.run([cc, '-O2', '-Wall', '-Wextra', '-Werror', '-I', str(unix), '-x', 'c', '-', '-lpthread', '-o', exe],
+                   input=nocopy_test, text=True, check=True)
+    out = subprocess.check_output([exe], text=True)
+    assert 'PASS cs2 nocopy production slice' in out, out
+    print(out.strip())
 mapping += r'''
 typedef unsigned short WCHAR;
 typedef struct { unsigned Length; WCHAR *Buffer; } UNICODE_STRING;
@@ -301,6 +390,10 @@ int main(void) { @autoreleasepool {
     }
 } }
 '''
+if not shutil.which('xcrun'):
+    print("SKIP Objective-C Winios/Metal adapter suite (xcrun not available on this host)")
+    raise SystemExit(0)
+
 with tempfile.TemporaryDirectory(prefix='cs2-diag-') as folder:
     exe = Path(folder) / 'check'
     subprocess.run(['xcrun','clang','-fobjc-arc','-fsanitize=address,undefined','-I',native,

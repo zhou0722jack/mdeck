@@ -1,8 +1,8 @@
 diff --git a/dlls/ntdll/signal_arm64ec.c b/dlls/ntdll/signal_arm64ec.c
-index 9ed09f7e..f24b666e 100644
+index 9ed09f7e4d2..cdbf5a05a22 100644
 --- a/dlls/ntdll/signal_arm64ec.c
 +++ b/dlls/ntdll/signal_arm64ec.c
-@@ -3957,6 +3957,23 @@ static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD
+@@ -3957,6 +3957,30 @@ static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD
                   (void *)(ULONG_PTR)context->AMD64_Context.Rip, (void *)(ULONG_PTR)context->AMD64_Context.Rsp,
                   (void *)(ULONG_PTR)arm_ctx->Pc );
      }
@@ -13,24 +13,31 @@ index 9ed09f7e..f24b666e 100644
 +        struct ios_cs2_av_note_params note;
 +        memset( &note, 0, sizeof(note) );
 +        note.size = sizeof(note);
-+        note.version = 1;
++        note.version = 2;
 +        note.site = (ULONG64)(ULONG_PTR)rec->ExceptionAddress;
 +        note.fault_addr = rec->NumberParameters >= 2 ? rec->ExceptionInformation[1] : 0;
 +        note.access = rec->NumberParameters >= 1 ? (unsigned int)rec->ExceptionInformation[0] : 99;
 +        note.tid = HandleToULong( NtCurrentTeb()->ClientId.UniqueThread );
++        note.pid = HandleToULong( NtCurrentTeb()->ClientId.UniqueProcess );
 +        note.r8 = context->AMD64_Context.R8;
 +        note.r10 = context->AMD64_Context.R10;
-+        note.have_regs = 1;
++        note.rdx = context->AMD64_Context.Rdx;
++        note.rbx = context->AMD64_Context.Rbx;
++        note.rsp = context->AMD64_Context.Rsp;
++        note.rax = context->AMD64_Context.Rax;
++        note.rcx = context->AMD64_Context.Rcx;
++        note.r9 = context->AMD64_Context.R9;
++        note.have_regs = 3;
 +        WINE_UNIX_CALL( unix_ios_cs2_av_note, &note );
 +    }
      /* call x64 dispatcher if the thunk or the function pointer was modified */
      /* iOS-Madeira ml409 (#66): the fatal [bogus-ctx] walks a context whose Rsp
       * high dword became exactly 1 and whose Rip/Rbp/R12 turned into FEX-band
 diff --git a/dlls/ntdll/unixlib.h b/dlls/ntdll/unixlib.h
-index 6641dddb..7db59645 100644
+index 6641dddbefa..2e78d4cc959 100644
 --- a/dlls/ntdll/unixlib.h
 +++ b/dlls/ntdll/unixlib.h
-@@ -162,6 +162,22 @@ enum ntdll_unix_funcs
+@@ -162,6 +162,30 @@ enum ntdll_unix_funcs
      unix_ios_mono_bridge_ptr,   /* ml648 — APPEND ONLY: inserting renumbers every later ordinal */
      unix_ios_get_fex_arena,     /* ml800 — APPEND ONLY */
      unix_ios_sync_pe_write,     /* append only: sync loader TLS index into JIT copy */
@@ -38,18 +45,26 @@ index 6641dddb..7db59645 100644
 +};
 +
 +/* CS2 crash diag: reconstructed guest AV from prepare_exception_arm64ec.
-+ * have_regs=1 supplies guest R8/R10 for the targeted null-probe only. */
++ * version=2 (104B) supplies guest registers (never logged) for targeted
++ * null-link source classification in unixcall_ios_cs2_av_note. */
 +struct ios_cs2_av_note_params
 +{
-+    unsigned int size;            /* sizeof(struct) */
-+    unsigned int version;         /* 1 */
++    unsigned int size;            /* sizeof(struct) = 104 */
++    unsigned int version;         /* 2 */
 +    unsigned long long site;      /* ExceptionAddress (guest RIP after RtCS) */
 +    unsigned long long fault_addr;/* ExceptionInformation[1] */
-+    unsigned long long r8;        /* guest R8 when have_regs */
-+    unsigned long long r10;       /* guest R10 when have_regs */
++    unsigned long long r8;        /* guest R8 (node ptr) when have_regs & 1 */
++    unsigned long long r10;       /* guest R10 (queue ptr) when have_regs & 1 */
 +    unsigned int tid;             /* Wine tid */
 +    unsigned int access;          /* ExceptionInformation[0] */
-+    unsigned int have_regs;       /* 1 = r8/r10 valid */
++    unsigned int have_regs;       /* bit0=r8/r10, bit1=rdx/rbx/rsp/rax/rcx/r9 */
++    unsigned int pid;             /* Wine pid */
++    unsigned long long rdx;       /* guest RDX (head.count snapshot) */
++    unsigned long long rbx;       /* guest RBX (loaded link, 0 at crash) */
++    unsigned long long rsp;       /* guest RSP (frame + caller [rsp+0x48]) */
++    unsigned long long rax;       /* guest RAX (expected == R8) */
++    unsigned long long rcx;       /* guest RCX (expected == RDX+1) */
++    unsigned long long r9;        /* guest R9 (expected == R10) */
  };
  
  extern unixlib_handle_t __wine_unixlib_handle;
