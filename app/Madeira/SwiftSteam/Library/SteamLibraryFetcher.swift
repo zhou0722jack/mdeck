@@ -17,6 +17,18 @@ class SteamLibraryFetcher {
         self.session = session
     }
 
+    /// A timeout can leave partial packets for diagnostics. Only a final
+    /// response with zero outstanding packets may feed library or DLC state.
+    private func completePICS(_ request: CMsgClientPICSProductInfoRequest) async throws -> [SteamMessageCodec.IncomingMessage] {
+        let responses = try await session.sendAndWaitPICS(eMsg: .clientPICSProductInfoRequest,
+                                                          body: request.serialize(), timeout: 30)
+        guard let last = responses.last,
+              try CMsgClientPICSProductInfoResponse.deserialize(from: last.body).pendingResponseCount == 0 else {
+            throw SteamError.connectionTimeout
+        }
+        return responses
+    }
+
     // MARK: - Fetch Owned Games
 
     /// Fetches the account's package IDs from the license list, resolves them
@@ -72,8 +84,7 @@ class SteamLibraryFetcher {
             request.packages = packageIDs[start..<min(start + 50, packageIDs.count)].map {
                 CMsgClientPICSProductInfoRequest.PackageInfo(packageid: $0, accessToken: tokens[$0] ?? 0)
             }
-            let responses = try await session.sendAndWaitPICS(eMsg: .clientPICSProductInfoRequest,
-                                                              body: request.serialize(), timeout: 30)
+            let responses = try await completePICS(request)
             for response in responses {
                 let pics = try CMsgClientPICSProductInfoResponse.deserialize(from: response.body)
                 for pkg in pics.packages { depots.formUnion(VDFParser.parsePackageIDs(key: "depotids", from: pkg.buffer)) }
@@ -324,11 +335,7 @@ class SteamLibraryFetcher {
                 )
             }
 
-            let responses = try await session.sendAndWaitPICS(
-                eMsg: .clientPICSProductInfoRequest,
-                body: request.serialize(),
-                timeout: 30
-            )
+            let responses = try await completePICS(request)
 
             for response in responses {
                 let picsResponse = try CMsgClientPICSProductInfoResponse.deserialize(from: response.body)
@@ -360,11 +367,7 @@ class SteamLibraryFetcher {
                 )
             }
 
-            let responses = try await session.sendAndWaitPICS(
-                eMsg: .clientPICSProductInfoRequest,
-                body: request.serialize(),
-                timeout: 30
-            )
+            let responses = try await completePICS(request)
 
             for response in responses {
                 let picsResponse = try CMsgClientPICSProductInfoResponse.deserialize(from: response.body)

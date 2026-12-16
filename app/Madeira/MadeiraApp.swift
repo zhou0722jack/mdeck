@@ -99,7 +99,7 @@ struct MadeiraApp: App {
         SteamClientSignInSync.shared.start()
         // Games and downloads keep going when Madeira leaves the screen (BackgroundRun.swift).
         BackgroundRun.shared.start()
-        // Read the cached library before the first grid page is built.
+        // Register sign-in changes now. Cache reads and storage probes run in the background.
         if SteamOwnedLibrary.enabled { SteamOwnedLibrary.shared.start() }
     }
 

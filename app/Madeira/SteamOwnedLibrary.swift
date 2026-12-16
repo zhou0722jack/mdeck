@@ -337,6 +337,9 @@ final class SteamOwnedLibrary: ObservableObject {
     /// so the cache file holds no name.
     private var cachedAccount: String?
     private var accountRevision = UUID()
+    /// Installed when the first cloud operation begins. Invalidation must be
+    /// synchronous with account and game transitions, even during HTTP.
+    private var cancelCloudWork: (() -> Void)?
     private static func accountKey(_ name: String?) -> String? {
         name.map { SHA256.hash(data: Data($0.utf8)).map { String(format: "%02x", $0) }.joined() }
     }
@@ -441,30 +444,48 @@ final class SteamOwnedLibrary: ObservableObject {
         }
     }
 
+    private nonisolated static func boundedRead(_ url: URL, limit: Int) -> Data? {
+        guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= limit,
+              let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: limit + 1), data.count == size else { return nil }
+        return data
+    }
+
     private func loadCaches() {
-        let account = Self.accountKey(SteamSignIn.accountName)
-        cachedAccount = account
-        guard account != nil else { return }
-        if let data = try? Data(contentsOf: Self.cacheURL), data.count <= 64 << 20,
-           let cache = try? JSONDecoder().decode(Cache.self, from: data), cache.version == 2, cache.account == account {
+        cachedAccount = Self.accountKey(SteamSignIn.accountName)
+        guard let account = cachedAccount else { return }
+        let revision = accountRevision, version = ownedRevision
+        let library = Self.cacheURL, times = Self.playtimeURL
+        let read = Task.detached(priority: .utility) { () -> (Cache?, [Int: SteamPlaytime]) in
+            var result: Cache?
             var seen = Set<Int>()
-            owned = cache.games.filter { MadeiraDock.validAppID($0.id) && seen.insert($0.id).inserted }
-            libraryUpdated = cache.updated
-        }
-        if let data = try? Data(contentsOf: Self.playtimeURL), data.count <= 16 << 20 {
-            if let cached = try? JSONDecoder().decode(PlaytimeCache.self, from: data), cached.account == account {
-                playtime = cached.entries
-            } else if !owned.isEmpty, let legacy = try? JSONDecoder().decode([Int: SteamPlaytime].self, from: data) {
-                // Older releases stored a separate dictionary beside a matching library.
-                let known = Set(owned.map(\.id))
-                playtime = legacy.filter { id, _ in known.contains(id) }
+            if let data = Self.boundedRead(library, limit: 64 << 20),
+               var cache = try? JSONDecoder().decode(Cache.self, from: data), cache.version == 2, cache.account == account {
+                cache.games = cache.games.filter { MadeiraDock.validAppID($0.id) && seen.insert($0.id).inserted }
+                result = cache
             }
+            if let data = Self.boundedRead(times, limit: 16 << 20) {
+                if let cached = try? JSONDecoder().decode(PlaytimeCache.self, from: data), cached.account == account {
+                    return (result, cached.entries)
+                } else if !seen.isEmpty, let legacy = try? JSONDecoder().decode([Int: SteamPlaytime].self, from: data) {
+                    return (result, legacy.filter { seen.contains($0.key) })
+                }
+            }
+            return (result, [:])
         }
-        restoreProgress()
-        SteamLog.event("[steam-demand] library=local playtime=\(playtime.count) partial=\(downloads.count)")
+        Task {
+            let (cache, entries) = await read.value
+            guard revision == accountRevision, account == cachedAccount, version == ownedRevision else { return }
+            if let cache { owned = cache.games; libraryUpdated = cache.updated }
+            if playtime.isEmpty { playtime = entries }
+            restoreProgress()
+            SteamLog.event("[steam-demand] library=local playtime=\(playtime.count)")
+        }
     }
 
     private func clearCaches() {
+        cancelCloudWork?()
         candidates.removeAll()
         cachedAccount = nil
         cloudBaseline = nil
@@ -654,7 +675,7 @@ final class SteamOwnedLibrary: ObservableObject {
 
     /// Downloads one Workshop item's content into its folder (DepotDownloader).
     func downloadWorkshopItem(appID: UInt32, itemID: UInt64, manifestGID: UInt64, into folder: URL, journalDir: URL,
-                              record: @escaping (UInt64) throws -> Void, progress: @escaping (SteamDownloadProgress) -> Void) async throws -> UInt64 {
+                              record: @escaping @MainActor @Sendable (UInt64) throws -> Void, progress: @escaping (SteamDownloadProgress) -> Void) async throws -> UInt64 {
         guard workshopReady else { throw SteamError.disconnected }
         try await session.ensureConnected()
         return try await downloader.installWorkshopItem(appID: appID, itemID: itemID, manifestGID: manifestGID,
@@ -699,13 +720,18 @@ final class SteamOwnedLibrary: ObservableObject {
     // cannot be told from a change, so a file with no record is never copied
     // over the other side unasked.
     private static var cloudBaselineURL: URL { supportFolder.appendingPathComponent("steam-cloud-sync.json") }
+    private static func baselineURL(_ account: String) -> URL {
+        supportFolder.appendingPathComponent("steam-cloud-sync-\(account).json")
+    }
     private struct CloudBaseline: Codable { var account: String; var apps: [String: [String: String]] }
     private var cloudBaseline: [String: [String: String]]?
 
     private func baseline(_ appID: Int) -> [String: String] {
         if cloudBaseline == nil {
             let account = Self.accountKey(SteamSignIn.accountName)
-            if let data = try? Data(contentsOf: Self.cloudBaselineURL), data.count <= 16 << 20,
+            // Leave the legacy file intact even when another account saves first.
+            if let account, let data = Self.boundedRead(Self.baselineURL(account), limit: 16 << 20)
+                ?? Self.boundedRead(Self.cloudBaselineURL, limit: 16 << 20),
                let stored = try? JSONDecoder().decode(CloudBaseline.self, from: data), stored.account == account {
                 cloudBaseline = stored.apps
             } else {
@@ -724,7 +750,7 @@ final class SteamOwnedLibrary: ObservableObject {
         cloudBaseline?["\(appID)"] = files
         try? FileManager.default.createDirectory(at: Self.supportFolder, withIntermediateDirectories: true)
         try? JSONEncoder().encode(CloudBaseline(account: account, apps: cloudBaseline ?? [:]))
-            .write(to: Self.cloudBaselineURL, options: .atomic)
+            .write(to: Self.baselineURL(account), options: .atomic)
     }
 
     /// Steam Cloud saves was turned on in Settings: forget what earlier checks
@@ -746,6 +772,7 @@ final class SteamOwnedLibrary: ObservableObject {
     /// copied any more, a running transfer stops between files, and what the
     /// checks found is dropped. Saves stay where they are, on both sides.
     func cloudTurnedOff() {
+        invalidateCloudWork()
         cloud.removeAll()
         if case .working = cloudQuit {} else { cloudQuit = nil }
     }
@@ -782,9 +809,12 @@ final class SteamOwnedLibrary: ObservableObject {
         guard appID > 0, appID <= Int(UInt32.max),
               let game = SteamGamesModel.shared.games.first(where: { $0.id == appID }),
               let user = SteamCloudPaths.userFolder(drive: Self.drive) else { return nil }
+        let current = cloudLifetime()
         try await session.ensureConnected()
+        guard current() else { throw CancellationError() }
         let steamID = session.steamID
         guard let info = try await fetcher.fetchAppInfo(appID: UInt32(appID)) else { return nil }
+        guard current() else { throw CancellationError() }
         let drive = Self.drive
         let external = try ExternalDrives.externalRoot(for: game.library)
         let install = try ExternalDrives.nativeURL(game.library + "/common/" + game.installDir)
@@ -805,6 +835,31 @@ final class SteamOwnedLibrary: ObservableObject {
     }
 
     private var cloudBusy: Set<Int> = []
+    private var cloudPermit = SteamCloudTransfer.WritePermit()
+
+    private func invalidateCloudWork() {
+        cloudPermit.invalidate()
+        cloudPermit = SteamCloudTransfer.WritePermit()
+        cloudQuit = nil
+        cloudTakeover = false
+        cloud = cloud.filter { _, state in
+            switch state.phase {
+            case .checking, .uploading, .downloading: return false
+            case .ready, .failed: return true
+            }
+        }
+    }
+
+    /// A game starting and stopping while HTTP is pending also invalidates the operation.
+    private func cloudLifetime() -> () -> Bool {
+        if cancelCloudWork == nil {
+            cancelCloudWork = { [weak self] in self?.invalidateCloudWork() }
+        }
+        let revision = accountRevision, client = session, permit = cloudPermit
+        return { [self] in
+            revision == accountRevision && client === session && permit === cloudPermit && signedIn && Self.cloudEnabled
+        }
+    }
     @Published private(set) var deleting: Set<Int> = []
     var hasStorageWork: Bool {
         hasActiveDownload || !cloudBusy.isEmpty || !deleting.isEmpty || cloud.values.contains { $0.phase == .checking }
@@ -822,13 +877,17 @@ final class SteamOwnedLibrary: ObservableObject {
         guard Self.cloudEnabled, signedIn, !cloudBlocked else { return nil }
         guard !deleting.contains(appID), GameMover.shared.moving == nil else { return nil }
         var state = cloud[appID] ?? SteamCloudState()
+        let current = cloudLifetime()
         state.phase = .checking
         cloud[appID] = state
         do {
             guard let context = try await cloudContext(appID) else {
+                guard current() else { return nil }
                 state.phase = .failed(Self.cloudNoFolders); cloud[appID] = state; return nil
             }
+            guard current() else { return nil }
             let listing = try await cloudListing(appID)
+            guard current() else { return nil }
             let saveFiles = context.info.saveFiles, paths = context.paths, drive = Self.drive
             let result = try await Task.detached(priority: .utility) { () -> (SteamCloudAudit, String?) in
                 let audit = try SteamCloudAudit.run(listing: listing, saveFiles: saveFiles, paths: paths)
@@ -840,6 +899,7 @@ final class SteamOwnedLibrary: ObservableObject {
                 }
                 return (audit, elsewhere)
             }.value
+            guard current() else { return nil }
             _ = try paths.validateInstallURL(paths.installFolder)
             let audit = result.0
             // Valve's client in a session shows the game only the files its list
@@ -861,6 +921,7 @@ final class SteamOwnedLibrary: ObservableObject {
             if let elsewhere = result.1 { SteamLog.event("[steam-cloud] app=\(appID) saves-found-elsewhere=\(elsewhere == "(not found)" ? 0 : 1)") }
             return plan
         } catch {
+            guard current() else { return nil }
             state.phase = .failed(SteamSignIn.message(error)); cloud[appID] = state
             SteamLog.event("[steam-cloud] app=\(appID) failed reason=\(Self.reason(error))")
             return nil
@@ -872,13 +933,14 @@ final class SteamOwnedLibrary: ObservableObject {
     /// need a choice are left for the game's page.
     func syncCloud(_ appID: Int) async {
         guard !cloudBusy.contains(appID) else { return }
+        let current = cloudLifetime()
         cloudBusy.insert(appID)
         defer { cloudBusy.remove(appID) }
-        guard let plan = await checkCloud(appID), Self.cloudAutomatic else { return }
+        guard let plan = await checkCloud(appID), current(), Self.cloudAutomatic else { return }
         var changed = false
         if !plan.download.isEmpty { changed = await download(appID, plan.download) || changed }
-        if !plan.upload.isEmpty, !inSession { changed = await upload(appID, plan.upload) || changed }
-        if changed { await checkCloud(appID) }
+        if current(), !plan.upload.isEmpty, !inSession { changed = await upload(appID, plan.upload) || changed }
+        if current(), changed { await checkCloud(appID) }
     }
 
     /// The user's choice for the saves that differ: the cloud's replace the
@@ -886,6 +948,7 @@ final class SteamOwnedLibrary: ObservableObject {
     func resolveCloud(_ appID: Int, useCloud: Bool) async {
         guard Self.cloudEnabled, !cloudBusy.contains(appID), let state = cloud[appID], state.phase == .ready, !state.conflicts.isEmpty else { return }
         guard !deleting.contains(appID), GameMover.shared.moving == nil else { return }
+        let current = cloudLifetime()
         cloudBusy.insert(appID)
         defer { cloudBusy.remove(appID) }
         SteamLog.event("[steam-cloud] app=\(appID) choice=\(useCloud ? "cloud" : "device") files=\(state.conflicts.count)")
@@ -899,7 +962,7 @@ final class SteamOwnedLibrary: ObservableObject {
             let present = state.conflicts.filter { $0.kind != .cloudOnly }
             if !present.isEmpty { _ = await upload(appID, present) }
         }
-        await checkCloud(appID)
+        if current() { await checkCloud(appID) }
     }
 
     /// Downloads the given cloud files into the prefix. Each is checked
@@ -907,6 +970,7 @@ final class SteamOwnedLibrary: ObservableObject {
     /// replaces is backed up first. Returns whether any file arrived.
     private func download(_ appID: Int, _ wanted: [SteamCloudEntry]) async -> Bool {
         guard Self.cloudEnabled, signedIn, !inSession, var state = cloud[appID], !wanted.isEmpty else { return false }
+        let current = cloudLifetime(), permit = cloudPermit
         state.phase = .downloading(done: 0, of: wanted.count); state.problem = nil; cloud[appID] = state
         let backup = Self.cloudBackup(appID).appendingPathComponent("device", isDirectory: true)
         var done = 0, backedUp = 0
@@ -914,14 +978,19 @@ final class SteamOwnedLibrary: ObservableObject {
         do {
             guard let context = try await cloudContext(appID) else { throw SteamFileError.invalid(L("This game's save folders could not be found.")) }
             for entry in wanted {
-                guard !inSession, Self.cloudEnabled else { throw CancellationError() }
+                guard current(), !inSession, Self.cloudEnabled else { throw CancellationError() }
                 guard let place = context.paths.location(cloudPath: entry.path) else { continue }
                 let file = try await cloudFile(appID, entry)
-                let url = try context.paths.resolve(base: place.base, parts: place.parts)
-                let existed = FileManager.default.fileExists(atPath: url.path)
-                let label = SteamCloudPaths.split(entry.path).root ?? "remote"
-                try SteamCloudTransfer.place(file, at: url, backupTo: backup, relative: [label] + place.parts, time: entry.cloudTime)
-                done += 1; if existed { backedUp += 1 }
+                guard current(), !inSession, !Task.isCancelled else { throw CancellationError() }
+                let paths = context.paths
+                try await Task.detached(priority: .utility) {
+                    let url = try paths.resolve(base: place.base, parts: place.parts)
+                    let label = SteamCloudPaths.split(entry.path).root ?? "remote"
+                    try SteamCloudTransfer.place(file, at: url, backupTo: backup, relative: [label] + place.parts,
+                                                 entry: entry, permit: permit)
+                }.value
+                guard current() else { return false }
+                done += 1; if entry.kind != .cloudOnly { backedUp += 1 }
                 settled[entry.key] = SteamCloudPlan.hex(entry.cloudSHA)
                 state.phase = .downloading(done: done, of: wanted.count); cloud[appID] = state
             }
@@ -930,6 +999,7 @@ final class SteamOwnedLibrary: ObservableObject {
             SteamLog.event("[steam-cloud] app=\(appID) download failed after=\(done) reason=\(Self.reason(error))")
             state.problem = LF("Steam Cloud download stopped: %@ Saves already downloaded are in place; nothing else was changed.", String(describing: (SteamSignIn.message(error))))
         }
+        guard current() else { return false }
         recordBaseline(appID, settled: settled)
         state.lastDownload = (done, backedUp); state.phase = .ready; cloud[appID] = state
         return done > 0
@@ -961,16 +1031,18 @@ final class SteamOwnedLibrary: ObservableObject {
     /// confirms the cloud now holds them.
     private func upload(_ appID: Int, _ wanted: [SteamCloudEntry]) async -> Bool {
         guard Self.cloudEnabled, signedIn, !cloudBlocked, var state = cloud[appID], !wanted.isEmpty else { return false }
+        let current = cloudLifetime(), client = session
+        state.lastUpload = nil
         state.phase = .uploading(done: 0, of: wanted.count); state.problem = nil; cloud[appID] = state
         var done = 0
         var batchID: UInt64 = 0
-        func complete(_ ok: Bool) async {
+        func complete(_ ok: Bool) async throws {
             guard batchID != 0 else { return }
             var request = ProtobufEncoder()
             request.writeUInt32(fieldNumber: 1, value: UInt32(appID))        // appid
             request.writeUInt64(fieldNumber: 2, value: batchID)              // batch_id
             request.writeUInt32(fieldNumber: 3, value: ok ? 1 : 2)           // batch_eresult: OK / Fail
-            _ = try? await session.callServiceMethod(method: .cloudCompleteAppUploadBatch, body: request.data, timeout: 30)
+            _ = try await client.callServiceMethod(method: .cloudCompleteAppUploadBatch, body: request.data, timeout: 30)
         }
         do {
             guard let context = try await cloudContext(appID) else { throw SteamFileError.invalid(L("This game's save folders could not be found.")) }
@@ -981,35 +1053,39 @@ final class SteamOwnedLibrary: ObservableObject {
             if !replaced.isEmpty {
                 let backup = Self.cloudBackup(appID).appendingPathComponent("cloud", isDirectory: true)
                 for entry in replaced {
-                    guard !cloudBlocked, Self.cloudEnabled else { throw CancellationError() }
-                    guard let place = context.paths.location(cloudPath: entry.path) else { continue }
+                    guard current(), !cloudBlocked, Self.cloudEnabled else { throw CancellationError() }
+                    guard let place = context.paths.location(cloudPath: entry.path) else { throw SteamFileError.invalid(Self.cloudNoFolders) }
                     let file = try await cloudFile(appID, entry)
                     var target = backup.appendingPathComponent(SteamCloudPaths.split(entry.path).root ?? "remote", isDirectory: true)
                     for part in place.parts { target.appendPathComponent(part) }
-                    try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    try file.write(to: target, options: .atomic)
+                    guard current() else { throw CancellationError() }
+                    try await Task.detached(priority: .utility) { [target] in
+                        try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                        try file.write(to: target, options: .atomic)
+                    }.value
                 }
                 SteamLog.event("[steam-cloud] app=\(appID) cloud copies backed up before upload files=\(replaced.count)")
             }
+            guard current() else { throw CancellationError() }
             var begin = ProtobufEncoder()
             begin.writeUInt32(fieldNumber: 1, value: UInt32(appID))          // appid
             begin.writeString(fieldNumber: 2, value: "Madeira")              // machine_name
             for entry in wanted { begin.writeString(fieldNumber: 3, value: entry.path) }   // files_to_upload
             begin.writeUInt64(fieldNumber: 5, value: Self.cloudClientID)     // client_id
             begin.writeUInt64(fieldNumber: 6, value: UInt64(context.info.buildID))   // app_build_id
-            var batch = ProtobufDecoder(try await session.callServiceMethod(method: .cloudBeginAppUploadBatch, body: begin.data, timeout: 30))
+            var batch = ProtobufDecoder(try await client.callServiceMethod(method: .cloudBeginAppUploadBatch, body: begin.data, timeout: 30))
             while let tag = try batch.readTag() {
                 if tag.fieldNumber == 1, tag.wireType == .varint { batchID = try batch.readVarint() } else { try batch.skip(wireType: tag.wireType) }
             }
             guard batchID != 0 else { throw SteamFileError.invalid(L("Steam did not open an upload for this game.")) }
             for entry in wanted {
-                guard !cloudBlocked, Self.cloudEnabled else { throw CancellationError() }
-                guard let place = context.paths.location(cloudPath: entry.path) else { continue }
+                guard current(), !cloudBlocked, Self.cloudEnabled else { throw CancellationError() }
+                guard let place = context.paths.location(cloudPath: entry.path) else { throw SteamFileError.invalid(Self.cloudNoFolders) }
                 let url = try context.paths.resolve(base: place.base, parts: place.parts)
-                let file = try Data(contentsOf: url)
-                guard file.count <= SteamCloudTransfer.maxFileBytes else { throw SteamFileError.invalid(L("A save is too large to upload.")) }
-                let sha = Data(Insecure.SHA1.hash(data: file))
-                let time = UInt64(max(0, (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate?.timeIntervalSince1970 ?? Date().timeIntervalSince1970))
+                let (file, sha, time) = try await Task.detached(priority: .utility) {
+                    try SteamCloudTransfer.uploadBytes(url, expected: entry.localSHA)
+                }.value
+                guard current() else { throw CancellationError() }
                 var request = ProtobufEncoder()
                 request.writeUInt32(fieldNumber: 1, value: UInt32(appID))            // appid
                 request.writeUInt32(fieldNumber: 2, value: UInt32(file.count))       // file_size
@@ -1018,10 +1094,11 @@ final class SteamOwnedLibrary: ObservableObject {
                 request.writeUInt64(fieldNumber: 5, value: time)                     // time_stamp
                 request.writeString(fieldNumber: 6, value: entry.path)               // filename
                 request.writeUInt32(fieldNumber: 7, value: 0xFFFF_FFFF)              // platforms_to_sync: all
-                request.writeUInt32(fieldNumber: 9, value: session.cellID)           // cell_id
+                request.writeUInt32(fieldNumber: 9, value: client.cellID)           // cell_id
                 request.writeUInt64(fieldNumber: 13, value: batchID)                 // upload_batch_id
                 let answer = try SteamCloudUploadBlock.parse(
-                    try await session.callServiceMethod(method: .cloudClientBeginFileUpload, body: request.data, timeout: 30))
+                    try await client.callServiceMethod(method: .cloudClientBeginFileUpload, body: request.data, timeout: 30))
+                guard current() else { throw CancellationError() }
                 guard !answer.encrypt else { throw SteamFileError.invalid(L("Steam asked for an encrypted upload, which is not supported.")) }
                 var sent = true
                 var statuses: [Int] = []
@@ -1029,30 +1106,39 @@ final class SteamOwnedLibrary: ObservableObject {
                     sent = false
                     SteamLog.event("[steam-cloud] app=\(appID) upload part failed reason=\(Self.reason(error))")
                 }
+                guard current() else { throw CancellationError() }
                 var commit = ProtobufEncoder()
                 commit.writeBool(fieldNumber: 1, value: sent)                        // transfer_succeeded
                 commit.writeUInt32(fieldNumber: 2, value: UInt32(appID))             // appid
                 commit.writeBytes(fieldNumber: 3, value: sha)                        // file_sha
                 commit.writeString(fieldNumber: 4, value: entry.path)                // filename
                 var committed = false
-                var reply = ProtobufDecoder(try await session.callServiceMethod(method: .cloudClientCommitFileUpload, body: commit.data, timeout: 30))
+                var reply = ProtobufDecoder(try await client.callServiceMethod(method: .cloudClientCommitFileUpload, body: commit.data, timeout: 30))
                 while let tag = try reply.readTag() {
                     if tag.fieldNumber == 1, tag.wireType == .varint { committed = try reply.readVarint() != 0 } else { try reply.skip(wireType: tag.wireType) }
                 }
                 SteamLog.event("[steam-cloud] app=\(appID) upload file=\(done + 1)/\(wanted.count) bytes=\(file.count) parts=\(answer.blocks.count) http=\(statuses.map(String.init).joined(separator: ",")) committed=\(committed ? 1 : 0)")
+                guard current() else { throw CancellationError() }
                 guard sent, committed else { throw SteamFileError.invalid(L("Steam did not accept a save file.")) }
                 done += 1
                 state.phase = .uploading(done: done, of: wanted.count); cloud[appID] = state
             }
-            await complete(true)
+            try await complete(true)
+            guard current() else { return false }
+            state.lastUpload = done
             SteamLog.event("[steam-cloud] app=\(appID) uploaded files=\(done) blocks-per-file=steam-decided")
         } catch {
-            await complete(false)
+            guard current() else { return false }
+            if done < wanted.count {
+                do { try await complete(false) }
+                catch { SteamLog.event("[steam-cloud] batch abort failed reason=\(Self.reason(error))") }
+            }
+            guard current() else { return false }
             SteamLog.event("[steam-cloud] app=\(appID) upload failed after=\(done) reason=\(Self.reason(error))")
             state.problem = LF("Steam Cloud upload stopped: %@ This device's saves were not changed.", String(describing: (SteamSignIn.message(error))))
         }
-        state.lastUpload = done; state.phase = .ready; cloud[appID] = state
-        return done > 0
+        state.phase = .ready; cloud[appID] = state
+        return state.lastUpload == wanted.count
     }
 
     // MARK: Before Play
@@ -1136,6 +1222,7 @@ final class SteamOwnedLibrary: ObservableObject {
     func uploadForQuit(_ appID: Int, replaceCloud: Bool = false) async {
         guard Self.cloudQuitEnabled, signedIn, !cloudBusy.contains(appID) else { return }
         if case .working = cloudQuit { return }
+        let current = cloudLifetime()
         cloudBusy.insert(appID)
         defer { cloudBusy.remove(appID) }
         cloudQuit = .working(L("Connecting to Steam…"))
@@ -1151,42 +1238,48 @@ final class SteamOwnedLibrary: ObservableObject {
         // The game is still running and may be writing: go on once two looks,
         // 2 s apart, find the same device files.
         var plan: SteamCloudPlan?
-        var seen: [String: Data] = [:]
-        for round in 0..<5 {
-            cloudQuit = .working(round == 0 ? L("Checking saves…") : L("Waiting for the game to finish saving…"))
-            guard let look = await checkCloud(appID) else {
-                SteamLog.event("[steam-cloud] app=\(appID) quit-upload: check failed")
-                cloudQuit = .failed(failure()); return
+        var seen: [String: Data]?
+        func localFiles() -> [String: Data] {
+            (cloud[appID]?.audit.entries ?? []).reduce(into: [:]) {
+                if $1.kind != .cloudOnly { $0[$1.key] = $1.localSHA }
             }
-            let now = (look.upload + look.conflicts).reduce(into: [String: Data]()) { $0[$1.key] = $1.localSHA }
-            plan = look
-            if round > 0, now == seen { break }
-            seen = now
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
         }
-        guard let plan else { cloudQuit = .failed(failure()); return }
-        // A save missing on this device has nothing to upload; it waits for its choice.
+        for round in 0..<5 {
+            guard current() else { return }
+            cloudQuit = .working(round == 0 ? L("Checking saves…") : L("Waiting for the game to finish saving…"))
+            let look = await checkCloud(appID)
+            guard current() else { return }
+            guard let look, !Task.isCancelled else { cloudQuit = .failed(failure()); return }
+            let now = localFiles()
+            if now == seen, !now.values.contains(where: \.isEmpty) { plan = look; break }
+            seen = now
+            if round < 4 { try? await Task.sleep(nanoseconds: 2_000_000_000) }
+        }
+        guard let plan else { cloudQuit = .failed(SteamCloudTransfer.changed); return }
+        // A missing device save cannot be uploaded or resolved by replacing the cloud.
         let differing = plan.conflicts.filter { $0.kind != .cloudOnly }
         if !differing.isEmpty, !replaceCloud {
-            SteamLog.event("[steam-cloud] app=\(appID) quit-upload: held, conflicts=\(differing.count) upload=\(plan.upload.count)")
             cloudQuit = .conflict(differing.count); return
         }
         let wanted = plan.upload + (replaceCloud ? differing : [])
-        guard !wanted.isEmpty else {
-            SteamLog.event("[steam-cloud] app=\(appID) quit-upload: nothing to upload")
-            cloudQuit = .done(0); return
+        if !wanted.isEmpty {
+            cloudQuit = .working("Uploading \(wanted.count) save\(wanted.count == 1 ? "" : "s")…")
+            let accepted = await upload(appID, wanted)
+            guard current() else { return }
+            guard accepted, cloud[appID]?.problem == nil, cloud[appID]?.lastUpload == wanted.count else {
+                cloudQuit = .failed(failure()); return
+            }
         }
-        cloudQuit = .working("Uploading \(wanted.count) save\(wanted.count == 1 ? "" : "s")…")
-        _ = await upload(appID, wanted)
-        guard cloud[appID]?.problem == nil, cloud[appID]?.lastUpload == wanted.count else {
-            cloudQuit = .failed(failure()); return
-        }
-        // The comparison records the uploaded files as in sync for the next start.
         cloudQuit = .working("Confirming…")
-        guard let after = await checkCloud(appID) else { cloudQuit = .failed(failure()); return }
-        let sent = Set(wanted.map(\.key))
-        let left = (after.upload + after.conflicts).filter { sent.contains($0.key) }.count
-        SteamLog.event("[steam-cloud] app=\(appID) quit-upload: uploaded=\(wanted.count) replaced-cloud=\(replaceCloud ? 1 : 0) changed-since=\(left)")
+        let result = await checkCloud(appID)
+        guard current() else { return }
+        guard let after = result, !Task.isCancelled else { cloudQuit = .failed(failure()); return }
+        let left = after.upload.count + after.conflicts.count
+        SteamLog.event("[steam-cloud] app=\(appID) quit-upload: uploaded=\(wanted.count) changed-since=\(left)")
+        guard left == 0, localFiles() == seen,
+              wanted.allSatisfy({ after.settled[$0.key] == SteamCloudPlan.hex($0.localSHA) }) else {
+            cloudQuit = .failed(SteamCloudTransfer.changed); return
+        }
         cloudQuit = .done(wanted.count)
     }
 
@@ -1198,6 +1291,7 @@ final class SteamOwnedLibrary: ObservableObject {
     /// session (SteamConnectionGate). Idempotent.
     func sessionChanged(active running: Bool) {
         guard Self.enabled, running != inSession else { return }
+        cancelCloudWork?()
         if running {
             inSession = true
             if let current = active {
@@ -1386,20 +1480,31 @@ final class SteamOwnedLibrary: ObservableObject {
 
     private func restoreProgress() {
         let known = Set(owned.map(\.id)).union(SteamGamesModel.shared.games.map(\.id))
-        for (id, target) in targets where known.contains(id) && downloads[id] == nil {
-            guard MadeiraDock.validAppID(id), SteamInstallPaths.isManaged(library: target),
-                  let root = try? ExternalDrives.nativeURL(target),
-                  DepotDownloader.hasPartialDownload(appID: UInt32(id), steamApps: root) else { continue }
-            var saved = Download(state: .paused)
-            if let url = installFile(id, progress: true),
-               let record = SteamInstallCache.read(SteamInstallCache.Progress.self, from: url),
-               record.path == SteamInstallCache.location(target, root), record.done <= record.total,
-               record.total <= UInt64(Int64.max) {
-                saved.progress.totalBytes = record.total
-                saved.progress.doneBytes = record.done
+        let revision = accountRevision
+        let probes = targets.filter { downloads[$0.key] == nil }
+            .map { ($0.key, $0.value, installFile($0.key, progress: true)) }
+        Task {
+            let partial = await Task.detached(priority: .utility) {
+                probes.compactMap { id, target, file -> (Int, String, Download)? in
+                    guard MadeiraDock.validAppID(id), SteamInstallPaths.isManaged(library: target),
+                          let root = try? ExternalDrives.nativeURL(target) else { return nil }
+                    do { try DepotDownloader.Publication.recover(in: root.appendingPathComponent("downloading/\(id)")) }
+                    catch { SteamLog.event("[steam-depot] pending recovery app=\(id)") }
+                    guard known.contains(id), DepotDownloader.hasPartialDownload(appID: UInt32(id), steamApps: root) else { return nil }
+                    var saved = Download(state: .paused)
+                    if let file, let record = SteamInstallCache.read(SteamInstallCache.Progress.self, from: file),
+                       record.path == SteamInstallCache.location(target, root), record.done <= record.total,
+                       record.total <= UInt64(Int64.max) {
+                        saved.progress.totalBytes = record.total
+                        saved.progress.doneBytes = record.done
+                    }
+                    return (id, target, saved)
+                }
+            }.value
+            guard revision == accountRevision else { return }
+            for (id, target, saved) in partial where downloads[id] == nil && targets[id] == target {
+                downloads[id] = saved
             }
-            // A journal is a hint, never proof of completion or ownership.
-            downloads[id] = saved
         }
     }
 

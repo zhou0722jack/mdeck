@@ -683,23 +683,76 @@ enum SteamCloudTransfer {
         return file
     }
 
-    /// Puts downloaded bytes in place. An existing file is first copied under
-    /// `backup` (same relative path); the new file replaces it atomically and
-    /// takes the cloud's modification time.
-    static func place(_ file: Data, at url: URL, backupTo backup: URL, relative: [String], time: UInt64) throws {
+    static var changed: String { L("A save file changed while it was being read. Try again when the game is not writing.") }
+
+    static func uploadBytes(_ url: URL, expected: Data) throws -> (Data, Data, UInt64) {
+        let info = try url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey])
+        guard info.isRegularFile == true, let size = info.fileSize, size <= maxFileBytes else {
+            throw SteamFileError.invalid(L("A save is too large to upload."))
+        }
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var bytes = Data(), hash = Insecure.SHA1()
+        bytes.reserveCapacity(size)
+        while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty {
+            try Task.checkCancellation()
+            guard bytes.count + chunk.count <= size else { throw SteamFileError.invalid(changed) }
+            hash.update(data: chunk)
+            bytes.append(chunk)
+        }
+        let sha = Data(hash.finalize())
+        guard bytes.count == size, sha == expected else { throw SteamFileError.invalid(changed) }
+        return (bytes, sha, UInt64(max(0, info.contentModificationDate?.timeIntervalSince1970 ?? 0)))
+    }
+
+    /// Invalidation and the last rename are ordered. No copy, hash or network
+    /// wait holds this lock while a game starts or an account changes.
+    final class WritePermit: @unchecked Sendable {
+        private let lock = NSLock()
+        private var valid = true
+
+        func invalidate() {
+            lock.lock()
+            valid = false
+            lock.unlock()
+        }
+
+        func publish(_ staged: URL, at url: URL, replacing: Bool) throws {
+            lock.lock()
+            defer { lock.unlock() }
+            guard valid, !Task.isCancelled else { throw CancellationError() }
+            if replacing {
+                guard rename(staged.path, url.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
+            } else {
+                try FileManager.default.moveItem(at: staged, to: url)
+            }
+        }
+    }
+
+    static func place(_ file: Data, at url: URL, backupTo backup: URL, relative: [String],
+                      entry: SteamCloudEntry, permit: WritePermit) throws {
         let manager = FileManager.default
-        if manager.fileExists(atPath: url.path) {
+        let folder = url.deletingLastPathComponent()
+        try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+        let staged = folder.appendingPathComponent(".madeira-\(UUID().uuidString)")
+        defer { try? manager.removeItem(at: staged) }
+        try file.write(to: staged, options: .withoutOverwriting)
+        if entry.cloudTime > 0 {
+            try manager.setAttributes([.modificationDate: Date(timeIntervalSince1970: TimeInterval(entry.cloudTime))],
+                                      ofItemAtPath: staged.path)
+        }
+        if entry.kind != .cloudOnly {
             var target = backup
             for part in relative { target.appendPathComponent(part) }
             try manager.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if manager.fileExists(atPath: target.path) { try manager.removeItem(at: target) }
             try manager.copyItem(at: url, to: target)
+            guard !entry.localSHA.isEmpty, SteamCloudAudit.sha1(of: url) == entry.localSHA else {
+                throw SteamFileError.invalid(changed)
+            }
+        } else if manager.fileExists(atPath: url.path) {
+            throw SteamFileError.invalid(changed)
         }
-        try manager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try file.write(to: url, options: .atomic)
-        if time > 0 {
-            try? manager.setAttributes([.modificationDate: Date(timeIntervalSince1970: TimeInterval(time))], ofItemAtPath: url.path)
-        }
+        try permit.publish(staged, at: url, replacing: entry.kind != .cloudOnly)
     }
 }
 

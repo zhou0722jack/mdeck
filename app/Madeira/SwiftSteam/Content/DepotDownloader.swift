@@ -50,8 +50,7 @@ struct SteamDownloadProgress: Equatable, Sendable {
 ///
 /// Behaviour:
 /// - All manifests are fetched first, so progress covers the whole install.
-/// - Completed chunks are journaled per depot manifest; a cancelled, failed or
-///   interrupted install resumes without re-fetching them.
+/// - Resumes verify the actual staged bytes. Journals are diagnostic only.
 /// - Files are sized to their manifest length, so an update that shrinks a
 ///   file cannot leave stale trailing bytes.
 /// - Chunk writes happen on the download tasks with pwrite, never on the
@@ -104,7 +103,7 @@ final class DepotDownloader {
 
     /// Download an app into `steamApps/common/<installdir>` and write its
     /// appmanifest. Returns the install folder. Throws CancellationError when
-    /// the calling task is cancelled; completed chunks stay journaled.
+    /// the calling task is cancelled. Verified chunks stay in staging.
     func install(_ app: SteamAppInfo, steamApps: URL,
                  ownedDepots: @escaping () async -> Set<UInt32>? = { nil },
                  progress report: @escaping (SteamDownloadProgress) -> Void) async throws -> URL {
@@ -149,7 +148,12 @@ final class DepotDownloader {
         var resolvedDirectory: Directory?
         let flags = app.freeMetadata
         func routes(_ reason: String) async throws -> Directory {
-            if let resolvedDirectory { return resolvedDirectory }
+            if let resolvedDirectory {
+                // Local checks may outlive the CM idle timer.
+                try Task.checkCancellation()
+                if session.steamID == 0 { try await session.ensureConnected() }
+                return resolvedDirectory
+            }
             log.event("network=directory reason=\(reason)")
             let directory: Directory
             if let provider = contentHosts, !region.restricted {
@@ -200,7 +204,7 @@ final class DepotDownloader {
                 // This plan contains no usable content origin or grant. Bind
                 // them below only for depots with missing bytes.
                 return DepotPlan(depotID: depotID, manifestGID: gid, key: key, manifest: manifest,
-                    hosts: [], auth: [:], staged: region.strict, deferredOwner: owner, exclusion: exclusion,
+                    hosts: [], auth: [:], strict: region.strict, deferredOwner: owner, exclusion: exclusion,
                     declaredSize: region.strict ? manifest.totalUncompressedSize : depot.publicSizeBytes,
                     health: health, installURL: target)
             }
@@ -345,7 +349,7 @@ final class DepotDownloader {
             try FileManager.default.createDirectory(at: journalDir, withIntermediateDirectories: true)
         }
         try? FileManager.default.removeItem(at: journalDir.appendingPathComponent(".madeira-complete"))
-        // 2. Prepare files and load journals off the main actor.
+        // 2. Recover pending publication and prepare files off the main actor.
         state.step = .files
         report(state)
         let filesStarted = Date()
@@ -359,26 +363,12 @@ final class DepotDownloader {
             + "parse-ms=\(ms(stats.parseSeconds)) files-ms=\(ms(Date().timeIntervalSince(filesStarted))) files=\(prepared.fileCount)")
         state.totalBytes = prepared.totalBytes
         state.doneBytes = prepared.doneBytes
+        state.reusedBytes = prepared.doneBytes
         state.phase = .downloading
         report(state)
         SteamLog.event("[steam-depot] install begin app=\(app.appID) depots=\(plans.count) files=\(prepared.fileCount) resume=\(prepared.doneBytes > 0 ? 1 : 0)")
 
-        let remaining = prepared.remainingUncompressed
-        if remaining > 0 {
-            // Unknown free space does not block the download.
-            if let free = installURL.freeSpace, case let available = UInt64(free) {
-                if available < remaining { throw SteamError.insufficientDiskSpace(needed: remaining, available: available) }
-                let headroom = available - remaining
-                if headroom < 1_073_741_824 {
-                    let freeMB = headroom / (1024 * 1024)
-                    SteamLog.event("[steam-depot] low disk space warning: \(freeMB) MB free after install")
-                }
-            }
-        }
-
-        // 3a. Files already on disk (a repair, an update, a moved game): each is
-        // read once, front to back in large blocks, a few files at a time, and
-        // only the chunks that do not match are downloaded below.
+        // 3a. Check staged or seeded files. Intact installed files were verified in place.
         var work = prepared.pending
         let verifyStarted = SteamCDNLog.now
         try await checkExisting(plans: plans, prepared: prepared, work: &work, state: &state, report: report)
@@ -431,8 +421,7 @@ final class DepotDownloader {
         log.beginChunks()
         var lastReport = Date.distantPast
         for (index, plan) in plans.enumerated() {
-            let journal = try JournalWriter(url: prepared.journals[index])
-            defer { journal.close() }
+            let journal = JournalWriter(url: prepared.journals[index])
             let work = work[index]
             let paths = prepared.paths[index]
             // A PC answers many requests on one connection at once.
@@ -446,12 +435,12 @@ final class DepotDownloader {
                     let path = paths[item.file]
                     group.addTask {
                         try await Self.fetchChunk(chunk, plan: plan, log: log, peer: peer, path: path, attempts: attempts, seed: item.file &+ item.chunk)
+                        journal.append(item.key)
                         return (item.key, UInt64(chunk.compressedSize), false)
                     }
                 }
                 for _ in 0..<min(maximum, work.count) { enqueue() }
-                for try await (key, bytes, reused) in group {
-                    journal.append(key)
+                for try await (_, bytes, reused) in group {
                     state.doneBytes += bytes
                     if reused { state.reusedBytes += bytes }
                     let now = Date()
@@ -468,8 +457,6 @@ final class DepotDownloader {
                     enqueue()
                 }
             }
-            journal.flush()
-            if let failure = journal.failure { throw failure }
         }
 
         if state.reusedBytes > 0 {
@@ -483,7 +470,7 @@ final class DepotDownloader {
         guard selectedLanguage == app.gameLanguage, session.steamID == 0 || session.steamID == probeAccount else {
             throw CancellationError()
         }
-        let recordRoot = region.strict ? journalDir.appendingPathComponent("records-\(UUID().uuidString)") : steamApps
+        let recordRoot = journalDir.appendingPathComponent("records-\(UUID().uuidString)")
         var publication = prepared.publication
         if region.strict {
             let ready = plans
@@ -492,9 +479,8 @@ final class DepotDownloader {
             try Task.checkCancellation()
             if session.steamID == 0 { try await session.ensureConnected() }
             try checkSession(probeAccount)
-            try FileManager.default.createDirectory(at: recordRoot, withIntermediateDirectories: true)
         }
-        defer { if region.strict { try? FileManager.default.removeItem(at: recordRoot) } }
+        try FileManager.default.createDirectory(at: recordRoot, withIntermediateDirectories: true)
         guard selectedLanguage == app.gameLanguage, desiredLanguage == SteamLanguage.download(for: app.appID),
               selectedBranch == SteamBranch.chosen(Int(app.appID)),
               disabledDLC == SteamDLC.offApps(Int(app.appID)) else { throw CancellationError() }
@@ -541,12 +527,10 @@ final class DepotDownloader {
                     skipped += 1; continue
                 }
                 let ownerFolder = SteamInstallFiles.safeFolderName(owner.installDir)
-                if region.strict {
-                    let name = "appmanifest_\(ownerID).acf"
-                    let old = steamApps.appendingPathComponent(name), next = recordRoot.appendingPathComponent(name)
-                    if FileManager.default.fileExists(atPath: old.path) { try FileManager.default.copyItem(at: old, to: next) }
-                    publication.files.append((next, old))
-                }
+                let name = "appmanifest_\(ownerID).acf"
+                let old = steamApps.appendingPathComponent(name), next = recordRoot.appendingPathComponent(name)
+                if FileManager.default.fileExists(atPath: old.path) { try FileManager.default.copyItem(at: old, to: next) }
+                publication.files.append((next, old))
                 try AppManifestWriter.mergeOwnerManifest(ownerAppID: ownerID, ownerName: owner.name, ownerBuildID: owner.buildID,
                                                          installDir: ownerFolder.isEmpty ? folderName : ownerFolder,
                                                          steamID: accountID, steamAppsPath: recordRoot.path,
@@ -555,15 +539,10 @@ final class DepotDownloader {
             }
             SteamLog.event("[steam-shared-record] app=\(app.appID) shared=\(shared.count) owners-written=\(written) owners-skipped=\(skipped)")
         }
-        if region.strict {
-            let name = "appmanifest_\(app.appID).acf"
-            publication.files.append((recordRoot.appendingPathComponent(name), steamApps.appendingPathComponent(name)))
-            try checkSession(probeAccount)
-            try publication.commit(in: journalDir)
-            Self.cleanJournal(journalDir, plans: plans)
-        } else {
-            Self.cleanJournal(journalDir, plans: plans)
-        }
+        let name = "appmanifest_\(app.appID).acf"
+        publication.files.append((recordRoot.appendingPathComponent(name), steamApps.appendingPathComponent(name)))
+        if region.strict { try checkSession(probeAccount) }
+        try await Self.publish(publication, in: journalDir, plans: plans)
         Self.markComplete(appID: app.appID, steamApps: steamApps)
         SteamLog.event("[steam-depot] install complete app=\(app.appID) bytes=\(prepared.totalUncompressed) seconds=\(Int(Date().timeIntervalSince(started)))")
         completed = true
@@ -579,7 +558,7 @@ final class DepotDownloader {
     }
 
     /// Whether a previous attempt left resumable progress for this app.
-    static func hasPartialDownload(appID: UInt32, steamApps: URL) -> Bool {
+    nonisolated static func hasPartialDownload(appID: UInt32, steamApps: URL) -> Bool {
         let dir = steamApps.appendingPathComponent("downloading/\(appID)", isDirectory: true)
         if FileManager.default.fileExists(atPath: dir.appendingPathComponent(".madeira-complete").path),
            SteamInstallFiles.buildID(appID: Int(appID), steamApps: steamApps) != nil { return false }
@@ -602,7 +581,7 @@ final class DepotDownloader {
         var allowHTTPToken = false
         var checkAccount: (@MainActor @Sendable () async throws -> Void)?
         var grants: MainlandGrants?
-        var staged = false
+        var strict = false
         var deferredOwner: UInt32?
         var exclusion: String?
         let declaredSize: UInt64
@@ -624,35 +603,213 @@ final class DepotDownloader {
         var files: [(URL, URL)] = []
         var directories = Set<URL>()
 
-        func commit(in journal: URL, record: () throws -> Void = {}) throws {
+        // Don't rehash a verified installation, but fail closed if anything
+        // replaced or edited it during a long download.
+        struct Stamp: Equatable, Sendable {
+            let inode: UInt64, size: Int64, seconds: Int, nanos: Int
+            init(_ info: stat) {
+                inode = UInt64(info.st_ino)
+                size = Int64(info.st_size)
+                #if canImport(Darwin)
+                let modified = info.st_mtimespec
+                #else
+                let modified = info.st_mtim
+                #endif
+                seconds = modified.tv_sec
+                nanos = modified.tv_nsec
+            }
+        }
+        var verified: [String: Stamp] = [:]
+
+        // Paths are relative to steamapps so recovery survives remounts and
+        // container moves. The stage disappearing records a completed rename.
+        private struct Move: Codable {
+            let stage: String
+            let target: String
+            let existed: Bool
+        }
+
+        private static func root(_ journal: URL) -> URL {
+            var base = journal.deletingLastPathComponent().deletingLastPathComponent()
+            if journal.deletingLastPathComponent().lastPathComponent == "madeira", base.lastPathComponent == "downloads" { base.deleteLastPathComponent(); base.deleteLastPathComponent() }
+            return base
+        }
+
+        // Workshop updates a shared ACF via its main-actor callback. Snapshot
+        // it immediately before the callback, after moving the item's files.
+        private static func workshopRecord(_ journal: URL) throws -> URL? {
+            guard journal.deletingLastPathComponent().lastPathComponent == "madeira",
+                  let id = journal.lastPathComponent.split(separator: "_").first.flatMap({ UInt32($0) }) else { return nil }
+            return try resolve("workshop/appworkshop_\(id).acf", below: root(journal))
+        }
+
+        private static func resolve(_ name: String, below root: URL) throws -> URL {
+            let parts = name.split(separator: "/", omittingEmptySubsequences: false)
+            guard !parts.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }),
+                  !name.utf8.contains(0) else { throw CocoaError(.fileReadCorruptFile) }
+            let url = root.appendingPathComponent(name)
+            guard url.resolvingSymlinksInPath().standardizedFileURL.path ==
+                    root.resolvingSymlinksInPath().appendingPathComponent(name).standardizedFileURL.path else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            return url
+        }
+
+        private static func discard(_ backup: URL) throws {
+            // Rename first: a kill during recursive removal must never cause
+            // the next resume to roll back a successfully committed install.
+            let trash = backup.deletingLastPathComponent().appendingPathComponent("discard-\(UUID().uuidString)")
+            try FileManager.default.moveItem(at: backup, to: trash)
+            try? FileManager.default.removeItem(at: trash)
+        }
+
+        private static func rollback(_ backup: URL, journal: URL, original: [(URL, URL)]? = nil) throws {
             let fm = FileManager.default
+            let file = backup.appendingPathComponent("moves.json")
+            guard fm.fileExists(atPath: file.path) else {
+                // Older versions left unmapped numbered backups. Never destroy them.
+                if try fm.contentsOfDirectory(atPath: backup.path).isEmpty { try fm.removeItem(at: backup) }
+                return
+            }
+            let moves = try JSONDecoder().decode([Move].self, from: Data(contentsOf: file))
+            guard original == nil || original?.count == moves.count else { throw CocoaError(.fileReadCorruptFile) }
+            let base = root(journal)
+            if let record = try workshopRecord(journal) {
+                let saved = backup.appendingPathComponent("workshop.acf")
+                if fm.fileExists(atPath: saved.path) {
+                    try Data(contentsOf: saved).write(to: record, options: .atomic)
+                } else if fm.fileExists(atPath: backup.appendingPathComponent("workshop.absent").path),
+                          fm.fileExists(atPath: record.path) {
+                    try fm.removeItem(at: record)
+                }
+            }
+            for (index, move) in moves.enumerated().reversed() {
+                let old = backup.appendingPathComponent(String(index))
+                if move.existed && !fm.fileExists(atPath: old.path) { continue }
+                let stage: URL, target: URL
+                if let original {
+                    (stage, target) = original[index]
+                } else {
+                    (stage, target) = try recoveryPaths(move, journal: journal, base: base)
+                }
+                if !fm.fileExists(atPath: stage.path), fm.fileExists(atPath: target.path) {
+                    try fm.createDirectory(at: stage.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try fm.moveItem(at: target, to: stage)
+                }
+                if move.existed { try fm.moveItem(at: old, to: target) }
+            }
+            try discard(backup)
+        }
+
+        private static func recoveryPaths(_ move: Move, journal: URL, base: URL) throws -> (URL, URL) {
+            let parts = move.stage.split(separator: "/")
+            let record = move.target.hasPrefix("appmanifest_") && move.target.hasSuffix(".acf") && !move.target.contains("/")
+            guard parts.count == 2, (parts[0].hasPrefix("depot_") && parts[0].hasSuffix(".parts") && Int(parts[1]) != nil
+                    || parts[0].hasPrefix("records-") && record && parts[1] == move.target),
+                  record || move.target.hasPrefix("common/") || move.target.hasPrefix("workshop/content/") else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            return (try resolve(move.stage, below: journal), try resolve(move.target, below: base))
+        }
+
+        // Startup probes can race a user-initiated resume. Claim a journal
+        // for the entire transaction, including the Workshop record callback.
+        private final class Claims: @unchecked Sendable {
+            private let lock = NSLock()
+            private var paths = Set<String>()
+            func claim(_ path: String) throws {
+                lock.lock()
+                defer { lock.unlock() }
+                guard paths.insert(path).inserted else { throw CocoaError(.fileWriteUnknown) }
+            }
+            func release(_ path: String) {
+                lock.lock()
+                paths.remove(path)
+                lock.unlock()
+            }
+        }
+        private static let claims = Claims()
+
+        static func recover(in journal: URL) throws {
+            let fm = FileManager.default
+            guard fm.fileExists(atPath: journal.path) else { return }
+            let key = journal.resolvingSymlinksInPath().path
+            try claims.claim(key)
+            defer { claims.release(key) }
+            for name in try fm.contentsOfDirectory(atPath: journal.path) {
+                guard UUID(uuidString: String(name.dropFirst(9))) != nil else { continue }
+                if name.hasPrefix("rollback-") {
+                    try rollback(resolve(name, below: journal), journal: journal)
+                } else if name.hasPrefix("discard-") {
+                    try? fm.removeItem(at: journal.appendingPathComponent(name))
+                }
+            }
+        }
+
+        func commit(in journal: URL, record: @MainActor @Sendable () throws -> Void) async throws {
+            let fm = FileManager.default
+            let key = journal.resolvingSymlinksInPath().path
+            try Self.claims.claim(key)
+            defer { Self.claims.release(key) }
             let backup = journal.appendingPathComponent("rollback-\(UUID().uuidString)")
+            let prefix = Self.root(journal).path + "/"
+            for (path, stamp) in verified {
+                try Task.checkCancellation()
+                var info = stat()
+                guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
+                      Stamp(info) == stamp else { throw SteamError.checksumMismatch }
+            }
+            let moves = try files.map { stage, target -> Move in
+                try Task.checkCancellation()
+                guard stage.path.hasPrefix(journal.path + "/"), target.path.hasPrefix(prefix),
+                      fm.fileExists(atPath: stage.path) else { throw CocoaError(.fileWriteInvalidFileName) }
+                let exists = fm.fileExists(atPath: target.path)
+                if exists {
+                    let type = try fm.attributesOfItem(atPath: target.path)[.type] as? FileAttributeType
+                    guard type == .typeRegular else { throw CocoaError(.fileWriteInvalidFileName) }
+                }
+                return Move(stage: String(stage.path.dropFirst(journal.path.count + 1)),
+                            target: String(target.path.dropFirst(prefix.count)), existed: exists)
+            }
             try fm.createDirectory(at: backup, withIntermediateDirectories: true)
-            var saved: [(URL, URL)] = [], moved: [(URL, URL)] = []
+            try JSONEncoder().encode(moves).write(to: backup.appendingPathComponent("moves.json"), options: .atomic)
             do {
-                for dir in directories { try fm.createDirectory(at: dir, withIntermediateDirectories: true) }
+                for dir in directories {
+                    try Task.checkCancellation()
+                    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                }
                 for (index, pair) in files.enumerated() {
                     try Task.checkCancellation()
                     let (stage, target) = pair
-                    if fm.fileExists(atPath: target.path) {
-                        let old = backup.appendingPathComponent(String(index))
-                        let type = try fm.attributesOfItem(atPath: target.path)[.type] as? FileAttributeType
-                        guard type == .typeRegular else { throw CocoaError(.fileWriteInvalidFileName) }
-                        try fm.moveItem(at: target, to: old)
-                        saved.append((old, target))
+                    if moves[index].existed {
+                        try fm.moveItem(at: target, to: backup.appendingPathComponent(String(index)))
                     }
                     try fm.moveItem(at: stage, to: target)
-                    moved.append(pair)
                 }
                 try Task.checkCancellation()
-                try record()
+                if let acf = try Self.workshopRecord(journal) {
+                    if fm.fileExists(atPath: acf.path) {
+                        try Data(contentsOf: acf).write(to: backup.appendingPathComponent("workshop.acf"), options: .atomic)
+                    } else {
+                        try Data().write(to: backup.appendingPathComponent("workshop.absent"), options: .atomic)
+                    }
+                }
+                try await record()
+                try Self.discard(backup)
             } catch {
-                for (stage, target) in moved.reversed() { try? fm.moveItem(at: target, to: stage) }
-                for (old, target) in saved.reversed() { try? fm.moveItem(at: old, to: target) }
+                try Self.rollback(backup, journal: journal, original: files)
                 throw error
             }
-            try? fm.removeItem(at: backup)
         }
+    }
+
+    private nonisolated static func publish(_ publication: Publication, in journal: URL, plans: [DepotPlan],
+                                            record: @escaping @MainActor @Sendable () throws -> Void = {}) async throws {
+        let task = Task.detached(priority: .userInitiated) {
+            try await publication.commit(in: journal, record: record)
+            cleanJournal(journal, plans: plans)
+        }
+        try await withTaskCancellationHandler(operation: { try await task.value }, onCancel: { task.cancel() })
     }
 
     private nonisolated static func verifyStaged(_ plans: [DepotPlan], _ prepared: Prepared) throws {
@@ -660,7 +817,7 @@ final class DepotDownloader {
         let began = SteamCDNLog.now
         for (index, plan) in plans.enumerated() {
             var verified = 0
-            for (i, path) in prepared.paths[index].enumerated() where !path.isEmpty {
+            for (i, path) in prepared.paths[index].enumerated() where !path.isEmpty && prepared.publication.verified[path] == nil {
                 try Task.checkCancellation()
                 let file = plan.manifest.files[i]
                 let sorted = file.chunks.indices.sorted { file.chunks[$0].offset < file.chunks[$1].offset }
@@ -689,15 +846,20 @@ final class DepotDownloader {
         let fm = FileManager.default
         for plan in plans {
             let stem = "depot_\(plan.depotID)_\(plan.manifestGID)"
-            for suffix in plan.staged ? [".journal", ".verified.journal", ".parts"] : [".journal"] {
+            for suffix in [".journal", ".verified.journal", ".parts"] {
                 try? fm.removeItem(at: journal.appendingPathComponent(stem + suffix))
             }
+        }
+        for name in (try? fm.contentsOfDirectory(atPath: journal.path)) ?? []
+            where name.hasPrefix("records-") && UUID(uuidString: String(name.dropFirst(8))) != nil {
+            try? fm.removeItem(at: journal.appendingPathComponent(name))
         }
         if (try? fm.contentsOfDirectory(atPath: journal.path))?.isEmpty == true { try? fm.removeItem(at: journal) }
     }
 
     struct Prepared: Sendable {
         var publication = Publication()
+        var seeds: [(source: URL, stage: URL, length: UInt64)] = []
         var paths: [[String]] = []       // per depot, per file: absolute path ("" = skipped)
         var existing: [[Bool]] = []      // per depot, per file: had content before this install
         var pending: [[WorkItem]] = []   // per depot: chunks still to fetch
@@ -711,12 +873,36 @@ final class DepotDownloader {
 
     private nonisolated static func prepareFiles(plans: [DepotPlan], journalDir: URL) async throws -> Prepared {
         try Task.checkCancellation()
-        let task = Task.detached(priority: .userInitiated) { try prepare(plans: plans, journalDir: journalDir) }
+        let task = Task.detached(priority: .userInitiated) {
+            var result = try prepare(plans: plans, journalDir: journalDir)
+            if let free = journalDir.freeSpace, free >= 0, UInt64(free) < result.remainingUncompressed {
+                throw SteamError.insufficientDiskSpace(needed: result.remainingUncompressed, available: UInt64(free))
+            }
+            // Seed only changed files, after checking space. A shrinking
+            // update never needs room for the old file's discarded tail.
+            for seed in result.seeds {
+                try Task.checkCancellation()
+                let source = try FileHandle(forReadingFrom: seed.source)
+                defer { try? source.close() }
+                let output = try FileHandle(forWritingTo: seed.stage)
+                defer { try? output.close() }
+                var remaining = seed.length
+                while remaining > 0 {
+                    try Task.checkCancellation()
+                    guard let bytes = try source.read(upToCount: Int(min(remaining, 1 << 20))), !bytes.isEmpty else { break }
+                    try output.write(contentsOf: bytes)
+                    remaining -= UInt64(bytes.count)
+                }
+            }
+            result.seeds.removeAll()
+            return result
+        }
         return try await withTaskCancellationHandler(operation: { try await task.value }, onCancel: { task.cancel() })
     }
 
     private nonisolated static func prepare(plans: [DepotPlan], journalDir: URL) throws -> Prepared {
         let fm = FileManager.default
+        try Publication.recover(in: journalDir)
         var result = Prepared()
         var folded: [URL: [String: String]] = [:]   // per folder: lowercased relative dir -> first spelling
         // Folders made (or found) during this pass: a game with 50,000 files
@@ -728,7 +914,7 @@ final class DepotDownloader {
         }
         let journalNames = Set(plans.map { "depot_\($0.depotID)_\($0.manifestGID).journal" })
         // A journal for an older manifest describes different file contents.
-        for name in (try? fm.contentsOfDirectory(atPath: journalDir.path)) ?? [] where plans.first?.staged == false && name.hasSuffix(".journal") && !name.hasSuffix(".verified.journal") && !journalNames.contains(name) {
+        for name in (try? fm.contentsOfDirectory(atPath: journalDir.path)) ?? [] where plans.first?.strict == false && name.hasSuffix(".journal") && !name.hasSuffix(".verified.journal") && !journalNames.contains(name) {
             try? fm.removeItem(at: journalDir.appendingPathComponent(name))
         }
         // Two depots can list the same file (a DLC or update depot replacing a
@@ -749,13 +935,14 @@ final class DepotDownloader {
         var overridden = 0
         for (planIndex, plan) in plans.enumerated() {
             try Task.checkCancellation()
-            let staged = plan.staged
+            let strict = plan.strict
             let stem = "depot_\(plan.depotID)_\(plan.manifestGID)"
             let parts = journalDir.appendingPathComponent(stem + ".parts", isDirectory: true)
-            let journalURL = journalDir.appendingPathComponent(stem + (staged ? ".verified.journal" : ".journal"))
-            // All resumes rehash actual bytes. Old journal offsets are hints
-            // only, including ordinary installs interrupted mid-write.
-            if staged {
+            let journalURL = journalDir.appendingPathComponent(stem + (strict ? ".verified.journal" : ".journal"))
+            // Actual bytes decide resume. Start a bounded, per-attempt log
+            // for newly downloaded chunks only, off the main actor.
+            try? fm.removeItem(at: journalURL)
+            do {
                 try makeFolder(parts)
                 var st = stat()
                 guard lstat(parts.path, &st) == 0, st.st_mode & S_IFMT == S_IFDIR else {
@@ -781,56 +968,64 @@ final class DepotDownloader {
                     paths.append(""); existing.append(false); continue
                 }
                 let target = plan.installURL.appendingPathComponent(relative)
-                var url = target
-                if staged {
-                    let canonical = target.resolvingSymlinksInPath().standardizedFileURL.path
-                    let parent = plan.installURL.deletingLastPathComponent().resolvingSymlinksInPath()
-                    let expected = parent.appendingPathComponent(plan.installURL.lastPathComponent).appendingPathComponent(relative)
-                    guard canonical == expected.standardizedFileURL.path else { throw CocoaError(.fileWriteInvalidFileName) }
-                    if file.isDirectory {
-                        result.publication.directories.insert(target)
-                        paths.append(""); existing.append(false); continue
-                    }
-                    result.publication.directories.insert(target.deletingLastPathComponent())
-                    url = parts.appendingPathComponent(String(fileIndex))
-                    var st = stat()
-                    if lstat(url.path, &st) == 0 {
-                        guard st.st_mode & S_IFMT == S_IFREG, st.st_nlink == 1 else { throw CocoaError(.fileWriteInvalidFileName) }
-                    } else if fm.fileExists(atPath: target.path) {
-                        guard lstat(target.path, &st) == 0, st.st_mode & S_IFMT == S_IFREG else { throw CocoaError(.fileWriteInvalidFileName) }
-                        try fm.copyItem(at: target, to: url)
-                    }
-                    result.publication.files.append((url, target))
-                }
+                let canonical = target.resolvingSymlinksInPath().standardizedFileURL.path
+                let parent = plan.installURL.deletingLastPathComponent().resolvingSymlinksInPath()
+                let expected = parent.appendingPathComponent(plan.installURL.lastPathComponent).appendingPathComponent(relative)
+                guard canonical == expected.standardizedFileURL.path else { throw CocoaError(.fileWriteInvalidFileName) }
                 if file.isDirectory {
-                    try makeFolder(url)
+                    result.publication.directories.insert(target)
                     paths.append(""); existing.append(false); continue
                 }
-                try makeFolder(url.deletingLastPathComponent())
-                var before = stat()
-                let found = stat(url.path, &before) == 0
-                let hadContent = found && before.st_size > 0
-                existing.append(hadContent)
-                // A regular file already at its manifest length (every file of
-                // a repair) needs no open; anything else is created or resized.
-                if !(found && (before.st_mode & S_IFMT) == S_IFREG && UInt64(before.st_size) == file.size) {
-                    try sizeFile(url.path, to: file.size)
-                }
-                paths.append(url.path)
                 result.fileCount += 1
                 result.totalUncompressed += file.size
-                var pendingBytes: UInt64 = 0
-                for (chunkIndex, chunk) in file.chunks.enumerated() {
-                    let item = WorkItem(file: fileIndex, chunk: chunkIndex)
-                    result.totalBytes += UInt64(chunk.compressedSize)
-                    pending.append(item)
-                    pendingBytes += UInt64(chunk.uncompressedSize)
+                let compressed = file.chunks.reduce(UInt64(0)) { $0 + UInt64($1.compressedSize) }
+                result.totalBytes += compressed
+
+                // Verify an installed candidate in place, including layout,
+                // length and optional whole-file digest. Only changed files
+                // need staging space, a second check and publication.
+                var installed = stat()
+                let present = lstat(target.path, &installed) == 0
+                if present {
+                    guard installed.st_mode & S_IFMT == S_IFREG else { throw CocoaError(.fileWriteInvalidFileName) }
+                    if UInt64(installed.st_size) == file.size, installed.st_nlink == 1 {
+                        let sorted = file.chunks.indices.sorted { file.chunks[$0].offset < file.chunks[$1].offset }
+                        let scope = Verification(depot: plan.depotID, file: fileIndex, size: file.size, indices: sorted)
+                        do {
+                            _ = try checkFile(target.path, chunks: sorted.map { file.chunks[$0] },
+                                              whole: file.contentSHA, verification: scope)
+                            result.publication.verified[target.path] = Publication.Stamp(installed)
+                            result.doneBytes += compressed
+                            paths.append(target.path); existing.append(false)
+                            continue
+                        } catch SteamError.checksumMismatch { /* repair below */ }
+                    }
                 }
-                // Space already allocated to an existing file is reused; only
-                // its growth needs new space (sparse new files need all of it).
-                let beforeSize = hadContent ? UInt64(before.st_size) : 0
-                result.remainingUncompressed += hadContent
-                    ? (file.size > beforeSize ? file.size - beforeSize : 0) : pendingBytes
+                result.publication.directories.insert(target.deletingLastPathComponent())
+                let url = parts.appendingPathComponent(String(fileIndex))
+                var before = stat()
+                let found = lstat(url.path, &before) == 0
+                if found {
+                    guard before.st_mode & S_IFMT == S_IFREG, before.st_nlink == 1 else {
+                        throw CocoaError(.fileWriteInvalidFileName)
+                    }
+                }
+                if !found || UInt64(before.st_size) != file.size { try sizeFile(url.path, to: file.size) }
+                let seed = !found && present && installed.st_size > 0 && file.size > 0
+                if seed {
+                    result.seeds.append((target, url, min(file.size, UInt64(installed.st_size))))
+                }
+                result.publication.files.append((url, target))
+                existing.append(seed || (found && before.st_size > 0))
+                paths.append(url.path)
+                for chunkIndex in file.chunks.indices {
+                    pending.append(WorkItem(file: fileIndex, chunk: chunkIndex))
+                }
+                // ftruncate sets logical length without allocating the holes.
+                var allocated = stat()
+                guard lstat(url.path, &allocated) == 0 else { throw CocoaError(.fileReadUnknown) }
+                let physical = UInt64(max(0, allocated.st_blocks)) * 512
+                result.remainingUncompressed += file.size - min(file.size, UInt64(allocated.st_size), physical)
             }
             result.paths.append(paths)
             result.existing.append(existing)
@@ -865,7 +1060,7 @@ final class DepotDownloader {
     // MARK: - Checking files on disk
 
     /// Checks every pending chunk of the files that had content before this
-    /// install. Matching chunks are journaled and counted as done; `work`
+    /// install. Matching chunks are counted as done; `work`
     /// keeps only the chunks still to download.
     private func checkExisting(plans: [DepotPlan], prepared: Prepared, work: inout [[WorkItem]],
                                state: inout SteamDownloadProgress, report: (SteamDownloadProgress) -> Void) async throws {
@@ -888,9 +1083,7 @@ final class DepotDownloader {
         // A drive reached through iOS's user-space file system gains little from
         // more readers at once; this device's own storage takes more.
         let external = prepared.paths.joined().first { !$0.isEmpty }.map { $0.contains("/LiveFiles/") || $0.contains("/External/") } ?? false
-        let width = external ? 4 : 8
-        let journals = try plans.indices.map { try JournalWriter(url: prepared.journals[$0]) }
-        defer { journals.forEach { $0.close() } }
+        let width = external ? 2 : 4
         var bad: [[WorkItem]] = plans.map { _ in [] }
         var keepItems = work
         let started = Date()
@@ -908,7 +1101,6 @@ final class DepotDownloader {
                     let item = check.items[i], chunk = check.chunks[i]
                     state.checkDone += UInt64(chunk.uncompressedSize)
                     if ok {
-                        journals[check.depot].append(item.key)
                         state.doneBytes += UInt64(chunk.compressedSize)
                         state.reusedBytes += UInt64(chunk.compressedSize)
                     } else { bad[check.depot].append(item) }
@@ -916,10 +1108,6 @@ final class DepotDownloader {
                 if Date().timeIntervalSince(lastReport) >= 0.25 { lastReport = Date(); report(state) }
                 enqueue()
             }
-        }
-        for journal in journals {
-            journal.flush()
-            if let failure = journal.failure { throw failure }
         }
         // Chunks not checked (new files) stay; checked ones stay only if they failed.
         for index in plans.indices {
@@ -989,7 +1177,7 @@ final class DepotDownloader {
     private func recoverPreviousBuild(plans: [DepotPlan], prepared: Prepared, work: inout [[WorkItem]],
                                       state: inout SteamDownloadProgress, report: (SteamDownloadProgress) -> Void) async throws {
         guard let cache = manifestCacheFolder else { return }
-        for index in plans.indices where plans[index].staged && !work[index].isEmpty {
+        for index in plans.indices where plans[index].strict && !work[index].isEmpty {
             let plan = plans[index], pending = work[index], paths = prepared.paths[index]
             let journal = prepared.journals[index].deletingLastPathComponent()
             let task = Task.detached(priority: .userInitiated) {
@@ -1779,7 +1967,7 @@ final class DepotDownloader {
                              try Task.checkCancellation()
                              if session.steamID == 0 { try await session.ensureConnected() }
                              try checkSession(account)
-                         }, grants: grants, staged: true, declaredSize: manifest.totalUncompressedSize, health: health, installURL: target)
+                         }, grants: grants, strict: true, declaredSize: manifest.totalUncompressedSize, health: health, installURL: target)
     }
 
     private nonisolated static func classify(_ error: Error) -> String {
@@ -2921,53 +3109,30 @@ final class ContentHostHealth: @unchecked Sendable {
     }
 }
 
-/// Append-only record of completed chunks for one depot manifest. Lines are
-/// hexadecimal work-item keys. A lost tail only causes those chunks to be
-/// fetched again.
-final class JournalWriter {
-    private let handle: FileHandle
-    private var buffer = ""
-    private var pending = 0
-    private(set) var failure: Error?
+/// Diagnostic hint only. Each pending item runs once per attempt. The
+/// chunk workers serialize their own writes and never fail a download on log I/O.
+final class JournalWriter: @unchecked Sendable {
+    private let lock = NSLock()
+    private let url: URL
+    private var handle: FileHandle?
+    private var failed = false
 
-    init(url: URL) throws {
-        if !FileManager.default.fileExists(atPath: url.path) {
-            FileManager.default.createFile(atPath: url.path, contents: nil)
-        }
-        handle = try FileHandle(forUpdating: url)
-        // A previous attempt killed mid-write can leave a partial last line;
-        // start on a fresh line so the first new key is not glued onto it.
-        let end = handle.seekToEndOfFile()
-        if end > 0 {
-            handle.seek(toFileOffset: end - 1)
-            if handle.readData(ofLength: 1) != Data([0x0A]) { buffer = "\n" }
-            handle.seekToEndOfFile()
-        }
-    }
+    init(url: URL) { self.url = url }
 
     func append(_ key: UInt64) {
-        buffer += String(key, radix: 16) + "\n"
-        pending += 1
-        if pending >= 64 { flush() }
-    }
-
-    func flush() {
-        guard !buffer.isEmpty else { return }
-        do { try handle.write(contentsOf: Data(buffer.utf8)) }
-        catch { SteamLog.event("[steam-depot] journal write failed"); failure = error }
-        buffer = ""; pending = 0
-    }
-
-    func close() {
-        flush()
-        try? handle.close()
-    }
-
-    static func load(_ url: URL) -> Set<UInt64> {
-        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
-        var keys = Set<UInt64>()
-        for line in text.split(separator: "\n") { if let key = UInt64(line, radix: 16) { keys.insert(key) } }
-        return keys
+        lock.lock()
+        defer { lock.unlock() }
+        guard !failed else { return }
+        do {
+            if handle == nil {
+                try Data().write(to: url, options: .atomic)
+                handle = try FileHandle(forWritingTo: url)
+            }
+            try handle?.write(contentsOf: Data((String(key, radix: 16) + "\n").utf8))
+        } catch {
+            failed = true
+            SteamLog.event("[steam-depot] journal write failed")
+        }
     }
 }
 
@@ -2998,7 +3163,7 @@ extension DepotDownloader {
     /// the same journal, check and chunk path as a game. Returns the item's
     /// size on disk. SteamWorkshop.swift writes the install record.
     func installWorkshopItem(appID: UInt32, itemID: UInt64, manifestGID: UInt64, into folder: URL,
-                             journalDir: URL, record: @escaping (UInt64) throws -> Void = { _ in },
+                             journalDir: URL, record: @escaping @MainActor @Sendable (UInt64) throws -> Void = { _ in },
                              progress report: @escaping (SteamDownloadProgress) -> Void) async throws -> UInt64 {
         guard !busy else { throw MainlandPause(nil, "busy") }
         busy = true
@@ -3018,6 +3183,8 @@ extension DepotDownloader {
         let account = session.steamID
         func onlinePlan(_ verified: DepotManifest?) async throws -> DepotPlan {
             let directory: Directory
+            try Task.checkCancellation()
+            if session.steamID == 0 { try await session.ensureConnected() }
             if let provider = contentHosts, !region.restricted { directory = Directory(hosts: try await provider(appID)) }
             else { directory = try await contentServers(appID: appID, region: region, log: log, workshop: true) }
             try checkSession(account)
@@ -3044,7 +3211,7 @@ extension DepotDownloader {
         let local: DepotPlan
         if let (manifest, _) = await trustedManifest(depot: appID, gid: manifestGID, key: key) {
             local = DepotPlan(depotID: appID, manifestGID: manifestGID, key: key, manifest: manifest,
-                              hosts: [], auth: [:], staged: region.strict, deferredOwner: appID,
+                              hosts: [], auth: [:], strict: region.strict, deferredOwner: appID,
                               declaredSize: manifest.totalUncompressedSize, health: ContentHostHealth(), installURL: folder)
         } else { local = try await onlinePlan(nil) }
         try checkSession(account)
@@ -3053,12 +3220,10 @@ extension DepotDownloader {
         let prepared = try await Self.prepareFiles(plans: [local], journalDir: journalDir)
         state.totalBytes = prepared.totalBytes
         state.doneBytes = prepared.doneBytes
+        state.reusedBytes = prepared.doneBytes
         state.phase = .downloading
         report(state)
         SteamLog.event("[steam-workshop] download begin app=\(appID) item=\(itemID) files=\(prepared.fileCount) bytes=\(prepared.totalUncompressed)")
-        if let free = folder.freeSpace, UInt64(free) < prepared.remainingUncompressed {
-            throw SteamError.insufficientDiskSpace(needed: prepared.remainingUncompressed, available: UInt64(free))
-        }
         var work = prepared.pending
         let verifyStarted = SteamCDNLog.now
         try await checkExisting(plans: [local], prepared: prepared, work: &work, state: &state, report: report)
@@ -3066,8 +3231,7 @@ extension DepotDownloader {
         if local.deferredOwner != nil && !work[0].isEmpty { plan = try await onlinePlan(local.manifest) }
         else { plan = local }
         log.event("verify-existing-ms=\(SteamCDNLog.ms(verifyStarted)) reused-B=\(state.reusedBytes) resume-and-reused-B=\(state.doneBytes)")
-        let journal = try JournalWriter(url: prepared.journals[0])
-        defer { journal.close() }
+        let journal = JournalWriter(url: prepared.journals[0])
         let items = work[0], paths = prepared.paths[0], attempts = attemptsPerChunk
         log.beginChunks()
         let started = Date(), resumedBytes = state.doneBytes
@@ -3081,12 +3245,12 @@ extension DepotDownloader {
                 let path = paths[item.file]
                 group.addTask {
                     try await Self.fetchChunk(chunk, plan: plan, log: log, path: path, attempts: attempts, seed: item.file &+ item.chunk)
+                    journal.append(item.key)
                     return (item.key, UInt64(chunk.compressedSize))
                 }
             }
             for _ in 0..<min(maxConcurrentChunks, items.count) { enqueue() }
-            for try await (key, bytes) in group {
-                journal.append(key)
+            for try await (_, bytes) in group {
                 state.doneBytes += bytes
                 let now = Date()
                 if now.timeIntervalSince(lastReport) >= 0.25 {
@@ -3101,17 +3265,16 @@ extension DepotDownloader {
         state.phase = .finishing
         report(state)
         try Task.checkCancellation()
-        journal.flush()
-        if let failure = journal.failure { throw failure }
         if region.strict {
-            try await Task.detached(priority: .userInitiated) { try Self.verifyStaged([plan], prepared) }.value
+            let checking = Task.detached(priority: .userInitiated) { try Self.verifyStaged([plan], prepared) }
+            try await withTaskCancellationHandler(operation: { try await checking.value }, onCancel: { checking.cancel() })
+            try Task.checkCancellation()
             if session.steamID == 0 { try await session.ensureConnected() }
             try checkSession(account)
-            try prepared.publication.commit(in: journalDir) { try record(prepared.totalUncompressed) }
-            Self.cleanJournal(journalDir, plans: [plan])
-        } else {
+        }
+        try await Self.publish(prepared.publication, in: journalDir, plans: [plan]) {
+            try Task.checkCancellation()
             try record(prepared.totalUncompressed)
-            try? FileManager.default.removeItem(at: journalDir)
         }
         SteamLog.event("[steam-workshop] download complete app=\(appID) item=\(itemID) bytes=\(prepared.totalUncompressed) seconds=\(Int(Date().timeIntervalSince(started)))")
         completed = true

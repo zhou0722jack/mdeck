@@ -542,7 +542,8 @@ class SteamSession {
                     }
                 }
 
-                // Timeout — return partial results if any arrived, otherwise error
+                // Preserve partial packets for diagnostics. The last packet's
+                // pendingResponseCount stays nonzero (see completePICS).
                 Task {
                     try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
                     if let acc = pendingPICSJobs.removeValue(forKey: jobID) {
@@ -641,6 +642,12 @@ class SteamSession {
             else { throw SteamError.invalidMessage }
         }
 
+        // Blocking batch completion has an empty body. Only an explicit OK
+        // confirms it. Never parse a rejected cloud request as a valid listing.
+        if method == .cloudCompleteAppUploadBatch || (method.rawValue.hasPrefix("Cloud.") && response.header.hasEResult) {
+            guard response.header.eresult == 1 else { throw SteamError.invalidMessage }
+        }
+
         if response.header.eresult != 1 {
             if method.rawValue.hasPrefix("RemoteClient.") || method == .requestPeerContentServer || method == .getPeerContentInfo {
                 SteamLog.event("[steam-lan] \(method.rawValue) eresult=\(response.header.eresult)")
@@ -724,7 +731,11 @@ class SteamSession {
            message.header.jobidTarget != UInt64.max,
            var acc = pendingPICSJobs[message.header.jobidTarget] {
             acc.messages.append(message)
-            let pending = (try? CMsgClientPICSProductInfoResponse.deserialize(from: message.body))?.pendingResponseCount ?? 0
+            guard let pending = (try? CMsgClientPICSProductInfoResponse.deserialize(from: message.body))?.pendingResponseCount else {
+                pendingPICSJobs.removeValue(forKey: message.header.jobidTarget)
+                acc.continuation.resume(throwing: SteamError.invalidMessage)
+                return
+            }
             if pending == 0 {
                 pendingPICSJobs.removeValue(forKey: message.header.jobidTarget)
                 acc.continuation.resume(returning: acc.messages)
