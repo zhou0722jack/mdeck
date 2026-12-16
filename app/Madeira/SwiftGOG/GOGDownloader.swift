@@ -232,9 +232,8 @@ actor GOGLinks {
 
 /// Builds an install folder from a GOG build's files (docs/GOG.md, "A download").
 ///
-/// - Files that are already right are kept: a file the journal recorded for this
-///   build, a file an update leaves unchanged (same checksum in both builds) and,
-///   otherwise, any file whose size and chunk MD5s match.
+/// - Resume and update verify existing files against the manifest. Journal entries
+///   and unchanged build metadata cannot establish that local bytes still match.
 /// - Chunks are fetched by up to `window` tasks ahead of the writer, in file order,
 ///   and are checked (compressed MD5, size, MD5) before use.
 /// - Each file is written to a temporary name and only then renamed into place, so
@@ -287,20 +286,13 @@ final class GOGDownloader: @unchecked Sendable {
             all.append(Planned(file: file, parts: parts))
         }
         result.installBytes = all.reduce(0) { $0 + $1.file.size }
-        var unchanged = [String: String]()
-        for file in previous ?? [] { unchanged[file.path.lowercased()] = file.checksum }
-
         var needed: [Planned] = []
         var toVerify: [(Planned, URL)] = []
         for item in all {
             let url = paths.existing(item.parts)
             let size = url.flatMap { (try? fm.attributesOfItem(atPath: $0.path)[.size] as? NSNumber)?.int64Value }
             guard let url, size == item.file.size else { needed.append(item); continue }
-            if !verifyAll && (journal.contains(item.file) || unchanged[item.file.path.lowercased()] == item.file.checksum) {
-                result.filesKept += 1
-            } else {
-                toVerify.append((item, url))
-            }
+            toVerify.append((item, url))
         }
         if !toVerify.isEmpty {
             var state = GOGDownloadProgress(phase: .verifying)
@@ -381,8 +373,10 @@ final class GOGDownloader: @unchecked Sendable {
                    md5.finalize().map({ String(format: "%02x", $0) }).joined() != expected {
                     throw GOGFormatError.checksum("file")
                 }
-                if fm.fileExists(atPath: target.path) { try fm.removeItem(at: target) }
-                try fm.moveItem(at: temp, to: target)
+                try Task.checkCancellation()
+                guard rename(temp.path, target.path) == 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
             } catch {
                 try? fm.removeItem(at: temp)
                 throw error
@@ -425,6 +419,7 @@ final class GOGDownloader: @unchecked Sendable {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         for chunk in file.chunks {
+            try Task.checkCancellation()
             let same: Bool = try autoreleasepool {
                 let data = try handle.read(upToCount: chunk.size) ?? Data()
                 progress(data.count)

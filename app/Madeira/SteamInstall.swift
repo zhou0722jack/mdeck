@@ -142,21 +142,39 @@ enum SteamInstallFiles {
         // Some Steam apps share one install directory. Refuse to remove its
         // payload while another app outside this install's owner records uses it.
         let removedRecords = Set((shared + [recordURL]).map { $0.lastPathComponent.lowercased() })
-        for name in try fm.contentsOfDirectory(atPath: root.path) {
-            let lower = name.lowercased()
-            guard lower.hasPrefix("appmanifest_"), lower.hasSuffix(".acf"), !removedRecords.contains(lower),
-                  let id = Int(lower.dropFirst("appmanifest_".count).dropLast(4)),
-                  let state = record(appID: id, steamApps: root), let dir = state["installdir"]?.string else { continue }
-            guard dir.caseInsensitiveCompare(folderName) != .orderedSame else {
-                throw NSError(domain: "SteamInstall", code: 1, userInfo: [NSLocalizedDescriptionKey:
-                    L("Another Steam app uses this install folder. Uninstall it through Windows Steam.")])
-            }
-        }
+        try requireExclusiveFolder(folderName, in: root, excluding: removedRecords)
         // Missing targets are already removed; every other I/O failure is real.
         // Keep the primary install record until all payload/journal work succeeds.
         for url in [folder, journal] + shared + [recordURL] {
             do { try fm.removeItem(at: url) }
             catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileNoSuchFileError { }
+        }
+    }
+
+    /// Moving only carries the primary manifest. Even a shared-depot owner would
+    /// retain a record in the original library, so it must block a move.
+    static func validateMove(appID: Int, folderName: String, steamApps: URL) throws {
+        guard appID > 0, safeFolderName(folderName) == folderName,
+              let folder = record(appID: appID, steamApps: steamApps)?["installdir"]?.string,
+              folder.caseInsensitiveCompare(folderName) == .orderedSame else {
+            throw CocoaError(.fileWriteInvalidFileName)
+        }
+        try requireExclusiveFolder(folderName, in: steamApps, excluding: ["appmanifest_\(appID).acf"], requireReadable: true)
+    }
+
+    private static func requireExclusiveFolder(_ folderName: String, in root: URL, excluding excluded: Set<String>, requireReadable: Bool = false) throws {
+        for name in try FileManager.default.contentsOfDirectory(atPath: root.path) {
+            let lower = name.lowercased()
+            guard lower.hasPrefix("appmanifest_"), lower.hasSuffix(".acf"), !excluded.contains(lower),
+                  let id = Int(lower.dropFirst("appmanifest_".count).dropLast(4)) else { continue }
+            guard let state = record(appID: id, steamApps: root, name: name), let dir = state["installdir"]?.string else {
+                if requireReadable { throw CocoaError(.fileReadCorruptFile) }
+                continue
+            }
+            guard dir.caseInsensitiveCompare(folderName) != .orderedSame else {
+                throw NSError(domain: "SteamInstall", code: 1, userInfo: [NSLocalizedDescriptionKey:
+                    L("Another Steam app uses this install folder. Uninstall it through Windows Steam.")])
+            }
         }
     }
 
@@ -192,8 +210,8 @@ enum SteamInstallFiles {
 
     /// The `AppState` block of `appmanifest_<appid>.acf` when the file is
     /// readable, bounded, and names this app.
-    private static func record(appID: Int, steamApps: URL) -> SteamValue? {
-        let url = steamApps.appendingPathComponent("appmanifest_\(appID).acf")
+    private static func record(appID: Int, steamApps: URL, name: String? = nil) -> SteamValue? {
+        let url = steamApps.appendingPathComponent(name ?? "appmanifest_\(appID).acf")
         guard let data = try? Data(contentsOf: url), data.count <= 1 << 20,
               var parser = try? SteamKeyValues(data), let root = try? parser.read(),
               let state = root["AppState"], state["appid"]?.string == String(appID) else { return nil }

@@ -20,13 +20,10 @@ final class LogStore: ObservableObject {
     // madeira-bcd: thermal transitions, logged whether or not the HUD is shown
     private var thermalObserver: NSObjectProtocol?
     private var lastThermalState: ProcessInfo.ThermalState = ProcessInfo.processInfo.thermalState
-    // Signature → index into `entries` so we can update in O(1)
-    private var sigToIndex: [String: Int] = [:]
-    // Lock for sigToIndex + pending mutations
+    // Indices are local to one pending batch. Only the main thread accesses entries.
     private let stateLock = NSLock()
-    // Pending batched diffs to apply on main thread
-    private var pendingNew: [LogEntry] = []
-    private var pendingUpdates: [(index: Int, count: Int, lastRaw: String, lastTimestamp: Date)] = []
+    private var pending: [LogEntry] = []
+    private var pendingIndex: [String: Int] = [:]
     private var flushTimer: Timer?
     private var displaySuppressed = false
 
@@ -230,26 +227,16 @@ final class LogStore: ObservableObject {
         let (sig, level) = LogPattern.canonicalize(raw)
         if sig.isEmpty { return }
 
-        let now = Date()
         stateLock.lock()
-        if let idx = sigToIndex[sig] {
-            pendingUpdates.append((idx, 1, raw, now))
+        let now = Date()
+        if let index = pendingIndex[sig] {
+            pending[index].count += 1
+            pending[index].lastRaw = raw
+            pending[index].lastTimestamp = now
         } else {
-            // Reserve an index slot — actual append happens on flush.
-            // We can't know the true index here without holding entries,
-            // so we'll resolve indices during flush.
-            let entry = LogEntry(
-                firstTimestamp: now,
-                lastTimestamp: now,
-                signature: sig,
-                lastRaw: raw,
-                count: 1,
-                level: level
-            )
-            pendingNew.append(entry)
-            // Map sig → -1 sentinel so subsequent same-sig lines from this
-            // batch get treated as new too (will be merged during flush).
-            sigToIndex[sig] = -1
+            pendingIndex[sig] = pending.count
+            pending.append(LogEntry(firstTimestamp: now, lastTimestamp: now, signature: sig,
+                                    lastRaw: raw, count: 1, level: level))
         }
         stateLock.unlock()
     }
@@ -303,84 +290,48 @@ final class LogStore: ObservableObject {
         recordThermalStateIfChanged(source: "poll")
 
         stateLock.lock()
-        let newBatch = pendingNew
-        let updateBatch = pendingUpdates
-        pendingNew.removeAll(keepingCapacity: true)
-        pendingUpdates.removeAll(keepingCapacity: true)
+        let batch = pending
+        pending = []
+        pendingIndex.removeAll(keepingCapacity: true)
         stateLock.unlock()
+        guard !batch.isEmpty else { return }
 
-        if newBatch.isEmpty && updateBatch.isEmpty { return }
-
-        // Apply updates (existing entries: bump count, update timestamp)
-        for u in updateBatch {
-            // Some indices may have been the -1 sentinel — match by signature
-            if u.index < 0 || u.index >= entries.count { continue }
-            entries[u.index].count += u.count
-            entries[u.index].lastTimestamp = u.lastTimestamp
-            entries[u.index].lastRaw = u.lastRaw
-        }
-
-        // Apply news: dedup against in-batch sigs (so if 5 same-sig lines
-        // arrived in one batch, we get one entry with count=5)
-        var batchSigToBatchIdx: [String: Int] = [:]
-        var collapsedNew: [LogEntry] = []
-        for var entry in newBatch {
-            if let i = batchSigToBatchIdx[entry.signature] {
-                collapsedNew[i].count += 1
-                collapsedNew[i].lastTimestamp = entry.lastTimestamp
-                collapsedNew[i].lastRaw = entry.lastRaw
+        var rows = entries
+        let indices = Dictionary(uniqueKeysWithValues: rows.enumerated().map { ($0.element.signature, $0.offset) })
+        for entry in batch {
+            if let index = indices[entry.signature] {
+                rows[index].count += entry.count
+                rows[index].lastTimestamp = entry.lastTimestamp
+                rows[index].lastRaw = entry.lastRaw
             } else {
-                // Or against the live entries list (race with this same flush)
-                if let existing = entries.firstIndex(where: { $0.signature == entry.signature }) {
-                    entries[existing].count += 1
-                    entries[existing].lastTimestamp = entry.lastTimestamp
-                    entries[existing].lastRaw = entry.lastRaw
-                    continue
-                }
-                batchSigToBatchIdx[entry.signature] = collapsedNew.count
-                collapsedNew.append(entry)
+                rows.append(entry)
             }
         }
-
-        // Append new entries. sigToIndex is read/written by handleRawLine on
-        // Wine threads, so every mutation of it here MUST hold stateLock —
-        // the unlocked writes corrupted the dictionary and threw an
-        // NSException on the wineserver thread (2026-07-03).
-        stateLock.lock()
-        for entry in collapsedNew {
-            entries.append(entry)
-            let newIndex = entries.count - 1
-            sigToIndex[entry.signature] = newIndex
+        if rows.count > maxEntries {
+            rows.sort { $0.lastTimestamp < $1.lastTimestamp }
+            rows.removeFirst(rows.count - maxEntries)
+            rows.sort { $0.firstTimestamp < $1.firstTimestamp }
         }
-
-        // Reindex if we evicted
-        if entries.count > maxEntries {
-            // Drop oldest by lastTimestamp
-            entries.sort { $0.lastTimestamp < $1.lastTimestamp }
-            let drop = entries.count - maxEntries
-            let removed = entries.prefix(drop).map { $0.signature }
-            entries.removeFirst(drop)
-            for sig in removed { sigToIndex.removeValue(forKey: sig) }
-            // Reindex remaining
-            sigToIndex.removeAll()
-            for (i, e) in entries.enumerated() { sigToIndex[e.signature] = i }
-            // Sort back to insertion order (by firstTimestamp)
-            entries.sort { $0.firstTimestamp < $1.firstTimestamp }
-            sigToIndex.removeAll()
-            for (i, e) in entries.enumerated() { sigToIndex[e.signature] = i }
-        }
-        stateLock.unlock()
+        entries = rows
     }
 
-    /// Manual clear (used by UI button)
+    /// Keep Wine's O_APPEND descriptors and session hard links on the same inode.
     func clear() {
-        stateLock.lock()
-        sigToIndex.removeAll()
-        pendingNew.removeAll()
-        pendingUpdates.removeAll()
-        stateLock.unlock()
-        entries.removeAll()
-        try? "".write(to: logFileURL, atomically: true, encoding: .utf8)
+        do {
+            try tail?.clear { [self] in
+                appendLock.lock(); defer { appendLock.unlock() }
+                let handle = try FileHandle(forWritingTo: logFileURL)
+                defer { try? handle.close() }
+                try handle.truncate(atOffset: 0)
+                stateLock.lock()
+                pending.removeAll()
+                pendingIndex.removeAll()
+                stateLock.unlock()
+            }
+            entries.removeAll()
+        } catch {
+            log("[log] clear failed: \(error.localizedDescription)", level: .error)
+        }
     }
 
     /// Write to file (called from `log()` for Swift-side messages so they

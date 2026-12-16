@@ -356,6 +356,8 @@ final class ItchTransfer: NSObject, URLSessionDownloadDelegate, @unchecked Senda
     private var queue: [Int] = []
     private var active: (id: Int, task: Task<Void, Never>)?
     private var inSession = false
+    private(set) var removing = false
+    var storageBusy: Bool { removing || active != nil || !queue.isEmpty }
     private var resumeAfterSession = Set<Int>()
     private var resumeAfterBackground = Set<Int>()
     private var started = false
@@ -379,6 +381,13 @@ final class ItchTransfer: NSObject, URLSessionDownloadDelegate, @unchecked Senda
             .trimmingCharacters(in: CharacterSet(charactersIn: ". ").union(.whitespaces))
         return cleaned.isEmpty ? "game" : String(cleaned.prefix(120))
     }
+    nonisolated static func installName(_ title: String, id: Int) -> String {
+        let suffix = "-\(id)"
+        var name = safeName(title)
+        while name.utf8.count + suffix.utf8.count > 240 { name.removeLast() }
+        return name + suffix
+    }
+
     /// Free bytes on the volume of `url`, or nil when the volume does not say. Some
     /// volumes report zero for the important-usage estimate although they have free
     /// blocks, so the plain capacity is the fallback.
@@ -478,13 +487,25 @@ final class ItchTransfer: NSObject, URLSessionDownloadDelegate, @unchecked Senda
         guard let data = try? Data(contentsOf: Self.installedURL),
               let records = try? JSONDecoder().decode([Int: ItchInstalledGame].self, from: data) else { return }
         // A record whose program is gone (the folder was deleted in Files) is dropped.
-        installed = records.filter { FileManager.default.fileExists(atPath: Self.drive.appendingPathComponent($0.value.programPath).path) }
+        installed = records.filter { $0.value.folder.hasPrefix("External/") || FileManager.default.fileExists(atPath: Self.drive.appendingPathComponent($0.value.programPath).path) }
     }
 
     private func writeInstalled() {
-        try? FileManager.default.createDirectory(at: Self.support, withIntermediateDirectories: true)
+        do { try persistInstalled() }
+        catch { self.error = error.localizedDescription }
+    }
+
+    func installMoved(_ id: Int, to folder: String) throws {
+        guard let previous = installed[id] else { throw ExternalStorageError.invalidRecord }
+        installed[id]?.folder = folder
+        do { try persistInstalled() }
+        catch { installed[id] = previous; throw error }
+    }
+
+    private func persistInstalled() throws {
+        try FileManager.default.createDirectory(at: Self.support, withIntermediateDirectories: true)
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try? encoder.encode(installed).write(to: Self.installedURL, options: .atomic)
+        try encoder.encode(installed).write(to: Self.installedURL, options: .atomic)
     }
 
     // MARK: Account
@@ -596,6 +617,10 @@ final class ItchTransfer: NSObject, URLSessionDownloadDelegate, @unchecked Senda
     func install(_ id: Int) { enqueue(id, kind: installed[id] == nil ? .install : .update) }
 
     private func enqueue(_ id: Int, kind: Download.Kind) {
+        guard !removing, GameMover.shared.moving == nil else {
+            error = L("Wait for downloads and cloud operations to finish.")
+            return
+        }
         guard Self.enabled else { return }
         guard signedIn else { error = L("Sign in to itch.io to download games."); return }
         if active?.id == id || queue.contains(id) { return }
@@ -616,14 +641,18 @@ final class ItchTransfer: NSObject, URLSessionDownloadDelegate, @unchecked Senda
             downloads[id]?.state = .paused
         }
         resumeAfterSession.remove(id)
+        resumeAfterBackground.remove(id)
     }
 
     /// Stops a download and deletes what it fetched; an installed game stays as it is.
     func cancel(_ id: Int) {
+        guard !removing, downloads[id] != nil else { return }
+        removing = true
         let running = active?.id == id ? active?.task : nil
         pause(id)
         downloads[id] = nil
         Task {
+            defer { removing = false; pump() }
             await running?.value
             let fm = FileManager.default
             try? fm.removeItem(at: Self.resumeURL(id))
@@ -636,18 +665,37 @@ final class ItchTransfer: NSObject, URLSessionDownloadDelegate, @unchecked Senda
 
     /// Deletes the game's files and its library entry (its per-game settings).
     func uninstall(_ id: Int) {
-        guard let record = installed[id], !inSession else { return }
-        pause(id); downloads[id] = nil
-        installed[id] = nil
-        writeInstalled()
-        LibraryModel.shared.removeItch(gameID: id)
-        let folder = Self.drive.appendingPathComponent(record.folder, isDirectory: true)
-        Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: folder) }
-        ItchLog.event("[itch-download] uninstalled id=\(id)")
+        guard let record = installed[id] else { return }
+        guard !inSession, !storageBusy, GameMover.shared.moving == nil else {
+            error = L("Wait for downloads and cloud operations to finish.")
+            return
+        }
+        removing = true
+        Task {
+            defer { removing = false; pump() }
+            do {
+                let folder = try StoreFiles.url(record.folder)
+                var owner = LibraryModel.shared.entries.first { $0.itchGameID == id }
+                    ?? LibraryEntry(title: record.title, relativePath: record.programPath, bits: 0)
+                owner.itchGameID = id
+                try StoreFiles.requireExclusive(record.folder, owner: owner)
+                try await StoreFiles.remove([folder])
+                pause(id)
+                downloads[id] = nil
+                installed[id] = nil
+                do { try persistInstalled() }
+                catch { installed[id] = record; throw error }
+                LibraryModel.shared.removeItch(gameID: id)
+                ItchLog.event("[itch-download] uninstalled id=\(id)")
+            } catch {
+                self.error = error.localizedDescription
+                LogStore.shared.log("[itch-download] uninstall failed: \(error.localizedDescription)", level: .error)
+            }
+        }
     }
 
     private func pump() {
-        guard active == nil, !inSession, !queue.isEmpty else { return }
+        guard !removing, active == nil, !inSession, !queue.isEmpty else { return }
         let id = queue.removeFirst()
         downloads[id]?.state = .active
         let task = Task { @MainActor [weak self] in
@@ -671,8 +719,13 @@ final class ItchTransfer: NSObject, URLSessionDownloadDelegate, @unchecked Senda
                 throw ItchInstallError.unsupportedFile("." + ((upload.filename as NSString).pathExtension.isEmpty ? "unknown" : (upload.filename as NSString).pathExtension))
             }
             let record = installed[id]
-            let folder = record?.folder ?? (Self.installRoot + "/" + Self.safeName(game.title))
-            let target = Self.drive.appendingPathComponent(folder, isDirectory: true)
+            let folder = record?.folder ?? (Self.installRoot + "/" + Self.installName(game.title, id: id))
+            let target = try StoreFiles.url(folder)
+            var owner = LibraryModel.shared.entries.first { $0.itchGameID == id }
+                ?? LibraryEntry(title: game.title, relativePath: folder, bits: 0)
+            owner.itchGameID = id
+            try StoreFiles.requireExclusive(folder, owner: owner)
+            if record == nil, FileManager.default.fileExists(atPath: target.path) { throw CocoaError(.fileWriteFileExists) }
             try FileManager.default.createDirectory(at: Self.downloadsFolder, withIntermediateDirectories: true)
             if let free = Self.freeSpace(at: URL.documentsDirectory), upload.size > 0 {
                 // The archive, and about as much again unpacked.
@@ -701,73 +754,89 @@ final class ItchTransfer: NSObject, URLSessionDownloadDelegate, @unchecked Senda
             try Task.checkCancellation()
             downloads[id]?.progress = ItchDownloadProgress(phase: .unpacking)
             let title = game.title
-            let wasSetup = record?.setup != nil
-            let installBytes: Int64 = try await Task.detached(priority: .userInitiated) {
+            let staging = target.deletingLastPathComponent().appendingPathComponent(".itch-new-" + UUID().uuidString, isDirectory: true)
+            defer { Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: staging) } }
+            let unpack = Task.detached(priority: .userInitiated) { () throws -> (ItchInstalledGame, Bool) in
+                try Task.checkCancellation()
                 let fm = FileManager.default
-                try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
                 let report: (UInt64, UInt64) -> Void = { done, total in
                     Task { @MainActor in
+                        guard ItchLibrary.shared.downloads[id]?.state == .active else { return }
                         ItchLibrary.shared.downloads[id]?.progress = ItchDownloadProgress(phase: .unpacking, totalBytes: total, doneBytes: done)
                     }
                 }
-                if var bytes = try ItchArchive.unpackAny(archive, to: target, progress: report) {
-                    try? fm.removeItem(at: archive)
-                    // A download that only holds the game's real archive (a .7z beside a
-                    // README, as some itch.io builds are): unpack that too.
-                    if ItchProgram.find(in: target, title: title) == nil, ItchSetup.installer(in: target) == nil {
-                        let inner = try ItchArchive.unpackInner(in: target, progress: report)
+                var installBytes: Int64
+                var installerOnly = false
+                if var bytes = try ItchArchive.unpackAny(archive, to: staging, progress: report) {
+                    try Task.checkCancellation()
+                    if ItchProgram.find(in: staging, title: title) == nil, ItchSetup.installer(in: staging) == nil {
+                        let inner = try ItchArchive.unpackInner(in: staging, progress: report)
                         if inner.rar { throw ItchInstallError.innerRar }
-                        if inner.unpacked > 0 || inner.removed > 0 {
-                            ItchLog.event("[itch-download] inner-archive id=\(id) bytes=\(inner.unpacked)")
-                        }
                         bytes = bytes - min(bytes, inner.removed) + inner.unpacked
                     }
-                    return Int64(bytes)
+                    installBytes = Int64(bytes)
+                } else {
+                    guard isExe else { throw ItchArchiveError.notZip }
+                    let file = Self.safeName(upload.filename)
+                    let setup = ItchSetup.kind(of: archive, fileName: file) != nil
+                    installerOnly = setup && record != nil && record?.setup == nil
+                    let place = setup ? staging.appendingPathComponent(ItchSetup.folderName, isDirectory: true) : staging
+                    try fm.createDirectory(at: place, withIntermediateDirectories: true)
+                    let program = place.appendingPathComponent(file)
+                    try fm.copyItem(at: archive, to: program)
+                    installBytes = (try? fm.attributesOfItem(atPath: program.path)[.size] as? Int64) ?? upload.size
                 }
-                // A lone program: the game itself, or its installer (ItchSetup), kept in the
-                // hidden setup folder so that the game it installs is the folder's program.
-                guard isExe else { throw ItchArchiveError.notZip }
-                let file = Self.safeName(upload.filename)
-                let setup = ItchSetup.kind(of: archive, fileName: file) != nil
-                // An update of a game that was installed by its installer replaces only the
-                // installer: the installer updates the folder itself.
-                let keepGame = setup && record != nil && !wasSetup
-                if fm.fileExists(atPath: target.path) && !keepGame { try fm.removeItem(at: target) }
-                let place = setup ? target.appendingPathComponent(ItchSetup.folderName, isDirectory: true) : target
-                if setup, fm.fileExists(atPath: place.path) { try fm.removeItem(at: place) }
-                try fm.createDirectory(at: place, withIntermediateDirectories: true)
-                let program = place.appendingPathComponent(file)
-                try fm.moveItem(at: archive, to: program)
-                return (try? fm.attributesOfItem(atPath: program.path)[.size] as? Int64) ?? upload.size
-            }.value
-            var finished = ItchInstalledGame(gameID: id, title: title, folder: folder, uploadID: upload.id, buildID: upload.buildID,
-                                             version: upload.version, launchExe: "", arguments: "", installBytes: installBytes)
-            // A downloaded installer waits in the hidden setup folder (it runs even when an
-            // update finds the game it installed before); else the folder's program; else
-            // the archive's one installer.
-            let downloadedSetup = FileManager.default.fileExists(atPath: target.appendingPathComponent(ItchSetup.folderName).path)
-            let program = downloadedSetup ? nil : ItchProgram.find(in: target, title: title)
-            if let program {
-                finished.launchExe = program
-            } else if let found = ItchSetup.installer(in: target) {
-                let (kind, installer) = found
-                // An installer (alone, or the only one in the archive): Play runs it once.
-                let script = target.appendingPathComponent(ItchSetup.folderName + "/" + ItchSetup.scriptName)
-                try FileManager.default.createDirectory(at: script.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try Data(ItchSetup.script(kind: kind, installer: ItchSetup.windowsPath(folder + "/" + installer),
-                                          target: ItchSetup.windowsPath(folder), title: title).utf8).write(to: script, options: .atomic)
-                finished.launchExe = ItchSetup.folderName + "/" + ItchSetup.scriptName
-                finished.setup = kind
-                finished.setupSince = Date()
-                ItchLog.event("[itch-setup] ready id=\(id) kind=\(kind.rawValue)")
-            } else {
-                throw ItchInstallError.noProgram
+                try Task.checkCancellation()
+                var finished = ItchInstalledGame(gameID: id, title: title, folder: folder, uploadID: upload.id, buildID: upload.buildID,
+                                                 version: upload.version, launchExe: "", arguments: "", installBytes: installBytes)
+                let setupDir = staging.appendingPathComponent(ItchSetup.folderName, isDirectory: true)
+                if !fm.fileExists(atPath: setupDir.path), let program = ItchProgram.find(in: staging, title: title) {
+                    _ = try LibraryModel.inspect(staging.appendingPathComponent(program))
+                    finished.launchExe = program
+                } else if let (kind, installer) = ItchSetup.installer(in: staging) {
+                    let file = staging.appendingPathComponent(installer)
+                    if kind == .msi {
+                        let handle = try FileHandle(forReadingFrom: file)
+                        defer { try? handle.close() }
+                        guard try handle.read(upToCount: 8) == Data([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]) else {
+                            throw ItchInstallError.noProgram
+                        }
+                    } else {
+                        _ = try LibraryModel.inspect(file)
+                    }
+                    try fm.createDirectory(at: setupDir, withIntermediateDirectories: true)
+                    let script = ItchSetup.script(kind: kind, installer: ItchSetup.windowsPath(folder + "/" + installer),
+                                                  target: ItchSetup.windowsPath(folder), title: title)
+                    try Data(script.utf8).write(to: setupDir.appendingPathComponent(ItchSetup.scriptName), options: .atomic)
+                    finished.launchExe = ItchSetup.folderName + "/" + ItchSetup.scriptName
+                    finished.setup = kind
+                    finished.setupSince = Date()
+                } else {
+                    throw ItchInstallError.noProgram
+                }
+                try Task.checkCancellation()
+                return (finished, installerOnly)
             }
-            installed[id] = finished
-            writeInstalled()
+            let (finished, installerOnly) = try await withTaskCancellationHandler {
+                try await unpack.value
+            } onCancel: { unpack.cancel() }
+            // Pause and cancel run on this same actor. No suspension between
+            // this check, publishing the directory and recording the install.
+            try Task.checkCancellation()
+            guard downloads[id]?.state == .active, installed[id]?.folder == record?.folder else { throw CancellationError() }
+            guard try StoreFiles.url(folder).path == target.path else { throw ExternalStorageError.invalidRecord }
+            try StoreFiles.requireExclusive(folder, owner: owner)
+            let source = installerOnly ? staging.appendingPathComponent(ItchSetup.folderName) : staging
+            let destination = installerOnly ? target.appendingPathComponent(ItchSetup.folderName) : target
+            try ItchArchive.publish(source, to: destination, replacing: record != nil) {
+                installed[id] = finished
+                do { try persistInstalled() }
+                catch { installed[id] = record; throw error }
+            }
+            try? FileManager.default.removeItem(at: archive)
             downloads[id] = nil
             await LibraryModel.shared.upsertItch(finished, cover: game.cover)
-            ItchLog.event("[itch-download] done id=\(id) bytes=\(installBytes)")
+            ItchLog.event("[itch-download] done id=\(id) bytes=\(finished.installBytes)")
         } catch {
             if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
                 if downloads[id] != nil { downloads[id]?.state = .paused }

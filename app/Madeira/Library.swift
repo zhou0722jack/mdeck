@@ -1375,6 +1375,27 @@ final class LibraryModel: ObservableObject {
         LibraryController.shared.configure(enabled: allowed, ownsInput: allowed)
     }
 
+    /// The mover keeps the original files until the new path is durable.
+    func saveMoved(_ entry: LibraryEntry, from oldPath: String) throws {
+        var next = entries
+        guard !readOnly, let i = next.firstIndex(where: { $0.id == entry.id && $0.relativePath == oldPath }) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        if entry.steamAppID == nil {
+            // Non-Steam profiles are scoped by the full Windows executable path.
+            let before = GameProfile(windowsPath: next[i].windowsPath).scope
+            let after = GameProfile(windowsPath: entry.windowsPath).scope
+            guard SettingsFile.shared.edit({ doc in
+                for suffix in ["", ".entry"] {
+                    let text = doc.text(before + suffix)
+                    if !text.isEmpty { try doc.replace(after + suffix, text) }
+                }
+            }) else { throw CocoaError(.fileWriteUnknown) }
+        }
+        next[i] = try entry.saveSettings()
+        guard persist(next, wait: true) else { throw CocoaError(.fileWriteUnknown) }
+    }
+
     func save(_ entry: LibraryEntry, metadata: Bool = false) {
         guard !readOnly else { error = L("The library file could not be read. Preserve or repair it before making changes."); return }
         var next = entries

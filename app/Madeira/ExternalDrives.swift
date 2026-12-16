@@ -267,7 +267,7 @@ final class ExternalDrives: ObservableObject {
     @MainActor func remove(_ id: UUID) {
         guard let folder = folders.first(where: { $0.id == id }) else { return }
         guard wine_process_is_running() == 0, GameMover.shared.moving == nil,
-              !SteamOwnedLibrary.shared.hasStorageWork else {
+              !SteamOwnedLibrary.shared.hasStorageWork, !GameMover.storeBusy else {
             LogStore.shared.log("[external] drive kept while a game, download or cloud operation uses storage")
             return
         }
@@ -478,6 +478,61 @@ struct ExternalDrivesSection: View {
     }
 }
 
+/// Shared by moves, updates and uninstalls. A disconnected external drive
+/// must never be mistaken for an empty install in the local Wine prefix.
+enum StoreFiles {
+    static let containers: Set<String> = [
+        "games", "gog games", "epic games", "ea games", "origin games", "itch", "itch.io",
+        "program files", "program files (x86)", "common files", "programdata", "windows", "users",
+        "external", "madeira-games", "madeira downloads", "steam", "steam client", "steam client32",
+        "steamlibrary", "steamapps", "common", "downloading", "library", "programs", "appdata", "local"
+    ]
+
+    static func isGameFolder(_ folder: String) -> Bool {
+        guard !folder.contains("\\"), let parts = try? ExternalStoragePath.components(folder),
+              let leaf = parts.last, !containers.contains(leaf.lowercased()) else { return false }
+        let external = parts[0].lowercased() == "external"
+        if external && (parts[0] != "External" || parts.count < 3) { return false }
+        let path = parts.dropFirst(external ? 2 : 0).map { $0.lowercased() }
+        guard !path.contains("steamapps"), path.first != "windows" else { return false }
+        if path.first == "users" {
+            return path.count >= 6 && Array(path[2...4]) == ["appdata", "local", "programs"]
+        }
+        return true
+    }
+
+    static func url(_ folder: String) throws -> URL {
+        guard isGameFolder(folder) else { throw ExternalStorageError.unsafePath }
+        if folder.hasPrefix("External/") { return try ExternalDrives.nativeURL(folder, write: true) }
+        return try ExternalStoragePath.native(folder, root: MadeiraDock.drive)
+    }
+
+    static func overlaps(_ a: String, _ b: String) -> Bool {
+        let x = a.lowercased() + "/", y = b.lowercased() + "/"
+        return x.hasPrefix(y) || y.hasPrefix(x)
+    }
+
+    @MainActor static func requireExclusive(_ folder: String, owner: LibraryEntry) throws {
+        let other = LibraryModel.shared.entries.contains { entry in
+            entry.id != owner.id && overlaps(folder, entry.relativePath)
+        }
+        let epic = EpicLibrary.shared.installed.contains { $0.key != owner.epicAppName && overlaps(folder, $0.value.folder) }
+        let gog = GOGLibrary.shared.installed.contains { $0.key != owner.gogProductID && overlaps(folder, $0.value.folder) }
+        let ea = EALibrary.shared.installed.contains { $0.key != owner.eaOfferID && overlaps(folder, $0.value.folder) }
+        let itch = ItchLibrary.shared.installed.contains { $0.key != owner.itchGameID && overlaps(folder, $0.value.folder) }
+        guard !other, !epic, !gog, !ea, !itch else { throw ExternalStorageError.unsafePath }
+    }
+
+    static func remove(_ urls: [URL]) async throws {
+        try await Task.detached(priority: .utility) {
+            for url in urls {
+                do { try FileManager.default.removeItem(at: url) }
+                catch let error as CocoaError where error.code == .fileNoSuchFile { continue }
+            }
+        }.value
+    }
+}
+
 /// Moves an installed game between this device and external drives: copies
 /// it, checks the copy, then deletes the original. A failed or cancelled move
 /// removes the partial copy and leaves the original as it was.
@@ -494,9 +549,12 @@ struct ExternalDrivesSection: View {
     static func gameFolder(_ relativePath: String) -> String {
         var parts = relativePath.split(separator: "/").map(String.init).dropLast()
         let inner: Set<String> = ["bin", "bin32", "bin64", "binaries", "win32", "win64", "x86", "x64", "x86_64", "system", "game", "release", "shipping"]
-        while parts.count > 1, inner.contains(parts.last!.lowercased()) { parts = parts.dropLast() }
-        // Never a top-level container such as "Games" or "External/<name>" itself.
-        return parts.joined(separator: "/")
+        while parts.count > 1, inner.contains(parts.last!.lowercased()),
+              StoreFiles.isGameFolder(parts.dropLast().joined(separator: "/")) {
+            parts = parts.dropLast()
+        }
+        let folder = parts.joined(separator: "/")
+        return StoreFiles.isGameFolder(folder) ? folder : ""
     }
 
     /// Where a library entry is now (a drive name, or "This iPhone").
@@ -504,11 +562,26 @@ struct ExternalDrivesSection: View {
         ExternalDrives.driveName(library: relativePath) ?? "This iPhone"
     }
 
+    static var storeBusy: Bool {
+        EpicLibrary.shared.storageBusy || GOGLibrary.shared.storageBusy || EALibrary.shared.storageBusy ||
+            ItchLibrary.shared.storageBusy || EpicCloud.shared.isBusy
+    }
+
+    private func recordMove(_ entry: LibraryEntry, folder: String) throws {
+        if let id = entry.epicAppName { try EpicLibrary.shared.installMoved(id, to: folder) }
+        else if let id = entry.gogProductID { try GOGLibrary.shared.installMoved(id, to: folder) }
+        else if let id = entry.eaOfferID { try EALibrary.shared.installMoved(id, to: folder) }
+        else if let id = entry.itchGameID { try ItchLibrary.shared.installMoved(id, to: folder) }
+    }
+
     func move(_ entry: LibraryEntry, toSteamLibrary target: String? = nil, toRoot root: String? = nil) async throws -> LibraryEntry {
         guard moving == nil else { throw Failure(errorDescription: L("Another game is being moved.")) }
         guard wine_process_is_running() == 0 else { throw Failure(errorDescription: L("Close the running game first.")) }
         guard !SteamOwnedLibrary.shared.hasStorageWork else { throw Failure(errorDescription: L("Wait for downloads and cloud operations to finish.")) }
+        let original = entry
         var entry = entry
+        var relocation: (from: String, to: String)?
+        var steamSource: (appID: Int, folder: String, library: URL)?
         var items: [(from: URL, to: URL)] = []
         var newPath: String
         if let appID = entry.steamAppID {
@@ -518,7 +591,10 @@ struct ExternalDrivesSection: View {
             }
             guard game.library.caseInsensitiveCompare(target) != .orderedSame else { return entry }
             guard SteamInstallPaths.isManaged(library: target) else { throw ExternalStorageError.invalidRecord }
-            let fromGame = try ExternalDrives.nativeURL(game.library + "/common/" + game.installDir, write: true)
+            let source = try ExternalDrives.nativeURL(game.library, write: true)
+            try SteamInstallFiles.validateMove(appID: appID, folderName: game.installDir, steamApps: source)
+            steamSource = (appID, game.installDir, source)
+            let fromGame = try ExternalStoragePath.native("common/" + game.installDir, root: source)
             let toGame = try ExternalDrives.nativeURL(target + "/common/" + game.installDir, write: true)
             items.append((fromGame, toGame))
             let manifest = "/appmanifest_\(appID).acf"
@@ -532,14 +608,36 @@ struct ExternalDrivesSection: View {
             newPath = target + "/common/" + game.installDir
         } else {
             guard let root else { throw Failure(errorDescription: L("Choose where to move the game.")) }
-            let folder = Self.gameFolder(entry.relativePath)
-            let name = (folder as NSString).lastPathComponent
-            guard !folder.isEmpty, !["games", "external"].contains(folder.lowercased()), folder.split(separator: "/").count >= (folder.hasPrefix("External/") ? 3 : 1)
-            else { throw Failure(errorDescription: L("This game's folder cannot be moved.")) }
-            let dest = root + "/" + name
+            guard ExternalDrives.shared.gameTargets.contains(where: { $0.root == root }) else { throw ExternalStorageError.invalidRecord }
+            // A store knows the precise root, even when the exe is several levels down.
+            let folder: String?
+            if let id = entry.epicAppName { folder = EpicLibrary.shared.installed[id]?.folder }
+            else if let id = entry.gogProductID { folder = GOGLibrary.shared.installed[id]?.folder }
+            else if let id = entry.eaOfferID { folder = EALibrary.shared.installed[id]?.folder }
+            else if let id = entry.itchGameID {
+                // A pending installer script embeds the current Windows path.
+                guard ItchLibrary.shared.installed[id]?.setup == nil else { throw Failure(errorDescription: L("This game's folder cannot be moved.")) }
+                folder = ItchLibrary.shared.installed[id]?.folder
+            } else { folder = Self.gameFolder(entry.relativePath) }
+            guard let folder, StoreFiles.isGameFolder(folder),
+                  entry.relativePath.lowercased().hasPrefix(folder.lowercased() + "/") else {
+                throw Failure(errorDescription: L("This game's folder cannot be moved."))
+            }
+            guard !Self.storeBusy else { throw Failure(errorDescription: L("Wait for downloads and cloud operations to finish.")) }
+            try StoreFiles.requireExclusive(folder, owner: entry)
+            let dest = root + "/" + (folder as NSString).lastPathComponent
             guard dest.caseInsensitiveCompare(folder) != .orderedSame else { return entry }
-            items.append((try ExternalDrives.nativeURL(folder, write: true), try ExternalDrives.nativeURL(dest, write: true)))
+            guard !StoreFiles.overlaps(folder, dest) else { throw ExternalStorageError.unsafePath }
+            try StoreFiles.requireExclusive(dest, owner: entry)
+            items.append((try StoreFiles.url(folder), try StoreFiles.url(dest)))
+            relocation = (folder, dest)
             newPath = dest + entry.relativePath.dropFirst(folder.count)
+            if let working = entry.workingDirectory {
+                let old = ItchSetup.windowsPath(folder), new = ItchSetup.windowsPath(dest)
+                if working.caseInsensitiveCompare(old) == .orderedSame || working.lowercased().hasPrefix(old.lowercased() + "\\") {
+                    entry.workingDirectory = new + working.dropFirst(old.count)
+                }
+            }
         }
         if let name = ExternalDrives.driveName(library: newPath), !ExternalDrives.isConnected(name) {
             throw Failure(errorDescription: LF("%@ is not connected.", String(describing: (name))))
@@ -551,12 +649,31 @@ struct ExternalDrivesSection: View {
         defer { moving = nil; MoveBackground.shared.ended() }
         LogStore.shared.log("[move] \(entry.title): \(entry.relativePath) -> \(newPath)")
         try await Task.detached(priority: .userInitiated) {
-            try Self.copyVerifyDelete(copy) { fraction in
+            try Self.copyAndVerify(copy) { fraction in
                 Task { @MainActor in GameMover.shared.progress = fraction; MoveBackground.shared.progress(fraction) }
             }
         }.value
         entry.relativePath = newPath
-        LibraryModel.shared.save(entry)
+        do {
+            if let steamSource {
+                try SteamInstallFiles.validateMove(appID: steamSource.appID, folderName: steamSource.folder, steamApps: steamSource.library)
+            }
+            if let relocation {
+                try StoreFiles.requireExclusive(relocation.from, owner: original)
+                try recordMove(entry, folder: relocation.to)
+            }
+            do {
+                try LibraryModel.shared.saveMoved(entry, from: original.relativePath)
+            } catch {
+                if let relocation { try recordMove(original, folder: relocation.from) }
+                throw error
+            }
+        } catch {
+            // Both copies are intact if persisting the move fails.
+            LogStore.shared.log("[move] paths could not be saved: \(error.localizedDescription)", level: .error)
+            throw error
+        }
+        await Task.detached(priority: .utility) { Self.removeSources(copy) }.value
         if let appID = entry.steamAppID, let target {
             SteamOwnedLibrary.shared.installMoved(appID, to: target)
             if newPath.hasPrefix("External/") { ExternalDrives.shared.refreshSteam() }
@@ -583,7 +700,7 @@ struct ExternalDrivesSection: View {
         try output.synchronize()
     }
 
-    nonisolated private static func copyVerifyDelete(_ items: [(from: URL, to: URL)], progress: @escaping (Double) -> Void) throws {
+    nonisolated private static func copyAndVerify(_ items: [(from: URL, to: URL)], progress: @escaping (Double) -> Void) throws {
         let fm = FileManager.default
         func files(_ url: URL) -> [(URL, Int64)] {
             var isDir: ObjCBool = false
@@ -656,6 +773,10 @@ struct ExternalDrivesSection: View {
         }
         progress(1)
         LogStore.shared.log("[move] copied and checked files=\(sources.reduce(0) { $0 + $1.count }) bytes=\(total)")
+    }
+
+    nonisolated private static func removeSources(_ items: [(from: URL, to: URL)]) {
+        let fm = FileManager.default
         // The copy is already checked, so the move stands; a source that cannot be
         // removed (read-only or busy files) is logged rather than left unexplained,
         // because it keeps using the old drive's space.

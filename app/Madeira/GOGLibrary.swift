@@ -95,6 +95,8 @@ struct GOGInstalledGame: Codable, Sendable {
     private var queue: [String] = []
     private var active: (id: String, task: Task<Void, Never>)?
     private var inSession = false
+    private(set) var removing = false
+    var storageBusy: Bool { removing || active != nil || !queue.isEmpty }
     private var resumeAfterSession = Set<String>()
     private var resumeAfterBackground = Set<String>()
     private var started = false
@@ -121,7 +123,7 @@ struct GOGInstalledGame: Codable, Sendable {
     }
     private static var cacheURL: URL { support.appendingPathComponent("gog-library.json") }
     private static var installedURL: URL { support.appendingPathComponent("gog-installed.json") }
-    /// The installed build's file list, so an update keeps unchanged files without reading them.
+    /// The installed build's file list identifies obsolete files on update.
     private static func filesURL(_ id: String) -> URL {
         support.appendingPathComponent("gog-manifests", isDirectory: true).appendingPathComponent(GOGLibrary.safeName(id) + ".json")
     }
@@ -191,6 +193,7 @@ struct GOGInstalledGame: Codable, Sendable {
         var repaired = false
         installed = records.compactMapValues { record in
             var record = record
+            if record.folder.hasPrefix("External/") { return record }
             let root = Self.drive.appendingPathComponent(record.folder, isDirectory: true)
             guard let exe = Self.onDisk(record.launchExe, folder: root) else { return nil }
             if exe != record.launchExe {
@@ -208,9 +211,21 @@ struct GOGInstalledGame: Codable, Sendable {
     }
 
     private func writeInstalled() {
-        try? FileManager.default.createDirectory(at: Self.support, withIntermediateDirectories: true)
+        do { try persistInstalled() }
+        catch { self.error = error.localizedDescription }
+    }
+
+    func installMoved(_ id: String, to folder: String) throws {
+        guard let previous = installed[id] else { throw ExternalStorageError.invalidRecord }
+        installed[id]?.folder = folder
+        do { try persistInstalled() }
+        catch { installed[id] = previous; throw error }
+    }
+
+    private func persistInstalled() throws {
+        try FileManager.default.createDirectory(at: Self.support, withIntermediateDirectories: true)
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try? encoder.encode(installed).write(to: Self.installedURL, options: .atomic)
+        try encoder.encode(installed).write(to: Self.installedURL, options: .atomic)
     }
 
     // MARK: Account
@@ -327,6 +342,10 @@ struct GOGInstalledGame: Codable, Sendable {
     func repair(_ id: String) { enqueue(id, kind: .repair) }
 
     private func enqueue(_ id: String, kind: Download.Kind) {
+        guard !removing, GameMover.shared.moving == nil else {
+            error = L("Wait for downloads and cloud operations to finish.")
+            return
+        }
         guard Self.enabled else { return }
         guard signedIn else { error = L("Sign in to GOG to download games."); return }
         if active?.id == id || queue.contains(id) { return }
@@ -347,6 +366,7 @@ struct GOGInstalledGame: Codable, Sendable {
             downloads[id]?.state = .paused
         }
         resumeAfterSession.remove(id)
+        resumeAfterBackground.remove(id)
     }
 
     /// Stops a download. A first install also loses its partial files; an update
@@ -373,23 +393,39 @@ struct GOGInstalledGame: Codable, Sendable {
 
     /// Deletes the game's files and its library entry (its per-game settings).
     func uninstall(_ id: String) {
-        guard let record = installed[id], !inSession else { return }
-        pause(id); downloads[id] = nil
-        installed[id] = nil
-        writeInstalled()
-        LibraryModel.shared.removeGOG(productID: id)
-        let folder = Self.drive.appendingPathComponent(record.folder, isDirectory: true)
-        let files = Self.filesURL(id), journal = Self.journalURL(id)
-        Task.detached(priority: .utility) {
-            try? FileManager.default.removeItem(at: folder)
-            try? FileManager.default.removeItem(at: files)
-            try? FileManager.default.removeItem(at: journal)
+        guard let record = installed[id] else { return }
+        guard !inSession, !storageBusy, GameMover.shared.moving == nil else {
+            error = L("Wait for downloads and cloud operations to finish.")
+            return
         }
-        GOGLog.event("[gog-download] uninstalled id=\(id)")
+        removing = true
+        Task {
+            defer { removing = false; pump() }
+            do {
+                guard record.folder.hasPrefix(Self.installRoot + "/") || record.folder.hasPrefix("Games/") ||
+                        record.folder.hasPrefix("External/") else { throw ExternalStorageError.unsafePath }
+                let folder = try StoreFiles.url(record.folder)
+                var owner = LibraryModel.shared.entries.first { $0.gogProductID == id }
+                    ?? LibraryEntry(title: record.title, relativePath: record.programPath, bits: 0)
+                owner.gogProductID = id
+                try StoreFiles.requireExclusive(record.folder, owner: owner)
+                try await StoreFiles.remove([folder, Self.filesURL(id), Self.journalURL(id)])
+                pause(id)
+                downloads[id] = nil
+                installed[id] = nil
+                do { try persistInstalled() }
+                catch { installed[id] = record; throw error }
+                LibraryModel.shared.removeGOG(productID: id)
+                GOGLog.event("[gog-download] uninstalled id=\(id)")
+            } catch {
+                self.error = error.localizedDescription
+                LogStore.shared.log("[gog-download] uninstall failed: \(error.localizedDescription)", level: .error)
+            }
+        }
     }
 
     private func pump() {
-        guard active == nil, !inSession, !queue.isEmpty else { return }
+        guard !removing, active == nil, !inSession, !queue.isEmpty else { return }
         let id = queue.removeFirst()
         downloads[id]?.state = .active
         let task = Task { @MainActor [weak self] in
@@ -436,7 +472,7 @@ struct GOGInstalledGame: Codable, Sendable {
             let links = GOGLinks { product in try await api.secureLinks(product) }
             let result = try await downloader.install(
                 files: files, build: id + "#" + build.buildID + "#" + language, links: links,
-                folder: Self.drive.appendingPathComponent(folder, isDirectory: true),
+                folder: try StoreFiles.url(folder),
                 previous: kind == .repair ? nil : previous, verifyAll: kind == .repair, journal: Self.journalURL(id)) { progress in
                     Task { @MainActor in GOGLibrary.shared.downloads[id]?.progress = progress }
                 }
@@ -502,7 +538,7 @@ struct GOGInstalledGame: Codable, Sendable {
                 let links = GOGLinks { _ in try await api.dependencyLinks() }
                 let result = try await downloader.install(
                     files: files, build: id + "#redist#" + plan.download.map(\.manifest).joined(separator: ","), links: links,
-                    folder: Self.drive.appendingPathComponent(folder, isDirectory: true), previous: nil, verifyAll: repair,
+                    folder: try StoreFiles.url(folder), previous: nil, verifyAll: repair,
                     journal: Self.journalURL(id + "-redist")) { progress in
                         Task { @MainActor in GOGLibrary.shared.downloads[id]?.progress = progress }
                     }

@@ -11,7 +11,6 @@ final class LogTail {
     private var pollTimer: DispatchSourceTimer?
     private let queue = DispatchQueue(label: "com.madeira.logtail", qos: .utility)
     private var lineBuffer = Data()
-    private var lastSize: off_t = 0
     private var displayPaused = false
     /// Poll ticks since the last read while the display is paused.
     private var pausedTicks = 0
@@ -37,6 +36,16 @@ final class LogTail {
     func start() {
         queue.async { [weak self] in
             self?.openAndWatch()
+        }
+    }
+
+    /// Drain earlier callbacks before truncation. A writer can append immediately
+    /// after truncate, so a later file-size comparison cannot detect every clear.
+    func clear(_ truncate: () throws -> Void) rethrows {
+        try queue.sync {
+            try truncate()
+            lineBuffer.removeAll()
+            if fd >= 0 { lseek(fd, 0, SEEK_SET) }
         }
     }
 
@@ -67,7 +76,6 @@ final class LogTail {
 
         // Seek to start so we get the whole log (so the UI matches the file)
         lseek(fd, 0, SEEK_SET)
-        lastSize = 0
 
         // Watch for size growth via DispatchSource (kqueue under the hood)
         let s = DispatchSource.makeFileSystemObjectSource(
