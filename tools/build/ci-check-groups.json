@@ -41,6 +41,7 @@
     "check-wine-sync-fastpaths.py",
     "check-steam-alloc-stats.py",
     "check-cs2-diagnostics.py",
+    "check-d3d12-fences.py",
     "check-cs2-graphics.py",
     "check-steam-surface-stats.py",
     "check-abc-jit-probe.py",

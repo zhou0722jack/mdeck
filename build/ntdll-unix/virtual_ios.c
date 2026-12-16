@@ -15986,7 +15986,8 @@ static void ios_alias_release_view( const void *base, size_t size )
  */
 static void delete_view( struct file_view *view ) /* [in] View */
 {
-    if (view->protect & SEC_IMAGE)
+    /* Session tokens isolate stale entries and allow reuse on the next arm. */
+    if ((view->protect & SEC_IMAGE) && cs2_enabled())
     {
         for (int i = 0; i < ios_jit_mapping_count; i++)
             if (ios_jit_mappings[i].pe_base == view->base &&
@@ -16002,7 +16003,7 @@ static void delete_view( struct file_view *view ) /* [in] View */
             }
     }
 #ifdef CS2_CRASH_VM_HOOKS
-    else if (cs2_enabled())
+    else if (!(view->protect & SEC_IMAGE) && cs2_enabled())
     {
         TEB *cs2_t = NtCurrentTeb();
         cs2_vm_note( CS_VM_VIEW_DEL, CS_VMSUB_NONE, (uintptr_t)view->base, view->size,

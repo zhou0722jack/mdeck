@@ -1,6 +1,6 @@
 --- a/src/winemetal/unix/winemetal_unix.c
 +++ b/src/winemetal/unix/winemetal_unix.c
-@@ -114,6 +114,12 @@
+@@ -114,6 +114,12 @@ extern id madeira_fsr_wrap_next_drawable(CAMetalLayer *layer,
                                           id<CAMetalDrawable> realDrawable) __attribute__((weak));
  extern id<CAMetalDrawable> madeira_fsr_unwrap_and_encode(id<MTLCommandBuffer> cb,
                                                           id drawable) __attribute__((weak));
@@ -11,16 +11,34 @@
 +                                   id<CAMetalDrawable> drawable,
 +                                   int vsync_mode, int panel_hz) __attribute__((weak));
  #endif
- 
+
  /* Command buffers committed minus command buffers retired: the honest GPU
-@@ -4049,6 +4055,15 @@
+@@ -3603,6 +3609,10 @@ void madeira_set_display_max_fps(int panel_hz, int intent_hz) {
+ }
+
+ void madeira_set_vsync_locked(int mode) {
++#if TARGET_OS_IOS
++  extern void madeira_fg_set_vsync_mode(int) __attribute__((weak));
++  if (madeira_fg_set_vsync_mode) madeira_fg_set_vsync_mode(mode);
++#endif
+   g_madeira_vsync_mode = mode;
+   ios_frame_note_display(g_madeira_panel_hz, g_madeira_intent_hz, mode);
+   dprintf(STDERR_FILENO, "[iOS DXMT] vsync_mode=%d (1=locked60 0=max 2=raw 3=locked30 4=locked40)\n", mode);
+@@ -4046,9 +4056,22 @@ _MTLCommandBuffer_presentDrawable(void *obj) {
+ #if TARGET_OS_IOS
+   if (madeira_fsr_unwrap_and_encode)
+     drawable = madeira_fsr_unwrap_and_encode((id<MTLCommandBuffer>)params->handle, drawable);
++  if (!drawable) return STATUS_UNSUCCESSFUL;
  #endif
    madeira_frame_mark_drawable((id)drawable);
    /* Frame generation presents both frames itself (madeira_fg_present). */
 +#if TARGET_OS_IOS
 +  if (madeira_fg_hook_present && madeira_fg_hook_enabled) {
-+    if (mode != 2 && madeira_fg_hook_enabled() &&
-+        madeira_fg_hook_present((id<MTLCommandBuffer>)params->handle, drawable, mode, g_madeira_panel_hz)) {
++    /* Consume in-flight deferred/offscreen frames even after a live toggle. */
++    int handled = madeira_fg_hook_present((id<MTLCommandBuffer>)params->handle,
++                                          drawable, mode, g_madeira_panel_hz);
++    if (handled < 0) return STATUS_UNSUCCESSFUL;
++    if (handled > 0) {
 +      madeira_log_present_cadence("presentFramegen", 0.0);
 +      return STATUS_SUCCESS;
 +    }
@@ -29,7 +47,15 @@
    if (mode != 2 && madeira_fg_enabled() &&
        madeira_fg_present((id<MTLCommandBuffer>)params->handle, drawable)) {
      madeira_log_present_cadence("presentFramegen", 0.0);
-@@ -4528,10 +4543,17 @@
+@@ -4099,6 +4122,7 @@ _MTLCommandBuffer_presentDrawableAfterMinimumDuration(void *obj) {
+ #if TARGET_OS_IOS
+   if (madeira_fsr_unwrap_and_encode)
+     drawable = madeira_fsr_unwrap_and_encode((id<MTLCommandBuffer>)params->handle, drawable);
++  if (!drawable) return STATUS_UNSUCCESSFUL;
+ #endif
+   madeira_frame_mark_drawable((id)drawable);
+   [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)drawable
+@@ -4528,10 +4552,17 @@ _MetalLayer_setProps(void *obj) {
    const struct WMTLayerProps *props = params->arg.ptr;
    execute_on_main(^{
      CGFloat dw = props->drawable_width, dh = props->drawable_height;

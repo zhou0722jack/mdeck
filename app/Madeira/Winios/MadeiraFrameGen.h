@@ -571,6 +571,7 @@ extern "C" {
 #endif
 void madeira_fg_reset_session(void);
 void madeira_fg_release_memory(void);
+void madeira_fg_set_vsync_mode(int mode);
 void madeira_fg_on_memory_warning(void);
 int madeira_fg_is_supported(void);
 int madeira_fg_is_vt_supported(void);
@@ -591,6 +592,8 @@ void madeira_fg_hook_layer_props(CAMetalLayer *layer, BOOL *io_framebuffer_only)
 id<CAMetalDrawable> madeira_fg_acquire_offscreen_drawable(CAMetalLayer *layer);
 id<CAMetalDrawable> madeira_fg_unwrap_offscreen_if_needed(id<MTLCommandBuffer> cb,
                                                           id<CAMetalDrawable> drawable);
+// Positive means handled, zero requests ordinary presentation, negative
+// means encoding failed and the caller must skip this drawable.
 int madeira_fg_hook_present(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable,
                             int vsync_mode, int panel_hz);
 int madeira_fg_should_skip_deferred_present_pass(id<MTLCommandBuffer> cb, id<MTLTexture> color0Tex);

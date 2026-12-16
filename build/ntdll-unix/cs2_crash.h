@@ -4,6 +4,7 @@
 #include <stddef.h>
 
 #define CS2_CRASH_VM_HOOKS 1
+#define CS2_AV_WINDOW_NS 15000000000ull
 
 enum cs2_failure {
     CS_BUFFER, CS_TEXTURE, CS_MAP_NULL, CS_MAP_ERROR, CS_GPU_ERROR,

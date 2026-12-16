@@ -121,7 +121,7 @@ id madeira_fsr_wrap_next_drawable(CAMetalLayer *layer,
 
 /// Encodes spatial upscaling from a proxy's offscreen guest texture into the
 /// real drawable texture and returns the underlying real `CAMetalDrawable`.
-/// For non-proxy drawables, returns `drawable` unchanged.
+/// Returns nil if output encoding failed. Never present a failed output.
 id<CAMetalDrawable> madeira_fsr_unwrap_and_encode(id<MTLCommandBuffer> cb,
                                                   id drawable);
 

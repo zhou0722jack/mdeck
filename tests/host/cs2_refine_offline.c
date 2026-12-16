@@ -8,6 +8,7 @@
 #include <math.h>
 #include <assert.h>
 #include <unistd.h>
+#include <sched.h>
 
 static uint64_t g_clock_ns = 100000000000ull;
 #define CS2_CLOCK() (g_clock_ns)
@@ -244,6 +245,29 @@ static void assert_privacy(const char *out) {
         }
     }
     free(low);
+}
+
+static atomic_uint arrivals;
+static void *concurrent_av(void *arg) {
+    unsigned tid = (unsigned)(uintptr_t)arg;
+    atomic_fetch_add(&arrivals, 1);
+    while (atomic_load(&arrivals) < CS2_USER_AV_SLOTS) sched_yield();
+    cs2_av_at(cs2_enabled(), tid, CS_USER_DISPATCH, TIER_CRASH, 1, 0);
+    return NULL;
+}
+
+static void test_concurrent_claims(void *peb) {
+    for (unsigned round = 0; round < 32; round++) {
+        pthread_t threads[CS2_USER_AV_SLOTS];
+        start_session(100 + round, peb);
+        atomic_store(&arrivals, 0);
+        for (unsigned i = 0; i < CS2_USER_AV_SLOTS; i++)
+            assert(!pthread_create(&threads[i], NULL, concurrent_av, (void *)(uintptr_t)(0x400 + i)));
+        for (unsigned i = 0; i < CS2_USER_AV_SLOTS; i++)
+            assert(!pthread_join(threads[i], NULL));
+        for (unsigned i = 0; i < CS2_USER_AV_SLOTS; i++)
+            assert(find_user_av(atomic_load(&current), 0x400 + i, NULL));
+    }
 }
 
 int main(void) {
@@ -524,7 +548,31 @@ int main(void) {
     assert_privacy(out);
     assert(strstr(out, "signature=tier0-candidate") && strstr(out, "module=tier0.dll"));
 
+    for (unsigned gap = 10; gap <= 20; gap += 10) {
+        start_session(20 + gap, peb);
+        cs2_av_at(20 + gap, 0x2f4, CS_USER_DISPATCH, TIER_CRASH, 1, 0);
+        g_clock_ns += gap * 1000000000ull;
+        cs2_av_at(20 + gap, 0x2f4, CS_USER_DISPATCH, TIER_CRASH, 1, 0);
+        cs2_terminate(0xc0000005u);
+        cs2_end_child(20 + gap, peb, 0xc0000005u);
+        assert(cs2_snapshot_counts(20 + gap, &c));
+        assert(c.faults == 1 && c.fault.ns == g_clock_ns);
+        assert(!strcmp(crashSignature(&c), "tier0-candidate"));
+    }
+    start_session(50, peb);
+    cs2_av_at(50, 0x2f4, CS_USER_DISPATCH, TIER_CRASH, 1, 0);
+    g_clock_ns += 20000000000ull;
+    cs2_terminate(0xc0000005u);
+    cs2_end_child(50, peb, 0xc0000005u);
+    assert(cs2_snapshot_counts(50, &c) && !c.faults);
+    const unsigned *gate = NULL;
+    assert(!unixcall_ios_cs2_av_gate(&gate) && gate && *gate == 0x2d0);
+    cs2_arm(0);
+    assert(!*gate);
+    test_concurrent_claims(peb);
+    assert(*gate == 0x2d0);
+
     puts("PASS cs2 refine offline (production cs2_crash.c + CS2CrashReport.h): "
-         "isolation, bank-leak, merge, probe-preserve, vmeta, vm-ring, zero-scope, aba, privacy");
+         "repeat 10s/20s, stale, concurrent slots, isolation, bank-leak, merge, probe-preserve, vmeta, vm-ring, zero-scope, aba, privacy");
     return 0;
 }

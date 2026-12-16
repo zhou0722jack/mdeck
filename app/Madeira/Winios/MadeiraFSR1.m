@@ -1008,12 +1008,13 @@ static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
     return self.flipTex;
 }
 
-- (void)encodeCopyFrom:(id<MTLTexture>)src
+- (BOOL)encodeCopyFrom:(id<MTLTexture>)src
                     to:(id<MTLTexture>)dst
          commandBuffer:(id<MTLCommandBuffer>)cb
              waitFence:(id<MTLFence>)waitFence
            updateFence:(id<MTLFence>)updateFence {
-    if (!src || !dst || src == dst) return;
+    if (!src || !dst || !cb) return NO;
+    if (src == dst) return YES;
 
     // Match pixel formats via a zero-cost texture view when copying between *_sRGB and
     // non-sRGB siblings so hardware blit preserves exact raw bytes and passes Metal validation.
@@ -1041,6 +1042,7 @@ static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
                            dst.usage != MTLTextureUsageRenderTarget));
     if (rawBlitCompat) {
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        if (!blit) return NO;
         if (waitFence) [blit waitForFence:waitFence];
         [blit copyFromTexture:blitSrc
                   sourceSlice:0
@@ -1053,7 +1055,7 @@ static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
             destinationOrigin:MTLOriginMake(0, 0, 0)];
         if (updateFence) [blit updateFence:updateFence];
         [blit endEncoding];
-        return;
+        return YES;
     }
 
     BOOL dstRenderOnly = ((dst.usage & MTLTextureUsageRenderTarget) != 0) &&
@@ -1066,6 +1068,7 @@ static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
             rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
             rp.colorAttachments[0].storeAction = MTLStoreActionStore;
             id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+            if (!enc) return NO;
             if (waitFence) [enc waitForFence:waitFence beforeStages:MTLRenderStageFragment];
             [enc setRenderPipelineState:rpso];
             [enc setFragmentTexture:blitSrc atIndex:0];
@@ -1073,12 +1076,13 @@ static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             if (updateFence) [enc updateFence:updateFence afterStages:MTLRenderStageFragment];
             [enc endEncoding];
-            return;
+            return YES;
         }
     }
 
     if (blitSrc.pixelFormat == blitDst.pixelFormat && dst.usage != MTLTextureUsageRenderTarget) {
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        if (!blit) return NO;
         if (waitFence) [blit waitForFence:waitFence];
         [blit copyFromTexture:blitSrc
                   sourceSlice:0
@@ -1091,6 +1095,7 @@ static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
             destinationOrigin:MTLOriginMake(0, 0, 0)];
         if (updateFence) [blit updateFence:updateFence];
         [blit endEncoding];
+        return YES;
     } else if ((dst.usage & MTLTextureUsageRenderTarget) != 0) {
         id<MTLRenderPipelineState> rpso = [self.pipelines blitPipelineForFormat:dst.pixelFormat];
         if (rpso) {
@@ -1099,6 +1104,7 @@ static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
             rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
             rp.colorAttachments[0].storeAction = MTLStoreActionStore;
             id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+            if (!enc) return NO;
             if (waitFence) [enc waitForFence:waitFence beforeStages:MTLRenderStageFragment];
             [enc setRenderPipelineState:rpso];
             [enc setFragmentTexture:blitSrc atIndex:0];
@@ -1106,11 +1112,13 @@ static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             if (updateFence) [enc updateFence:updateFence afterStages:MTLRenderStageFragment];
             [enc endEncoding];
+            return YES;
         }
     }
+    return NO;
 }
 
-- (void)encodeRCASFrom:(id<MTLTexture>)src
+- (BOOL)encodeRCASFrom:(id<MTLTexture>)src
                     to:(id<MTLTexture>)dst
          commandBuffer:(id<MTLCommandBuffer>)cb
              waitFence:(id<MTLFence>)waitFence
@@ -1118,6 +1126,7 @@ static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
     BOOL direct = ((dst.usage & MTLTextureUsageShaderWrite) != 0) && !is_srgb_format(dst.pixelFormat);
     id<MTLTexture> target = direct ? dst : [self ensureOutTexForOutputFormat:dst.pixelFormat extraUsage:0];
 
+    if (!src || !target || !self.pipelines.rcasPSO) return NO;
     FSR1RCASParamsHost rp = {
         .size = { (uint32_t)self.outW, (uint32_t)self.outH },
         .sharpness = current_fsr_sharpness(),
@@ -1127,6 +1136,7 @@ static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
     MTLSize grid = MTLSizeMake((self.outW + 15) / 16, (self.outH + 15) / 16, 1);
 
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    if (!enc) return NO;
     if (waitFence) [enc waitForFence:waitFence];
     [enc setComputePipelineState:self.pipelines.rcasPSO];
     [enc setTexture:src atIndex:0];
@@ -1137,8 +1147,9 @@ static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
     [enc endEncoding];
 
     if (!direct) {
-        [self encodeCopyFrom:target to:dst commandBuffer:cb waitFence:nil updateFence:updateFence];
+        return [self encodeCopyFrom:target to:dst commandBuffer:cb waitFence:nil updateFence:updateFence];
     }
+    return YES;
 }
 
 - (id<MTLTexture>)prepareReadSource:(id<MTLTexture>)color
@@ -1161,6 +1172,7 @@ static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
                 if (v) blitDst = v;
             }
             id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            if (!blit) return nil;
             if (ioFence && *ioFence) {
                 [blit waitForFence:*ioFence];
                 *ioFence = nil;
@@ -1176,7 +1188,7 @@ static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
                 destinationOrigin:MTLOriginMake(0, 0, 0)];
             [blit endEncoding];
             readSrc = copyIn;
-        }
+        } else return nil;
     } else if (is_srgb_format(color.pixelFormat)) {
         if (color.usage & MTLTextureUsagePixelFormatView) {
             id<MTLTexture> view = [color newTextureViewWithPixelFormat:non_srgb_format(color.pixelFormat)];
@@ -1190,7 +1202,7 @@ static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
     return readSrc;
 }
 
-- (void)encodeSinglePassPSO:(id<MTLComputePipelineState>)pso
+- (BOOL)encodeSinglePassPSO:(id<MTLComputePipelineState>)pso
                        from:(id<MTLTexture>)color
                          to:(id<MTLTexture>)output
               commandBuffer:(id<MTLCommandBuffer>)cb
@@ -1203,6 +1215,7 @@ static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
     BOOL direct = ((output.usage & MTLTextureUsageShaderWrite) != 0) && !is_srgb_format(output.pixelFormat);
     id<MTLTexture> target = direct ? output : [self ensureOutTexForOutputFormat:output.pixelFormat extraUsage:0];
 
+    if (!readSrc || !target) return NO;
     MadeiraScaleParamsHost sp = {
         .inSize = { (uint32_t)self.inW, (uint32_t)self.inH },
         .outSize = { (uint32_t)self.outW, (uint32_t)self.outH },
@@ -1217,6 +1230,7 @@ static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
     MTLSize gridOut = MTLSizeMake((self.outW + 15) / 16, (self.outH + 15) / 16, 1);
 
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    if (!enc) return NO;
     if (waitFence) [enc waitForFence:waitFence];
     [enc setComputePipelineState:pso];
     [enc setTexture:readSrc atIndex:0];
@@ -1227,16 +1241,17 @@ static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
     [enc endEncoding];
 
     if (!direct) {
-        [self encodeCopyFrom:target to:output commandBuffer:cb waitFence:nil updateFence:fence];
+        return [self encodeCopyFrom:target to:output commandBuffer:cb waitFence:nil updateFence:fence];
     }
+    return YES;
 }
 
-- (void)encodeToCommandBuffer:(id<MTLCommandBuffer>)cb
+- (BOOL)encodeToCommandBuffer:(id<MTLCommandBuffer>)cb
                  colorTexture:(id<MTLTexture>)color
                 outputTexture:(id<MTLTexture>)output
                         fence:(id<MTLFence>)fence
                         flipY:(BOOL)flipY {
-    if (!cb || !color || !output) return;
+    if (!cb || !color || !output) return NO;
 
     MTLSize tg = MTLSizeMake(16, 16, 1);
     MTLSize gridOut = MTLSizeMake((self.outW + 15) / 16, (self.outH + 15) / 16, 1);
@@ -1244,14 +1259,13 @@ static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
     id<MTLComputePipelineState> singlePass = [self.pipelines singlePassPSOForBackend:self.backend];
     if (singlePass) {
         float sharp = (self.backend == MadeiraUpscaleBackendNIS) ? current_nis_sharpness() : 0.0f;
-        [self encodeSinglePassPSO:singlePass
+        return [self encodeSinglePassPSO:singlePass
                              from:color
                                to:output
                     commandBuffer:cb
                             fence:fence
                             flipY:flipY
                         sharpness:sharp];
-        return;
     }
 
     if (self.backend == MadeiraUpscaleBackendFSR1) {
@@ -1261,6 +1275,7 @@ static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
         id<MTLTexture> mid = [self ensureMidTexForFormat:MTLPixelFormatRGBA16Float
                                                    usage:MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite];
 
+        if (!readSrc || !mid || !self.pipelines.easuPSO) return NO;
         FSR1EASUParamsHost ep = {
             .inSize = { (uint32_t)self.inW, (uint32_t)self.inH },
             .outSize = { (uint32_t)self.outW, (uint32_t)self.outH },
@@ -1270,6 +1285,7 @@ static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
         };
 
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (!enc) return NO;
         if (waitFence) [enc waitForFence:waitFence];
         [enc setComputePipelineState:self.pipelines.easuPSO];
         [enc setTexture:readSrc atIndex:0];
@@ -1278,21 +1294,23 @@ static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
         [enc dispatchThreadgroups:gridOut threadsPerThreadgroup:tg];
         [enc endEncoding];
 
-        [self encodeRCASFrom:mid to:output commandBuffer:cb waitFence:nil updateFence:fence];
-        return;
+        return [self encodeRCASFrom:mid to:output commandBuffer:cb waitFence:nil updateFence:fence];
     }
 
     // MetalFX or MetalFX + RCAS.
     id<MTLFXSpatialScaler> fx = self.metalFX;
+    if (!fx) return NO;
     id<MTLTexture> fxInput = color;
     id<MTLFence> fxWaitFence = fence;
 
     if (flipY) {
         MTLPixelFormat flipFmt = fx.colorTextureFormat;
         id<MTLTexture> flip = [self ensureFlipTexForFormat:flipFmt usage:fx.colorTextureUsage];
+        if (!flip || !self.pipelines.flipYPSO) return NO;
         uint32_t sz[2] = { (uint32_t)self.inW, (uint32_t)self.inH };
         MTLSize gridIn = MTLSizeMake((self.inW + 15) / 16, (self.inH + 15) / 16, 1);
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (!enc) return NO;
         if (fxWaitFence) {
             [enc waitForFence:fxWaitFence];
             fxWaitFence = nil;
@@ -1321,7 +1339,7 @@ static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
         (fxInput.usage & fx.colorTextureUsage) != fx.colorTextureUsage) {
         id<MTLTexture> copyIn = [self ensureInCopyTexForFormat:fx.colorTextureFormat
                                                          usage:fx.colorTextureUsage | MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView];
-        [self encodeCopyFrom:fxInput to:copyIn commandBuffer:cb waitFence:fxWaitFence updateFence:nil];
+        if (![self encodeCopyFrom:fxInput to:copyIn commandBuffer:cb waitFence:fxWaitFence updateFence:nil]) return NO;
         fxWaitFence = nil;
         fxInput = copyIn;
     }
@@ -1329,6 +1347,7 @@ static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
     if (self.backend == MadeiraUpscaleBackendMetalFXRCAS) {
         id<MTLTexture> mid = [self ensureMidTexForFormat:fx.outputTextureFormat
                                                    usage:fx.outputTextureUsage | MTLTextureUsageShaderRead];
+        if (!mid) return NO;
         fx.colorTexture = fxInput;
         fx.inputContentWidth = self.inW;
         fx.inputContentHeight = self.inH;
@@ -1336,8 +1355,7 @@ static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
         fx.fence = fxWaitFence;
         [fx encodeToCommandBuffer:cb];
 
-        [self encodeRCASFrom:mid to:output commandBuffer:cb waitFence:nil updateFence:fence];
-        return;
+        return [self encodeRCASFrom:mid to:output commandBuffer:cb waitFence:nil updateFence:fence];
     }
 
     // Plain MetalFX path.
@@ -1352,6 +1370,7 @@ static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
         fxOutUsage |= MTLTextureUsagePixelFormatView;
     }
     id<MTLTexture> fxOut = directOut ? output : [self ensureFxOutTexForFormat:fx.outputTextureFormat usage:fxOutUsage];
+    if (!fxOut) return NO;
     fx.colorTexture = fxInput;
     fx.inputContentWidth = self.inW;
     fx.inputContentHeight = self.inH;
@@ -1362,12 +1381,13 @@ static id<MTLComputePipelineState> compile_compute_pso(id<MTLDevice> device,
     if (directOut) {
         if (fence && !fxWaitFence) {
             id<MTLBlitCommandEncoder> sig = [cb blitCommandEncoder];
+            if (!sig) return NO;
             [sig updateFence:fence];
             [sig endEncoding];
         }
-        return;
+        return YES;
     }
-    [self encodeCopyFrom:fxOut to:output commandBuffer:cb waitFence:nil updateFence:fence];
+    return [self encodeCopyFrom:fxOut to:output commandBuffer:cb waitFence:nil updateFence:fence];
 }
 
 @end
@@ -1941,8 +1961,8 @@ static inline id<CAMetalDrawable> finish_unwrap_drawable(id<MTLCommandBuffer> cb
             id<MTLTexture> dstTex = d.texture;
             NSUInteger dstW = dstTex ? dstTex.width : def.outW;
             NSUInteger dstH = dstTex ? dstTex.height : def.outH;
-            madeira_fsr_encode_to_output(cb.device, cb, def.srcTex, dstTex,
-                def.inW, def.inH, dstW, dstH, def.flipY, def.waitFence, &cache);
+            if (!madeira_fsr_encode_to_output(cb.device, cb, def.srcTex, dstTex,
+                def.inW, def.inH, dstW, dstH, def.flipY, def.waitFence, &cache)) return nil;
         }
     }
     if (madeira_fg_unwrap_offscreen_if_needed && d) {
@@ -2004,7 +2024,7 @@ id<CAMetalDrawable> madeira_fsr_unwrap_and_encode(id<MTLCommandBuffer> cb, id dr
     MadeiraFSR1Scaler *scaler = [st scalerForOutputWidth:realTex.width
                                                   height:realTex.height
                                                   format:realTex.pixelFormat];
-    if (!scaler) return finish_unwrap_drawable(cb, realDrawable);
+    if (!scaler) return nil;
 
     if (!st.loggedActive) {
         st.loggedActive = YES;
@@ -2014,7 +2034,7 @@ id<CAMetalDrawable> madeira_fsr_unwrap_and_encode(id<MTLCommandBuffer> cb, id dr
                 backend_name(scaler.backend));
     }
     note_hud_upscale(st.guestW, st.guestH, realTex.width, realTex.height, scaler.backend);
-    [scaler encodeToCommandBuffer:cb colorTexture:srcTex outputTexture:realTex fence:nil flipY:NO];
+    if (![scaler encodeToCommandBuffer:cb colorTexture:srcTex outputTexture:realTex fence:nil flipY:NO]) return nil;
     return finish_unwrap_drawable(cb, realDrawable);
 }
 
@@ -2048,8 +2068,7 @@ int madeira_fsr_encode_to_output(id<MTLDevice> device, id<MTLCommandBuffer> cb,
     }
 
     note_hud_upscale(inW, inH, outW, outH, scaler.backend);
-    [scaler encodeToCommandBuffer:cb colorTexture:srcTex outputTexture:dstTex fence:fence flipY:(flipY != 0)];
-    return 1;
+    return [scaler encodeToCommandBuffer:cb colorTexture:srcTex outputTexture:dstTex fence:fence flipY:(flipY != 0)];
 }
 
 int madeira_fsr_copy_flip_y(id<MTLDevice> device, id<MTLCommandBuffer> cb,

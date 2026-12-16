@@ -712,6 +712,15 @@ int main(void) {{ @autoreleasepool {{
     assert(atomic_load(&s->realPresented) == 1);
     printf("disp-sched GPU test 6 (sRGB drawable blit view MTL_DEBUG_LAYER=1 clean) PASS\\n");
 
+    // Uncapped disarms the old display state immediately and resuming
+    // cannot make a previously encoded frame eligible for presentation.
+    unsigned staleEpoch = s->epoch;
+    madeira_fg_set_vsync_mode(2);
+    assert(!g_fg && staleEpoch != atomic_load(&g_epoch));
+    assert(!commitDisplay(s, [q commandBuffer], (id)srgbLayer.pool[0], 0));
+    madeira_fg_set_vsync_mode(0);
+    assert(!commitDisplay(s, [q commandBuffer], (id)srgbLayer.pool[0], 0));
+
     madeira_fg_reset_session();
     return 0;
 }} }}

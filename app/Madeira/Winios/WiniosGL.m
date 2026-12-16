@@ -385,8 +385,8 @@ static BOOL present_slot(MadeiraGLPresenter *p, GLSlot *s, void *hwnd) {
     // Always consume a registered handoff, including a live toggle between
     // registration and this call. On return 0 FrameGen has filled the real
     // drawable via its fallback scaler; do not encode that upscale twice.
-    BOOL generated = (deferred || (mode != 2 && madeira_fg_hook_enabled())) &&
-        madeira_fg_hook_present(cb, drawable, mode, 0);
+    int generated = (deferred || (mode != 2 && madeira_fg_hook_enabled()))
+        ? madeira_fg_hook_present(cb, drawable, mode, 0) : 0;
     if (!generated) {
         drawable = madeira_fg_unwrap_offscreen_if_needed(cb, drawable);
         if (drawable) {
@@ -396,6 +396,7 @@ static BOOL present_slot(MadeiraGLPresenter *p, GLSlot *s, void *hwnd) {
     }
     [cb commit];
     s->last = cb;
+    if (generated < 0 || !drawable) return NO;
     atomic_fetch_add_explicit(&gl_present_count, 1, memory_order_relaxed);
     madeira_frame_mark((__bridge const void *)layer);
 

@@ -72,7 +72,7 @@
  }
  
 @@ -4090,6 +4131,10 @@
-     drawable = madeira_fsr_unwrap_and_encode((id<MTLCommandBuffer>)params->handle, drawable);
+   if (!drawable) return STATUS_UNSUCCESSFUL;
  #endif
    madeira_frame_mark_drawable((id)drawable);
 +#if TARGET_OS_IOS
@@ -83,7 +83,7 @@
  #if TARGET_OS_IOS
    if (madeira_fg_hook_present && madeira_fg_hook_enabled) {
 @@ -4152,6 +4197,10 @@
-     drawable = madeira_fsr_unwrap_and_encode((id<MTLCommandBuffer>)params->handle, drawable);
+   if (!drawable) return STATUS_UNSUCCESSFUL;
  #endif
    madeira_frame_mark_drawable((id)drawable);
 +#if TARGET_OS_IOS

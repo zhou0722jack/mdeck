@@ -358,7 +358,7 @@ struct mad_device {
     obj_handle_t mtl_device;
     obj_handle_t mtl_queue;
     obj_handle_t dsso;          /* depth: less-equal, writes enabled */
-    LONG device_lost;
+    volatile LONG device_lost;
     LUID adapter_luid;          /* GetAdapterLuid: the DXGI adapter the device was created on */
     /* GPU addresses are resolved back to the resource that owns them rather
      * than dereferenced. The design is explicit that a D3D GPU address, a
@@ -443,7 +443,7 @@ struct mad_device {
     LONG f5_nonrender;   /* ml1118: a compute/blit encoder ended since the last vertex-stage render wait */
     CRITICAL_SECTION fence_lock;
     struct mad_fence_job { UINT64 serial; ID3D12Fence *fence; UINT64 value; obj_handle_t cbs[16]; unsigned ncbs; } *fence_jobs;
-    unsigned nfence_jobs, fence_jobs_cap;
+    unsigned nfence_jobs, fence_jobs_cap, fence_head;
     HANDLE fence_wake, fence_thread;
     volatile LONG fence_quit;   /* ml1064: device teardown stops the worker */
     /* fence-early: command buffers whose fence already advanced, retired
@@ -2096,6 +2096,9 @@ struct mad_queue {
      * A Win32 CRITICAL_SECTION is recursive, so mad_queue_flush being reached
      * from inside a locked ExecuteCommandLists is safe. */
     CRITICAL_SECTION submit_lock;
+    /* Serialize synchronous API calls across a Wait without holding
+     * submit_lock, which other queues need for mad_device_flush_all. */
+    CRITICAL_SECTION order_lock;
     struct mad_vis_batch *vis;     /* ml1088: the open batch's query slots, NULL until a query heap exists */
     /* ml1120: ASYNCHRONOUS SUBMISSION. With madeira.cfg async-submit = 1 every
      * queue owns a worker thread and a FIFO; ExecuteCommandLists, Signal and Wait
@@ -2141,31 +2144,44 @@ static HRESULT STDMETHODCALLTYPE queue_QI(ID3D12CommandQueue *This, REFIID riid,
 static ULONG STDMETHODCALLTYPE queue_AddRef(ID3D12CommandQueue *This) { return mad_addref((struct mad_obj *)This); }
 static void mad_queue_flush(struct mad_queue *q);
 static void mad_queue_drain(struct mad_queue *q);
+static void mad_queue_destroy(struct mad_queue *q) {
+    struct mad_device *d = q->device;
+    unsigned i;
+    if (q->sub_thread) {
+        CloseHandle(q->sub_thread);
+        DeleteCriticalSection(&q->sub_lock);
+    }
+    mad_queue_flush(q);                          /* ml884: never free a queue holding an open batch */
+    for (i = 0; i < q->npending; i++) NSObject_release(q->pending[i]);
+    q->npending = 0;
+    if (d) {
+        EnterCriticalSection(&d->live_lock);
+        for (i = 0; i < d->nqueues; i++) if (d->queues[i] == q) { d->queues[i] = d->queues[--d->nqueues]; break; }
+        LeaveCriticalSection(&d->live_lock);
+    }
+    d3d12_log("[madeira-d3d12] destroyed %s\n", q->name);
+    DeleteCriticalSection(&q->order_lock);
+    DeleteCriticalSection(&q->submit_lock);   /* ml1021 */
+    free(q->ring_parked);   /* madeira-bcd ring-share: emptied by the flush above */
+    free(q);
+    if (d) ID3D12Device_Release((ID3D12Device *)d);
+}
+
 static ULONG STDMETHODCALLTYPE queue_Release(ID3D12CommandQueue *This) {
     struct mad_queue *q = (struct mad_queue *)This;
     LONG r = InterlockedDecrement(&q->refs);
-    if (r == 0) { mad_pd_purge(This);   /* ml1143 */
-        struct mad_device *d = q->device;
-        unsigned i;
-        if (q->sub_thread) {   /* ml1120: finish the FIFO, then stop the worker */
-            mad_queue_drain(q);
-            EnterCriticalSection(&q->sub_lock); q->sub_quit = 1; WakeAllConditionVariable(&q->sub_work); LeaveCriticalSection(&q->sub_lock);
-            WaitForSingleObject(q->sub_thread, 10000);
-            CloseHandle(q->sub_thread); q->sub_thread = NULL;
-            DeleteCriticalSection(&q->sub_lock);
+    if (!r) {
+        mad_pd_purge(This);
+        if (q->sub_thread) {
+            /* A flush snapshot can drop the last reference on the worker
+             * itself. Let it drain the FIFO and release the device. */
+            EnterCriticalSection(&q->sub_lock);
+            q->sub_quit = 1;
+            WakeAllConditionVariable(&q->sub_work);
+            LeaveCriticalSection(&q->sub_lock);
+        } else {
+            mad_queue_destroy(q);
         }
-        mad_queue_flush(q);                          /* ml884: never free a queue holding an open batch */
-        for (i = 0; i < q->npending; i++) NSObject_release(q->pending[i]);
-        q->npending = 0;
-        if (d) {
-            EnterCriticalSection(&d->live_lock);
-            for (i = 0; i < d->nqueues; i++) if (d->queues[i] == q) { d->queues[i] = d->queues[--d->nqueues]; break; }
-            LeaveCriticalSection(&d->live_lock);
-        }
-        d3d12_log("[madeira-d3d12] destroyed %s\n", q->name);
-        DeleteCriticalSection(&q->submit_lock);   /* ml1021 */
-        free(q->ring_parked);   /* madeira-bcd ring-share: emptied by the flush above */
-        free(q);
     }
     return (ULONG)r;
 }
@@ -10589,6 +10605,7 @@ static void STDMETHODCALLTYPE queue_ExecuteCommandLists(ID3D12CommandQueue *This
                                                         ID3D12CommandList *const *lists) {
     struct mad_queue *q = (struct mad_queue *)This;
     LARGE_INTEGER t0, t1;
+    if (!q || q->device->device_lost) return;
     QueryPerformanceCounter(&t0);   /* ml1119: caller-thread time in here */
     InterlockedIncrement(&g_perf_ecl);   /* ml1109 */
     mad_xp_role('E'); InterlockedIncrement64(&g_xp.ecl_calls);   /* ml1128 */
@@ -10623,8 +10640,11 @@ static void STDMETHODCALLTYPE queue_ExecuteCommandLists(ID3D12CommandQueue *This
             mad_sub_enqueue(q, j);
             goto done;
         }
+        mad_queue_drain(q);
     }
-    mad_ecl_run(This, count, lists);
+    EnterCriticalSection(&q->order_lock);
+    if (!q->device->device_lost) mad_ecl_run(This, count, lists);
+    LeaveCriticalSection(&q->order_lock);
 done:
     QueryPerformanceCounter(&t1);
     InterlockedExchangeAdd64(&g_perf_ecl_ticks, t1.QuadPart - t0.QuadPart);
@@ -10903,7 +10923,14 @@ static void mad_device_flush_all(struct mad_device *d) {
     if (!d) return;
     EnterCriticalSection(&d->live_lock);
     for (i = 0; i < d->nqueues && n < 16; i++)
-        if (d->queues[i]) { snap[n] = d->queues[i]; InterlockedIncrement(&snap[n]->refs); n++; }
+        if (d->queues[i]) {
+            struct mad_queue *q = d->queues[i];
+            LONG refs = __atomic_load_n(&q->refs, __ATOMIC_RELAXED);
+            /* Never resurrect a queue already draining its final Release. */
+            while (refs && !__atomic_compare_exchange_n(&q->refs, &refs, refs + 1, 0,
+                                                         __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+            if (refs) snap[n++] = q;
+        }
     LeaveCriticalSection(&d->live_lock);
     for (i = 0; i < n; i++) mad_queue_flush(snap[i]);
     for (i = 0; i < n; i++) queue_Release((ID3D12CommandQueue *)snap[i]);
@@ -10962,6 +10989,7 @@ static int mad_vis_job_pending(struct mad_device *d, const obj_handle_t *cbs, un
 }
 /* fence-early: retire deferred command buffers in commit order. When asked to
  * quit it drains the ring first. */
+static void mad_device_destroy(struct mad_device *d);
 static DWORD WINAPI mad_retire_worker(void *arg) {
     struct mad_device *d = arg;
     for (;;) {   /* off the critical path: no eco-prio, the default priority */
@@ -10971,10 +10999,13 @@ static DWORD WINAPI mad_retire_worker(void *arg) {
             cb = d->retire_q[d->retire_head];
             d->retire_head = (d->retire_head + 1) % (sizeof d->retire_q / sizeof d->retire_q[0]);
             d->nretire--;
+        } else if (d->retire_quit) {
+            LeaveCriticalSection(&d->fence_lock);
+            mad_device_destroy(d);
+            return 0;
         }
         LeaveCriticalSection(&d->fence_lock);
         if (!cb) {
-            if (d->retire_quit) return 0;
             WaitForSingleObject(d->retire_wake, INFINITE);
             continue;
         }
@@ -11003,6 +11034,28 @@ static int mad_retire_defer(struct mad_device *d, const obj_handle_t *cbs, unsig
     return ok;
 }
 
+/* Protected by fence_lock. Only growth moves jobs. Relocate the wrapped
+ * prefix to the new half, keeping all live entries in FIFO order. */
+static struct mad_fence_job *mad_fence_push(struct mad_device *d) {
+    unsigned cap = d->fence_jobs_cap;
+    if (d->nfence_jobs == cap) {
+        if (cap > UINT_MAX / 2 ||
+            !mad_grow((void **)&d->fence_jobs, &d->fence_jobs_cap, cap + 1, sizeof *d->fence_jobs))
+            return NULL;
+        if (d->fence_head)
+            memcpy(d->fence_jobs + cap, d->fence_jobs, d->fence_head * sizeof *d->fence_jobs);
+    }
+    return &d->fence_jobs[(d->fence_head + d->nfence_jobs++) % d->fence_jobs_cap];
+}
+
+static int mad_fence_pop(struct mad_device *d, struct mad_fence_job *job) {
+    if (!d->nfence_jobs) return 0;
+    *job = d->fence_jobs[d->fence_head];
+    d->fence_head = (d->fence_head + 1) % d->fence_jobs_cap;
+    d->nfence_jobs--;
+    return 1;
+}
+
 /* ml1061: ASYNCHRONOUS FENCES.
  * Signal() used to commit and then BLOCK in waitUntilCompleted on every pending
  * command buffer while holding the queue's submission lock -- i.e. the render
@@ -11019,14 +11072,22 @@ static DWORD WINAPI mad_fence_worker(void *arg) {
     for (;;) {
         struct mad_fence_job job; int have = 0; unsigned k, stalled_ms = 0;
         EnterCriticalSection(&d->fence_lock);
-        if (d->nfence_jobs) {
-            job = d->fence_jobs[0];
-            memmove(&d->fence_jobs[0], &d->fence_jobs[1], (d->nfence_jobs - 1) * sizeof job);
-            d->nfence_jobs--; have = 1;
+        have = mad_fence_pop(d, &job);
+        if (!have && d->fence_quit) {
+            /* Only this worker can start/feed the retire worker. Transfer
+             * destruction once, after its last possible enqueue. */
+            if (d->retire_thread) {
+                d->retire_quit = 1;
+                SetEvent(d->retire_wake);
+                LeaveCriticalSection(&d->fence_lock);
+            } else {
+                LeaveCriticalSection(&d->fence_lock);
+                mad_device_destroy(d);
+            }
+            return 0;
         }
         LeaveCriticalSection(&d->fence_lock);
         if (!have) {
-            if (d->fence_quit) return 0;   /* ml1064 */
             WaitForSingleObject(d->fence_wake, INFINITE);
             continue;
         }
@@ -11089,11 +11150,10 @@ static int mad_signal_async(struct mad_queue *q, ID3D12Fence *fence, UINT64 valu
     EnterCriticalSection(&q->submit_lock);   /* lock order everywhere: submit_lock, THEN fence_lock (as in flush) */
     EnterCriticalSection(&d->fence_lock);
     if (!d->fence_thread) {
-        d->fence_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+        if (!d->fence_wake) d->fence_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
         d->fence_thread = d->fence_wake ? CreateThread(NULL, 0, mad_fence_worker, d, 0, NULL) : NULL;
     }
-    if (d->fence_thread && mad_grow((void **)&d->fence_jobs, &d->fence_jobs_cap, d->nfence_jobs + 1, sizeof *d->fence_jobs)) {
-        job = &d->fence_jobs[d->nfence_jobs++];
+    if (d->fence_thread && (job = mad_fence_push(d))) {
         memset(job, 0, sizeof *job);
         job->serial = q->last_serial; job->fence = fence; job->value = value;
         ID3D12Fence_AddRef(fence);
@@ -11108,11 +11168,37 @@ static int mad_signal_async(struct mad_queue *q, ID3D12Fence *fence, UINT64 valu
     return ok;
 }
 
+/* All queues commit to one Metal queue. Only a committed batch or a
+ * completed CPU signal satisfies a dependency. Wakeups can be spurious. */
+static HRESULT mad_wait_committed(struct mad_device *d, struct mad_fence *f, UINT64 value) {
+    ULONGLONG start = GetTickCount64();
+    HRESULT hr = S_OK;
+    EnterCriticalSection(&f->lock);
+    while ((UINT64)f->committed < value && f->value < value) {
+        ULONGLONG elapsed = GetTickCount64() - start;
+        if (d->device_lost || elapsed >= 5000) {
+            hr = DXGI_ERROR_DEVICE_REMOVED;
+            break;
+        }
+        InterlockedIncrement(&g_perf_qwait_sleeps);
+        if (!SleepConditionVariableCS(&f->cv, &f->lock, (DWORD)(5000 - elapsed)) &&
+            GetLastError() != ERROR_TIMEOUT) {
+            hr = DXGI_ERROR_DEVICE_REMOVED;
+            break;
+        }
+    }
+    LeaveCriticalSection(&f->lock);
+    if (FAILED(hr) && !InterlockedExchange(&d->device_lost, 1))
+        d3d12_log("[madeira-d3d12] Queue::Wait failed for fence %p value %llu after %llu ms; device removed\n",
+                  (void *)f, (unsigned long long)value, (unsigned long long)(GetTickCount64() - start));
+    return d->device_lost ? DXGI_ERROR_DEVICE_REMOVED : hr;
+}
+
 static HRESULT STDMETHODCALLTYPE queue_Wait(ID3D12CommandQueue *This, ID3D12Fence *fence, UINT64 value) {
     struct mad_fence *f = (struct mad_fence *)fence;
-    unsigned waited = 0;
-    static unsigned said;
+    struct mad_queue *q = (struct mad_queue *)This;
     if (!f) return E_INVALIDARG;
+    if (q->device->device_lost) return DXGI_ERROR_DEVICE_REMOVED;
     if (((struct mad_queue *)This)->sub_thread) {   /* ml1120: the worker waits for the signal's COMMIT, in FIFO order */
         struct mad_subjob *j = calloc(1, sizeof *j);
         if (j) {
@@ -11121,8 +11207,10 @@ static HRESULT STDMETHODCALLTYPE queue_Wait(ID3D12CommandQueue *This, ID3D12Fenc
             mad_sub_enqueue((struct mad_queue *)This, j);
             return S_OK;
         }
+        mad_queue_drain(q);
     }
-    mad_device_flush_all(((struct mad_queue *)This)->device);   /* ml884: the signal may sit in an open buffer */
+    EnterCriticalSection(&q->order_lock);
+    mad_device_flush_all(q->device);   /* ml884: the signal may sit in an open buffer */
     /* ml1061: Wait() is a GPU-timeline dependency, not a CPU wait. Every D3D queue
      * here feeds ONE Metal queue in commit order, so once the signalling batch has
      * been COMMITTED anything submitted afterwards already runs behind it. Only a
@@ -11141,41 +11229,18 @@ static HRESULT STDMETHODCALLTYPE queue_Wait(ID3D12CommandQueue *This, ID3D12Fenc
                 InterlockedIncrement(&g_vt_qw_early);
         }
     }
-    if ((UINT64)f->submitted >= value) {
-        /* madeira-bcd: fence-strict. "submitted" is set by queue_Signal BEFORE
-         * its batch is committed (mad_signal_run flushes after), so a Wait on
-         * another thread can see it, return, and commit its own batch first:
-         * the GPU then runs the waiting queue's work ahead of the signalling
-         * queue's. Strict mode waits for the commit itself. */
-        if (g_fence_strict && (UINT64)f->committed < value && f->value < value) {
-            LONG n = InterlockedIncrement(&g_sd_strict_waits);
-            while ((UINT64)f->committed < value && f->value < value && waited < 5000) { Sleep(1); waited++; }
-            if (n <= 8)
-                d3d12_log("[fence-strict] Queue::Wait for %llu: the Signal was asked for but its batch was not committed yet; "
-                          "waited %u ms for the commit (%ld so far)\n", (unsigned long long)value, waited, (long)n);
-        }
-        return S_OK;
-    }
-    while (waited < 5000) {
-        UINT64 v;
-        EnterCriticalSection(&f->lock);
-        v = f->value;
-        LeaveCriticalSection(&f->lock);
-        if (v >= value) return S_OK;
-        InterlockedIncrement(&g_perf_qwait_sleeps);   /* ml1109 */
-        Sleep(1);
-        waited++;
-    }
-    if (said++ < 4)
-        d3d12_log("[madeira-d3d12] Queue::Wait: fence %p never reached %llu in 5 s (at %llu); continuing\n",
-                  (void *)f, (unsigned long long)value, (unsigned long long)f->value);
-    return S_OK;
+    if (g_fence_strict && (UINT64)f->submitted >= value && (UINT64)f->committed < value)
+        InterlockedIncrement(&g_sd_strict_waits);
+    HRESULT hr = mad_wait_committed(q->device, f, value);
+    LeaveCriticalSection(&q->order_lock);
+    return hr;
 }
 
 static HRESULT mad_signal_run(struct mad_queue *q, ID3D12Fence *fence, UINT64 value);
 static HRESULT STDMETHODCALLTYPE queue_Signal(ID3D12CommandQueue *This, ID3D12Fence *fence, UINT64 value) {
     struct mad_queue *q = (struct mad_queue *)This;
     if (!fence) return E_INVALIDARG;
+    if (q->device->device_lost) return DXGI_ERROR_DEVICE_REMOVED;
     if (g_sd_state > 0 && g_qtrace) mad_qtrace("Signal", q, (const struct mad_fence *)fence, value, 0);   /* madeira-bcd */
     if (g_vt_on > 0) {   /* madeira-bcd vis-trace: the batch a Queue::Wait for this value needs committed (published by the exchange below) */
         struct mad_fence *sf = (struct mad_fence *)fence;
@@ -11194,8 +11259,12 @@ static HRESULT STDMETHODCALLTYPE queue_Signal(ID3D12CommandQueue *This, ID3D12Fe
             mad_sub_enqueue(q, j);
             return S_OK;
         }
+        mad_queue_drain(q);
     }
-    return mad_signal_run(q, fence, value);
+    EnterCriticalSection(&q->order_lock);
+    HRESULT hr = q->device->device_lost ? DXGI_ERROR_DEVICE_REMOVED : mad_signal_run(q, fence, value);
+    LeaveCriticalSection(&q->order_lock);
+    return hr;
 }
 MAD_X64_GRAPHICS_ENTRY HRESULT STDMETHODCALLTYPE
 mad_x64_Signal(ID3D12CommandQueue *This, ID3D12Fence *fence, UINT64 value) {
@@ -11236,14 +11305,9 @@ static HRESULT mad_signal_run(struct mad_queue *q, ID3D12Fence *fence, UINT64 va
 
 /* ---- ml1120: asynchronous submission ------------------------------------- */
 static int g_async_submit = -1;
-static CRITICAL_SECTION g_commit_lock; static CONDITION_VARIABLE g_commit_cv; static volatile LONG g_commit_ready;
 static int mad_async_on(void) {
     if (g_async_submit < 0) {
         g_async_submit = mad_cfg_int_pe("async-submit", 0) ? 1 : 0;
-        if (g_async_submit && !InterlockedExchange(&g_commit_ready, 2)) {
-            InitializeCriticalSection(&g_commit_lock); InitializeConditionVariable(&g_commit_cv);
-            InterlockedExchange(&g_commit_ready, 1);
-        }
         d3d12_log("[madeira-d3d12] ml1120 async-submit = %d (%s)\n", g_async_submit,
                   g_async_submit ? "ExecuteCommandLists/Signal/Wait are replayed by a per-queue worker, in order" : "replay on the calling thread");
     }
@@ -11251,34 +11315,12 @@ static int mad_async_on(void) {
 }
 /* Signal has reached Metal (its batch is committed): release queue Waits. */
 static void mad_fence_committed(struct mad_fence *f, UINT64 value) {
-    LONG64 cur;
-    do { cur = f->committed; } while ((UINT64)cur < value && InterlockedCompareExchange64(&f->committed, (LONG64)value, cur) != cur);
-    if (g_commit_ready == 1) {
-        EnterCriticalSection(&g_commit_lock);
-        WakeAllConditionVariable(&g_commit_cv);
-        LeaveCriticalSection(&g_commit_lock);
+    EnterCriticalSection(&f->lock);
+    if ((UINT64)f->committed < value) {
+        InterlockedExchange64(&f->committed, (LONG64)value);
+        WakeAllConditionVariable(&f->cv);
     }
-}
-/* A queue Wait on the worker: every D3D queue feeds one Metal queue in commit
- * order, so once the signalling batch is COMMITTED, anything this queue commits
- * afterwards runs behind it (the ml1061 argument, now per worker). Waiting for
- * the commit -- not for the whole other queue to drain -- is what keeps the
- * common direct<->compute ping-pong from deadlocking two workers. */
-static void mad_wait_committed(struct mad_fence *f, UINT64 value) {
-    LARGE_INTEGER t0, t1; DWORD waited = 0; static LONG said;
-    if ((UINT64)f->committed >= value || f->value >= value) return;
-    QueryPerformanceCounter(&t0);
-    EnterCriticalSection(&g_commit_lock);
-    while ((UINT64)f->committed < value && f->value < value && waited < 5000) {
-        SleepConditionVariableCS(&g_commit_cv, &g_commit_lock, 10);
-        waited += 10;
-    }
-    LeaveCriticalSection(&g_commit_lock);
-    QueryPerformanceCounter(&t1);
-    InterlockedExchangeAdd64(&g_perf_waitjob_ticks, t1.QuadPart - t0.QuadPart);
-    if (waited >= 5000 && InterlockedIncrement(&said) <= 4)
-        d3d12_log("[madeira-d3d12] ml1120 queue Wait: fence %p value %llu not committed within 5 s (committed %lld, value %llu); continuing\n",
-                  (void *)f, (unsigned long long)value, (long long)f->committed, (unsigned long long)f->value);
+    LeaveCriticalSection(&f->lock);
 }
 /* madeira-bcd: SWAPCHAIN MODE-SWITCH DIAGNOSTICS ([swap-diag]), the shared part;
  * the swapchain's own lines are beside the swapchain. Red Dead Redemption 2
@@ -11354,7 +11396,11 @@ static DWORD WINAPI mad_sub_worker(void *arg) {
         obj_handle_t pool;
         EnterCriticalSection(&q->sub_lock);
         while (!q->sub_head && !q->sub_quit) SleepConditionVariableCS(&q->sub_work, &q->sub_lock, INFINITE);
-        if (!q->sub_head) { LeaveCriticalSection(&q->sub_lock); return 0; }
+        if (!q->sub_head) {
+            LeaveCriticalSection(&q->sub_lock);
+            mad_queue_destroy(q);
+            return 0;
+        }
         j = q->sub_head; q->sub_head = j->next; if (!q->sub_head) q->sub_tail = NULL;
         q->sub_busy = 1;
         LeaveCriticalSection(&q->sub_lock);
@@ -11365,7 +11411,7 @@ static DWORD WINAPI mad_sub_worker(void *arg) {
         switch (j->kind) {
         case MAD_SUB_ECL: {
             UINT i;
-            mad_ecl_run((ID3D12CommandQueue *)q, j->count, (ID3D12CommandList *const *)j->lists);
+            if (!q->device->device_lost) mad_ecl_run((ID3D12CommandQueue *)q, j->count, (ID3D12CommandList *const *)j->lists);
             for (i = 0; i < j->count; i++) {
                 InterlockedDecrement(&j->lists[i]->inflight);
                 list_Release((ID3D12GraphicsCommandList *)j->lists[i]);
@@ -11373,16 +11419,24 @@ static DWORD WINAPI mad_sub_worker(void *arg) {
             break;
         }
         case MAD_SUB_SIGNAL:
-            mad_signal_run(q, j->fence, j->value);
+            if (!q->device->device_lost) mad_signal_run(q, j->fence, j->value);
             ID3D12Fence_Release(j->fence);
             break;
         case MAD_SUB_WAIT:
-            mad_device_flush_all(q->device);   /* as queue_Wait did: a CPU-side or other-path signal may sit in an open buffer */
-            mad_wait_committed((struct mad_fence *)j->fence, j->value);
+            if (!q->device->device_lost) {
+                LARGE_INTEGER start, end;
+                mad_device_flush_all(q->device);
+                QueryPerformanceCounter(&start);
+                /* On failure the device is removed. Drain remaining jobs for
+                 * their references and throttle counters only. */
+                mad_wait_committed(q->device, (struct mad_fence *)j->fence, j->value);
+                QueryPerformanceCounter(&end);
+                InterlockedExchangeAdd64(&g_perf_waitjob_ticks, end.QuadPart - start.QuadPart);
+            }
             ID3D12Fence_Release(j->fence);
             break;
         case MAD_SUB_PRESENT:   /* ml1121 */
-            mad_present_run(j->swap, j->index);
+            if (!q->device->device_lost) mad_present_run(j->swap, j->index);
             EnterCriticalSection(&q->sub_lock);
             q->sub_presents--;
             WakeAllConditionVariable(&q->sub_presented);
@@ -12009,54 +12063,55 @@ static ULONG STDMETHODCALLTYPE device_Release(ID3D12Device *This) {
     struct mad_device *d = (struct mad_device *)This;
     LONG n = InterlockedDecrement(&d->refs);
     if (n == 0) { mad_pd_purge(This);   /* ml1143 */
-        /* ml1064: the fence worker holds a raw pointer to this device (ph-rdr31
-         * re-created the device on the way back to the menu and destroyed the old
-         * one under a live worker). Drain it before anything is freed. */
+        /* Transfer the final ownership under the same lock as the worker's
+         * empty check. A stalled GPU keeps its state alive until both FIFOs
+         * drain. Never join a worker from a Release on that worker itself. */
         if (d->fence_thread) {
-            InterlockedExchange(&d->fence_quit, 1);
+            EnterCriticalSection(&d->fence_lock);
+            d->fence_quit = 1;
             SetEvent(d->fence_wake);
-            WaitForSingleObject(d->fence_thread, 10000);
-            CloseHandle(d->fence_thread); CloseHandle(d->fence_wake);
-            d->fence_thread = NULL;
+            LeaveCriticalSection(&d->fence_lock);
+        } else {
+            mad_device_destroy(d);
         }
-        if (d->retire_thread) {   /* fence-early: after the fence worker, which feeds it; it drains the ring first */
-            InterlockedExchange(&d->retire_quit, 1);
-            SetEvent(d->retire_wake);
-            WaitForSingleObject(d->retire_thread, 10000);
-            CloseHandle(d->retire_thread); CloseHandle(d->retire_wake);
-            d->retire_thread = NULL;
-        }
-        {   /* ml1072: the runtime's texture heaps die with the device */
-            unsigned k;
-            if (g_hp_dev == d) g_hp_dev = NULL;
-            for (k = 0; k < d->ntheaps; k++) { if (d->theaps[k].heap) NSObject_release(d->theaps[k].heap); free(d->theaps[k].fl); }
-            mad_mheap_reclaim(d, 1); free(d->mhret);   /* ml1148 */
-            for (k = 0; k < d->nfillpat; k++) if (d->fillpat[k].buf) NSObject_release(d->fillpat[k].buf);   /* ml1151 */
-            if (d->k_ring) NSObject_release(d->k_ring);          /* madeira-bcd: helper kernels */
-            if (d->k_tind_pso) NSObject_release(d->k_tind_pso);
-            if (d->k_probe_pso) NSObject_release(d->k_probe_pso);
-            if (d->k_lib) NSObject_release(d->k_lib);
-            if (d->ds_scratch) NSObject_release(d->ds_scratch);   /* exec_copy_aspect */
-            free(d->theaps); free(d->hret);
-            DeleteCriticalSection(&d->heap_lock);
-        }
-        /* Only after the heap reclaim above, which reads the GPU timeline
-         * through it (mad_gpu_completed). Released first, a device created and
-         * dropped straight away (Ghost of Tsushima's adapter probe) sent
-         * signaledValue to a freed MTLSharedEvent. */
-        if (d->gpu_event) { NSObject_release(d->gpu_event); d->gpu_event = 0; }
-        DeleteCriticalSection(&d->fence_lock); DeleteCriticalSection(&d->ring_lock);
-        free(d->fence_jobs); free(d->ring_pool); free(d->ring_retired);
-        /* These were retained on creation and were previously leaked. */
-        if (d->dsso) NSObject_release(d->dsso);
-        if (d->mtl_queue) NSObject_release(d->mtl_queue);
-        if (d->mtl_device) NSObject_release(d->mtl_device);
-        DeleteCriticalSection(&d->live_lock);
-        DeleteCriticalSection(&d->view_lock); free(d->vmap);
-        d3d12_log("[madeira-d3d12] destroyed %s\n", d->name);
-        free(d);
     }
     return (ULONG)n;
+}
+
+static void mad_device_destroy(struct mad_device *d) {
+    if (d->fence_thread) CloseHandle(d->fence_thread);
+    if (d->fence_wake) CloseHandle(d->fence_wake);
+    if (d->retire_thread) CloseHandle(d->retire_thread);
+    if (d->retire_wake) CloseHandle(d->retire_wake);
+    {   /* ml1072: the runtime's texture heaps die with the device */
+        unsigned k;
+        if (g_hp_dev == d) g_hp_dev = NULL;
+        for (k = 0; k < d->ntheaps; k++) { if (d->theaps[k].heap) NSObject_release(d->theaps[k].heap); free(d->theaps[k].fl); }
+        mad_mheap_reclaim(d, 1); free(d->mhret);   /* ml1148 */
+        for (k = 0; k < d->nfillpat; k++) if (d->fillpat[k].buf) NSObject_release(d->fillpat[k].buf);   /* ml1151 */
+        if (d->k_ring) NSObject_release(d->k_ring);          /* madeira-bcd: helper kernels */
+        if (d->k_tind_pso) NSObject_release(d->k_tind_pso);
+        if (d->k_probe_pso) NSObject_release(d->k_probe_pso);
+        if (d->k_lib) NSObject_release(d->k_lib);
+        if (d->ds_scratch) NSObject_release(d->ds_scratch);   /* exec_copy_aspect */
+        free(d->theaps); free(d->hret);
+        DeleteCriticalSection(&d->heap_lock);
+    }
+    /* Only after the heap reclaim above, which reads the GPU timeline
+     * through it (mad_gpu_completed). Released first, a device created and
+     * dropped straight away (Ghost of Tsushima's adapter probe) sent
+     * signaledValue to a freed MTLSharedEvent. */
+    if (d->gpu_event) { NSObject_release(d->gpu_event); d->gpu_event = 0; }
+    DeleteCriticalSection(&d->fence_lock); DeleteCriticalSection(&d->ring_lock);
+    free(d->fence_jobs); free(d->ring_pool); free(d->ring_retired);
+    /* These were retained on creation and were previously leaked. */
+    if (d->dsso) NSObject_release(d->dsso);
+    if (d->mtl_queue) NSObject_release(d->mtl_queue);
+    if (d->mtl_device) NSObject_release(d->mtl_device);
+    DeleteCriticalSection(&d->live_lock);
+    DeleteCriticalSection(&d->view_lock); free(d->vmap);
+    d3d12_log("[madeira-d3d12] destroyed %s\n", d->name);
+    free(d);
 }
 
 static HRESULT STDMETHODCALLTYPE device_CreateCommandQueue(ID3D12Device *This,
@@ -12072,6 +12127,7 @@ static HRESULT STDMETHODCALLTYPE device_CreateCommandQueue(ID3D12Device *This,
     if (!q) return E_OUTOFMEMORY;
     q->type = desc->Type;
     q->vtbl = &g_queue_vtbl; q->refs = 1; q->iid = &IID_ID3D12CommandQueue; q->name = "CommandQueue";
+    InitializeCriticalSection(&q->order_lock);
     InitializeCriticalSection(&q->submit_lock);   /* ml1021 */
     if (mad_async_on()) {   /* ml1120 */
         InitializeCriticalSection(&q->sub_lock);
@@ -12087,6 +12143,7 @@ static HRESULT STDMETHODCALLTYPE device_CreateCommandQueue(ID3D12Device *This,
                       "races a list being encoded)\n");
     }
     q->device = (struct mad_device *)This;
+    device_AddRef(This);   /* queue and submission worker own their device */
     {
         struct mad_device *d = (struct mad_device *)This;
         EnterCriticalSection(&d->live_lock);
@@ -21928,6 +21985,7 @@ static HRESULT swap_Present_inner(IDXGISwapChain4 *T, UINT sync, UINT flags) {
     struct mad_swapchain *s = (struct mad_swapchain *)T;
     struct mad_queue *q = s->queue;
     (void)sync;
+    if (q && q->device->device_lost) return DXGI_ERROR_DEVICE_REMOVED;
     if (flags & DXGI_PRESENT_TEST) return S_OK;
     if (!s->nbuf) return DXGI_ERROR_INVALID_CALL;
     if (q && q->sub_thread) {   /* ml1121: queue the present behind this frame's lists and return */
@@ -21938,13 +21996,18 @@ static HRESULT swap_Present_inner(IDXGISwapChain4 *T, UINT sync, UINT flags) {
             EnterCriticalSection(&q->sub_lock); q->sub_presents++; LeaveCriticalSection(&q->sub_lock);
             mad_sub_enqueue(q, j);
             mad_present_throttle(q);
-            return S_OK;
+            return q->device->device_lost ? DXGI_ERROR_DEVICE_REMOVED : S_OK;
         }
         mad_queue_drain(q);
     }
-    mad_present_run(s, s->index);
-    s->index = (s->index + 1) % s->nbuf;
-    return S_OK;
+    if (q) EnterCriticalSection(&q->order_lock);
+    HRESULT hr = q && q->device->device_lost ? DXGI_ERROR_DEVICE_REMOVED : S_OK;
+    if (SUCCEEDED(hr)) {
+        mad_present_run(s, s->index);
+        s->index = (s->index + 1) % s->nbuf;
+    }
+    if (q) LeaveCriticalSection(&q->order_lock);
+    return hr;
 }
 /* ml1121: the Metal half of Present; runs on the queue's worker (async) or on the caller. */
 static void mad_mheap_reclaim(struct mad_device *d, int all);

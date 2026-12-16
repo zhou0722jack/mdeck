@@ -723,10 +723,12 @@ static id<CAMetalDrawable> materializeOffscreenToReal(id<MTLCommandBuffer> cb, M
         real.texture.width == srcTex.width && real.texture.height == srcTex.height &&
         real.texture.pixelFormat == srcTex.pixelFormat) {
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        if (!blit) return nil;
         [blit copyFromTexture:srcTex toTexture:real.texture];
         [blit endEncoding];
+        return real;
     }
-    return real;
+    return nil;
 }
 
 id<CAMetalDrawable> madeira_fg_acquire_offscreen_drawable(CAMetalLayer *layer) {
@@ -1178,6 +1180,8 @@ static void releaseScalerResources(MadeiraFGState *s) {
 }
 
 static pthread_mutex_t g_fg_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_display_commit_mu = PTHREAD_MUTEX_INITIALIZER;
+static atomic_bool g_uncapped;
 static MadeiraFGState *g_fg;
 // Fallbacks can run after a failed g_fg_mu trylock; use their own cache lock.
 static pthread_mutex_t g_fallback_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -1355,11 +1359,11 @@ int madeira_fg_is_vt_supported(void) {
 void madeira_fg_set_panel_hz(int hz) {
     atomic_store(&g_panel, hz >= 30 && hz <= 240 ? hz : 60);
 }
-void madeira_fg_release_memory(void) {
+static void releaseFrameGen(enum cs2_fg_event reason) {
     MadeiraFGState *old = nil;
     pthread_mutex_lock(&g_fg_mu);
     old = g_fg;
-    noteFG(old, CS2_RELEASE_MEMORY);
+    noteFG(old, reason);
     g_fg = nil;
     atomic_fetch_add(&g_epoch, 1);
     atomic_store(&g_pending_reset_history, 0);
@@ -1378,6 +1382,19 @@ void madeira_fg_release_memory(void) {
     if (old)
         dprintf(STDERR_FILENO, "[framegen] released GPU textures (memory pressure / idle)\n");
 }
+void madeira_fg_release_memory(void) {
+    releaseFrameGen(CS2_RELEASE_MEMORY);
+}
+
+// DXMT calls this before publishing a new mode. Serialize only the final
+// display submission, never nextDrawable or encoding, with this transition.
+void madeira_fg_set_vsync_mode(int mode) {
+    pthread_mutex_lock(&g_display_commit_mu);
+    bool wasUncapped = atomic_exchange(&g_uncapped, mode == 2);
+    pthread_mutex_unlock(&g_display_commit_mu);
+    if (mode == 2 && !wasUncapped) releaseFrameGen(CS2_RELEASE_MODE);
+}
+
 static _Atomic int g_fg_thermal_state = 0;
 
 static const char *fgThermalName(int state) {
@@ -2240,6 +2257,21 @@ static id<CAMetalDrawable> acquireAdaptiveDrawable(MadeiraFGState *state, double
     return dispDrawable;
 }
 
+static BOOL commitDisplay(MadeiraFGState *state, id<MTLCommandBuffer> cb,
+                          id<CAMetalDrawable> drawable, double targetTime) {
+    pthread_mutex_lock(&g_display_commit_mu);
+    BOOL active = !atomic_load(&g_uncapped) && state->epoch == atomic_load(&g_epoch);
+    if (active) {
+        if (targetTime > 0 && targetTime > CACurrentMediaTime() + 0.001)
+            [cb presentDrawable:drawable atTime:targetTime];
+        else
+            [cb presentDrawable:drawable];
+        [cb commit];
+    }
+    pthread_mutex_unlock(&g_display_commit_mu);
+    return active;
+}
+
 // Mode 4 DisplayLink tick: never touches the ANE. Shows the pre-synthesized ANE midpoint
 // when it is ready for the sampled pair, otherwise the nearest real frame. Each distinct
 // frame is encoded once (repeat ticks are skipped, so MetalFX never re-runs on a held frame).
@@ -2442,8 +2474,11 @@ static void renderAdaptiveTickVT(MadeiraFGState *state, double sampleNow) {
         atomic_fetch_sub_explicit(&state->dispGpuInFlight, 1, memory_order_acq_rel);
         releaseReaders();
     }];
-    [dispCb presentDrawable:dispDrawable];
-    [dispCb commit];
+    if (!commitDisplay(state, dispCb, dispDrawable, 0)) {
+        atomic_fetch_sub_explicit(&state->dispGpuInFlight, 1, memory_order_acq_rel);
+        releaseReaders();
+        return;
+    }
     atomic_fetch_add_explicit(&g_hud_fg_presented, 1, memory_order_relaxed);
     if (useMid) {
         atomic_fetch_add_explicit(&state->vtMidShown, 1, memory_order_relaxed);
@@ -2627,8 +2662,11 @@ static void renderAdaptiveTickMfx(MadeiraFGState *state, double sampleNow) {
         atomic_fetch_sub_explicit(&state->dispGpuInFlight, 1, memory_order_acq_rel);
         releaseReaders();
     }];
-    [dispCb presentDrawable:dispDrawable];
-    [dispCb commit];
+    if (!commitDisplay(state, dispCb, dispDrawable, 0)) {
+        atomic_fetch_sub_explicit(&state->dispGpuInFlight, 1, memory_order_acq_rel);
+        releaseReaders();
+        return;
+    }
     atomic_fetch_add_explicit(&g_hud_fg_presented, 1, memory_order_relaxed);
     if (useMid) {
         atomic_fetch_add_explicit(&state->mfxMidShown, 1, memory_order_relaxed);
@@ -2869,8 +2907,11 @@ static void renderAdaptiveTick(MadeiraFGState *state, double sampleNow) {
         atomic_fetch_sub_explicit(&state->dispGpuInFlight, 1, memory_order_acq_rel);
         releaseReaders();
     }];
-    [dispCb presentDrawable:dispDrawable];
-    [dispCb commit];
+    if (!commitDisplay(state, dispCb, dispDrawable, 0)) {
+        atomic_fetch_sub_explicit(&state->dispGpuInFlight, 1, memory_order_acq_rel);
+        releaseReaders();
+        return;
+    }
     atomic_fetch_add_explicit(&g_hud_fg_presented, 1, memory_order_relaxed);
     if (!direct) atomic_fetch_add_explicit(&g_hud_fg_generated, 1, memory_order_relaxed);
     pthread_mutex_lock(&state->adaptMu);
@@ -3951,10 +3992,11 @@ static int presentVT2xLocked(MadeiraFGState *s, id<MTLCommandBuffer> cb, id<CAMe
                     [realCb addCompletedHandler:^(__unused id<MTLCommandBuffer> finished) {
                         atomic_fetch_sub_explicit(&state->vtSlotUse[hni], 1, memory_order_acq_rel);
                     }];
-                    double nowR = CACurrentMediaTime();
-                    if (tReal <= nowR + 0.001) [realCb presentDrawable:realDrawable];
-                    else [realCb presentDrawable:realDrawable atTime:tReal];
-                    [realCb commit];
+                    if (!commitDisplay(state, realCb, realDrawable, tReal)) {
+                        atomic_fetch_sub_explicit(&state->vtSlotUse[hni], 1, memory_order_acq_rel);
+                        atomic_fetch_add(&state->realDropped, 1);
+                        return;
+                    }
                     atomic_fetch_add(&state->realPresented, 1);
                     atomic_fetch_add_explicit(&g_hud_fg_presented, 1, memory_order_relaxed);
                 }});
@@ -4288,10 +4330,10 @@ static int presentLocked(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable,
                         [rBlit copyFromTexture:realTex toTexture:realDrawable.texture];
                         [rBlit endEncoding];
                     }
-                    double nowR = CACurrentMediaTime();
-                    if (tReal <= nowR + 0.001) [realCb presentDrawable:realDrawable];
-                    else [realCb presentDrawable:realDrawable atTime:tReal];
-                    [realCb commit];
+                    if (!commitDisplay(state, realCb, realDrawable, tReal)) {
+                        atomic_fetch_add(&state->realDropped, 1);
+                        return;
+                    }
                     atomic_fetch_add(&state->realPresented, 1);
                     atomic_fetch_add_explicit(&g_hud_fg_presented, 1, memory_order_relaxed);
                 }});
@@ -4348,7 +4390,8 @@ static int presentLocked(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable,
 static int finishDeferredFallback(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable,
                                    MadeiraFGOffscreenDrawable *offscreen,
                                    const MadeiraFSRDeferredUpscale *def) {
-    if (def && madeira_fsr_encode_to_output) {
+    if (def) {
+        if (!madeira_fsr_encode_to_output) return -1;
         // Upscale the guest image directly. The offscreen output was deliberately
         // left empty by the deferred handoff, so copying it would show black.
         id<CAMetalDrawable> real = offscreen ? realNextDrawable(offscreen->_layer) : drawable;
@@ -4366,11 +4409,12 @@ static int finishDeferredFallback(id<MTLCommandBuffer> cb, id<CAMetalDrawable> d
             int encoded = madeira_fsr_encode_to_output(cb.device, cb, def->srcTex, real.texture,
                 def->inW, def->inH, dstW, dstH, def->flipY, def->waitFence, &fallbackScaler);
             pthread_mutex_unlock(&g_fallback_mu);
-            if (encoded && offscreen) {
+            if (!encoded) return -1;
+            if (offscreen) {
                 [cb presentDrawable:real];
                 atomic_fetch_add_explicit(&g_hud_fg_presented, 1, memory_order_relaxed);
             }
-        }
+        } else return -1;
         return offscreen ? 1 : 0;
     }
     if (offscreen) {
@@ -4378,8 +4422,9 @@ static int finishDeferredFallback(id<MTLCommandBuffer> cb, id<CAMetalDrawable> d
         if (real) {
             [cb presentDrawable:real];
             atomic_fetch_add_explicit(&g_hud_fg_presented, 1, memory_order_relaxed);
+            return 1;
         }
-        return 1;
+        return -1;
     }
     return 0;
 }
@@ -4391,6 +4436,7 @@ int madeira_fg_hook_present(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawabl
         [drawable isKindOfClass:[MadeiraFGOffscreenDrawable class]] ? (MadeiraFGOffscreenDrawable *)drawable : nil;
     MadeiraFSRDeferredUpscale def = {0};
     BOOL hasDeferred = madeira_fsr_take_deferred && madeira_fsr_take_deferred(cb, &def);
+    if (!offscreen && !hasDeferred && (atomic_load(&g_uncapped) || !madeira_fg_hook_enabled())) return 0;
     if (offscreen) {
         attachOffscreenRelease(cb, offscreen);
         pthread_mutex_lock(&g_fg_mu);
@@ -4410,9 +4456,10 @@ int madeira_fg_hook_present(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawabl
             atomic_fetch_add(&g_epoch, 1);
             atomic_store(&g_pending_reset_history, 0);
         }
-    } else if (mode == 2) {
+    } else if (mode == 2 || atomic_load(&g_uncapped)) {
+        releaseEvent = CS2_RELEASE_MODE;
         atomic_store_explicit(&g_hud_fg_engine, MADEIRA_FG_ENGINE_BYPASS, memory_order_relaxed);
-        if (g_fg && CACurrentMediaTime() - g_fg->lastGen > 10.0) {
+        if (g_fg) {
             released = g_fg;
             g_fg = nil;
             atomic_fetch_add(&g_epoch, 1);
@@ -4451,7 +4498,7 @@ int madeira_fg_hook_present(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawabl
     // Adaptive couldn't consume it (e.g. concurrent live toggle / mode change).
     if (!result)
         result = finishDeferredFallback(cb, drawable, offscreen, hasDeferred ? &def : NULL);
-    if (result)
+    if (result > 0)
         atomic_fetch_add_explicit(&g_hud_fg_hijacked, 1, memory_order_relaxed);
     return result;
 }

@@ -30,6 +30,7 @@ int madeira_get_vsync_locked(void) { return testVsync; }
 @property (nonatomic, strong) id<MTLDrawable> presented;
 @property (nonatomic) int blits;
 @property (nonatomic) int computes;
+@property (nonatomic) BOOL failCompute;
 @end
 @implementation HandoffCommandBuffer
 - (id)forwardingTargetForSelector:(SEL)selector { (void)selector; return self.metal; }
@@ -43,6 +44,7 @@ int madeira_get_vsync_locked(void) { return testVsync; }
 }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder {
     self.computes++;
+    if (self.failCompute) return nil;
     return [self.metal computeCommandEncoder];
 }
 @end
@@ -142,6 +144,29 @@ static void fallbackTest(id<MTLTexture> src, int branch, BOOL offscreen) {
     MadeiraFSRDeferredUpscale missing = {0};
     assert(!madeira_fsr_take_deferred((id)cb, &missing));
 }
+static void failedFallbackTest(id<MTLTexture> src) {
+    madeira_fg_reset_session();
+    madeira_fg_set_live_enabled(0);
+    HandoffLayer *layer = testLayer(8, 8);
+    for (int i = 0; i < 3; i++) {
+        HandoffCommandBuffer *cb = commandBuffer();
+        cb.failCompute = YES;
+        madeira_fsr_defer_for_cb((id)cb, src, nil, 4, 4, 8, 8, 0);
+        if (!i) {
+            assert(!madeira_fsr_unwrap_and_encode((id)cb, layer.output));
+        } else {
+            MadeiraFGOffscreenDrawable *off = [MadeiraFGOffscreenDrawable new];
+            off->_layer = layer;
+            off->_tex = sharedTexture(8, 8);
+            if (i == 2) layer.output = nil;
+            assert(madeira_fg_hook_present((id)cb, (id)off, 2, 120) < 0);
+        }
+        assert(!cb.presented && !madeira_fsr_has_deferred((id)cb));
+        assert(!atomic_load(&g_hud_fg_hijacked) && !atomic_load(&g_hud_fg_presented));
+        finishTest(cb);
+    }
+}
+
 static void zeroCopyTest(void) {
     madeira_fg_reset_session();
     madeira_fg_set_live_enabled(2);
@@ -482,6 +507,7 @@ int main(void) { @autoreleasepool {
     fallbackTest(src, 0, YES);
     fallbackTest(src, 1, YES);
     printf("deferred fallback: disabled, uncapped, trylock, frame 1, offscreen direct upscale exact-pixels PASS\n");
+    failedFallbackTest(src);
     zeroCopyTest();
     deferredSkipTest();
     flowFailureTest();

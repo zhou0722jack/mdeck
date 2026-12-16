@@ -1,14 +1,35 @@
 diff --git a/dlls/ntdll/signal_arm64ec.c b/dlls/ntdll/signal_arm64ec.c
-index 9ed09f7e4d2..cdbf5a05a22 100644
+index 9ed09f7..5de2c4d 100644
 --- a/dlls/ntdll/signal_arm64ec.c
 +++ b/dlls/ntdll/signal_arm64ec.c
-@@ -3957,6 +3957,30 @@ static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD
+@@ -65,6 +65,7 @@ static void     (WINAPI *pNotifyUnmapViewOfSection)(void*,BOOL,NTSTATUS);
+ static NTSTATUS (WINAPI *pProcessInit)(void);
+ static void     (WINAPI *pProcessTerm)(HANDLE,BOOL,NTSTATUS);
+ static void     (WINAPI *pResetToConsistentState)(EXCEPTION_RECORD*,CONTEXT*,ARM64_NT_CONTEXT*);
++static const unsigned int *cs2_dispatch_pid;
+ static NTSTATUS (WINAPI *pThreadInit)(void);
+ static void     (WINAPI *pThreadTerm)(HANDLE,LONG);
+ static void     (WINAPI *pUpdateProcessorInformation)(SYSTEM_CPU_INFORMATION*);
+@@ -606,6 +607,10 @@ NTSTATUS arm64ec_process_init_dispatchers( HMODULE module )
+ {
+     CHPEV2_PROCESS_INFO *info = (CHPEV2_PROCESS_INFO *)(RtlGetCurrentPeb() + 1);
+     const IMAGE_ARM64EC_METADATA *metadata = arm64ec_get_module_metadata( module );
++    const unsigned int *gate = NULL;
++
++    if (!WINE_UNIX_CALL( unix_ios_cs2_av_gate, &gate ))
++        __atomic_store_n( &cs2_dispatch_pid, gate, __ATOMIC_RELEASE );
+
+     /* Stash arm64x_check_call's address in PEB.WerRegistrationData (unused
+      * on iOS) BEFORE pProcessInit runs, so ntdll-unix's SEGV handler can
+@@ -3957,6 +3962,32 @@ static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD
                   (void *)(ULONG_PTR)context->AMD64_Context.Rip, (void *)(ULONG_PTR)context->AMD64_Context.Rsp,
                   (void *)(ULONG_PTR)arm_ctx->Pc );
      }
 +    /* CS2 crash diag: only reached when FEX returns (reconstructed guest RIP on
 +     * rethrow, or pass-through). Does not alter rec/context or dispatch. */
-+    if (rec->ExceptionCode == STATUS_ACCESS_VIOLATION)
++    const unsigned int *gate = __atomic_load_n( &cs2_dispatch_pid, __ATOMIC_ACQUIRE );
++    if (rec->ExceptionCode == STATUS_ACCESS_VIOLATION && gate &&
++        __atomic_load_n( gate, __ATOMIC_ACQUIRE ) == HandleToULong( NtCurrentTeb()->ClientId.UniqueProcess ))
 +    {
 +        struct ios_cs2_av_note_params note;
 +        memset( &note, 0, sizeof(note) );
@@ -34,14 +55,15 @@ index 9ed09f7e4d2..cdbf5a05a22 100644
      /* iOS-Madeira ml409 (#66): the fatal [bogus-ctx] walks a context whose Rsp
       * high dword became exactly 1 and whose Rip/Rbp/R12 turned into FEX-band
 diff --git a/dlls/ntdll/unixlib.h b/dlls/ntdll/unixlib.h
-index 6641dddbefa..2e78d4cc959 100644
+index 6641ddd..1741e08 100644
 --- a/dlls/ntdll/unixlib.h
 +++ b/dlls/ntdll/unixlib.h
-@@ -162,6 +162,30 @@ enum ntdll_unix_funcs
+@@ -162,6 +162,31 @@ enum ntdll_unix_funcs
      unix_ios_mono_bridge_ptr,   /* ml648 — APPEND ONLY: inserting renumbers every later ordinal */
      unix_ios_get_fex_arena,     /* ml800 — APPEND ONLY */
      unix_ios_sync_pe_write,     /* append only: sync loader TLS index into JIT copy */
 +    unix_ios_cs2_av_note,       /* append only: CS2 crash diag after FEX reconstruct */
++    unix_ios_cs2_av_gate,       /* append only: address of the active diagnostic PID */
 +};
 +
 +/* CS2 crash diag: reconstructed guest AV from prepare_exception_arm64ec.
@@ -66,5 +88,5 @@ index 6641dddbefa..2e78d4cc959 100644
 +    unsigned long long rcx;       /* guest RCX (expected == RDX+1) */
 +    unsigned long long r9;        /* guest R9 (expected == R10) */
  };
- 
+
  extern unixlib_handle_t __wine_unixlib_handle;

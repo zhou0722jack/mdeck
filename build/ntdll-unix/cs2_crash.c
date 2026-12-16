@@ -17,6 +17,15 @@ _Static_assert(ATOMIC_INT_LOCK_FREE == 2 && ATOMIC_LLONG_LOCK_FREE == 2 &&
                ATOMIC_POINTER_LOCK_FREE == 2, "CS2 events require lock-free atomics");
 
 uint64_t cs2_armed;
+/* A stable, process-lifetime hint for PE. The Unix handler still validates
+ * the session, thread and process, even if a transition races this load. */
+static unsigned dispatch_pid;
+
+int unixcall_ios_cs2_av_gate(void *args) {
+    if (!args) return (int)0xC000000Du;
+    *(const unsigned **)args = &dispatch_pid;
+    return 0;
+}
 /* Reserve keys in the safe launch path. Darwin may provision C TLS on
  * first access, including on an unrelated thread writing a Wine error. */
 static pthread_key_t ticket_key, tid_key;
@@ -263,6 +272,7 @@ static void classify_thread_name(const char *name, unsigned char *role_out, unsi
 
 void cs2_arm(uint64_t token) {
     __atomic_store_n(&cs2_armed, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&dispatch_pid, 0, __ATOMIC_RELEASE);
     atomic_store(&current, NULL);
     if (!token) return;
     if (!keys_ready) {
@@ -325,6 +335,7 @@ void cs2_bind(uint64_t token, void *owner, unsigned pid, unsigned tid) {
         SET(b->c.last_start, tid);
         SET(b->c.start_ns, CS2_CLOCK());
         atomic_store(&b->pid, pid);
+        __atomic_store_n(&dispatch_pid, pid, __ATOMIC_RELEASE);
     }
     done(b);
 }
@@ -397,7 +408,7 @@ void cs2_end_child(uint64_t token, void *owner, unsigned status) {
                 struct cs2_fault tmp;
                 if (!seqlock_read_fault(&b->user_av[i].seq, &b->user_av[i].f, &tmp)) continue;
                 if (tmp.source == CS_USER_DISPATCH && tmp.diag.valid &&
-                    tmp.ns <= ens && ens - tmp.ns <= 15000000000ull) {
+                    tmp.ns <= ens && ens - tmp.ns <= CS2_AV_WINDOW_NS) {
                     if (!found || tmp.ns > best.ns) { best = tmp; found = 1; }
                 }
             }
@@ -449,7 +460,7 @@ void cs2_terminate(unsigned status) {
         if (status == 0xc0000005u && !atomic_load(&b->ready)) {
             struct cs2_fault cand;
             if (find_user_av(b, tid, &cand) && cand.ns <= tns &&
-                tns - cand.ns <= 15000000000ull) {
+                tns - cand.ns <= CS2_AV_WINDOW_NS) {
                 if (INC(b->c.faults) == 1) {
                     if (cand.role == CS_ROLE_UNKNOWN || cand.role == CS_ROLE_WORKER) {
                         cand.role = trole;
@@ -583,42 +594,41 @@ void cs2_vm_note(unsigned kind, unsigned sub, uintptr_t base, size_t size, void 
  * same-(tid,site,access) refinement. */
 static struct cs2_user_av_slot *upsert_user_av(struct bank *b, unsigned tid, struct cs2_site candidate,
                                                unsigned access, unsigned char low_addr) {
-    struct cs2_user_av_slot *chosen = NULL;
-    struct cs2_user_av_slot *empty = NULL;
-    struct cs2_user_av_slot *evict_plain = NULL;
-    struct cs2_user_av_slot *evict_any = NULL;
-    uint64_t oldest_plain = UINT64_MAX, oldest_any = UINT64_MAX;
-    uint64_t now = CS2_CLOCK();
-
-    for (unsigned i = 0; i < CS2_USER_AV_SLOTS; i++) {
-        struct cs2_fault tmp;
-        if (!seqlock_read_fault(&b->user_av[i].seq, &b->user_av[i].f, &tmp)) continue;
-        if (tmp.tid == tid && tmp.source == CS_USER_DISPATCH) {
-            chosen = &b->user_av[i];
-            break;
-        }
-        if (tmp.tid == 0 && !empty) {
-            empty = &b->user_av[i];
-        } else if (tmp.tid != 0) {
-            if (!tmp.diag.valid && tmp.ns < oldest_plain) {
-                oldest_plain = tmp.ns;
-                evict_plain = &b->user_av[i];
-            }
-            if (tmp.ns < oldest_any) {
-                oldest_any = tmp.ns;
-                evict_any = &b->user_av[i];
-            }
-        }
-    }
-    if (!chosen) chosen = empty ? empty : (evict_plain ? evict_plain : evict_any);
-    if (!chosen) return NULL;
-
     unsigned char role = CS_ROLE_UNKNOWN, role_idx = 0xFF;
     thread_role_get(b, tid, &role, &role_idx);
 
-    seqlock_begin(&chosen->seq);
+    struct cs2_user_av_slot *chosen = NULL;
+    for (unsigned attempt = 0; attempt < CS2_USER_AV_SLOTS; attempt++) {
+        unsigned version = 0, best = 0;
+        uint64_t oldest = UINT64_MAX;
+        chosen = NULL;
+        for (unsigned i = 0; i < CS2_USER_AV_SLOTS; i++) {
+            struct cs2_user_av_slot *slot = &b->user_av[i];
+            struct cs2_fault tmp;
+            unsigned seq = atomic_load_explicit(&slot->seq, memory_order_acquire);
+            if ((seq & 1u) || !seqlock_read_fault(&slot->seq, &slot->f, &tmp)) continue;
+            unsigned rank = tmp.tid == tid ? 4 : !tmp.tid ? 3 : !tmp.diag.valid ? 2 : 1;
+            if (rank > best || (rank == best && tmp.ns < oldest)) {
+                best = rank;
+                oldest = tmp.ns;
+                chosen = slot;
+                version = seq;
+                if (rank == 4) break;
+            }
+        }
+        if (!chosen) continue;
+        /* Lock only the exact revision we selected, including when evicting.
+         * A concurrent claim or probe update requires a fresh scan. */
+        if (atomic_compare_exchange_strong_explicit(&chosen->seq, &version, version + 1u,
+                memory_order_acquire, memory_order_relaxed)) break;
+        chosen = NULL;
+    }
+    if (!chosen) return NULL;
+    uint64_t now = CS2_CLOCK();
     if (chosen->f.tid == tid && chosen->f.source == CS_USER_DISPATCH) {
-        if (site_eq(chosen->f.site, candidate) && chosen->f.access == access) {
+        if (site_eq(chosen->f.site, candidate) && chosen->f.access == access &&
+            now >= chosen->f.ns && now - chosen->f.ns <= CS2_AV_WINDOW_NS) {
+            chosen->f.ns = now;
             /* Same fault re-reported (T0 -> Mach -> T1 -> call_user): preserve probe! */
             if (chosen->f.low_addr == 99 && low_addr != 99) chosen->f.low_addr = low_addr;
             if (chosen->f.role == CS_ROLE_UNKNOWN || chosen->f.role == CS_ROLE_WORKER) {
@@ -632,7 +642,7 @@ static struct cs2_user_av_slot *upsert_user_av(struct bank *b, unsigned tid, str
          * non-candidate AV inside tier0's crash/minidump SEH handler. */
         if (chosen->f.diag.valid && is_candidate_site(chosen->f.site) &&
             !is_candidate_site(candidate) && now >= chosen->f.ns &&
-            now - chosen->f.ns <= 15000000000ull) {
+            now - chosen->f.ns <= CS2_AV_WINDOW_NS) {
             INC(b->c.secondary_av_ignored);
             INC(b->c.user_av_seen);
             seqlock_end(&chosen->seq);

@@ -28,7 +28,7 @@ static const char *crashSignature(const struct cs2_counts *c) {
     const struct cs2_fault *f = &c->fault;
     if (!c->exit_seen || c->exit_code != 0xc0000005 || c->faults != 1 || !f->tid ||
         c->term_tid != f->tid || c->term_code != c->exit_code ||
-        f->ns > c->term_ns || c->term_ns > c->exit_ns || c->term_ns - f->ns > 15000000000ull)
+        f->ns > c->term_ns || c->term_ns > c->exit_ns || c->term_ns - f->ns > CS2_AV_WINDOW_NS)
         return "unknown";
     if (f->site.image == CS_RENDER) return f->site.offset == 0x4a74e ? "render-candidate" : "render-other-rva";
     if (f->site.image == CS_TIER) return f->site.offset == 0x5693f ? "tier0-candidate" : "tier0-other-rva";

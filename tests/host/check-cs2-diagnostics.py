@@ -2,6 +2,7 @@
 """Drive the real Wine window, DXMT frame mark, FG completion and log adapters."""
 from pathlib import Path
 import re
+import os
 import shutil
 import subprocess
 import tempfile
@@ -95,17 +96,33 @@ assert 'CS_USER_DISPATCH' in sig and 'cs2_probe_t0_segv' in sig and 'cs2_peer_th
 assert 'cs2_reclaim_check_pair' in sig and 'cs2_target_owner()' in sig
 assert 'cs2_wine_image_range' in vm and 'cs2_vm_classify_pair' in vm and 'cs2_note_nocopy_overflow' in vm
 assert 'CS_VM_DECOMMIT' in vm and 'CS_VM_DEAD_RECLAIM' in vm and 'CS_VM_MEM_RESET' in vm
-pe = Path('wine/dlls/ntdll/signal_arm64ec.c').read_text()
-assert 'pResetToConsistentState' in pe and 'unix_ios_cs2_av_note' in pe
-assert pe.index('pResetToConsistentState) pResetToConsistentState') < pe.index('WINE_UNIX_CALL( unix_ios_cs2_av_note')
-uh = Path('wine/dlls/ntdll/unixlib.h').read_text()
+root = Path(__file__).resolve().parents[2]
+wine = Path(os.environ.get('WINE_SOURCE_DIR', root / 'wine'))
+patch = root / 'build/windows-runtime/patches/0005-cs2-crash-user-dispatch.patch'
+# CI checks run before build-wine.sh. Exercise the actual patch on disposable
+# copies and require an exact reverse check for an already patched checkout.
+with tempfile.TemporaryDirectory(prefix='cs2-pe-') as td:
+    ntdll = Path(td) / 'dlls/ntdll'
+    ntdll.mkdir(parents=True)
+    for name in ('signal_arm64ec.c', 'unixlib.h'):
+        shutil.copyfile(wine / 'dlls/ntdll' / name, ntdll / name)
+    apply = ['git', 'apply']
+    if subprocess.run(apply + ['--reverse', '--check', patch], cwd=td,
+                      stderr=subprocess.DEVNULL).returncode:
+        subprocess.check_call(apply + ['--check', patch], cwd=td)
+        subprocess.check_call(apply + [patch], cwd=td)
+    pe = (ntdll / 'signal_arm64ec.c').read_text()
+    uh = (ntdll / 'unixlib.h').read_text()
+assert 'WINE_UNIX_CALL( unix_ios_cs2_av_gate' in pe and 'unix_ios_cs2_av_gate' in uh
+assert (pe.index('pResetToConsistentState) pResetToConsistentState') <
+        pe.index('__atomic_load_n( gate, __ATOMIC_ACQUIRE )') <
+        pe.index('struct ios_cs2_av_note_params note') < pe.index('note.version = 2') <
+        pe.index('WINE_UNIX_CALL( unix_ios_cs2_av_note'))
 assert 'unix_ios_cs2_av_note' in uh and 'ios_cs2_av_note_params' in uh
-patch0005 = (native / '../../../build/windows-runtime/patches/0005-cs2-crash-user-dispatch.patch').read_text()
-assert 'unix_ios_cs2_av_note' in patch0005 and 'note.version = 2' in patch0005
 assert 'ios_wrap_14' in loader and 'unixcall_ios_cs2_av_note' in loader
+assert 'ios_wrap_15' in loader and 'unixcall_ios_cs2_av_gate' in loader
 
 # Offline production-linking C checks (runs on both Linux gcc and macOS clang).
-import os
 cc = shutil.which('clang') or shutil.which('gcc') or 'cc'
 off = Path(__file__).resolve().parent / 'cs2_refine_offline.c'
 assert off.is_file(), off
