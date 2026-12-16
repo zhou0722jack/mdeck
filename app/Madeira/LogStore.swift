@@ -22,6 +22,7 @@ final class LogStore: ObservableObject {
     private var lastThermalState: ProcessInfo.ThermalState = ProcessInfo.processInfo.thermalState
     // Indices are local to one pending batch. Only the main thread accesses entries.
     private let stateLock = NSLock()
+    // Pending batched diffs to apply on main thread
     private var pending: [LogEntry] = []
     private var pendingIndex: [String: Int] = [:]
     private var flushTimer: Timer?
