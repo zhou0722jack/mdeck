@@ -2,23 +2,53 @@ import Foundation
 import SwiftUI
 
 @MainActor private final class PreferenceChanges: ObservableObject {
-    static let shared = PreferenceChanges()
-    private var token: NSObjectProtocol?
-    private init() {
-        token = NotificationCenter.default.addObserver(forName: SettingsFile.changed, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.objectWillChange.send() }
+    // Views using the same key share one publisher and decoded value. Defaults
+    // remain local to each wrapper, including when a key is removed.
+    private static var observed = [String: PreferenceChanges]()
+    private static let token = NotificationCenter.default.addObserver(
+        forName: SettingsFile.changed, object: nil, queue: .main
+    ) { _ in
+        MainActor.assumeIsolated {
+            let values = SettingsFile.shared.uiValues()
+            for (key, changes) in observed { changes.reload(values[key]) }
         }
+    }
+
+    static func forKey(_ key: String) -> PreferenceChanges {
+        if let changes = observed[key] { return changes }
+        _ = token
+        let changes = PreferenceChanges()
+        changes.reload(SettingsFile.shared.uiValues()[key])
+        observed[key] = changes
+        return changes
+    }
+
+    private var raw: String?
+    @Published private(set) var value: Any?
+
+    func reload(_ next: String?) {
+        guard next != raw else { return }
+        raw = next
+        value = next.map(ConfigPreferences.decode)
     }
 }
 
 @MainActor @propertyWrapper struct ConfigStorage<Value>: DynamicProperty {
-    @ObservedObject private var changes = PreferenceChanges.shared
+    @ObservedObject private var changes: PreferenceChanges
     private let fallback: Value
     private let key: String
-    init(wrappedValue: Value, _ key: String) { fallback = wrappedValue; self.key = key }
+    init(wrappedValue: Value, _ key: String) {
+        fallback = wrappedValue
+        self.key = key
+        changes = PreferenceChanges.forKey(key)
+    }
     var wrappedValue: Value {
-        get { ConfigPreferences.standard.object(forKey: key) as? Value ?? fallback }
-        nonmutating set { ConfigPreferences.standard.set(newValue, forKey: key) }
+        get { changes.value as? Value ?? fallback }
+        nonmutating set {
+            ConfigPreferences.standard.set(newValue, forKey: key)
+            // A binding can be read back before the queued file notification.
+            changes.reload(SettingsFile.shared.uiValues()[key])
+        }
     }
     var projectedValue: Binding<Value> { Binding(get: { wrappedValue }, set: { wrappedValue = $0 }) }
 }

@@ -539,15 +539,14 @@ enum ArtifactScanner {
         let handle = try FileHandle(forReadingFrom: fileURL)
         defer { try? handle.close() }
 
+        return try computeSHA256 { try handle.read(upToCount: 1024 * 1024) }
+    }
+
+    static func computeSHA256(read: () throws -> Data?) throws -> String {
         var hasher = SHA256()
-        while autoreleasepool(invoking: {
-            let chunk = try? handle.read(upToCount: 1024 * 1024)
-            if let chunk, !chunk.isEmpty {
-                hasher.update(data: chunk)
-                return true
-            }
-            return false
-        }) {}
+        while let chunk = try autoreleasepool(invoking: read), !chunk.isEmpty {
+            hasher.update(data: chunk)
+        }
 
         let digest = hasher.finalize()
         return digest.map { String(format: "%02x", $0) }.joined()

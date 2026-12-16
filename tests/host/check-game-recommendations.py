@@ -4,8 +4,8 @@
 Source checks (every host): the lists in app/Madeira/GameRecommendations.swift
 match the working lists they were taken from (Red Dead Redemption 2's line for
 line), every key that is not env.NAME is one Madeira reads (the generated
-settings catalog), no list overrides Social Club's DLLs, and the app applies them where the owner asked: a game's first sight (library
-start-up, saving an entry, Game details, a start) and Reset to Recommended at
+settings catalog), no list overrides Social Club's DLLs, and the app seeds Steam defaults at
+startup and offers Reset to Recommended at
 the bottom of Game details > Advanced. Every game's own list ends with madeira-bcd's
 defaults where upstream's differ, because madeira-bcd's games ran with them: MADEIRA_FREE_DELAY_MS = 2000, MADEIRA_CTX_CPU_AREA = 2 (madeira-bcd's
 fuller GetThreadContext; 1 is the control-only form) and MADEIRA_WAIT_CHILDREN = 1
@@ -44,9 +44,7 @@ lists_src = (app / 'GameRecommendations.swift').read_text()
 lists_src = re.sub(r'\bL\(("(?:[^"\\]|\\.)*")\)', r'\1', lists_src)
 apply_src = (app / 'GameRecommendationsApply.swift').read_text()
 library = (app / 'Library.swift').read_text()
-prefs = (app / 'LibraryPrefs.swift').read_text()
 content = (app / 'ContentView.swift').read_text()
-profiles = (app / 'GameProfiles.swift').read_text()
 catalog = (app / 'ConfigCatalog.generated.swift').read_text()
 project = (root / 'app/Madeira.xcodeproj/project.pbxproj').read_text()
 
@@ -150,7 +148,11 @@ env.MADEIRA_CTX_CPU_AREA = 2
 env.MADEIRA_WAIT_CHILDREN = 1
 env.MADEIRA_JIT_DUMP = 0'''.splitlines(), bp['lines']
 app_init = (app / 'MadeiraApp.swift').read_text()
-assert app_init.index('ProfileUnification.run()') < app_init.index('installSteamRuntimeDefaults(windowsPath: SteamClient.settingsWindowsExecutable)') < app_init.index('SteamOwnedLibrary.shared.start()')
+install = re.search(r'try SettingsFile\.shared\.install\(build: [^,]+,\s*support: support,\s*'
+                    r'defaults: MadeiraConfig\.defaults\(steam: GameRecommendations\.steamBigPicture\.fileText\),\s*'
+                    r'legacy: legacy\)', app_init)
+assert install and install.end() < app_init.index('madeira_config_ready()') < app_init.index('ProfileUnification.run()'), \
+    'Install Steam defaults in madeira.cfg before runtime and profile initialization'
 # ml2230: Big Picture's libraryfolders.vdf (config/ and steamapps/) gets Madeira's Steam library and the drives'
 # libraries beside its own entries, before each start (env.MADEIRA_BIG_PICTURE_LIBRARIES = 0 leaves them alone).
 assert 'listMadeiraLibraries(in: folder)' in library \
@@ -169,13 +171,15 @@ assert 'MadeiraConfig.flag("MADEIRA_BIG_PICTURE_DOCK_LIBRARIES", fallback: true)
 assert 'MadeiraConfig.flag("MADEIRA_BIG_PICTURE_PIN", fallback: true)' in library \
     and 'fm.fileExists(atPath: "\\(folder.unix)/bin/cef/cef.win7/steamwebhelper.exe")' in library \
     and '(pinned ? " -nobootstrapperupdate -skipinitialbootstrap" : "")' in library
-# Big Picture is compiled out of every build without the MADEIRA_BIG_PICTURE_UI condition (no IPA build sets it).
+# The legacy toolbar gates Big Picture. The Deck desktop has its own settings shortcut.
 bp_button = library[library.index('#if MADEIRA_BIG_PICTURE_UI\n            if LibraryEntry.steamClientInstalled {'):]
 bp_button = bp_button[:bp_button.index('#endif')]
 assert 'Label("Big Picture", systemImage: "gamecontroller")' in bp_button and '.id(LibraryEntry.bigPictureID)' in bp_button, \
-    'the Big Picture button exists only under MADEIRA_BIG_PICTURE_UI'
-assert library.count('Label("Big Picture", systemImage: "gamecontroller")') == bp_button.count('Label("Big Picture", systemImage: "gamecontroller")'), \
-    'no Big Picture button outside that block'
+    'the legacy toolbar button is gated by MADEIRA_BIG_PICTURE_UI'
+desktop = block(library, '    private var desktopHeroCopy:', '\n    }\n')
+assert 'selected = model.entries.first { $0.bigPicture == true } ?? .bigPictureEntry' in desktop
+label = 'Label("Big Picture", systemImage: "gamecontroller")'
+assert library.count(label) == bp_button.count(label) + desktop.count(label)
 assert '#if MADEIRA_BIG_PICTURE_UI\n    static let bigPictureShown = true\n#else\n    static let bigPictureShown = false\n#endif' in library \
     and 'MADEIRA_BIG_PICTURE"' not in library \
     and library.count('$0.desktop != true && $0.listedInLibrary') == 2 and 'entry.desktop != true && entry.listedInLibrary' in library, \
@@ -570,24 +574,17 @@ other_legacy = presets['gta5l-other']
 assert other_legacy['tested'] == [line for line in legacy['tested'] if not line.startswith('env.MADEIRA_DOCK_')], other_legacy
 assert other_legacy['switches'] == legacy['switches'] and other_legacy['version'] == 1, other_legacy
 
-# Where the app applies them.
+# The unified settings file preserves existing profiles until an explicit reset.
 save = block(library, '    func save(_ entry: LibraryEntry, metadata: Bool = false) {', '\n    }\n')
-assert save.index('let isNew = !next.contains { $0.id == entry.id || (entry.steamAppID != nil && $0.steamAppID == entry.steamAppID) }') \
-    < save.index('GameRecommendations.prepare(&entry, new: isNew && entry.id != SteamClient.clientID)') < save.index('persist(next, metadata:')
-init = block(library, '    private init() {\n        refreshFlag()', '\n    }\n')
-assert init.index('resetPhoneResolution()') < init.index('applyRecommendations()')
-apply_all = block(library, '    private func applyRecommendations() {', '\n    }\n')
-# The new grid writes Steam metadata results itself (applySteamMetadata); it asks for the same recommendations.
-steam_apply = block(library, '    private func applySteamMetadata() {', '\n    }\n')
-assert 'GameRecommendations.prepare(&fresh, new: true)' in steam_apply and 'GameRecommendations.prepare(&next[i])' in steam_apply
-assert 'guard !readOnly' in apply_all and 'GameRecommendations.prepare(&next[i])' in apply_all and 'persist(next)' in apply_all
+assert save.index('entry = try entry.saveSettings()') < save.index('persist(next, metadata:')
 detail = block(library, 'struct LibraryDetail: View {', '\n/// madeira-bcd: a game\'s own options as the fork stores them')
-assert '.onAppear {\n                migrateEntryOptions()\n                if !isSteamGlobal { prepareRecommendation() }\n                reloadBCD()\n            }' in detail
-assert 'let isNew = !model.entries.contains { $0.id == entry.id }' in detail
-assert 'if GameRecommendations.prepare(&entry, new: isNew) { model.save(entry) }' in detail
+assert '.onAppear {\n                if !isSteamGlobal { prepareRecommendation() }\n                reloadBCD()\n            }' in detail
+assert 'recommended = GameRecommendations.recommendation(for: entry)' in detail
+reset = block(detail, '    private func resetToRecommended()', '\n    }\n')
+assert reset.index('entry.steamUseGlobalSettings = false') < reset.index('GameRecommendations.reset(&entry)') \
+    < reset.index('model.save(entry)') < reset.index('reloadBCD()')
 # Adding a game by hand opens its page with the entry the library stored.
 assert 'model.save(entry); browser = false; selected = model.entries.first { $0.id == entry.id } ?? entry' in library
-assert 'recommended = GameRecommendations.reset(&entry)' in detail
 reset_section = detail[detail.index('Button("Reset to Recommended", systemImage: "arrow.counterclockwise")'):]
 assert reset_section.index('Button("Reset", role: .destructive) { resetToRecommended() }') \
     < reset_section.index('Text(GameRecommendations.note(recommended, desktop: entry.desktop == true))')
@@ -606,7 +603,7 @@ assert 'entry.desktop == true ? [.advanced] : [.library, .iniFiles, .advanced]' 
 assert 'if let error { Section' in detail
 assert '!remove, !confirmReset else { return }' in detail
 launch = block(content, '    private func launchPreparedLibraryEntry(_ entry: LibraryEntry, steamRequest: UUID? = nil) {', '\n    }\n')
-assert launch.index('if GameRecommendations.prepare(&entry, new: isNew && !SteamClient.owns(entry)) { library.save(entry) }') < launch.index('startLibraryEntry(entry)')
+assert launch.index('entry.reloaded()') < launch.index('startLibraryEntry(entry, steamRequest: steamRequest)')
 start_library = block(content, '    private func startLibraryEntry(', '\n    }\n')
 assert start_library.index('BCDLaunch.applyLibrary(entry)') < start_library.index('runWineFullSequence(profile: entry)')
 for name in ('GameRecommendations.swift', 'GameRecommendationsApply.swift'):
@@ -631,12 +628,13 @@ assert ('if let on = rec.avx { LibraryPrefs.setAVX(on, for: windowsPath) }' in p
         and 'if let on = rec.nvidia { LibraryPrefs.setNvidia(on, for: windowsPath) }' in put
         and 'if let on = rec.olderNvidia { LibraryPrefs.setOlderNvidia(on, for: windowsPath) }' in put
         and 'if let on = rec.wineVCRT { LibraryPrefs.setWineVCRT(on, for: windowsPath) }' in put)
-print('PASS: first sight in the library (start-up, save, Game details, start); one Reset to Recommended in Advanced for Steam, Desktop and games')
+print('PASS: startup defaults and profile reload; one Reset to Recommended in Advanced for Steam, Desktop and games')
 
 # The Swift fixture: the real files with small stand-ins for the app types they use.
-stable_hash = block(prefs, '    static func stableHash(_ s: String) -> UInt64 {', '\n    }\n')
-profile_text = block(profiles, '    var text: String {', '\n    }\n')
-profile_parse = block(profiles, '    static func parse(_ text: String) -> [String: String] {', '\n    }\n')
+config = (app / 'MadeiraConfig.swift').read_text()
+documents = 'FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first'
+assert documents in config
+config = config.replace(documents, 'URL(fileURLWithPath: ProcessInfo.processInfo.environment["MADEIRA_TEST_CONFIGS"]!)')
 stubs = r'''import Foundation
 
 enum DisplayMode: String { case fit, fill, stretch, aspect }
@@ -674,30 +672,8 @@ struct LibraryEntry {
     var startServices: Bool? = nil
 }
 
-final class PrefStore {
-    static let shared = PrefStore()
-    var flags: [String: Bool] = [:]
-}
-
-enum LibraryPrefs {
-''' + stable_hash + r'''
-    static func avx(_ path: String) -> Bool { PrefStore.shared.flags["avx|" + path] ?? false }
-    static func setAVX(_ on: Bool, for path: String) { PrefStore.shared.flags["avx|" + path] = on ? true : nil }
-    static func nvidia(_ path: String) -> Bool { PrefStore.shared.flags["nvidia|" + path] ?? false }
-    static func setNvidia(_ on: Bool, for path: String) { PrefStore.shared.flags["nvidia|" + path] = on ? true : nil }
-    static func olderNvidia(_ path: String) -> Bool { PrefStore.shared.flags["older|" + path] ?? false }
-    static func setOlderNvidia(_ on: Bool, for path: String) { PrefStore.shared.flags["older|" + path] = on ? true : nil }
-    static func wineVCRT(_ path: String) -> Bool { PrefStore.shared.flags["vcrt|" + path] ?? false }
-    static func setWineVCRT(_ on: Bool, for path: String) { PrefStore.shared.flags["vcrt|" + path] = on ? true : nil }
-}
-
-struct GameProfile {
-    let windowsPath: String
-    var url: URL? {
-        URL(fileURLWithPath: ProcessInfo.processInfo.environment["MADEIRA_TEST_CONFIGS"]!, isDirectory: true)
-            .appendingPathComponent(String(format: "%016llx.cfg", LibraryPrefs.stableHash(windowsPath.lowercased())))
-    }
-''' + profile_text + profile_parse + '}\n'
+enum SteamClient { static let settingsWindowsExecutable = #"C:\Program Files\Steam Client\Steam.exe"# }
+''' + config
 
 main = r'''import Foundation
 
@@ -706,6 +682,24 @@ func check(_ ok: Bool, _ what: String, line: Int = #line) {
 }
 
 let R = GameRecommendations.self
+let steamPath = SteamClient.settingsWindowsExecutable
+let support = MadeiraConfig.documents!.appendingPathComponent("Support")
+func install() throws {
+    try SettingsFile.shared.install(build: "135/137", support: support,
+        defaults: MadeiraConfig.defaults(steam: GameRecommendations.steamBigPicture.fileText), legacy: [:])
+}
+// An unreadable settings path must survive a failed install, which can be retried.
+let cfg = MadeiraConfig.url!
+try FileManager.default.createDirectory(at: cfg, withIntermediateDirectories: true)
+do {
+    try install()
+    check(false, "an invalid settings path must block installation")
+} catch {
+    check(FileManager.default.fileExists(atPath: cfg.path), "failed install preserves the original path")
+}
+try FileManager.default.removeItem(at: cfg)
+try install()
+check(GameProfile(windowsPath: steamPath).values == GameProfile.parse(R.steamBigPicture.fileText), "new install seeds Steam runtime defaults")
 let steam = #"C:\Program Files (x86)\Steam\steamapps\common"#
 
 func id(_ path: String, _ app: Int? = nil, files: [String] = []) -> String {
@@ -870,8 +864,8 @@ check(R.note(R.standard, desktop: true).hasPrefix("Madeira recommends its standa
 
 // First sight, the player's changes, newer lists and Reset to Recommended.
 let key = "madeira.recommended.applied"
-UserDefaults.standard.removeObject(forKey: key)
-func mark(_ path: String) -> String? { (UserDefaults.standard.dictionary(forKey: key) as? [String: String])?[path.lowercased()] }
+ConfigPreferences.standard.removeObject(forKey: key)
+func mark(_ path: String) -> String? { (ConfigPreferences.standard.dictionary(forKey: key) as? [String: String])?[path.lowercased()] }
 func file(_ path: String) -> String { GameProfile(windowsPath: path).text }
 
 var red = LibraryEntry(title: "Red Dead Redemption 2", windowsPath: rdr2, steamAppID: 1174180)
@@ -884,7 +878,7 @@ check(file(rdr2) == R.rdr2Steam.fileText, "first sight writes the list")
 check(red.display == "fill" && red.fpsMode == 2 && LibraryPrefs.nvidia(rdr2), "a library entry keeps its fields and switches")
 check(mark(rdr2)?.hasPrefix("rdr2-steam#\(R.rdr2Steam.version)#") == true, "what was written is recorded")
 // A game new to the library takes the whole list.
-UserDefaults.standard.removeObject(forKey: key)
+ConfigPreferences.standard.removeObject(forKey: key)
 GameProfile(windowsPath: rdr2).text = ""
 red = LibraryEntry(title: "Red Dead Redemption 2", windowsPath: rdr2, steamAppID: 1174180)
 red.display = "fill"
@@ -906,9 +900,9 @@ check(!LibraryPrefs.nvidia(rdr2) && red.fpsMode == 2, "Reset writes the list's s
 // A list Madeira wrote that nobody changed follows a newer version: the config file only.
 let older = "# an older list\nvram-mb = 2048\n"
 GameProfile(windowsPath: rdr2).text = older
-var marks = (UserDefaults.standard.dictionary(forKey: key) as? [String: String]) ?? [:]
+var marks = (ConfigPreferences.standard.dictionary(forKey: key) as? [String: String]) ?? [:]
 marks[rdr2.lowercased()] = "rdr2-steam#0#" + String(LibraryPrefs.stableHash(older), radix: 16)
-UserDefaults.standard.set(marks, forKey: key)
+ConfigPreferences.standard.set(marks, forKey: key)
 LibraryPrefs.setAVX(true, for: rdr2)
 check(!R.prepare(&red) && file(rdr2) == R.rdr2Steam.fileText, "an untouched older list is updated")
 check(LibraryPrefs.avx(rdr2) && !R.prepare(&red), "an update leaves the switches, once")
@@ -951,18 +945,18 @@ check(R.prepare(&bar, new: true) && file(barExe) == R.standard.fileText && bar.r
 // file for a game already in the library, the switches and fields too for a new entry.
 let laterExe = #"C:\Later\GoW.exe"#
 GameProfile(windowsPath: laterExe).text = R.standard.fileText
-marks = (UserDefaults.standard.dictionary(forKey: key) as? [String: String]) ?? [:]
+marks = (ConfigPreferences.standard.dictionary(forKey: key) as? [String: String]) ?? [:]
 marks[laterExe.lowercased()] = "standard#\(R.standard.version)#" + String(LibraryPrefs.stableHash(R.standard.fileText), radix: 16)
-UserDefaults.standard.set(marks, forKey: key)
+ConfigPreferences.standard.set(marks, forKey: key)
 var later = LibraryEntry(title: "God of War", windowsPath: laterExe)
 later.resolution = "1280x720"
 LibraryPrefs.setAVX(true, for: laterExe)
 check(!R.prepare(&later) && file(laterExe) == R.godOfWar.fileText && later.resolution == "1280x720"
       && LibraryPrefs.avx(laterExe), "an untouched standard list gives way to the game's list; a library entry keeps its fields")
 GameProfile(windowsPath: laterExe).text = R.standard.fileText
-marks = (UserDefaults.standard.dictionary(forKey: key) as? [String: String]) ?? [:]
+marks = (ConfigPreferences.standard.dictionary(forKey: key) as? [String: String]) ?? [:]
 marks[laterExe.lowercased()] = "standard#\(R.standard.version)#" + String(LibraryPrefs.stableHash(R.standard.fileText), radix: 16)
-UserDefaults.standard.set(marks, forKey: key)
+ConfigPreferences.standard.set(marks, forKey: key)
 check(R.prepare(&later, new: true) && file(laterExe) == R.godOfWar.fileText && later.resolution == "1920x1080"
       && !LibraryPrefs.avx(laterExe), "for a new entry, switches and fields too")
 print("PASS: own configs (the file or upstream's field) stay until Reset; Reset writes every switch of the list; no list of its own, and the Desktop: the standard list")
@@ -989,9 +983,9 @@ check(R.prepare(&page, new: true) && page.display == nil && page.fastSync == tru
 let gotSteam = steam + #"\Ghost of Tsushima DIRECTOR'S CUT"#
 let olderGoT = "# an older list\nswap-mb = 2048\n"
 GameProfile(windowsPath: gotSteam).text = olderGoT
-marks = (UserDefaults.standard.dictionary(forKey: key) as? [String: String]) ?? [:]
+marks = (ConfigPreferences.standard.dictionary(forKey: key) as? [String: String]) ?? [:]
 marks[gotSteam.lowercased()] = "ghost-of-tsushima#0#" + String(LibraryPrefs.stableHash(olderGoT), radix: 16)
-UserDefaults.standard.set(marks, forKey: key)
+ConfigPreferences.standard.set(marks, forKey: key)
 var gotEntry = LibraryEntry(title: "Ghost of Tsushima", windowsPath: gotSteam, steamAppID: 2215430)
 check(R.prepare(&gotEntry, new: true) && file(gotSteam) == R.ghostOfTsushima.fileText && gotEntry.resolution == "1280x720",
       "a new entry whose untouched older list is updated takes the list's fields too")
@@ -1004,38 +998,21 @@ let got = #"C:\GoT\GhostOfTsushima.exe"#
 var gotOwn = LibraryEntry(title: "Ghost of Tsushima", windowsPath: got)
 check(R.prepare(&gotOwn, new: true) && LibraryPrefs.avx(got) && LibraryPrefs.nvidia(got) && gotOwn.resolution == "1280x720", "GoT by its program")
 check(LogStore.shared.lines.contains { $0.hasPrefix("[recommended] Red Dead Redemption 2: rdr2-steam v\(R.rdr2Steam.version) written (first sight)") }, "log line")
-UserDefaults.standard.removeObject(forKey: key)
+ConfigPreferences.standard.removeObject(forKey: key)
 print("PASS: drive_c is looked up for a program's list; a new entry takes the fields of a list written for its path before")
 
-// Upgrade the exact file shown by Steam settings > Advanced > Steam runtime config.
-let migrationSuite = "mdeck-steam-defaults-" + UUID().uuidString
-let migrationDefaults = UserDefaults(suiteName: migrationSuite)!
-defer { migrationDefaults.removePersistentDomain(forName: migrationSuite) }
-let steamPath = #"C:\Program Files\Steam Client\Steam.exe"#
-let oldSteam = "# old Steam runtime config\nswap-mb = 4096\nswap-min-mb = 1\nenv.MADEIRA_SWAP_COVERAGE = broad\ndonor-pool-mb = 4096\nenv.MADEIRA_POOL_HEAD_RESERVE_MB = 128\n"
-GameProfile(windowsPath: steamPath).text = oldSteam
-LibraryPrefs.setAVX(true, for: steamPath)
-check(R.installSteamRuntimeDefaults(windowsPath: steamPath, defaults: migrationDefaults), "Steam runtime config gets the requested one-time update")
-check(file(steamPath) == R.steamBigPicture.fileText, "Steam editor's file exactly matches the supplied 20 settings")
-let steamBackup = GameProfile(windowsPath: steamPath).url!.appendingPathExtension("before-mdeck-steam-runtime-v1.bak")
-check((try? String(contentsOf: steamBackup, encoding: .utf8)) == oldSteam, "old Steam runtime file is backed up")
-check(LibraryPrefs.avx(steamPath), "runtime update leaves Steam profile's other switches alone")
+// Relaunching keeps user sections intact. Only an explicit reset replaces Steam defaults.
 let laterSteam = file(steamPath) + "# later user edit\nenv.MADEIRA_POOL_HEAD_RESERVE_MB = 64\n"
 GameProfile(windowsPath: steamPath).text = laterSteam
-check(!R.installSteamRuntimeDefaults(windowsPath: steamPath, defaults: migrationDefaults) && file(steamPath) == laterSteam,
-      "later Steam runtime edits survive app restarts")
-let blockedPath = #"C:\Madeira\Installers\SteamBootstrap.exe"#
-let blocked = GameProfile(windowsPath: blockedPath).url!
-try? FileManager.default.removeItem(at: blocked)
-try! FileManager.default.createDirectory(at: blocked, withIntermediateDirectories: true)
-check(!R.installSteamRuntimeDefaults(windowsPath: blockedPath, defaults: migrationDefaults), "unreadable Steam config is preserved")
-try! FileManager.default.removeItem(at: blocked)
-check(R.installSteamRuntimeDefaults(windowsPath: blockedPath, defaults: migrationDefaults), "failed migration can retry after the write problem is resolved")
-check(!R.installSteamRuntimeDefaults(windowsPath: rdr2, defaults: migrationDefaults), "Steam migration cannot replace another game's config")
+LibraryPrefs.setAVX(true, for: steamPath)
+let existingGame = file(rdr2)
+try install()
+check(file(steamPath) == laterSteam && LibraryPrefs.avx(steamPath), "later Steam runtime edits survive app restarts")
+check(file(rdr2) == existingGame, "install preserves other games")
 var steamEntry = LibraryEntry(title: "Steam", windowsPath: steamPath)
 _ = R.reset(&steamEntry)
 check(file(steamPath) == R.steamBigPicture.fileText, "Reset to Recommended restores the same requested Steam runtime config")
-print("PASS: Steam runtime editor migration, exact template, backup, retry, later user edits and Reset to Recommended")
+print("PASS: Steam runtime installation, exact template, later user edits and Reset to Recommended")
 '''
 
 with tempfile.TemporaryDirectory(prefix='madeira-recommended-') as directory:
@@ -1050,16 +1027,17 @@ with tempfile.TemporaryDirectory(prefix='madeira-recommended-') as directory:
         (temporary / 'drive').mkdir()
         (temporary / 'configs').mkdir()
         binary = temporary / 'recommended'
-        subprocess.run([compiler, str(app / 'GameRecommendations.swift'), str(app / 'GameRecommendationsApply.swift'),
-                        str(app / 'Localization.swift'), str(temporary / 'Stubs.swift'), str(temporary / 'main.swift'), '-o', str(binary)], check=True)
+        sources = [app / 'GameRecommendations.swift', app / 'GameRecommendationsApply.swift',
+                   app / 'LibraryPrefs.swift', app / 'GameProfiles.swift', app / 'Localization.swift',
+                   temporary / 'Stubs.swift']
+        subprocess.run([compiler, *sources, temporary / 'main.swift', '-o', binary], check=True)
         env = dict(os.environ, MADEIRA_TEST_DRIVE=str(temporary / 'drive'), MADEIRA_TEST_CONFIGS=str(temporary / 'configs'))
         subprocess.run([str(binary)], check=True, env=env)
         if shutil.which('xcrun'):
             sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
             subprocess.run(['xcrun', 'swiftc', '-typecheck', '-sdk', sdk, '-target', 'arm64-apple-ios18.0',
-                            str(app / 'GameRecommendations.swift'), str(app / 'GameRecommendationsApply.swift'),
-                            str(app / 'Localization.swift'), str(temporary / 'Stubs.swift')], check=True)
-            print('PASS: recommendation template and Steam runtime migration typecheck for iOS')
+                            *sources], check=True)
+            print('PASS: recommendation template and Steam defaults typecheck for iOS')
     elif args.require_swift:
         raise SystemExit('Swift compiler required for the recommended-settings fixture')
     else:

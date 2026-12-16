@@ -32,14 +32,14 @@ def check(condition, label):
 
 m = re.search(r'static func realSuspend\(_ entry: LibraryEntry\?\).*?\n    \}\n', bcd, re.S)
 fn = m.group(0) if m else ''
-i_game = fn.find('LibraryPrefs.realSuspend(entry.settingsWindowsPath)')
+i_game = fn.find('LibraryPrefs.realSuspend(entry.settingsWindowsPath, steam:')
 i_cfg = fn.find('MadeiraConfig.get("real-suspend")')
 i_auto = fn.find('isUnityIL2CPP(entry)')
 check(fn != '', 'BCDLaunch.realSuspend exists')
 check(0 <= i_game < i_cfg < i_auto, "the game's switch, then madeira.cfg, then Automatic")
 check('entry.desktop != true' in fn, 'the Desktop entry has no per-game choice')
 check('"GameAssembly.dll"' in bcd, 'Automatic looks for GameAssembly.dll')
-check('static func realSuspend(_ windowsPath: String) -> Bool?' in prefs and 'setRealSuspend(_ on: Bool?' in prefs,
+check('static func realSuspend(_ windowsPath: String, steam: Bool = false) -> Bool?' in prefs and 'setRealSuspend(_ on: Bool?' in prefs,
       'LibraryPrefs keeps Automatic (nil), On and Off')
 check('BCDLaunch.realSuspend(profile)' in view and 'unsetenv("MADEIRA_REAL_SUSPEND")' in view,
       'the launch sets the variable from the choice and unsets it otherwise')
@@ -59,24 +59,25 @@ def block(source, header):
     return source[start:end]
 
 
-swift = '''import Foundation
-let suite = "madeira.test." + UUID().uuidString
-let defaults = UserDefaults(suiteName: suite)!
-defer { defaults.removePersistentDomain(forName: suite) }
+app = root / 'app/Madeira'
+config = (app / 'MadeiraConfig.swift').read_text()
+documents = 'FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first'
+assert documents in config
+swift = config.replace(documents, 'URL(fileURLWithPath: CommandLine.arguments[1])')
+swift += '\n' + prefs + '\n' + (app / 'GameProfiles.swift').read_text()
+swift += r'''
+enum SteamClient { static let settingsWindowsExecutable = #"C:\Program Files\Steam Client\Steam.exe"# }
 struct LibraryEntry {
     var windowsPath: String
+    var steamAppID: Int? = nil
+    var steamClientAppID: Int? = nil
     var steamSettingsPath: String? = nil
     var settingsWindowsPath: String { steamSettingsPath ?? windowsPath }
     var launchWindowsPath: String { windowsPath }
     var desktop: Bool? = nil
     static func hostURL(ofWindowsPath path: String) -> URL? { URL(fileURLWithPath: path) }
 }
-enum MadeiraConfig {
-    static var setting: String? = nil
-    static func get(_ key: String) -> String? { setting }
-}
 '''
-swift += block(prefs, 'enum LibraryPrefs {').replace('UserDefaults.standard', 'defaults')
 swift += '\nenum BCDLaunch {\n' + block(bcd, '    static func realSuspend(')
 swift += '\n' + block(bcd, '    static func isUnityIL2CPP(') + '\n}\n'
 swift += r'''
@@ -89,7 +90,7 @@ precondition(BCDLaunch.realSuspend(game) == nil)
 try Data().write(to: assembly)
 precondition(BCDLaunch.realSuspend(game)?.value == "1" && BCDLaunch.realSuspend(folder)?.value == "1")
 precondition(BCDLaunch.realSuspend(desktop) == nil && BCDLaunch.realSuspend(nil) == nil)
-MadeiraConfig.setting = " 0\n"
+precondition(MadeiraConfig.set("real-suspend", " 0 "))
 precondition(BCDLaunch.realSuspend(game)?.value == "0")
 LibraryPrefs.setRealSuspend(true, for: game.windowsPath)
 precondition(BCDLaunch.realSuspend(game)?.value == "1")
@@ -101,7 +102,16 @@ let inherited = LibraryEntry(windowsPath: game.windowsPath, steamSettingsPath: s
 precondition(BCDLaunch.realSuspend(inherited)?.value == "1")
 precondition(BCDLaunch.realSuspend(game)?.value == "0")
 LibraryPrefs.setRealSuspend(nil, for: game.windowsPath)
-MadeiraConfig.setting = " \n"
+precondition(MadeiraConfig.set("real-suspend", " "))
+precondition(BCDLaunch.realSuspend(game)?.value == "1")
+precondition(MadeiraConfig.set("real-suspend", nil))
+LibraryPrefs.setRealSuspend(false, for: SteamClient.settingsWindowsExecutable)
+let steam = LibraryEntry(windowsPath: game.windowsPath, steamAppID: 1)
+let client = LibraryEntry(windowsPath: game.windowsPath, steamClientAppID: 1)
+precondition(BCDLaunch.realSuspend(steam)?.value == "0" && BCDLaunch.realSuspend(client)?.value == "0")
+LibraryPrefs.setRealSuspend(true, for: game.windowsPath)
+precondition(BCDLaunch.realSuspend(steam)?.value == "1")
+LibraryPrefs.setRealSuspend(nil, for: game.windowsPath)
 precondition(BCDLaunch.realSuspend(game)?.value == "1")
 try FileManager.default.removeItem(at: assembly)
 precondition(BCDLaunch.realSuspend(game) == nil)

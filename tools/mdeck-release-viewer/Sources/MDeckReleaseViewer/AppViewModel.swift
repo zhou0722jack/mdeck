@@ -44,6 +44,7 @@ final class AppViewModel: ObservableObject {
     // Lazy caches
     @Published var commitStatsCache: [String: CommitStatSummary] = [:]
     @Published var loadingCommitStatIDs: Set<String> = []
+    private var scanID = UUID()
     @Published var computedSHA256Cache: [String: String] = [:]
     @Published var computingSHA256IDs: Set<String> = []
 
@@ -65,6 +66,11 @@ final class AppViewModel: ObservableObject {
     // MARK: - Loading
 
     func load(targetBranch: String? = nil) {
+        // Artifact IDs are paths. Even an equal-sized replacement needs a fresh digest.
+        let scan = UUID()
+        scanID = scan
+        computedSHA256Cache.removeAll()
+        computingSHA256IDs.removeAll()
         let url = repoURL
         let branchToLoad = targetBranch ?? snapshot?.selectedBranch
         isLoading = true
@@ -74,12 +80,14 @@ final class AppViewModel: ObservableObject {
             do {
                 let snap = try ArtifactScanner.buildSnapshot(repoURL: url, targetBranch: branchToLoad)
                 await MainActor.run {
+                    guard self.scanID == scan else { return }
                     self.snapshot = snap
                     self.isLoading = false
                     self.reconcileSelection(with: snap)
                 }
             } catch {
                 await MainActor.run {
+                    guard self.scanID == scan else { return }
                     self.errorMessage = error.localizedDescription
                     self.isLoading = false
                 }
@@ -293,17 +301,20 @@ final class AppViewModel: ObservableObject {
     }
 
     func computeSHA256(for artifact: BuildArtifact) {
-        guard sha256(for: artifact) == nil, !computingSHA256IDs.contains(artifact.id) else { return }
+        guard !isLoading, sha256(for: artifact) == nil, !computingSHA256IDs.contains(artifact.id) else { return }
         computingSHA256IDs.insert(artifact.id)
         let fileURL = artifact.url
         let artifactID = artifact.id
+        let scan = scanID
 
         Task.detached(priority: .userInitiated) {
-            let hash = try? ArtifactScanner.computeSHA256(for: fileURL)
+            let result = Result { try ArtifactScanner.computeSHA256(for: fileURL) }
             await MainActor.run {
+                guard self.scanID == scan else { return }
                 self.computingSHA256IDs.remove(artifactID)
-                if let hash {
-                    self.computedSHA256Cache[artifactID] = hash
+                switch result {
+                case .success(let hash): self.computedSHA256Cache[artifactID] = hash
+                case .failure(let error): self.showToast("无法计算 \(fileURL.lastPathComponent) 的 SHA-256。\(error.localizedDescription)")
                 }
             }
         }

@@ -773,9 +773,11 @@ struct ConfigPreferences {
         return String(decoding: data, as: UTF8.self)
     }
     func data(_ key: String) -> Data? { SettingsFile.shared.values(scope)[key].map { Data($0.utf8) } }
+    static func decode(_ raw: String) -> Any {
+        (try? JSONSerialization.jsonObject(with: Data(raw.utf8), options: .fragmentsAllowed)) ?? raw
+    }
     func object(forKey key: String) -> Any? {
-        guard let d = data(key) else { return nil }
-        return (try? JSONSerialization.jsonObject(with: d, options: .fragmentsAllowed)) ?? String(decoding: d, as: UTF8.self)
+        SettingsFile.shared.values(scope)[key].map(Self.decode)
     }
     func string(forKey key: String) -> String? { object(forKey: key) as? String }
     func bool(forKey key: String) -> Bool { object(forKey: key) as? Bool ?? false }
@@ -819,6 +821,16 @@ final class SettingsFile: @unchecked Sendable {
     }
     func values(_ scope: String) -> [String: String] {
         lock.lock(); defer { lock.unlock() }; refresh()
+        return parsedValues(scope)
+    }
+    // ConfigStorage observes writes and foreground invalidation. Share a single
+    // revision check across the UI snapshot, keeping direct file readers fresh.
+    func uiValues() -> [String: String] {
+        lock.lock(); defer { lock.unlock() }
+        if stamp == nil { refresh() }
+        return parsedValues(ConfigPreferences.standard.scope)
+    }
+    private func parsedValues(_ scope: String) -> [String: String] {
         if let v = parsed[scope] { return v }
         let v = MadeiraConfig.parse(cached.text(scope)); parsed[scope] = v; return v
     }

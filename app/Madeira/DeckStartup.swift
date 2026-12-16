@@ -27,6 +27,10 @@ enum DeckStartupRules {
     static let movieKey = "deck.startup.movie"
     static let soundKey = "deck.startup.sound"
 
+    static func shouldPlayMovie(enabled: Bool, reduced: Bool, finished: Bool) -> Bool {
+        enabled && !reduced && !finished
+    }
+
     static func validChoice(_ value: String?) -> Bool {
         value == "externalScript" || value == "builtIn"
     }
@@ -700,33 +704,27 @@ struct DeckStartupRoot<Content: View>: View {
     @Environment(\.scenePhase) private var entryScenePhase
     @ConfigStorage(DeckStartupRules.movieKey) private var movieEnabled = false
     @ConfigStorage(DeckStartupRules.soundKey) private var soundEnabled = true
-    @State private var movieFinished = true
+    @State private var movieFinished = false
     @ViewBuilder var content: () -> Content
 
     var body: some View {
         Group {
             if startup.phase == .chooseJIT {
                 DeckJITChoiceView(choose: startup.choose)
-            } else if startup.phase == .ready && (movieFinished || !movieEnabled || reduced) {
-                content()
-            } else {
+            } else if DeckStartupRules.shouldPlayMovie(enabled: movieEnabled, reduced: reduced, finished: movieFinished) {
                 ZStack {
                     Color.black.ignoresSafeArea()
-                    if !movieFinished && movieEnabled && !reduced {
-                        DeckBootMovie(sound: soundEnabled) { movieFinished = true }
-                            .ignoresSafeArea()
-                            .contentShape(Rectangle())
-                            .onTapGesture(count: 2) { movieFinished = true }
-                            .accessibilityLabel(Text("Startup animation"))
-                            .accessibilityHint(Text("Double-tap to skip the animation."))
-                            .accessibilityAction(named: Text("Skip animation")) { movieFinished = true }
-                    } else {
-                        VStack(spacing: 16) {
-                            DeckMark().frame(width: 80, height: 80)
-                            Text("mdeck").font(.system(size: 36, weight: .bold, design: .rounded))
-                        }.frame(maxHeight: .infinity, alignment: .top).padding(.top, 44)
-                    }
-                }.foregroundStyle(.white)
+                    DeckBootMovie(sound: soundEnabled) { movieFinished = true }
+                        .ignoresSafeArea()
+                        .contentShape(Rectangle())
+                        .onTapGesture(count: 2) { movieFinished = true }
+                        .accessibilityLabel(Text("Startup animation"))
+                        .accessibilityHint(Text("Double-tap to skip the animation."))
+                        .accessibilityAction(named: Text("Skip animation")) { movieFinished = true }
+                }
+            } else {
+                // Enabling the movie from Settings should only affect the next launch.
+                content().onAppear { movieFinished = true }
             }
         }
         .onAppear { AppEntryJIT.shared.sceneChanged(active: entryScenePhase == .active, allowed: startup.phase == .ready) }

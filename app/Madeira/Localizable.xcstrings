@@ -72824,6 +72824,347 @@
           }
         }
       }
+    },
+    "Which interface Madeira starts with: the library (the default) or the developer interface. Either interface writes the same global switch.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Madeira 启动时显示的界面，可选游戏库（默认）或开发者界面。两个界面修改的是同一个全局开关。"
+          }
+        }
+      }
+    },
+    "A Madeira Dock start: its status, failure and Show desktop (DockStartScreen).": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Madeira Dock 启动页，显示启动状态、失败信息和“显示桌面”选项（DockStartScreen）。"
+          }
+        }
+      }
+    },
+    "Start after global/game env precedence and stderr redirection.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在确定全局和游戏环境变量的优先级并重定向标准错误输出后启动。"
+          }
+        }
+      }
+    },
+    "Display scaling / upscaling backend (metalfx, fsr1, metalfx+rcas, bilinear, nearest, area, bicubic, lanczos, nis).": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显示缩放／超分辨率后端（metalfx、fsr1、metalfx+rcas、bilinear、nearest、area、bicubic、lanczos、nis）。"
+          }
+        }
+      }
+    },
+    "0: keep exited child processes' private anonymous heap pages resident (default 1: MADV_FREE non-exec committed views after 3 s grace)": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "设为 0 可让已退出的子进程的私有匿名堆页常驻内存。默认值为 1，宽限 3 秒后对不可执行的已提交视图使用 MADV_FREE。"
+          }
+        }
+      }
+    },
+    "A game cannot be closed from Madeira. Its saves can be synced on demand or before the next launch. The session menu's \"Upload saves and close Madeira\" sends them now: the app takes the account back from the session's client, uploads what...": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法从 Madeira 中关闭游戏。可按需同步存档，也可在下次启动前同步。会话菜单中的“上传存档并关闭 Madeira”会立即同步。应用会从会话中的客户端收回账号使用权，上传……"
+          }
+        }
+      }
+    },
+    "Explicitly re-read installed client metadata and the protected handoff store. This does not launch Windows or treat loginusers as a credential. The selected architecture wins when it has a selected account; the other supported installati...": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "手动重新读取已安装的客户端元数据和受保护的交接存储。此操作不会启动 Windows，也不会将 loginusers 视为凭据。如果所选架构中已选定账号，则优先使用该账号。另一个受支持的安装版本……"
+          }
+        }
+      }
+    },
+    "Menu / low-load thermal guard: when raw FPS exceeds panelHz + 5 (e.g. 300-800 FPS in menus), pace lightly so GPU stays cool and avoids early thermal=serious throttling. Below 125 FPS: 0 sleep, zero gameplay impact.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "菜单／低负载温控保护。原始帧率比屏幕刷新率高出 5 FPS 以上时（例如菜单中达到 300–800 FPS），略微限制帧率，降低 GPU 温度，避免过早进入严重热降频状态。低于 125 FPS 时不休眠，不影响游戏。"
+          }
+        }
+      }
+    },
+    "MADEIRA_FRAMEGEN_ADAPTIVE_PACE: auto (default) enables redundant-synth skipping and 120/80 Hz stepping only when iOS thermal state is serious or critical (nominal/fair keep full interpolation); 0 forces always off; 1 forces always on.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MADEIRA_FRAMEGEN_ADAPTIVE_PACE 设为 auto（默认）时，仅在 iOS 热状态为严重或危急时跳过冗余合成帧并在 120/80 Hz 间分档切换。正常或轻微发热时保持完整插帧。0 表示始终关闭，1 表示始终开启。"
+          }
+        }
+      }
+    },
+    "Default 1: upscale after low-resolution FrameGen; 0 restores upscale before FrameGen.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "默认值为 1，先在低分辨率下插帧，再放大画面。设为 0 可恢复为先放大再插帧。"
+          }
+        }
+      }
+    },
+    "MADEIRA_FRAMEGEN_DISP_INFLIGHT: max in-flight DisplayLink command buffers on displayQueue (1..2, default 2). CAMetalLayer provides 3 drawables (1 on screen, up to 2 in flight), so 2 lets tick N+1 encode while tick N finishes behind an 11...": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MADEIRA_FRAMEGEN_DISP_INFLIGHT 控制 displayQueue 上同时在途的 DisplayLink 命令缓冲区上限（1–2，默认 2）。CAMetalLayer 提供 3 个可绘制对象（1 个正在显示，最多 2 个在途），因此设为 2 时，第 N 次刷新尚未结束，第 N+1 次刷新就可开始编码……"
+          }
+        }
+      }
+    },
+    "Desktop shortcuts may already contain -applaunch and game flags. Steam options belong before that selector, not among game options.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "桌面快捷方式可能已包含 -applaunch 和游戏参数。Steam 选项应放在 -applaunch 之前，避免混入游戏参数。"
+          }
+        }
+      }
+    },
+    "Default off. Uses Apple Silicon hardware MTLRasterizationRateMap uniform scaling on eligible 3D render passes while keeping 2D UI crisp. 1: Smart Auto (scales to 85% above 75% GPU or 75% above 88% GPU with 1.5 s hysteresis and thermal caps); 2: Balanced (85%); 3: Performance (75%). Live-switchable.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "默认关闭。利用 Apple 芯片的 MTLRasterizationRateMap 硬件功能，对符合条件的 3D 渲染通道进行均匀缩放，保持 2D 界面清晰。1 为智能自动（GPU 使用率超过 75% 时缩至 85%，超过 88% 时缩至 75%，采用 1.5 秒滞后并受温控限制），2 为均衡（85%），3 为性能（75%）。可实时切换。"
+          }
+        }
+      }
+    },
+    "Capture Metal render passes": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "捕获 Metal 渲染通道"
+          }
+        }
+      }
+    },
+    "0 turns capture off. 1 captures for 30 seconds. Enter a duration from 5 to 600 seconds, such as 180 to include game loading. Capture starts at the first Metal pass, in any VRR mode. Look for [vrr-pass] and [vrr-frame] in the session log.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "设为 0 可关闭捕获，设为 1 可捕获 30 秒。也可输入 5 到 600 秒的时长，例如输入 180 以涵盖游戏加载过程。在任何 VRR 模式下，捕获都从首个 Metal 渲染通道开始。请在会话日志中查找 [vrr-pass] 和 [vrr-frame]。"
+          }
+        }
+      }
+    },
+    "Apply VRR to reused HDR targets": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "对复用的 HDR 渲染目标应用 VRR"
+          }
+        }
+      }
+    },
+    "With VRR active, seed reduced-size HDR targets from their previous contents before Load passes. Set to 0 to compare image quality and GPU time without this extra copy. Clear passes are unchanged.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "启用 VRR 后，在执行 Load 操作的渲染通道开始前，用 HDR 渲染目标上一次的内容初始化缩小后的目标。设为 0 可省去这次复制，以对比画质和 GPU 耗时。执行 Clear 操作的通道不受影响。"
+          }
+        }
+      }
+    },
+    "Default 1: stop steamwebhelper.exe crash-respawn loops for the session after a 4-32 GiB reserve failure or repeated abnormal exits (0 disables)": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "默认值为 1。在预留 4–32 GiB 空间失败或多次异常退出后，阻止 steamwebhelper.exe 在本次会话中反复崩溃重启。设为 0 可关闭。"
+          }
+        }
+      }
+    },
+    "Default 1: block new steamwebhelper.exe respawns while a game is actively rendering frames (0 disables)": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "默认值为 1。游戏正在渲染画面时，阻止重新启动 steamwebhelper.exe。设为 0 可关闭。"
+          }
+        }
+      }
+    },
+    "1: block steamwebhelper.exe from t=0 on silent Win64 Steam -applaunch runs so 64-bit games keep ~37 GB of VA space (0 disables)": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "设为 1 时，通过 Win64 Steam 静默执行 -applaunch 会从一开始就阻止 steamwebhelper.exe 运行，为 64 位游戏保留约 37 GB 的虚拟地址空间。设为 0 可关闭。"
+          }
+        }
+      }
+    },
+    "Default 1: retire Win64 steamwebhelper.exe and reclaim its ~28 GB VA when a game launches (0 disables)": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "默认值为 1。启动游戏时退出 Win64 版 steamwebhelper.exe，回收其占用的约 28 GB 虚拟地址空间。设为 0 可关闭。"
+          }
+        }
+      }
+    },
+    "leaks once per start, as below": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每次启动都会泄漏一次，详见下文"
+          }
+        }
+      }
+    },
+    "1: keep active rendering game on P-cores and move companion/background Windows processes to E-cores": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "设为 1 可让正在渲染画面的游戏在性能核心上运行，并将辅助和后台 Windows 进程移至能效核心。"
+          }
+        }
+      }
+    },
+    "ml1357: the full Windows Steam client (steam.exe) spawns crash reporter, hardware survey and GPU probes (steamerrorreporter, gldriverquery*, vulkandriverquery*, steamsysinfo). On iOS these probes crash (0xc0000005 / 0xc0000135) or burn 2...": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ml1357：完整版 Windows Steam 客户端（steam.exe）会启动崩溃报告程序、硬件调查和 GPU 探测程序（steamerrorreporter、gldriverquery*、vulkandriverquery*、steamsysinfo）。在 iOS 上，这些程序会崩溃（0xc0000005 / 0xc0000135）或消耗……"
+          }
+        }
+      }
+    },
+    "Per-process P/E-core QoS rules, e.g. \"steamwebhelper.exe=background;steam.exe=utility\"": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按进程设置性能核心和能效核心的 QoS 规则，例如“steamwebhelper.exe=background;steam.exe=utility”"
+          }
+        }
+      }
+    },
+    "The session controller waits for setup's process handle before starting the client. Contain an unexpected wizard auto-launch even when its Run checkbox is absent/localized: never race two Steam startups.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会话控制器会等待安装程序的进程句柄发出结束信号，再启动客户端。即使安装向导没有“运行”复选框或该选项已本地化，也会限制向导意外自动启动 Steam，避免两个 Steam 实例同时启动。"
+          }
+        }
+      }
+    },
+    "ml1298": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ml1298"
+          }
+        }
+      }
+    },
+    "1: use the saved syscall frame for a thread paused inside a syscall.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "设为 1 时，对在系统调用中暂停的线程使用已保存的系统调用栈帧。"
+          }
+        }
+      }
+    },
+    "Could not save madeira.cfg.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法保存 madeira.cfg。"
+          }
+        }
+      }
+    },
+    "Configuration changed. Reload and try again.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "配置已更改。请重新加载后再试。"
+          }
+        }
+      }
+    },
+    "Steam WebHelper 文件不兼容。请关闭会话并重新打开应用，再次启动 Steam 以校验和修复。": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Steam WebHelper 文件不兼容。请关闭会话并重新打开应用，再次启动 Steam 以校验和修复。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

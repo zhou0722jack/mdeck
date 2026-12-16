@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -36,6 +37,11 @@ assert 'Label("Steam settings"' in home and 'DeckSettingsRoute(page: .steam)' in
 assert 'LibraryStatus()' not in home and 'enableJIT' not in home and 'Run Steam installer' not in home
 assert 'deckDestination != .library && deckDestination != .steam' in library
 assert 'DeckBootSettings()' in library and 'DeckComponentSetupView()' in library
+assert '@State private var movieFinished = false' in startup
+assert 'else if DeckStartupRules.shouldPlayMovie(enabled: movieEnabled, reduced: reduced, finished: movieFinished)' in startup
+assert 'DeckBootMovie(sound: soundEnabled) { movieFinished = true }' in startup
+assert 'content().onAppear { movieFinished = true }' in startup
+assert 'DeckBootMovie(sound: sound) { preview = false }' in startup
 assert 'Button("Skip animation")' not in startup
 assert '.onTapGesture(count: 2) { movieFinished = true }' in startup
 assert '.accessibilityAction(named: Text("Skip animation"))' in startup
@@ -90,6 +96,15 @@ import Foundation
         preconditionFailure("component queue did not finish")
     }
     @MainActor static func main() async {
+        for enabled in [false, true] {
+            for reduced in [false, true] {
+                for finished in [false, true] {
+                    precondition(DeckStartupRules.shouldPlayMovie(enabled: enabled, reduced: reduced, finished: finished)
+                        == (enabled && !reduced && !finished))
+                }
+            }
+        }
+        print("PASS: startup movie only plays when enabled, motion allowed and unfinished")
         let name = "mdeck-startup-fixture-" + UUID().uuidString
         let defaults = UserDefaults(suiteName: name)!
         defer { defaults.removePersistentDomain(forName: name) }
@@ -573,14 +588,23 @@ with tempfile.TemporaryDirectory(prefix='mdeck-startup-check-') as directory:
     production = folder / 'Production.swift'
     config = (app / 'MadeiraConfig.swift').read_text().replace('FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first',
         'URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()')
-    production.write_text('import SwiftUI\n' + config + '\n' + methods + '\n' + model)
+    compiler = ['xcrun', 'swiftc'] if sys.platform == 'darwin' else ['swiftc']
+    imports = 'import SwiftUI\n' if sys.platform == 'darwin' else 'import Foundation\n'
+    production.write_text(imports + config + '\n' + methods + '\n' + model)
     dependencies = folder / 'Dependencies.swift'
-    dependencies.write_text(fixture.read_text().replace('enum MadeiraConfig { static func all() -> [String: String] { [:] } }', '')
+    stubs = fixture.read_text()
+    if sys.platform != 'darwin':
+        # Only the model runs here. Its fixture needs no rendering or Combine publishers.
+        stubs = stubs.replace('import SwiftUI', '''import Foundation
+protocol ObservableObject: AnyObject {}
+@propertyWrapper struct Published<Value> { var wrappedValue: Value }
+struct Image {}''').replace('struct JITSetupView: View { var body: some View { EmptyView() } }', '')
+    dependencies.write_text(stubs.replace('enum MadeiraConfig { static func all() -> [String: String] { [:] } }', '')
         .replace('var method: JITMethod = .externalScript', 'var method: JITMethod = .externalScript { didSet { ConfigPreferences.standard.set(method.rawValue, forKey: DeckStartupRules.choiceKey) } }'))
     harness = folder / 'Check.swift'
     harness.write_text(main)
     binary = folder / 'check'
-    subprocess.run(['xcrun', 'swiftc', '-parse-as-library', str(production), str(dependencies), str(harness), '-o', str(binary)], check=True)
+    subprocess.run(compiler + ['-parse-as-library', str(production), str(dependencies), str(harness), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
     if args.typecheck_ios:
         method_file = folder / 'JITMethod.swift'
