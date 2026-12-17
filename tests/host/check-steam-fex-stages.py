@@ -119,10 +119,12 @@ with tempfile.TemporaryDirectory(prefix='mdeck-steam-stages-') as tmp:
         target = work/name
         target.parent.mkdir(parents=True,exist_ok=True)
         target.write_bytes(subprocess.check_output(['git','-C',str(root/'FEX'),'show','HEAD:'+name]))
+    assert (patches/'0003-steam-hotspot-stages.patch').is_file()
     for patch in sorted(patches.glob('*.patch')):
         subprocess.run(['git','-C',str(work),'apply','--check',str(patch)],check=True)
         subprocess.run(['git','-C',str(work),'apply',str(patch)],check=True)
-    subprocess.run(['git','-C',str(work),'apply','--reverse','--check',str(patches/'0003-steam-hotspot-stages.patch')],check=True)
+        # Later patches can change the context of earlier hooks in LookupCache.h.
+        subprocess.run(['git','-C',str(work),'apply','--reverse','--check',str(patch)],check=True)
     dep = work/'FEXCore/include/FEXCore/Utils'
     dep.mkdir(parents=True,exist_ok=True)
     for header in ['SteamProbe.h','steam_probe_abi.h','SteamCompileReason.h','steam_compile_reason_abi.h']:

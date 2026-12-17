@@ -265,6 +265,6 @@ int main(int argc,char** argv){
         assert text.index('MDeckPrevious::Configure(')<text.index('if (const char* ReasonBridge')<text.index('CTX->InitCore();')
         assert '"MADEIRA_FEX_PREVIOUS_CODE"), CEF && !Segments)' in text
 bridge=(root/'app/Madeira/WineProcessBridge.m').read_text()
-assert bridge.index('unsetenv("MADEIRA_FEX_PREVIOUS_CODE")')<bridge.index('setenv(k.UTF8String, v.UTF8String, 1);')
+assert bridge.index('unsetenv("MADEIRA_FEX_PREVIOUS_CODE")')<bridge.index('export_config_variable(k, v)')
 print('PASS previous-slot lifetime, bounded backtracking/rotation/failed-refill, actual migration/refill adapters, mode guards and patch-chain contracts')
 print('UNRUN: ARM64 execution/linking, concurrent Windows SMC/unmap/exception integration, real-device safety and speed')

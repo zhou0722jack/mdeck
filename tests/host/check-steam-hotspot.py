@@ -235,8 +235,8 @@ with tempfile.TemporaryDirectory() as folder:
 print('PASS full production hotspot source: iPhoneOS syntax; fixtures never suspend real Wine/app threads')
 
 bridge = (root/'app/Madeira/WineProcessBridge.m').read_text()
-assert bridge.index('unsetenv("MADEIRA_STEAM_HOTSPOT")') < bridge.index('setenv(k.UTF8String, v.UTF8String, 1);')
-assert bridge.index('e = getenv("MADEIRA_STEAM_HOTSPOT");') > bridge.index('dup2(logfd, STDERR_FILENO);')
+assert bridge.index('unsetenv("MADEIRA_STEAM_HOTSPOT")') < bridge.index('export_config_variable(k, v)')
+assert bridge.index('e = getenv("MADEIRA_STEAM_HOTSPOT");') > bridge.index('dup2(logfd, STDERR_FILENO) >= 0')
 assert bridge.count('ios_steam_hotspot_configure(0);') == 2
 winios = (root/'app/Madeira/Winios/Winios.m').read_text()
 assert 'void winios_hotspot_stop(void) { ios_steam_hotspot_configure(0); }' in winios

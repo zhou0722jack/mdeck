@@ -515,11 +515,13 @@ with tempfile.TemporaryDirectory(prefix='mdeck-reasons-') as tmp:
     subprocess.run([str(work/'noop')],check=True)
 
 bridge=(root/'app/Madeira/WineProcessBridge.m').read_text()
-assert bridge.index('unsetenv("MADEIRA_STEAM_COMPILE_REASONS")')<bridge.index('setenv(k.UTF8String, v.UTF8String, 1);')
-assert bridge.index('getenv("MADEIRA_STEAM_COMPILE_REASONS")')>bridge.index('dup2(logfd, STDERR_FILENO);')
+assert bridge.index('unsetenv("MADEIRA_STEAM_COMPILE_REASONS")')<bridge.index('export_config_variable(k, v)')
+assert bridge.index('getenv("MADEIRA_STEAM_COMPILE_REASONS")')>bridge.index('dup2(logfd, STDERR_FILENO) >= 0')
 assert bridge.count('ios_steam_compile_log_configure(0);')==2
 ui=(root/'app/Madeira/Library.swift').read_text()
-assert 'SteamCompileReasonSettings.text(file.text, enabled: enabled)' in ui
+toggle = ui[ui.index('Toggle("Compilation reason logging"'):ui.index('.accessibilityIdentifier("steam-compile-reason-logging")')]
+update = toggle.index('let text = SteamCompileReasonSettings.text(previous, enabled: enabled)')
+assert toggle.index('let previous = file.text') < update < toggle.index('guard file.write(text, replacing: previous)')
 assert 'Button("Stop compilation reason logging") { winios_compile_reason_stop() }' in ui
 print('PASS full patch-chain, decoder byte provenance, buffer identity before publication, independent UI/env/lifecycle, iPhoneOS syntax and native no-op')
 print('UNRUN: complete FEX PE compile/link, device classifications, coverage and diagnostic overhead')

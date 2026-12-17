@@ -262,7 +262,7 @@ int main(int argc, char** argv) {
         else:
             assert 'MADEIRA_FEX_DUAL_OWNER_MIGRATION' not in mod
     bridge = (root / 'app/Madeira/WineProcessBridge.m').read_text()
-    assert bridge.index('unsetenv("MADEIRA_FEX_DUAL_CODE_SEGMENTS")') < bridge.index('setenv(k.UTF8String, v.UTF8String, 1);')
-    assert bridge.index('unsetenv("MADEIRA_FEX_DUAL_OWNER_MIGRATION")') < bridge.index('setenv(k.UTF8String, v.UTF8String, 1);')
+    assert bridge.index('unsetenv("MADEIRA_FEX_DUAL_CODE_SEGMENTS")') < bridge.index('export_config_variable(k, v)')
+    assert bridge.index('unsetenv("MADEIRA_FEX_DUAL_OWNER_MIGRATION")') < bridge.index('export_config_variable(k, v)')
     print('PASS dual-segment policy, size/range/budget, pin and reuse lifetime, plus patch integration contracts')
     print('UNRUN by this fixture: PE compilation, emitted ARM64 execution, and concurrent device invalidation/exception behavior')

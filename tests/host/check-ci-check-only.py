@@ -51,6 +51,9 @@ assert set(groups) == {'frontend', 'runtime', 'build'}
 names = [name for group in groups.values() for name in group]
 assert len(names) == len(set(names)) == 64
 assert 'check-d3d12-fences.py' in groups['runtime']
+# check-cs2-graphics.py archives the pinned DXMT tree before applying patches.
+runtime_fetch = checks.split("matrix.group == 'runtime'", 1)[1].split('      - ', 1)[0]
+assert re.search(r'git submodule update .*\bdxmt\b', runtime_fetch)
 for name in names:
     assert (root / 'tests/host' / name).is_file(), name
 

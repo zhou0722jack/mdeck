@@ -31,6 +31,7 @@ def method(text, signature):
 
 fixture = r'''
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <bit>
 #include <chrono>
@@ -300,11 +301,11 @@ with tempfile.TemporaryDirectory(prefix='mdeck-l1-') as tmp:
     print('PASS integration: four generated lookup/refill sites, C++ lookup/fill/invalidation and both PE initializers')
 
 bridge=(root/'app/Madeira/WineProcessBridge.m').read_text()
-assert bridge.index('unsetenv("MADEIRA_FEX_L1_HASH")') < bridge.index('setenv(k.UTF8String, v.UTF8String, 1);')
+assert bridge.index('unsetenv("MADEIRA_FEX_L1_HASH")') < bridge.index('export_config_variable(k, v)')
 ui=(root/'app/Madeira/Library.swift').read_text()
-toggle=ui.split('Toggle("Code cache lookup optimization (experimental)"',1)[1].split('Section("Diagnostics")',1)[0]
-assert 'SteamCacheLookupSettings.text(file.text, enabled: enabled)' in toggle
+toggle = ui[ui.index('Toggle("Code cache lookup optimization (experimental)"'):ui.index('.accessibilityIdentifier("steam-cache-lookup-optimization")')]
+update = toggle.index('let text = SteamCacheLookupSettings.text(previous, enabled: enabled)')
+assert toggle.index('let previous = file.text') < update < toggle.index('guard file.write(text, replacing: previous)')
 assert '.disabled(model.current != nil || model.startingScreen)' in toggle
-assert 'steam-cache-lookup-optimization' in toggle
 print('PASS session/UI: clear stale env before profile export, persist selection, disable runtime edits')
 print('UNRUN: complete PE build/link, real Wine concurrency, iPad Steam speed and stability acceptance')

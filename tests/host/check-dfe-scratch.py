@@ -259,10 +259,11 @@ with tempfile.TemporaryDirectory(prefix='mdeck-dfe-') as tmp:
     for args in [[],['0'],['1'],['early']]:
         subprocess.run([str(binary),*args],check=True,timeout=45)
 bridge=(root/'app/Madeira/WineProcessBridge.m').read_text()
-assert bridge.index('unsetenv("MADEIRA_FEX_DFE_REUSE")')<bridge.index('setenv(k.UTF8String, v.UTF8String, 1);')
+assert bridge.index('unsetenv("MADEIRA_FEX_DFE_REUSE")')<bridge.index('export_config_variable(k, v)')
 ui=(root/'app/Madeira/Library.swift').read_text()
 toggle=ui[ui.index('Toggle("DFE temporary storage reuse"'):ui.index('.accessibilityIdentifier("steam-dfe-scratch-reuse")')]
-assert 'SteamDFEScratchSettings.text(file.text, enabled: enabled)' in toggle
+update = toggle.index('let text = SteamDFEScratchSettings.text(previous, enabled: enabled)')
+assert toggle.index('let previous = file.text') < update < toggle.index('guard file.write(text, replacing: previous)')
 assert '.disabled(model.current != nil || model.startingScreen)' in toggle
 assert 'SteamCompileReasonSettings' not in toggle and 'SteamCacheLookupSettings' not in toggle
 catalog=json.loads((root/'app/Madeira/Localizable.xcstrings').read_text())

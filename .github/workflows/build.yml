@@ -78,7 +78,7 @@ jobs:
           path: .ci-checks/${{ matrix.group }}.json
       - name: Fetch pinned runtime sources for checks
         if: steps.checked.outputs.cache-hit != 'true' && matrix.group == 'runtime'
-        run: git submodule update --init --depth 1 wine FEX
+        run: git submodule update --init --depth 1 wine FEX dxmt
       - name: Fetch pinned Wine sources for frontend checks
         if: steps.checked.outputs.cache-hit != 'true' && matrix.group == 'frontend'
         run: git submodule update --init --depth 1 wine

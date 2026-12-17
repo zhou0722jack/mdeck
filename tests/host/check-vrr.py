@@ -27,7 +27,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-ENV = dict(os.environ, DEVELOPER_DIR="/Applications/Xcode-beta.app/Contents/Developer")
+ENV = dict(os.environ)
 HEADER = ROOT / "app/Madeira/Winios/MadeiraVRR.h"
 SOURCE = ROOT / "app/Madeira/Winios/MadeiraVRR.m"
 FG_SOURCE = ROOT / "app/Madeira/Winios/MadeiraFrameGen.m"
