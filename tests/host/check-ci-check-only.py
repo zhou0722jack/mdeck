@@ -11,12 +11,20 @@ import tempfile
 root = Path(__file__).resolve().parents[2]
 workflow = (root / '.github/workflows/build.yml').read_text()
 assert re.search(r'workflow_dispatch:\s+inputs:\s+build_ipa:.*?type: boolean\s+required: false\s+default: false', workflow, re.S)
+assert re.search(
+    r"runner:\s+description: [^\n]+\n\s+type: choice\s+required: false\s+default: 'xcode-27'\s+options:\s+- xcode-27\s+- macos-26",
+    workflow,
+    re.S,
+)
 assert "build: ${{ github.event_name == 'workflow_dispatch' && inputs.build_ipa && 'true' || 'false' }}" in workflow
 assert "inputs.build_ipa && 'build' || 'check'" in workflow, 'check runs must not cancel an explicitly requested build'
+assert "${{ inputs.runner || 'xcode-27' }}" in workflow.split('concurrency:\n', 1)[1].split('\n\n', 1)[0]
 parts = re.split(r'^  ([a-z0-9_-]+):\n', workflow.split('jobs:\n', 1)[1], flags=re.M)
 jobs = dict(zip(parts[1::2], parts[2::2]))
 assert set(jobs) == {'plan', 'checks', 'reuse', 'llvm', 'fex', 'i386', 'runtime', 'app'}
 for name, job in jobs.items():
+    runs_on = re.search(r'^    runs-on: (.+)$', job, re.M)
+    assert runs_on and runs_on[1] == "${{ inputs.runner || 'xcode-27' }}", (name, runs_on and runs_on[1])
     if name in {'plan', 'checks'}:
         assert 'tools/build-ipa.sh' not in job and 'cmake --build' not in job
         continue

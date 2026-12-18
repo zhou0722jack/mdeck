@@ -16,21 +16,31 @@ on:
         type: boolean
         required: false
         default: false
+      runner:
+        description: 'macOS runner image (xcode-27 default; macos-26 uses Xcode 26)'
+        type: choice
+        required: false
+        default: 'xcode-27'
+        options:
+          - xcode-27
+          - macos-26
 
 permissions:
   contents: read
 
 concurrency:
-  group: ipa-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name == 'workflow_dispatch' && inputs.build_ipa && 'build' || 'check' }}
+  group: ipa-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name == 'workflow_dispatch' && inputs.build_ipa && 'build' || 'check' }}-${{ inputs.runner || 'xcode-27' }}
   cancel-in-progress: true
 
 # A complete IPA cache is scoped by the checked-out tree and build environment.
 # Native libraries and runtime components have separate source/SDK caches.
-# xcode-27: the ntdll unix side uses iOS 27 SDK fields (rusage_info_v6.ri_page_wait_time_mach).
+# Default runner is xcode-27; macos-26 is selectable via workflow_dispatch because
+# build/ntdll-unix/build.sh probes rusage_info_v6.ri_page_wait_time_mach from the SDK
+# and degrades cleanly when absent.
 
 jobs:
   plan:
-    runs-on: xcode-27
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
     outputs:
       build: ${{ github.event_name == 'workflow_dispatch' && inputs.build_ipa && 'true' || 'false' }}
       ipa: ${{ steps.key.outputs.ipa }}
@@ -55,7 +65,7 @@ jobs:
   # still require every check group to succeed (or restore an exact pass receipt).
   checks:
     needs: plan
-    runs-on: xcode-27
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
     strategy:
       fail-fast: false
       matrix:
@@ -98,7 +108,7 @@ jobs:
   reuse:
     needs: [plan, checks]
     if: needs.plan.outputs.build == 'true' && needs.plan.outputs.reuse == 'true'
-    runs-on: xcode-27
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
     env:
       MADEIRA_PLANNED_SDK: ${{ needs.plan.outputs.sdk }}
       MADEIRA_RUNTIME_SDK: ${{ needs.plan.outputs.sdk }}
@@ -127,7 +137,7 @@ jobs:
   llvm:
     needs: plan
     if: needs.plan.outputs.build == 'true' && needs.plan.outputs.reuse != 'true'
-    runs-on: xcode-27
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
     env:
       MADEIRA_PLANNED_SDK: ${{ needs.plan.outputs.sdk }}
     timeout-minutes: 360
@@ -167,7 +177,7 @@ jobs:
   fex:
     needs: plan
     if: needs.plan.outputs.build == 'true' && needs.plan.outputs.reuse != 'true'
-    runs-on: xcode-27
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
     env:
       MADEIRA_PLANNED_SDK: ${{ needs.plan.outputs.sdk }}
     timeout-minutes: 360
@@ -207,7 +217,7 @@ jobs:
   i386:
     needs: plan
     if: needs.plan.outputs.build == 'true' && needs.plan.outputs.reuse != 'true'
-    runs-on: xcode-27
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
     env:
       MADEIRA_PLANNED_SDK: ${{ needs.plan.outputs.sdk }}
     timeout-minutes: 360
@@ -238,7 +248,7 @@ jobs:
           git submodule update --init --recursive --depth 1 dxmt
           tools/build/setup-llvm-mingw.sh
           # DXMT's i386 build compiles Metal shaders: it needs the Metal toolchain
-          # and the Xcode 27 atomic fix that build-shader-headers.sh applies.
+          # and the public Metal atomic patch that build-shader-headers.sh applies.
           xcodebuild -downloadComponent MetalToolchain
           tools/build/build-shader-headers.sh
           build/wine-i386/build.sh
@@ -257,7 +267,7 @@ jobs:
   runtime:
     needs: [plan, llvm]
     if: needs.plan.outputs.build == 'true' && needs.plan.outputs.reuse != 'true'
-    runs-on: xcode-27
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
     timeout-minutes: 360
     strategy:
       fail-fast: false
@@ -443,7 +453,7 @@ jobs:
   app:
     needs: [plan, checks, llvm, fex, i386, runtime]
     if: needs.plan.outputs.build == 'true' && needs.plan.outputs.reuse != 'true'
-    runs-on: xcode-27
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
     env:
       MADEIRA_PLANNED_SDK: ${{ needs.plan.outputs.sdk }}
       MADEIRA_PLANNED_IPA: ${{ needs.plan.outputs.ipaenv }}
