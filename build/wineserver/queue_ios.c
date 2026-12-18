@@ -2026,6 +2026,7 @@ static void queue_hardware_message( struct desktop *desktop, struct message *msg
     if (input && (get_hardware_msg_bit( msg->msg ) & (QS_KEY | QS_MOUSEBUTTON)))
         input->user_time = monotonic_time;
 
+    if (look && (flags & RIDEV_NOLEGACY) != RIDEV_NOLEGACY) flags &= ~RIDEV_NOLEGACY;
     if (!win || !thread || (flags & RIDEV_NOLEGACY) ||
         (look && !look_foreground(desktop, msg->lparam, thread->process->id)))
     {
@@ -2215,6 +2216,27 @@ static void rawhid_init( struct rawinput *rawinput, RAWHID *hid, const union hw_
     hid->dwSizeHid = input->hw.hid.length;
 }
 
+/* Exact registrations take precedence. Generic desktop PAGEONLY includes
+ * mice unless the process explicitly excluded them. NOLEGACY uses both bits.
+ * Keep this resolution local to captured motion. */
+static const struct rawinput_device *look_mouse_device(struct process *process)
+{
+    const struct rawinput_device *device = process->rawinput_mouse;
+    if (device)
+    {
+        unsigned mode = device->flags & RIDEV_NOLEGACY;
+        if (mode == RIDEV_EXCLUDE || mode == RIDEV_PAGEONLY) return NULL;
+    }
+    else
+    {
+        if (!process->rawinput_device_count) return NULL;
+        device = find_rawinput_device(process, MAKELONG(0, HID_USAGE_PAGE_GENERIC));
+        if (!device || (device->flags & RIDEV_NOLEGACY) != RIDEV_PAGEONLY) return NULL;
+    }
+    if ((device->flags & RIDEV_REMOVE) || (!device->target && (device->flags & RIDEV_INPUTSINK))) return NULL;
+    return device;
+}
+
 struct rawinput_message
 {
     unsigned int             look_epoch;
@@ -2247,7 +2269,7 @@ static void queue_rawinput_message( struct desktop *desktop, struct process *pro
 
     if (raw_msg->rawinput.type == RIM_TYPEMOUSE)
     {
-        device = process->rawinput_mouse;
+        device = raw_msg->look_epoch ? look_mouse_device(process) : process->rawinput_mouse;
         data_size = sizeof(raw_msg->data.mouse);
         info = raw_msg->data.mouse.ulExtraInformation;
     }
@@ -2316,10 +2338,25 @@ static void dispatch_rawinput_message( struct desktop *desktop, struct rawinput_
  * nothing here changes what any program receives. The app function is weak: a
  * build without it reports nothing. */
 extern void winios_direct_cursor_reader( unsigned int flags ) __attribute__((weak));
+
 /* Report facts only. Bind them to the foreground client that requested
  * them, even when Steam and the game share a virtual desktop. */
-extern void winios_look_signal(unsigned pid, unsigned hwnd, int raw, int warp,
-                               int x, int y) __attribute__((weak));
+static void look_report_reader(struct desktop *desktop, struct process *process)
+{
+    if (!winios_look_enabled() || !desktop->foreground_input) return;
+    const struct rawinput_device *raw = look_mouse_device(process);
+    if (raw && raw->target)
+    {
+        struct thread *owner = get_window_thread(raw->target);
+        if (!owner || owner->process != process) raw = NULL;
+        if (owner) release_object(owner);
+    }
+    int exclusive = raw && ((raw->flags & RIDEV_NOLEGACY) == RIDEV_NOLEGACY ||
+                            (raw->flags & RIDEV_CAPTUREMOUSE));
+    int clip = (desktop->clip_flags & (SET_CURSOR_CLIP | SET_CURSOR_FSCLIP)) == SET_CURSOR_CLIP;
+    winios_look_signal(process->id, desktop->foreground_input->shared->active,
+                       exclusive ? 1 : raw && clip ? 2 : 0, 0, 0, 0);
+}
 
 static void madeira_report_mouse_reader( struct desktop *desktop, struct thread *foreground )
 {
@@ -2334,17 +2371,10 @@ static void madeira_report_mouse_reader( struct desktop *desktop, struct thread 
     if ((hook = get_first_global_hook( desktop, WH_MOUSE_LL )) && hook->process == foreground->process)
         flags |= 2;   /* WINIOS_READER_LL_HOOK */
     if (winios_direct_cursor_reader) winios_direct_cursor_reader( flags );
-    if (winios_look_signal && desktop->foreground_input)
-    {
-        /* Full-monitor clipping may be synthesized by Wine. Count only
-         * an explicit client clip together with a registered mouse. */
-        int clip = (desktop->clip_flags & (SET_CURSOR_CLIP | SET_CURSOR_FSCLIP)) == SET_CURSOR_CLIP;
-        winios_look_signal(foreground->process->id, desktop->foreground_input->shared->active,
-                           (flags & 1) ? 1 : raw && clip ? 2 : 0, 0, 0, 0);
-    }
+    look_report_reader(desktop, foreground->process);
 }
 
-/* Manual capture is confined to the sampled foreground process. Use Wine's
+/* Capture is confined to the sampled foreground process. Use Wine's
  * existing registration and target, including a dedicated raw input thread.
  * Do not change the shared desktop cursor or broadcast to background sinks. */
 static void queue_look_motion(struct desktop *desktop, const union hw_input *input)
@@ -2370,7 +2400,7 @@ static void queue_look_motion(struct desktop *desktop, const union hw_input *inp
     raw.time = get_tick_count();
     raw.source = (struct hw_msg_source){ IMDT_MOUSE, IMO_HARDWARE };
     madeira_report_mouse_reader(desktop, fg);
-    if ((device = fg->process->rawinput_mouse))
+    if ((device = look_mouse_device(fg->process)))
     {
         winios_look_count(LOOK_REGISTERED);
         if (device->target) winios_look_count(LOOK_TARGET);
@@ -2885,11 +2915,17 @@ static int check_hw_message_filter( user_handle_t win, unsigned int msg_code,
     }
 }
 
-static int stale_look(struct desktop *desktop, struct message *msg, unsigned pid)
+static int stale_look(struct desktop *desktop, struct message *msg, struct process *process)
 {
     if ((msg->msg != WM_INPUT && msg->msg != WM_MOUSEMOVE) || !msg->lparam ||
-        !(((struct hardware_msg_data *)msg->data)->flags & CS2_LOOK_PACKET) ||
-        look_foreground(desktop, msg->lparam, pid)) return 0;
+        !(((struct hardware_msg_data *)msg->data)->flags & CS2_LOOK_PACKET)) return 0;
+    if (look_foreground(desktop, msg->lparam, process->id))
+    {
+        if (msg->msg != WM_INPUT) return 0;
+        const struct rawinput_device *device = look_mouse_device(process);
+        if (device && msg->win == (device->target ? device->target : desktop->foreground_input->shared->focus))
+            return 0;
+    }
     winios_look_count(LOOK_DROP);
     list_remove(&msg->entry);
     free_message(msg);
@@ -2937,8 +2973,9 @@ static int get_hardware_message( struct thread *thread, unsigned int hw_id, user
         struct hardware_msg_data *data = msg->data;
 
         ptr = list_next( &input->msg_list, ptr );
-        if (stale_look(input->desktop, msg, thread->process->id)) continue;
-        if (no_legacy && msg->msg == WM_MOUSEMOVE && msg->type == MSG_HARDWARE)
+        if (stale_look(input->desktop, msg, thread->process)) continue;
+        if (no_legacy && msg->msg == WM_MOUSEMOVE && msg->type == MSG_HARDWARE &&
+            (!(data->flags & CS2_LOOK_PACKET) || (device->flags & RIDEV_NOLEGACY) == RIDEV_NOLEGACY))
         {
             list_remove( &msg->entry );
             free_message( msg );
@@ -4266,6 +4303,16 @@ DECL_HANDLER(set_cursor)
     input_shm = input->shared;
     desktop = input->desktop;
     desktop_shm = desktop->shared;
+    if (req->flags == CS2_LOOK_READER)
+    {
+        /* Read only. A registration can predate the first foreground
+         * sample, and a stationary mouse generates no reader reports. */
+        struct thread *fg = get_foreground_thread(desktop, 0);
+        if (fg && desktop->foreground_input->shared->active == req->handle)
+            look_report_reader(desktop, fg->process);
+        if (fg) release_object(fg);
+        return;
+    }
     prev_cursor = input_shm->cursor_count < 0 ? 0 : input_shm->cursor;
 
     reply->prev_handle = input_shm->cursor;
@@ -4309,13 +4356,17 @@ DECL_HANDLER(set_cursor)
     reply->new_x       = desktop_shm->cursor.x;
     reply->new_y       = desktop_shm->cursor.y;
     reply->new_clip    = desktop_shm->cursor.clip;
-    if (winios_look_signal && desktop->foreground_input == input &&
-        (req->flags & (SET_CURSOR_POS | SET_CURSOR_CLIP | SET_CURSOR_NOCLIP)))
-        winios_look_signal(current->process->id, input_shm->active,
-                           (req->flags & SET_CURSOR_NOCLIP) ? 0 :
-                           (req->flags & SET_CURSOR_CLIP) && !(req->flags & SET_CURSOR_FSCLIP) &&
-                           current->process->rawinput_mouse ? 2 : -1,
-                           !!(req->flags & SET_CURSOR_POS), req->x, req->y);
+    if (winios_look_enabled() && desktop->foreground_input == input)
+    {
+        if (req->flags & SET_CURSOR_POS)
+            winios_look_signal(current->process->id, input_shm->active, -1, 1, req->x, req->y);
+        if (req->flags & (SET_CURSOR_CLIP | SET_CURSOR_NOCLIP))
+        {
+            if (!(req->flags & SET_CURSOR_FSCLIP))
+                winios_look_clip(current->process->id, input_shm->active, !!(req->flags & SET_CURSOR_NOCLIP));
+            look_report_reader(desktop, current->process);
+        }
+    }
     reply->last_change = desktop_shm->cursor.last_change;
 }
 
@@ -4367,7 +4418,7 @@ DECL_HANDLER(get_rawinput_buffer)
 
         LIST_FOR_EACH_ENTRY_SAFE( msg, next_msg, &queue->input->msg_list, struct message, entry )
         {
-            if (stale_look(queue->input->desktop, msg, current->process->id)) continue;
+            if (stale_look(queue->input->desktop, msg, current->process)) continue;
             if (msg->msg == WM_INPUT)
             {
                 RAWINPUT *rawinput = (RAWINPUT *)(buffer + total_size);
@@ -4428,6 +4479,11 @@ DECL_HANDLER(update_rawinput_devices)
         process->rawinput_mouse = NULL;
         process->rawinput_kbd = NULL;
         set_rawinput_process( process, 0 );
+        if (winios_look_enabled() && (desktop = get_hardware_input_desktop(0)))
+        {
+            look_report_reader(desktop, process);
+            release_object(desktop);
+        }
         return;
     }
 
@@ -4451,6 +4507,7 @@ DECL_HANDLER(update_rawinput_devices)
         LIST_FOR_EACH_ENTRY( thread, &desktop->threads, struct thread, desktop_entry )
             set_rawinput_process( thread->process, 1 );
 
+        look_report_reader(desktop, process);
         release_object( desktop );
     }
 }

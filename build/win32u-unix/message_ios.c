@@ -2926,6 +2926,15 @@ static BOOL process_look_message(MSG *msg, UINT hw_id, const struct hardware_msg
         POINT pt = msg->pt;
         set_thread_dpi_awareness_context(get_window_dpi_awareness_context(msg->hwnd));
         screen_to_client(msg->hwnd, &pt);
+        /* Only the packed client point is 16-bit. Saturate its projection
+         * instead of jumping 65535 pixels. Keep MSG.pt, GetCursorPos and
+         * RAWMOUSE at full precision until the client chooses to warp. */
+        if (pt.x < -32768 || pt.x > 32767 || pt.y < -32768 || pt.y > 32767)
+        {
+            pt.x = max(-32768, min(pt.x, 32767));
+            pt.y = max(-32768, min(pt.y, 32767));
+            if (remove) winios_look_count(LOOK_PACK_LIMIT);
+        }
         msg->lParam = MAKELONG(pt.x, pt.y);
         if (remove)
         {

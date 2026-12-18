@@ -1112,18 +1112,44 @@ static void lookCursor(int mode);
 static _Atomic unsigned lookCounts[LOOK_STAGES];
 static unsigned positionEpoch;
 static int positionX, positionY;
+static unsigned registrationPid, registrationFlags, registrationTarget;
+static int lookReleased; /* Explicit release lasts until another choice or session. */
+
+int winios_look_enabled(void) {
+    return atomic_load_explicit(&lookTicket, memory_order_relaxed) != 0;
+}
 
 void winios_look_count(enum look_stage stage) {
     if (atomic_load_explicit(&diagFlags, memory_order_relaxed) & 1)
         atomic_fetch_add_explicit(&lookCounts[stage], 1, memory_order_relaxed);
 }
 
+void winios_look_registration(unsigned pid, unsigned flags, unsigned target, int success) {
+    if (!atomic_load(&lookTicket) || !(atomic_load(&diagFlags) & 1)) return;
+    pthread_mutex_lock(&lookLock);
+    if (look.ticket && pid == (look.pid ? look.pid : cs2_target_pid())) {
+        registrationPid = pid;
+        registrationFlags = flags;
+        registrationTarget = target;
+        winios_look_count(!success ? LOOK_REG_FAIL : (flags & 1) ? LOOK_REMOVE : LOOK_REGISTER);
+    }
+    pthread_mutex_unlock(&lookLock);
+}
+
+/* A Wine-side change may revoke capture before the next UIKit tick. Only
+ * the main thread can grant it, after checking the scene and user policy. */
+static void lookRevalidate(double now) {
+    int capture;
+    look_reason(&look, now, 1, 1, &capture);
+    if (!capture) atomic_store(&lookEpoch, 0);
+}
+
 /* Never call Wine while holding lookLock. The server validates the live
  * foreground and the app validates capture ownership on both sides of IPC. */
 static int lookMatches(unsigned epoch, unsigned pid, unsigned hwnd) {
+    lookRevalidate(winios_now_mono());
     unsigned current = atomic_load(&lookEpoch);
-    return current && (!epoch || current == epoch) && look.manual &&
-           look.pid == pid && look.hwnd == hwnd && winios_now_mono() - look.sample <= .5;
+    return current && (!epoch || current == epoch) && look.pid == pid && look.hwnd == hwnd;
 }
 
 int winios_look_active(unsigned epoch, unsigned pid, unsigned hwnd) {
@@ -1165,6 +1191,8 @@ static void lookReset(int enabled) {
 void winios_look_session(int enabled) {
     pthread_mutex_lock(&lookLock);
     for (int i = 0; i < LOOK_STAGES; i++) atomic_store(&lookCounts[i], 0);
+    registrationPid = registrationFlags = registrationTarget = 0;
+    lookReleased = 0;
     lookReset(enabled);
     lookNextLog = 0;
     pthread_mutex_unlock(&lookLock);
@@ -1188,8 +1216,9 @@ unsigned long long winios_look_probe(void) {
 
 int winios_look_image(const char *image) { return cs2_image(image); }
 
-void winios_look_sample(unsigned long long ticket, HWND hwnd, unsigned pid, unsigned tid,
+int winios_look_sample(unsigned long long ticket, HWND hwnd, unsigned pid, unsigned tid,
                         int target, int hidden, int pinned, int cx, int cy) {
+    int refresh = 0;
     pthread_mutex_lock(&lookLock);
     if (ticket && ticket == look.ticket) {
         double now = winios_now_mono();
@@ -1199,7 +1228,27 @@ void winios_look_sample(unsigned long long ticket, HWND hwnd, unsigned pid, unsi
         }
         look_observe(&look, look.ticket, now, (unsigned)(uintptr_t)hwnd, pid, tid,
                      target, hidden, pinned, cx, cy);
-        if (!hidden && !look.manual) atomic_store(&lookEpoch, 0);
+        if (lookReleased) look.suppress = LOOK_RELEASED;
+        lookRevalidate(now);
+        if (look.hidden && now >= look.nextReader) {
+            look.nextReader = now + .25;
+            refresh = 1;
+        }
+    }
+    pthread_mutex_unlock(&lookLock);
+    return refresh;
+}
+
+void winios_look_clip(unsigned pid, unsigned hwnd, int released) {
+    if (!atomic_load(&lookTicket)) return;
+    pthread_mutex_lock(&lookLock);
+    if (hwnd && look.hwnd == hwnd && look.pid == pid) {
+        winios_look_count(released ? LOOK_UNCLIP : LOOK_CLIP);
+        if (released) {
+            look.pinned = 0;
+            if (look.raw == 2) look.raw = 0;
+            lookRevalidate(winios_now_mono());
+        }
     }
     pthread_mutex_unlock(&lookLock);
 }
@@ -1208,7 +1257,11 @@ void winios_look_signal(unsigned pid, unsigned hwnd, int raw, int warp, int x, i
     uint64_t ticket = atomic_load(&lookTicket);
     if (!ticket) return;
     pthread_mutex_lock(&lookLock);
-    if (ticket == look.ticket) look_signal(&look, winios_now_mono(), pid, hwnd, raw, warp, x, y);
+    if (ticket == look.ticket) {
+        double now = winios_now_mono();
+        if (look_signal(&look, now, pid, hwnd, raw, warp, x, y)) winios_look_count(LOOK_CENTER);
+        lookRevalidate(now);
+    }
     pthread_mutex_unlock(&lookLock);
 }
 
@@ -1217,7 +1270,13 @@ void winios_look_choice(int mode) {
     if (look.hwnd && winios_now_mono() - look.sample <= .5) {
         if (look.manual != (mode > 0)) atomic_store(&lookEpoch, 0);
         look.manual = mode > 0;
-        look.suppress = mode < 0;
+        if (mode == -2) {
+            // Esc in a visible menu may itself resume play.
+            if (!lookReleased && look.hidden) look.suppress = LOOK_ESC;
+        } else {
+            lookReleased = mode < 0;
+            look.suppress = lookReleased ? LOOK_RELEASED : LOOK_AUTO;
+        }
         if (mode < 0) atomic_store(&lookEpoch, 0);
     }
     pthread_mutex_unlock(&lookLock);
@@ -1227,13 +1286,16 @@ unsigned winios_look_poll(int allowed, int automatic, int gc) {
     pthread_mutex_lock(&lookLock);
     double now = winios_now_mono();
     if (look.hwnd && now - look.sample > .5) lookReset(1);
+    look_expire(&look, now);
+    if (!allowed && atomic_load(&lookEpoch)) look.manual = 0;
     int capture = 0;
     const char *reason = look_reason(&look, now, allowed, automatic, &capture);
     unsigned epoch = atomic_load(&lookEpoch);
     if (!capture) epoch = 0;
-    else if (!epoch) epoch = ++lookSequence;
+    else if (!epoch) { do epoch = ++lookSequence; while (!epoch); }
     atomic_store(&lookEpoch, epoch);
     struct cs2_look s = look;
+    unsigned regPid = registrationPid, regFlags = registrationFlags, regTarget = registrationTarget;
     int flags = atomic_load(&diagFlags);
     int report = (flags & 1) && now >= lookNextLog;
     if ((flags & 2) && cs2_target_pid()) {
@@ -1248,14 +1310,18 @@ unsigned winios_look_poll(int allowed, int automatic, int gc) {
         for (int i = 0; i < LOOK_STAGES; i++) n[i] = atomic_load(&lookCounts[i]);
         fprintf(stderr, "[cs2-diag] input reason=%s focus=%d hidden=%d pin=%d raw=%d center=%d gc=%d capture=%d"
                 " touch=%u mouse=%u uikit=%u merged=%u dropped=%u sent=%u server=%u reg=%u target=%u noLegacy=%u"
-                " rawQueued=%u wmInput=%u rawRead=%u buffered=%u moveQueued=%u wmMove=%u posRead=%u warp=%u\n",
-                reason, !!s.hwnd, s.hidden, s.pinned, s.raw, s.centered, gc, capture,
+                " rawQueued=%u wmInput=%u rawRead=%u buffered=%u moveQueued=%u wmMove=%u posRead=%u warp=%u"
+                " pid=%x hwnd=%x hideBits=%x register=%u remove=%u regFail=%u regPid=%x flags=%x rawHwnd=%x"
+                " clip=%u unclip=%u recenters=%u packLimit=%u\n",
+                reason, !!s.hwnd, !!s.hidden, s.pinned, s.raw, s.centered, gc, capture,
                 n[LOOK_TOUCH], n[LOOK_MOUSE], n[LOOK_UIKIT], n[LOOK_MERGE], n[LOOK_DROP], n[LOOK_SENT],
                 n[LOOK_SERVER], n[LOOK_REGISTERED], n[LOOK_TARGET], n[LOOK_EXCLUSIVE],
                 n[LOOK_RAW_QUEUE], n[LOOK_RAW_MSG], n[LOOK_RAW_DATA], n[LOOK_RAW_BUFFER],
-                n[LOOK_MOVE_QUEUE], n[LOOK_MOVE_MSG], n[LOOK_CURSOR], n[LOOK_WARP]);
+                n[LOOK_MOVE_QUEUE], n[LOOK_MOVE_MSG], n[LOOK_CURSOR], n[LOOK_WARP],
+                s.pid, s.hwnd, s.hidden, n[LOOK_REGISTER], n[LOOK_REMOVE], n[LOOK_REG_FAIL],
+                regPid, regFlags, regTarget, n[LOOK_CLIP], n[LOOK_UNCLIP], n[LOOK_CENTER], n[LOOK_PACK_LIMIT]);
     }
-    lookCursor(s.hwnd ? capture : -1);
+    lookCursor(capture ? 1 : -1);
     return epoch;
 }
 
@@ -1267,7 +1333,7 @@ static int lookDeliver(unsigned epoch, int dx, int dy) {
     pthread_mutex_unlock(&lookLock);
     if (!epoch || epoch != atomic_load(&lookEpoch) || winios_now_mono() - s.sample > .5 ||
         !winios_drv_look_front(s.hwnd, s.pid) || epoch != atomic_load(&lookEpoch)) return 0;
-    return winios_drv_post_look(s.manual ? epoch : 0, dx, dy);
+    return winios_drv_post_look(epoch, dx, dy);
 }
 
 static _Atomic(uintptr_t) g_restore_foreground;
@@ -1726,7 +1792,7 @@ void winios_post_touch_up(int x, int y) {
 /* Key press bridge. vk = Windows virtual-key code, down = 1 for press,
  * 0 for release. Queued like mouse events; drained in pProcessEvents. */
 void winios_post_key(int vk, int down) {
-    if (vk == 0x1b && down && atomic_load(&lookTicket)) winios_look_choice(-1);
+    if (vk == 0x1b && down && atomic_load(&lookTicket)) winios_look_choice(-2);
     winios_q_push_ev(WINIOS_EV_KEY, vk, 0, down ? 0 : KEYEVENTF_KEYUP, 0);
 }
 

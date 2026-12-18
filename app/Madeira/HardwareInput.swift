@@ -610,6 +610,11 @@ enum PointerRoute: String {
 }
 
 enum PointerPolicy {
+    // A UIKit-only trackpad loses its only motion stream under pointer lock.
+    static func cs2Lock(epoch: UInt32, focused: Bool, gcMotion: Bool, available: Bool) -> Bool {
+        epoch != 0 && focused && gcMotion && available
+    }
+
     /// - hiddenAbsolute: MADEIRA_POINTER_HIDDEN_ABSOLUTE; a direct game that hides
     ///   the Windows cursor to draw its own still follows the pointer's position.
     static func cursorShown(desktop: Bool, directEnabled: Bool, reports: UInt32, shown: Bool,
@@ -774,7 +779,6 @@ final class HardwareInput: ObservableObject {
     private var motionEpoch: UInt32 = 0 // under motionLock
     private var lookSession = false
     var surfaceRelative: Bool { lookSession ? lookEpoch != 0 : InputSettings.shared.relative }
-    private var lookPaused = false
 
     func cs2Session(_ enabled: Bool) {
         guard enabled || lookSession else { return }
@@ -784,7 +788,6 @@ final class HardwareInput: ObservableObject {
         lookSession = enabled && Self.enabled && Self.mouseRoutingEnabled
         if wasActive { releaseAll("CS2 ended") }
         winios_look_session(lookSession ? 1 : 0)
-        lookPaused = false
         changeLook(0)
         setPointerLocked(false, byUs: false, why: "session")
         guard lookSession else { refreshFocus("CS2 end"); return }
@@ -809,7 +812,15 @@ final class HardwareInput: ObservableObject {
     private func changeLook(_ epoch: UInt32) {
         guard epoch != lookEpoch else { return }
         lookEpoch = epoch
-        MainActor.assumeIsolated { MetalBackedView.keyboardTarget?.resetLookGesture() }
+        MainActor.assumeIsolated {
+            guard let view = MetalBackedView.keyboardTarget else { return }
+            view.resetLookGesture()
+            // The surface always uses Wine's cursor outside capture. Reapply
+            // its hidden system style when UIKit resumes hover after unlock.
+            for case let pointer as UIPointerInteraction in view.interactions {
+                pointer.invalidate()
+            }
+        }
         lastAbsolute = nil
         motionLock.lock()
         motionEpoch = epoch
@@ -1109,8 +1120,6 @@ final class HardwareInput: ObservableObject {
             let library = LibraryModel.shared
             let allowed = keyboard && !library.menu && !library.launching &&
                 !MainActor.assumeIsolated { DeckSteamLaunchPreparation.shared.presented } && Self.desktopMode
-            if !allowed && !lookPaused && !library.menu { winios_look_choice(0) }
-            lookPaused = !allowed
             let auto = Self.autoLockEnabled && !Self.hiddenCursorAbsolute
             changeLook(winios_look_poll(allowed ? 1 : 0, auto ? 1 : 0, gcDeltaSeen ? 1 : 0))
         }
@@ -1289,6 +1298,7 @@ final class HardwareInput: ObservableObject {
         let edges = keysPosted.update(keys.wanted(focused: keyboardFocused).subtracting(deferredCommands))
         for vk in edges.up { winios_post_key(vk, 0) }
         for vk in edges.down { winios_post_key(vk, 1) }
+        if lookSession && edges.down.contains(0x1b) { refreshFocus("CS2 Esc") }
     }
 
     /// Read only in response to an explicit paste gesture, never on a timer.
@@ -1812,7 +1822,9 @@ final class HardwareInput: ObservableObject {
 
     private func updateAutoLock() {
         if lookSession {
-            let want = lookEpoch != 0 && baseFocused && mousePath == .gcmouse && Self.pointerLockAvailable
+            let want = PointerPolicy.cs2Lock(epoch: lookEpoch, focused: baseFocused,
+                                             gcMotion: mousePath == .gcmouse && gcDeltaSeen,
+                                             available: Self.pointerLockAvailable)
             setPointerLocked(want, byUs: true, why: "CS2 capture")
             return
         }
@@ -2029,7 +2041,8 @@ final class HardwareInput: ObservableObject {
     }
 
     func uikitMoved(_ dx: CGFloat, _ dy: CGFloat, src: String) {
-        guard Self.enabled, !gcLive else { return }     // the HID stream owns it
+        // Button-only reports do not replace UIKit motion during capture.
+        guard Self.enabled, !(lookEpoch != 0 ? gcDeltaSeen : gcLive) else { return }
         guard dx != 0 || dy != 0 else { return }
         logRaw(src, Double(dx), Double(dy))
         noteUIKitPointer()

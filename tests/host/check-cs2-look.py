@@ -18,6 +18,8 @@ c = r'''
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 typedef void *HWND;
 typedef unsigned DWORD;
 typedef int BOOL;
@@ -63,6 +65,41 @@ static int NtUserGetCursorInfo(CURSORINFO *i){
 static int NtUserGetClipCursor(RECT *r){
     *r=pinned?(RECT){640,360,641,361}:get_virtual_screen_rect(96,0);return 1;
 }
+/* Drive the production GDI decoder with monochrome, color and partial reads. */
+typedef HWND HCURSOR;
+typedef void *HDC;
+typedef uintptr_t UINT_PTR;
+typedef struct {void *hbmColor,*hbmMask;unsigned xHotspot,yHotspot;} ICONINFO;
+typedef struct {int bmWidth,bmHeight;} BITMAP;
+typedef struct {int biSize,biWidth,biHeight,biPlanes,biBitCount,biCompression;} BITMAPINFOHEADER;
+typedef struct {BITMAPINFOHEADER bmiHeader;} BITMAPINFO;
+typedef unsigned RGBQUAD;
+enum {BI_RGB=0,DIB_RGB_COLORS=0};
+static int mono, alpha, opaque, partial, invert, shown, uploads;
+static int winios_desktop_mode(void){return 1;}
+static int winios_direct_cursor_on(void){return 0;}
+static void winios_cursor_show(int s){shown=s;}
+static void winios_cursor_set(unsigned id,int w,int h,int x,int y,const void *bgra){uploads++;}
+static void (*winios_pDestroyCursorIcon)(HCURSOR);
+#define winios_direct_cursor_set winios_cursor_set
+#define winios_direct_cursor_show winios_cursor_show
+#define NtUserGetIconInfo(c,p,...) (*(p)=(ICONINFO){mono?NULL:(void*)1,(void*)2},1)
+#define NtGdiCreateCompatibleDC(x) ((HDC)1)
+#define NtGdiDeleteObjectApp(x) ((void)0)
+#define NtGdiExtGetObjectW(h,n,b) (*(b)=(BITMAP){32,mono?64:32},1)
+#define dprintf(...) ((void)0)
+static int NtGdiGetDIBitsInternal(HDC dc,void *bitmap,int start,int h,unsigned *dst,...){
+    memset(dst,0,h*32*4);
+    if(bitmap==(void*)1)dst[1023]=alpha?0x01000000:invert?0xffffff:0;
+    else {
+        memset(dst,255,32*32*4);
+        if(opaque) dst[1023]=0;
+        if(mono && invert) dst[2047]=0xffffff;
+    }
+    return partial?h-1:h;
+}
+static void ios_refresh_reader(HWND hwnd){assert(hwnd==window);}
+''' + section(d,'static pthread_mutex_t cursor_image_lock','static int winios_desktop_mode(void)\n{') + r'''
 ''' + section(w,'static pthread_mutex_t lookLock','static _Atomic(uintptr_t) g_restore_foreground') + r'''
 static void lookCursor(int mode){lookOverride=mode;}
 ''' + section(d,'extern unsigned long long winios_look_probe','/* pProcessEvents: runs') + r'''
@@ -74,6 +111,7 @@ static void winios_drv_post_mouse(int x,int y,unsigned flags,unsigned data,HWND 
     assert(!data);moves++;total+=x;lastFlags=flags;
 }
 int winios_drv_post_look(unsigned epoch,int x,int y){
+    assert(epoch && epoch==lookEpoch);
     winios_drv_post_mouse(x,y,MOUSEEVENTF_MOVE,0,NULL);return 1;
 }
 ''' + section(w,'#define WINIOS_RING_SIZE','static void winios_game_cursor_touch(int x, int y);') + section(w,'void winios_look_move(', '\n}') + '\n}\n' + section(w,'void winios_post_key(int vk, int down)', 'BOOL winios_pProcessEvents(__unused') + r'''
@@ -82,7 +120,7 @@ static void center(void){winios_look_signal(pid,0x6014c,-1,1,640,360);}
 int main(void){
     assert(!poll());
     winios_look_session(1);
-    assert(!poll() && lookOverride==0);
+    assert(!poll() && lookOverride==-1);
     winios_q_push_ev(0,1279,138,0x8001,0);
     winios_q_push_ev(0,0,402,0x8001,0);
     winios_drain_input();
@@ -90,7 +128,9 @@ int main(void){
     moves=total=0;
     // Restored visible window, hover, raw reader or fullscreen alone cannot lock.
     winios_look_signal(pid,0x6014c,1,0,0,0);
-    assert(!poll());
+    assert(!poll() && look.raw==1);
+    for(int i=0;i<13;i++) assert(!poll());
+    assert(!look.raw);
     hidden=1;
     assert(!poll() && !poll() && !poll());
     winios_look_signal(999,0x6014c,1,0,0,0);
@@ -102,11 +142,11 @@ int main(void){
     winios_drain_input();assert(total==3500 && lastFlags==1);
     winios_look_move(e,99,0,0);
     winios_post_key(27,1);assert(!poll());winios_drain_input();
-    assert(total==3500 && keys==1 && !lookOverride);
+    assert(total==3500 && keys==1 && lookOverride==-1);
     winios_look_choice(0);assert(poll());
     hidden=0;assert(!poll());pinned=nullCursor=1;
     assert(!poll() && !poll() && poll());
-    assert(!winios_look_poll(0,1,1) && !lookOverride);
+    assert(!winios_look_poll(0,1,1) && lookOverride==-1);
     assert(!winios_look_poll(1,0,1));
     e=poll();assert(e);
     winios_look_move(e,999,0,0);pid++;winios_drain_input();assert(total==3500);
@@ -135,6 +175,62 @@ int main(void){
     winios_look_sample(stale,window,pid,123,1,1,1,640,360);
     winios_look_move(e,333,0,1);winios_drain_input();
     assert(!look.hwnd && total==3500);
+    hidden=0;
+    assert(!poll());
+    for(mono=0;mono<=1;mono++){
+        HWND c=(HWND)1;
+        partial=1;winios_drv_set_cursor(window,c);
+        assert(!poll() && !look.hidden);
+        partial=0;winios_drv_set_cursor(window,c);
+        assert(shown && ios_cursor_transparent(window,pid,c));
+        assert(!ios_cursor_transparent(window,pid+1,c) && !ios_cursor_transparent((HWND)2,pid,c));
+        int n=uploads;winios_drv_set_cursor(window,c);assert(uploads==n);
+        assert(!poll() && look.hidden==LOOK_TRANSPARENT && !poll() && !poll());
+        winios_look_signal(pid,0x6014c,1,0,0,0);
+        assert(poll());
+        winios_drv_destroy_cursor(c);
+        assert(!poll() && !look.hidden && !lookEpoch);
+        alpha=invert=1;winios_drv_set_cursor(window,c);
+        assert(!poll() && !look.hidden && cursor_image.visible==1);
+        winios_drv_destroy_cursor(c);alpha=0;winios_drv_set_cursor(window,c);
+        assert(!poll() && !look.hidden && cursor_image.visible==1);
+        winios_drv_set_cursor(window,NULL);assert(!shown && !ios_cursor_transparent(window,pid,c));
+        alpha=invert=0;opaque=1;winios_drv_set_cursor(window,c);
+        assert(!poll() && !look.hidden && cursor_image.visible==1);
+        opaque=0;winios_drv_set_cursor(window,NULL);
+    }
+    for(int raw=0;raw<=2;raw++){
+        if(raw) winios_look_signal(pid,0x6014c,raw,0,0,0);
+        else {center();center();}
+        assert(!poll());hidden=1;
+        assert(!poll() && !poll() && poll());
+        if(raw==2) {winios_look_clip(pid,0x6014c,1);assert(!lookEpoch);}
+        for(int i=0;i<14;i++)poll();
+        assert(!lookEpoch && !look.centered && !look.raw);
+        hidden=0;assert(!poll());
+    }
+    for(int manual=0;manual<=1;manual++){
+        pinned=hidden=1;
+        assert(!poll() && !poll());
+        if(manual)winios_look_choice(1);
+        e=poll();assert(e);
+        winios_look_move(e,99,0,1);
+        winios_look_choice(manual?0:1);assert(!lookEpoch && poll()!=e);
+        winios_drain_input();assert(total==3500);
+        winios_look_choice(-1);assert(!poll() && look.suppress);
+        focus=0;assert(!poll());focus=1;assert(!poll() && !poll() && !poll());
+        hidden=0;assert(!poll());hidden=1;assert(!poll() && !poll() && !poll());
+        winios_look_choice(0);assert(poll());
+        assert(!winios_look_poll(0,1,1) && !lookEpoch);
+        assert(poll());menu=1;assert(!poll());menu=0;
+        pinned=hidden=0;assert(!poll());
+    }
+    hidden=pinned=1;assert(!poll() && !poll() && poll());
+    winios_post_key(27,1);assert(!poll() && !lookEpoch);
+    hidden=0;assert(!poll());winios_post_key(27,1);
+    hidden=1;assert(!poll() && !poll() && poll());
+    hidden=pinned=0;assert(!poll());winios_drain_input();
+    puts("PASS transparent/visible/partial images, destroy, raw and center before hide, expiry, release and mode changes");
     diagSession=1;diagFlags=1;for(int i=0;i<30;i++)poll();
     puts("PASS Wine foreground, ownership, clip, warp, raw, menu, Esc, focus, expiry, stale session, ring and flags");
 }
@@ -142,12 +238,19 @@ int main(void){
 
 pure = section(swift,'// MARK: - Pure input mapping','// MARK: - Device glue')
 moved = section(swift,'    private func moved(_ dx: Double','    private func firstGCDelta()').replace('private func moved','func moved')
+uikit = section(swift,'    func uikitMoved(', '    /// The complete set of buttons UIKit')
 s = 'import Foundation\n'+ pure + r'''
 func CACurrentMediaTime()->Double { 1 }
 class InputSettings { static let shared=InputSettings();var sensMouse=0.5 }
 var packets=[(UInt32,Int32,Int32)]()
-func winios_look_move(_ e:UInt32,_ x:Int32,_ y:Int32,_ source:Int32){assert(source==1);if x != 0 || y != 0 {packets.append((e,x,y))}}
+var expectedSource:Int32=1
+func winios_look_move(_ e:UInt32,_ x:Int32,_ y:Int32,_ source:Int32){assert(source==expectedSource);if x != 0 || y != 0 {packets.append((e,x,y))}}
 class Mouse {
+    static let enabled=true
+    var gcDeltaSeen=false, gcLive=false
+    var lookEpoch:UInt32 {motionEpoch}
+    var currentRoute:PointerRoute {route}
+    func noteUIKitPointer(){}
     let motionLock=NSLock()
     var motionEpoch:UInt32=0
     var route=PointerRoute.absolute
@@ -159,14 +262,30 @@ class Mouse {
     func postMotion(_ x:Double,_ y:Double){fatalError("duplicate motion")}
     func firstGCDelta(){}
     func setMouseInUse(_ x:Bool){}
-''' + moved + r'''
+''' + moved + uikit + r'''
 }
 let mouse=Mouse()
+assert(!PointerPolicy.cs2Lock(epoch:7,focused:true,gcMotion:false,available:true))
+assert(!PointerPolicy.cs2Lock(epoch:0,focused:true,gcMotion:true,available:true))
+assert(!PointerPolicy.cs2Lock(epoch:7,focused:false,gcMotion:true,available:true))
+assert(PointerPolicy.cs2Lock(epoch:7,focused:true,gcMotion:true,available:true))
+assert(PointerPolicy.route(focused:true,hover:true,locked:false,cursorShown:false,absoluteAllowed:true) == .relative)
 mouse.moved(300,1);assert(packets.isEmpty)
 mouse.motionEpoch=7;mouse.route = .relative
 for _ in 0..<3000 { mouse.moved(1,2) }
 assert(packets.count==3000 && packets.allSatisfy{$0.0==7 && $0.2 == -1})
 assert(packets.reduce(0){$0+Int($1.1)}==1500)
+mouse.uikitMoved(20,20,src:"pan");assert(packets.count==3000)
+mouse.gcDeltaSeen=true
+mouse.uikitMoved(20,20,src:"hover");assert(packets.count==3000)
+mouse.gcDeltaSeen=false;mouse.gcDeltaLive=false;expectedSource=2
+for _ in 0..<100 { mouse.uikitMoved(40,-20,src:"pan") }
+assert(packets.count==3100 && packets.suffix(100).allSatisfy{$0.0==7 && $0.1==20 && $0.2 == -10})
+mouse.gcLive=true
+mouse.uikitMoved(40,-20,src:"pan");assert(packets.count==3101)
+mouse.motionEpoch=0;mouse.route = .absolute
+mouse.uikitMoved(40,-20,src:"pan");assert(packets.count==3101)
+print("PASS UIKit-only pan, button-only GC, GC ownership and lock eligibility")
 var swipe=CS2Swipe<Int>()
 for i in 0..<6 {
     swipe.begin(i,at:CGPoint(x:5,y:0))

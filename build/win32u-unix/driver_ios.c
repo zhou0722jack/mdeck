@@ -33,6 +33,7 @@
 #include "ntuser_private.h"
 #include "wine/winbase16.h"
 #include "wine/list.h"
+#include "wine/server.h"
 #include "wine/debug.h"
 #include "../cs2_motion.h"
 
@@ -675,6 +676,39 @@ extern void winios_cursor_show( int show ) __attribute__((weak));
 
 static int winios_desktop_mode(void);
 
+/* WM_WINE_SETCURSOR may arrive on different Wine threads. Invalidate before
+ * touching GDI and only publish a complete image from the newest request. */
+static pthread_mutex_t cursor_image_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct {
+    HWND root;
+    DWORD pid;
+    HCURSOR handle;
+    unsigned long long generation;
+    int decoded, visible;
+} cursor_image;
+
+static int ios_cursor_transparent(HWND root, DWORD pid, HCURSOR cursor)
+{
+    pthread_mutex_lock(&cursor_image_lock);
+    int transparent = cursor && root && pid && cursor_image.root == root && cursor_image.pid == pid &&
+                      cursor_image.handle == cursor && cursor_image.decoded && !cursor_image.visible;
+    pthread_mutex_unlock(&cursor_image_lock);
+    return transparent;
+}
+
+static void winios_drv_destroy_cursor(HCURSOR cursor)
+{
+    pthread_mutex_lock(&cursor_image_lock);
+    if (cursor_image.handle == cursor)
+    {
+        cursor_image.generation++;
+        cursor_image.handle = NULL;
+        cursor_image.decoded = 0;
+    }
+    pthread_mutex_unlock(&cursor_image_lock);
+    if (winios_pDestroyCursorIcon) winios_pDestroyCursorIcon(cursor);
+}
+
 /* pSetCursor: extract the cursor image as straight-alpha BGRA and forward
  * to the app-side compositor cursor layer. win32u calls this on every
  * cursor CHANGE (WM_SETCURSOR → NtUserSetCursor), so resize arrows,
@@ -683,12 +717,14 @@ static int winios_desktop_mode(void);
  * winios_direct_cursor_on). */
 static void winios_drv_set_cursor( HWND hwnd, HCURSOR cursor )
 {
-    static HCURSOR last_cursor;
+    DWORD pid = 0;
+    HWND root;
+    unsigned long long generation;
     ICONINFO info = {0};
     BITMAP bm;
     HDC hdc;
     unsigned int *color = NULL, *mask = NULL;
-    int w, h, i, has_alpha = 0;
+    int w, h, i, has_alpha = 0, visible = 0;
     char bmibuf[sizeof(BITMAPINFOHEADER) + 256 * sizeof(RGBQUAD)];
     BITMAPINFO *bmi = (BITMAPINFO *)bmibuf;
     void (*cursor_set)( unsigned int, int, int, int, int, const void * ) = winios_cursor_set;
@@ -701,16 +737,27 @@ static void winios_drv_set_cursor( HWND hwnd, HCURSOR cursor )
         cursor_show = winios_direct_cursor_show;
     }
     if (!cursor_set) return;
-    if (!cursor)
+    root = cursor && hwnd ? NtUserGetAncestor(hwnd, GA_ROOT) : NULL;
+    if (root) get_window_thread(root, &pid);
+    pthread_mutex_lock(&cursor_image_lock);
+    if (cursor && cursor_image.decoded && cursor_image.handle == cursor &&
+        cursor_image.root == root && cursor_image.pid == pid)
     {
-        if (cursor_show) cursor_show( 0 );
+        pthread_mutex_unlock(&cursor_image_lock);
         return;
     }
-    if (cursor_show) cursor_show( 1 );
-    if (cursor == last_cursor) return;
+    generation = ++cursor_image.generation;
+    cursor_image.handle = cursor;
+    cursor_image.root = root;
+    cursor_image.pid = pid;
+    cursor_image.decoded = 0;
+    if (cursor_show) cursor_show( !!cursor );
+    pthread_mutex_unlock(&cursor_image_lock);
+    if (!cursor) return;
 
     if (!NtUserGetIconInfo( cursor, &info, NULL, NULL, NULL, 0 )) return;
     hdc = NtGdiCreateCompatibleDC( 0 );
+    if (!hdc) goto done;
 
 #define WINIOS_BMI_INIT(width, height) do { \
         memset( bmibuf, 0, sizeof(bmibuf) ); \
@@ -729,16 +776,18 @@ static void winios_drv_set_cursor( HWND hwnd, HCURSOR cursor )
         if (w <= 0 || h <= 0 || w > 256 || h > 256) goto done;
         if (!(color = malloc( (size_t)w * h * 4 ))) goto done;
         WINIOS_BMI_INIT( w, h );
-        NtGdiGetDIBitsInternal( hdc, info.hbmColor, 0, h, color, bmi, DIB_RGB_COLORS,
-                                w * h * 4, sizeof(bmibuf) );
+        if (NtGdiGetDIBitsInternal( hdc, info.hbmColor, 0, h, color, bmi, DIB_RGB_COLORS,
+                                    w * h * 4, sizeof(bmibuf) ) != h) goto done;
         for (i = 0; i < w * h; i++) if (color[i] & 0xff000000) { has_alpha = 1; break; }
         if (!has_alpha)
         {
             /* no alpha channel — derive from the AND mask (0 = opaque) */
+            if (!NtGdiExtGetObjectW(info.hbmMask, sizeof(bm), &bm) ||
+                bm.bmWidth != w || bm.bmHeight != h) goto done;
             if (!(mask = malloc( (size_t)w * h * 4 ))) goto done;
             WINIOS_BMI_INIT( w, h );
-            NtGdiGetDIBitsInternal( hdc, info.hbmMask, 0, h, mask, bmi, DIB_RGB_COLORS,
-                                    w * h * 4, sizeof(bmibuf) );
+            if (NtGdiGetDIBitsInternal( hdc, info.hbmMask, 0, h, mask, bmi, DIB_RGB_COLORS,
+                                        w * h * 4, sizeof(bmibuf) ) != h) goto done;
             for (i = 0; i < w * h; i++)
                 color[i] = (color[i] & 0xffffff) | ((mask[i] & 0xffffff) ? 0 : 0xff000000);
         }
@@ -747,11 +796,11 @@ static void winios_drv_set_cursor( HWND hwnd, HCURSOR cursor )
     {
         if (!NtGdiExtGetObjectW( info.hbmMask, sizeof(bm), &bm )) goto done;
         w = bm.bmWidth; h = bm.bmHeight / 2;
-        if (w <= 0 || h <= 0 || w > 256 || h > 256) goto done;
+        if (w <= 0 || h <= 0 || w > 256 || h > 256 || bm.bmHeight != 2 * h) goto done;
         if (!(mask = malloc( (size_t)w * h * 2 * 4 ))) goto done;
         WINIOS_BMI_INIT( w, h * 2 );
-        NtGdiGetDIBitsInternal( hdc, info.hbmMask, 0, h * 2, mask, bmi, DIB_RGB_COLORS,
-                                w * h * 2 * 4, sizeof(bmibuf) );
+        if (NtGdiGetDIBitsInternal( hdc, info.hbmMask, 0, h * 2, mask, bmi, DIB_RGB_COLORS,
+                                    w * h * 2 * 4, sizeof(bmibuf) ) != 2 * h) goto done;
         if (!(color = malloc( (size_t)w * h * 4 ))) goto done;
         for (i = 0; i < w * h; i++)
         {
@@ -764,18 +813,31 @@ static void winios_drv_set_cursor( HWND hwnd, HCURSOR cursor )
     }
 #undef WINIOS_BMI_INIT
 
-    cursor_set( (unsigned int)(UINT_PTR)cursor, w, h,
-                (int)info.xHotspot, (int)info.yHotspot, color );
-    last_cursor = cursor;
-    dprintf( 2, "[winios] cursor set hcursor=%p %dx%d hot=(%u,%u)\n",
-             cursor, w, h, (unsigned)info.xHotspot, (unsigned)info.yHotspot );
+    /* With no alpha channel Wine also XORs the color bitmap after AND.
+     * Nonzero XOR pixels change the background even under a set mask. */
+    for (i = 0; i < w * h; i++)
+        visible += has_alpha ? !!(color[i] & 0xff000000) : !!color[i];
+    pthread_mutex_lock(&cursor_image_lock);
+    if (generation == cursor_image.generation)
+    {
+        cursor_image.visible = visible;
+        cursor_image.decoded = 1;
+        cursor_set( (unsigned int)(UINT_PTR)cursor, w, h,
+                    (int)info.xHotspot, (int)info.yHotspot, color );
+    }
+    pthread_mutex_unlock(&cursor_image_lock);
+    static unsigned reports;
+    unsigned n = __atomic_add_fetch(&reports, 1, __ATOMIC_RELAXED);
+    if (n <= 32 || !(n % 256))
+        dprintf( 2, "[winios] cursor set hcursor=%p %dx%d hot=(%u,%u) pid=%x root=%p gen=%llu visible=%d\n",
+                 cursor, w, h, (unsigned)info.xHotspot, (unsigned)info.yHotspot, (unsigned)pid, root, generation, visible );
 
 done:
     free( color );
     free( mask );
     if (info.hbmColor) NtGdiDeleteObjectApp( info.hbmColor );
     if (info.hbmMask) NtGdiDeleteObjectApp( info.hbmMask );
-    NtGdiDeleteObjectApp( hdc );
+    if (hdc) NtGdiDeleteObjectApp( hdc );
 }
 
 static int winios_desktop_mode(void)
@@ -1079,8 +1141,19 @@ int winios_drv_post_look(unsigned epoch, int dx, int dy)
     return !send_hardware_message(NULL, epoch ? SEND_HWMSG_CS2_LOOK : 0, &input, 0);
 }
 
+static void ios_refresh_reader(HWND hwnd)
+{
+    SERVER_START_REQ(set_cursor)
+    {
+        req->flags = CS2_LOOK_READER;
+        req->handle = wine_server_user_handle(hwnd);
+        wine_server_call(req);
+    }
+    SERVER_END_REQ;
+}
+
 extern unsigned long long winios_look_probe(void);
-extern void winios_look_sample(unsigned long long, HWND, unsigned, unsigned, int, int,
+extern int winios_look_sample(unsigned long long, HWND, unsigned, unsigned, int, int,
                                int, int, int);
 extern int winios_look_image(const char *);
 int winios_drv_look_front(unsigned hwnd, unsigned pid)
@@ -1120,9 +1193,13 @@ static void ios_look_poll(void)
         confined = clip.left <= cx && clip.right >= cx && clip.top <= cy && clip.bottom >= cy &&
                    clip.right - clip.left <= 8 && clip.bottom - clip.top <= 8;
         RECT screen = get_virtual_screen_rect(get_thread_dpi(), MDT_DEFAULT);
-        winios_look_sample(ticket, hwnd, pid, tid, cx >= screen.left && cx < screen.right && cy >= screen.top && cy < screen.bottom && winios_look_image(image),
-                           !(cursor.flags & CURSOR_SHOWING) || !cursor.hCursor,
-                           confined, cx, cy);
+        int hidden = (!(cursor.flags & CURSOR_SHOWING) ? LOOK_HIDDEN : 0) |
+                     (!cursor.hCursor ? LOOK_NULL : 0) |
+                     (ios_cursor_transparent(hwnd, pid, cursor.hCursor) ? LOOK_TRANSPARENT : 0);
+        int target = cx >= screen.left && cx < screen.right && cy >= screen.top && cy < screen.bottom &&
+                     winios_look_image(image);
+        if (winios_look_sample(ticket, hwnd, pid, tid, target, hidden, confined, cx, cy))
+            ios_refresh_reader(hwnd);
     }
     RtlSetLastWin32Error(saved);
 }
@@ -2731,7 +2808,7 @@ static void load_display_driver(void)
         else if (winios_pSetCursor)      winios_user_driver.pSetCursor           = winios_pSetCursor;
         if ((!winios_desktop_mode() || winios_mouse_routing_on()) && winios_direct_cursor_pos)
             winios_user_driver.pSetCursorPos = winios_drv_set_cursor_pos;
-        if (winios_pDestroyCursorIcon)   winios_user_driver.pDestroyCursorIcon   = winios_pDestroyCursorIcon;
+        winios_user_driver.pDestroyCursorIcon = winios_drv_destroy_cursor;
         if (winios_pShowWindow)          winios_user_driver.pShowWindow          = winios_pShowWindow;
         /* window-pos wrapper dereferences window_rects on this side and
          * forwards plain ints to Winios.m's layer compositor */
