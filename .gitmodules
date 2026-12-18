@@ -4,12 +4,12 @@
 	branch = ios-port-2607
 [submodule "wine"]
 	path = wine
-	url = https://github.com/willfaust/wine.git
-	branch = madeira-lgpl
+	url = https://github.com/zhou0722jack/mdeck-wine.git
+	branch = mdeck-wine-11.22-b215
 [submodule "dxmt"]
 	path = dxmt
-	url = https://github.com/willfaust/dxmt.git
-	branch = ios-port
+	url = https://github.com/zhou0722jack/mdeck-dxmt.git
+	branch = mdeck-dxmt-1206-b215
 [submodule "madeira-dock"]
 	path = madeira-dock
 	url = https://github.com/willfaust/madeira-dock.git
