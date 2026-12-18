@@ -44,6 +44,8 @@ with tempfile.TemporaryDirectory(prefix='mdeck-desktop-apps-') as temporary:
     sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
     stubs = temp / 'IOSDependencies.swift'
     stubs.write_text('import Foundation\nfinal class LogStore { static let shared=LogStore(); func log(_ s:String){} }\n'
+                     'struct LibraryEntry { var arguments = ""; var workingDirectory: String?; '
+                     'static func fromMetadata(_ raw: [String: Any]) throws -> LibraryEntry { LibraryEntry() } }\n'
                      'func wine_process_is_running()->Int32{0}\nfunc wineserver_is_running()->Int32{0}\n')
     subprocess.run(['xcrun', 'swiftc', '-typecheck', '-sdk', sdk, '-target', 'arm64-apple-ios18.0',
                     *map(str, sources), str(stubs)], check=True)

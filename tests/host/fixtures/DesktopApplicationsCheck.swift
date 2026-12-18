@@ -1,5 +1,20 @@
 import Foundation
 
+struct LibraryEntry {
+    var arguments = ""
+    var workingDirectory: String?
+
+    static func fromMetadata(_ raw: [String: Any]) throws -> LibraryEntry {
+        guard raw["title"] is String, raw["relativePath"] is String else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return LibraryEntry(
+            arguments: raw["arguments"] as? String ?? "",
+            workingDirectory: raw["workingDirectory"] as? String
+        )
+    }
+}
+
 @main struct DesktopApplicationsCheck {
     static func main() throws {
         let fm = FileManager.default

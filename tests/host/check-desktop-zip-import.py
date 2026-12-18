@@ -204,12 +204,39 @@ final class LogStore {
     static let shared = LogStore()
     func log(_ s: String) {}
 }
+struct LibraryEntry {
+    var arguments = ""
+    var workingDirectory: String?
+    static func fromMetadata(_ raw: [String: Any]) throws -> LibraryEntry {
+        guard raw["title"] is String, raw["relativePath"] is String else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return LibraryEntry(
+            arguments: raw["arguments"] as? String ?? "",
+            workingDirectory: raw["workingDirectory"] as? String
+        )
+    }
+}
 func wine_process_is_running() -> Int32 { 0 }
 func wineserver_is_running() -> Int32 { 0 }
 """
 
 HARNESS_SWIFT = r"""import Foundation
 import UniformTypeIdentifiers
+
+struct LibraryEntry {
+    var arguments = ""
+    var workingDirectory: String?
+    static func fromMetadata(_ raw: [String: Any]) throws -> LibraryEntry {
+        guard raw["title"] is String, raw["relativePath"] is String else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return LibraryEntry(
+            arguments: raw["arguments"] as? String ?? "",
+            workingDirectory: raw["workingDirectory"] as? String
+        )
+    }
+}
 
 func expect(_ cond: Bool, _ msg: String) {
     if !cond {
