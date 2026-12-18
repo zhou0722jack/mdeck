@@ -32,6 +32,14 @@ concurrency:
   group: ipa-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name == 'workflow_dispatch' && inputs.build_ipa && 'build' || 'check' }}-${{ inputs.runner || 'xcode-27' }}
   cancel-in-progress: true
 
+# Keep recursive checkout on the pinned rpmalloc commit even if the original
+# remote drops its unreferenced object. Local builds use rpmalloc-mirror.sh.
+env:
+  MADEIRA_RPMALLOC_MIRROR: ${{ vars.MADEIRA_RPMALLOC_MIRROR || '1' }}
+  GIT_CONFIG_COUNT: ${{ vars.MADEIRA_RPMALLOC_MIRROR == '0' && '0' || '1' }}
+  GIT_CONFIG_KEY_0: url.https://github.com/camhoc/Madeira.git.insteadOf
+  GIT_CONFIG_VALUE_0: https://github.com/willfaust/rpmalloc.git
+
 # A complete IPA cache is scoped by the checked-out tree and build environment.
 # Native libraries and runtime components have separate source/SDK caches.
 # Default runner is xcode-27; macos-26 is selectable via workflow_dispatch because
@@ -68,6 +76,8 @@ jobs:
     runs-on: ${{ inputs.runner || 'xcode-27' }}
     strategy:
       fail-fast: false
+      # LLVM can occupy the third macOS runner during checks.
+      max-parallel: 2
       matrix:
         group: [frontend, runtime, build]
     env:
@@ -175,7 +185,7 @@ jobs:
           retention-days: 1
 
   fex:
-    needs: plan
+    needs: [plan, checks]
     if: needs.plan.outputs.build == 'true' && needs.plan.outputs.reuse != 'true'
     runs-on: ${{ inputs.runner || 'xcode-27' }}
     env:
@@ -215,7 +225,7 @@ jobs:
           retention-days: 1
 
   i386:
-    needs: plan
+    needs: [plan, checks]
     if: needs.plan.outputs.build == 'true' && needs.plan.outputs.reuse != 'true'
     runs-on: ${{ inputs.runner || 'xcode-27' }}
     env:
@@ -265,12 +275,14 @@ jobs:
           retention-days: 1
 
   runtime:
-    needs: [plan, llvm]
+    # Only i386 can still be running when this matrix starts.
+    needs: [plan, llvm, fex]
     if: needs.plan.outputs.build == 'true' && needs.plan.outputs.reuse != 'true'
     runs-on: ${{ inputs.runner || 'xcode-27' }}
     timeout-minutes: 360
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
         component: [dock, windows, moltenvk, zink, mesa-d3d12, vulkan-pe, kosmickrisp]
     env:

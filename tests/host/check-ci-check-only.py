@@ -36,8 +36,7 @@ for event in ['push', 'pull_request', 'workflow_dispatch']:
         if event != 'workflow_dispatch' or not enabled:
             assert not authorized
 
-# Checks no longer serialize every native build, but neither IPA delivery path
-# can bypass a failed check group. Default success() propagation remains intact.
+# LLVM overlaps checks. Neither IPA delivery path can bypass a failed group.
 assert 'tests/host/' not in jobs['plan'] and 'submodule update' not in jobs['plan']
 assert 'needs: plan' in jobs['checks']
 assert 'group: [frontend, runtime, build]' in jobs['checks']
@@ -46,8 +45,15 @@ for name in ['app', 'reuse']:
     needs = re.search(r'^    needs: \[([^\]]+)\]', jobs[name], re.M)
     assert needs and 'checks' in [item.strip() for item in needs[1].split(',')], name
     assert 'always()' not in re.search(r'^    if: (.+)$', jobs[name], re.M)[1]
-for name in ['llvm', 'fex', 'i386', 'runtime']:
-    assert 'checks' not in re.search(r'^    needs: (.+)$', jobs[name], re.M)[1]
+# The two matrices must never overlap. At most one native job can run
+# alongside either matrix, even if LLVM or i386 takes longer than expected.
+for name in ['checks', 'runtime']:
+    strategy = jobs[name].split('    strategy:\n', 1)[1].split('      matrix:', 1)[0]
+    assert re.search(r'^      max-parallel: 2$', strategy, re.M), name
+assert 'needs: plan' in jobs['llvm']
+for name in ['fex', 'i386']:
+    assert 'needs: [plan, checks]' in jobs[name], name
+assert 'needs: [plan, llvm, fex]' in jobs['runtime']
 checks = jobs['checks']
 assert 'HEAD^{tree}' in checks and 'steps.sdk.outputs.ipa' in checks
 assert 'sw_vers; xcrun swiftc --version; python3 --version' in checks
