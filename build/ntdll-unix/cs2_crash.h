@@ -174,7 +174,8 @@ struct cs2_peer_match {
 #define CS2_VM_MATCH_MAX 4
 #define CS2_PEER_MATCH_MAX 4
 
-/* Bounded source-finding probe for rendersystemdx11+0x4A74E read of 0x8.
+/* Bounded source-finding probe for render (node R8, queue R10)
+ * and tier0 (node R9, queue R8) null-link reads.
  * Classifications, deltas, enums, and allowlisted module+RVA only. */
 struct cs2_null_diag {
     unsigned char valid;            /* 1 if any probe populated */
@@ -189,36 +190,36 @@ struct cs2_null_diag {
     unsigned char t0_head_cnt_rel;  /* enum cs2_cnt_rel */
     uint16_t      t0_head_cnt_delta;/* clamped 0..65535 */
     uint16_t      t0_pad;
-    int32_t       t0_queue_count;   /* [r10+0x20] at T0 (INT32_MIN unknown) */
+    int32_t       t0_queue_count;   /* [queue+0x20] at T0 (INT32_MIN unknown) */
 
-    /* Node state around r8 */
-    unsigned char node_item;        /* [r8+8]: 0/1/99 */
+    /* Node state */
+    unsigned char node_item;        /* [node+8]: 0/1/99 */
     unsigned char node_zero_scope;  /* enum cs2_zero_scope */
-    unsigned char node_align;       /* r8 & 0xF (0..15, 99 unknown) */
+    unsigned char node_align;       /* node & 0xF (0..15, 99 unknown) */
     unsigned char node_line_nz;     /* non-zero qwords in 64B line (0..8, 99 unknown) */
     uint16_t      node_page4k_nz;   /* non-zero qwords in 4KB page (0..512, 0xFFFF unknown) */
     unsigned char node_rel_queue;   /* enum cs2_dist_bucket */
-    unsigned char link_eq_live_head;/* [r8+0] == live queue->head.ptr: 0/1/99 */
+    unsigned char link_eq_live_head;/* [node+0] == live queue->head.ptr: 0/1/99 */
 
-    /* Live queue state at r10 */
+    /* Live queue state */
     unsigned char queue_page;       /* 0 committed, 1 reserved, 2 free, 3 unknown, 99 n/a */
-    unsigned char head_eq_node;     /* [r10+0] == r8: 0/1/99 */
-    unsigned char tail_eq_node;     /* [r10+0x10] == r8: 0/1/99 */
-    unsigned char head_eq_tail;     /* [r10+0] == [r10+0x10]: 0/1/99 */
-    unsigned char head_cnt_rel;     /* enum cs2_cnt_rel (live [r10+8] vs fault rdx) */
-    unsigned char tail_cnt_rel;     /* enum cs2_cnt_rel (live [r10+0x18] vs live [r10+8]) */
+    unsigned char head_eq_node;     /* [queue+0] == node: 0/1/99 */
+    unsigned char tail_eq_node;     /* [queue+0x10] == node: 0/1/99 */
+    unsigned char head_eq_tail;     /* [queue+0] == [queue+0x10]: 0/1/99 */
+    unsigned char head_cnt_rel;     /* enum cs2_cnt_rel (live [queue+8] vs fault rdx) */
+    unsigned char tail_cnt_rel;     /* enum cs2_cnt_rel (live [queue+0x18] vs live [queue+8]) */
     uint16_t      head_cnt_delta;   /* clamped 0..65535 */
-    int32_t       queue_count;      /* [r10+0x20] at T1 (INT32_MIN unknown) */
+    int32_t       queue_count;      /* [queue+0x20] at T1 (INT32_MIN unknown) */
     unsigned char live_head_link;   /* enum cs2_ptr_rel for [live_head+0] */
     unsigned char live_tail_link;   /* enum cs2_ptr_rel for [live_tail+0] */
     unsigned char walk_hops;        /* 0..8 */
-    unsigned char walk_found_node;  /* 1 if r8 found later in queue (ABA) */
+    unsigned char walk_found_node;  /* 1 if node found later in queue (ABA) */
     unsigned char walk_found_null;  /* 1 if another NULL link found in walk */
-    unsigned char walk_reached_q;   /* 1 if walk reached r10 sentinel */
-    unsigned char frame_intact;     /* 1 if [rsp+0x20]==r8 && [rsp+0x28]==rdx && [rsp+0x60]==r10; 0/99 */
-    unsigned char reg_consistent;   /* 1 if rbx==0 && rax==r8 && rcx==rdx+1 && r9==r10; 0/99 */
+    unsigned char walk_reached_q;   /* 1 if walk reached queue sentinel */
+    unsigned char frame_intact;     /* render only: saved node, head count and queue match */
+    unsigned char reg_consistent;   /* register relationships for this module match: 0/1/99 */
 
-    /* Resolved caller site [rsp+0x48] */
+    /* Render caller site [rsp+0x48] */
     struct cs2_site caller;
 
     /* Wine VM backing, vprot, dead-reclaim, reclaim-recover */
@@ -234,10 +235,11 @@ struct cs2_null_diag {
     unsigned      reclaim_guest_n;
     unsigned      reclaim_fex_n;
 
-    /* PE Volatile Metadata for rendersystemdx11.dll+0x4A690..+0x4A74E */
+    /* PE Volatile Metadata from the faulting image */
     unsigned char vmeta_status;     /* 0=unchecked, 1=absent, 2=present, 3=invalid */
     unsigned char vmeta_fn_in_range;/* 0/1/99 */
-    uint16_t      vmeta_loads_mask; /* bits 0..6: 4A6C5,4A6D2,4A6D7,4A6E4,4A6E8,4A6F9,4A74E; bit7: any in fn */
+    uint16_t      vmeta_loads_mask; /* render bits 0..6: 4A6C5,4A6D2,4A6D7,4A6E4,4A6E8,4A6F9,4A74E; bit7: any in fn
+                                     * tier0 bits 3,4,6: fault RVA minus 0x60, minus 0x5c, fault RVA */
     unsigned      vmeta_entries;
 
     /* VM lifecycle ring summary + up to 4 anonymized matches */
@@ -330,9 +332,9 @@ void cs2_null_probe(uint64_t token, unsigned node_link, unsigned link_eq_queue,
 void cs2_null_probe_tid(uint64_t token, unsigned tid, unsigned node_link,
                         unsigned link_eq_queue, unsigned node_page);
 void cs2_probe_t0_segv(uint64_t token, unsigned tid, uintptr_t site, uintptr_t fault_addr,
-                       uintptr_t r8, uintptr_t r10, uint64_t rdx);
+                       uintptr_t r8, uintptr_t r10, uint64_t rdx, uintptr_t r9);
 void cs2_probe_mach_fallback(uint64_t token, unsigned tid, uintptr_t site, unsigned access,
-                             uintptr_t fault_addr, uintptr_t r8, uintptr_t r10, uint64_t rdx);
+                             uintptr_t fault_addr, uintptr_t r8, uintptr_t r10, uint64_t rdx, uintptr_t r9);
 void cs2_probe_t1_with_io(uint64_t token, unsigned tid, uintptr_t site, uintptr_t fault_addr,
                           uint64_t r8, uint64_t r10, uint64_t rdx, uint64_t rbx,
                           uint64_t rsp, uint64_t rax, uint64_t rcx, uint64_t r9,

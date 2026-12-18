@@ -128,13 +128,20 @@ static int site_eq(struct cs2_site a, struct cs2_site b) {
     return a.image == b.image && a.offset == b.offset && a.stamp == b.stamp;
 }
 
-static int is_render_null_site(struct cs2_site s) {
-    return s.image == CS_RENDER && s.offset == 0x4a74e;
+/* The render signature is fixed. tier0's queue moves between builds.
+ * Probe [NULL+8] independently of historical RVA labels. For other low
+ * tier0 reads require the observed queue layout to avoid probing unrelated AVs. */
+static int is_queue_site(struct cs2_site s) {
+    return (s.image == CS_RENDER && s.offset == 0x4a74e) || s.image == CS_TIER;
 }
 
-static int is_candidate_site(struct cs2_site s) {
-    return (s.image == CS_RENDER && s.offset == 0x4a74e) ||
-           (s.image == CS_TIER && s.offset == 0x5693f);
+static int is_queue_read(struct cs2_site s, unsigned access, unsigned low) {
+    return is_queue_site(s) && access == 0 && low == 1;
+}
+
+static int is_queue_fault(struct cs2_site s, uintptr_t addr, uintptr_t r8, uintptr_t r10, uintptr_t r9) {
+    if (addr == 8) return is_queue_site(s);
+    return s.image == CS_TIER && addr < 0x10000u && r9 >= 0x10000u && r8 >= 0x10000u && r10 == r8 + 16u;
 }
 
 static void seqlock_begin(atomic_uint *seq) {
@@ -640,8 +647,8 @@ static struct cs2_user_av_slot *upsert_user_av(struct bank *b, unsigned tid, str
         }
         /* Protect a recent probed candidate on this thread from a secondary
          * non-candidate AV inside tier0's crash/minidump SEH handler. */
-        if (chosen->f.diag.valid && is_candidate_site(chosen->f.site) &&
-            !is_candidate_site(candidate) && now >= chosen->f.ns &&
+        if (chosen->f.diag.valid && is_queue_site(chosen->f.site) &&
+            !is_queue_read(candidate, access, low_addr) && now >= chosen->f.ns &&
             now - chosen->f.ns <= CS2_AV_WINDOW_NS) {
             INC(b->c.secondary_av_ignored);
             INC(b->c.user_av_seen);
@@ -790,9 +797,9 @@ void cs2_null_probe_tid(uint64_t token, unsigned tid, unsigned node_link,
             struct cs2_fault tmp;
             if (!seqlock_read_fault(&b->user_av[i].seq, &b->user_av[i].f, &tmp)) continue;
             if (tmp.tid == tid && tmp.source == CS_USER_DISPATCH &&
-                is_render_null_site(tmp.site) && tmp.access == 0 && tmp.low_addr == 1) {
+                is_queue_read(tmp.site, tmp.access, tmp.low_addr)) {
                 seqlock_begin(&b->user_av[i].seq);
-                if (b->user_av[i].f.tid == tid && is_render_null_site(b->user_av[i].f.site)) {
+                if (b->user_av[i].f.tid == tid && site_eq(b->user_av[i].f.site, tmp.site) && !b->user_av[i].f.access) {
                     b->user_av[i].f.node_link = (unsigned char)node_link;
                     b->user_av[i].f.link_eq_queue = (unsigned char)link_eq_queue;
                     b->user_av[i].f.node_page = (unsigned char)node_page;
@@ -806,8 +813,7 @@ void cs2_null_probe_tid(uint64_t token, unsigned tid, unsigned node_link,
     if (atomic_load(&b->ready)) {
         seqlock_begin(&b->fault_seq);
         struct cs2_fault *f = &b->c.fault;
-        if ((!tid || f->tid == tid) && is_render_null_site(f->site) &&
-            f->access == 0 && f->low_addr == 1) {
+        if ((!tid || f->tid == tid) && is_queue_read(f->site, f->access, f->low_addr)) {
             f->node_link = (unsigned char)node_link;
             f->link_eq_queue = (unsigned char)link_eq_queue;
             f->node_page = (unsigned char)node_page;
@@ -930,9 +936,10 @@ static int count_nonzero_qwords(uintptr_t base, size_t total_bytes, cs2_mem_read
     return nz;
 }
 
-/* Parse PE64 Load Config -> VolatileMetadata for rendersystemdx11.dll to report
- * whether +0x4A690..+0x4A74E loads were marked volatile (TSO) by the binary. */
-static void probe_pe_vmeta(uintptr_t base, size_t size, cs2_mem_read_fn rd, struct cs2_null_diag *d) {
+/* Keep the original render mask. For tier0 use offsets from the faulting
+ * load (0x56a0f in the observed build), not an assumed absolute RVA. */
+static void probe_pe_vmeta(uintptr_t base, size_t size, struct cs2_site site,
+                           cs2_mem_read_fn rd, struct cs2_null_diag *d) {
     uint8_t dos[64], nt[256];
     if (!base || size < 0x1000u || !rd) { d->vmeta_status = 3; return; }
     if (!rd(base, dos, sizeof dos)) { d->vmeta_status = 3; return; }
@@ -955,7 +962,7 @@ static void probe_pe_vmeta(uintptr_t base, size_t size, cs2_mem_read_fn rd, stru
     }
     memcpy(&lc_rva, nt + 0xd8, 4);
     memcpy(&lc_sz, nt + 0xdc, 4);
-    if (!lc_rva || (size_t)lc_rva + 0x108 > size) {
+    if (!lc_rva || lc_sz < 0x108 || (size_t)lc_rva + 0x108 > size) {
         d->vmeta_status = 1; return;
     }
     uint32_t dir_sz = 0;
@@ -983,7 +990,7 @@ static void probe_pe_vmeta(uintptr_t base, size_t size, cs2_mem_read_fn rd, stru
     d->vmeta_fn_in_range = 0;
     d->vmeta_loads_mask = 0;
 
-    /* Check VolatileInfoRangeTable for +0x4A690..+0x4A793. */
+    /* For tier0 check coverage at the exact fault. */
     uint32_t rbuf[64];
     uint32_t nranges = rng_sz / 8u;
     if (nranges > 65536u) nranges = 65536u;
@@ -993,7 +1000,7 @@ static void probe_pe_vmeta(uintptr_t base, size_t size, cs2_mem_read_fn rd, stru
         for (uint32_t i = 0; i < batch; i++) {
             uint32_t rs = rbuf[i * 2], rl = rbuf[i * 2 + 1];
             uint64_t re = (uint64_t)rs + rl;
-            if (rs <= 0x4a74eu && re > 0x4a6e4u) {
+            if (rs <= site.offset && re > (site.image == CS_TIER ? site.offset : 0x4a6e4u)) {
                 d->vmeta_fn_in_range = 1;
                 break;
             }
@@ -1002,7 +1009,7 @@ static void probe_pe_vmeta(uintptr_t base, size_t size, cs2_mem_read_fn rd, stru
         done_r += batch;
     }
 
-    /* Check VolatileAccessTable for the 7 loads in +0x4A690..+0x4A74E. */
+    /* Check the access table for the queue loads. */
     uint32_t abuf[64];
     uint32_t nacc = acc_sz / 4u;
     if (nacc > 65536u) nacc = 65536u;
@@ -1011,7 +1018,14 @@ static void probe_pe_vmeta(uintptr_t base, size_t size, cs2_mem_read_fn rd, stru
         if (!rd(base + acc_rva + done_a * 4u, abuf, batch * 4u)) break;
         for (uint32_t i = 0; i < batch; i++) {
             uint32_t rva = abuf[i];
-            if (rva >= 0x4a690u && rva < 0x4a7a2u) {
+            if (site.image == CS_TIER) {
+                if (rva > site.offset) continue;
+                switch (site.offset - rva) {
+                    case 0x60: d->vmeta_loads_mask |= 1u << 3; break; /* pNext */
+                    case 0x5c: d->vmeta_loads_mask |= 1u << 4; break; /* head sequence */
+                    case 0:    d->vmeta_loads_mask |= 1u << 6; break; /* elem */
+                }
+            } else if (rva >= 0x4a690u && rva < 0x4a7a2u) {
                 d->vmeta_loads_mask |= (1u << 7);
                 if (rva == 0x4a6c5u) d->vmeta_loads_mask |= (1u << 0);
                 else if (rva == 0x4a6d2u) d->vmeta_loads_mask |= (1u << 1);
@@ -1026,7 +1040,7 @@ static void probe_pe_vmeta(uintptr_t base, size_t size, cs2_mem_read_fn rd, stru
     }
 }
 
-/* Match bounded VM lifecycle ring against node r8 and queue r10 without keeping addresses. */
+/* Match bounded VM lifecycle ring against the node and queue without keeping addresses. */
 static void match_vm_ring(struct bank *b, uint64_t token, uintptr_t r8, uintptr_t r10,
                           unsigned fault_tid, uint64_t fault_ns, struct cs2_null_diag *d) {
     d->vm_ring_total = GET(b->vm_ring_total);
@@ -1104,33 +1118,35 @@ static void match_vm_ring(struct bank *b, uint64_t token, uintptr_t r8, uintptr_
 /* Signal-safe T0 immediate probe called directly from segv_handler (~1us after fault).
  * Uses only mach_vm_read_overwrite and lock-free atomics (no malloc/locks/task_threads). */
 void cs2_probe_t0_segv(uint64_t token, unsigned tid, uintptr_t site, uintptr_t fault_addr,
-                       uintptr_t r8, uintptr_t r10, uint64_t rdx) {
-    if (!token || !tid || fault_addr != 8) return;
+                       uintptr_t r8, uintptr_t r10, uint64_t rdx, uintptr_t r9) {
+    if (!token || !tid || fault_addr >= 0x10000u) return;
     struct bank *b = live(token);
     if (!b) return;
     struct cs2_site s = cs2_wine_site(token, site);
-    if (!is_render_null_site(s)) { done(b); return; }
+    if (!is_queue_fault(s, fault_addr, r8, r10, r9)) { done(b); return; }
 
     struct cs2_user_av_slot *slot = upsert_user_av(b, tid, s, 0, 1);
     if (!slot) { done(b); return; }
 
+    uintptr_t node = s.image == CS_TIER ? r9 : r8;
+    uintptr_t queue = s.image == CS_TIER ? r8 : r10;
     unsigned char t0_link = 99, t0_eq_q = 99, t0_head_eq = 99, t0_cnt_rel = CS_CNT_UNKNOWN;
     uint16_t t0_cnt_delta = 0;
     int32_t t0_qcnt = INT32_MIN;
     uint64_t link = 0;
-    if (r8 >= 0x10000u && darwin_read_mem(r8, &link, sizeof link)) {
+    if (node >= 0x10000u && darwin_read_mem(node, &link, sizeof link)) {
         t0_link = link ? 1 : 0;
-        t0_eq_q = (link == r10) ? 1 : 0;
+        t0_eq_q = (link == queue) ? 1 : 0;
     }
     struct { uint64_t head_ptr, head_cnt, tail_ptr, tail_cnt; int32_t count; } q;
-    if (r10 >= 0x10000u && darwin_read_mem(r10, &q, 36)) {
-        t0_head_eq = (q.head_ptr == r8) ? 1 : 0;
+    if (queue >= 0x10000u && darwin_read_mem(queue, &q, 36)) {
+        t0_head_eq = (q.head_ptr == node) ? 1 : 0;
         t0_cnt_rel = classify_cnt_rel(q.head_cnt, rdx, &t0_cnt_delta);
         t0_qcnt = q.count;
     }
 
     seqlock_begin(&slot->seq);
-    if (slot->f.tid == tid && is_render_null_site(slot->f.site)) {
+    if (slot->f.tid == tid && site_eq(slot->f.site, s) && !slot->f.access) {
         slot->f.diag.valid = 1;
         slot->f.diag.t0_valid = 1;
         slot->f.diag.probe_src |= 1u;
@@ -1156,11 +1172,11 @@ void cs2_probe_t1_with_io(uint64_t token, unsigned tid, uintptr_t site, uintptr_
                           uint64_t r8, uint64_t r10, uint64_t rdx, uint64_t rbx,
                           uint64_t rsp, uint64_t rax, uint64_t rcx, uint64_t r9,
                           int have_ext_regs, cs2_mem_read_fn rd, cs2_page_query_fn pq) {
-    if (!token || !tid || fault_addr != 8 || !rd || !pq) return;
+    if (!token || !tid || fault_addr >= 0x10000u || !rd || !pq) return;
     struct bank *b = live(token);
     if (!b) return;
     struct cs2_site s = cs2_wine_site(token, site);
-    if (!is_render_null_site(s)) { done(b); return; }
+    if (!is_queue_fault(s, fault_addr, r8, r10, r9)) { done(b); return; }
 
     struct cs2_user_av_slot *slot = upsert_user_av(b, tid, s, 0, 1);
     if (!slot) { done(b); return; }
@@ -1184,26 +1200,28 @@ void cs2_probe_t1_with_io(uint64_t token, unsigned tid, uintptr_t site, uintptr_
         }
     }
 
+    uintptr_t node = s.image == CS_TIER ? r9 : r8;
+    uintptr_t queue = s.image == CS_TIER ? r8 : r10;
     d.valid = 1;
     d.t1_valid = 1;
     d.probe_src |= 2u;
-    d.node_band = classify_band((uintptr_t)r8);
-    d.queue_band = classify_band((uintptr_t)r10);
-    d.node_align = r8 >= 0x10000u ? (unsigned char)(r8 & 0xfu) : 99;
-    d.node_rel_queue = classify_dist((uintptr_t)r8, (uintptr_t)r10);
+    d.node_band = classify_band(node);
+    d.queue_band = classify_band(queue);
+    d.node_align = node >= 0x10000u ? (unsigned char)(node & 0xfu) : 99;
+    d.node_rel_queue = classify_dist(node, queue);
 
-    /* 1. Node page + link + zeroing granularity probe around r8 */
-    unsigned node_page = pq((uintptr_t)r8);
+    /* 1. Node page + link + zeroing granularity probe around node */
+    unsigned node_page = pq(node);
     unsigned node_link = 99, link_eq_q = 99;
     uint64_t link_val = 0, item_val = 0;
-    if (node_page == 0 && r8 >= 0x10000u) {
-        if (rd((uintptr_t)r8, &link_val, sizeof link_val)) {
+    if (node_page == 0 && node >= 0x10000u) {
+        if (rd(node, &link_val, sizeof link_val)) {
             node_link = link_val ? 1 : 0;
-            link_eq_q = (link_val == r10) ? 1 : 0;
-            if (rd((uintptr_t)r8 + 8u, &item_val, sizeof item_val))
+            link_eq_q = (link_val == queue) ? 1 : 0;
+            if (rd(node + 8u, &item_val, sizeof item_val))
                 d.node_item = item_val ? 1 : 0;
-            int line_nz = count_nonzero_qwords((uintptr_t)r8 & ~(uintptr_t)63u, 64u, rd);
-            int p4k_nz = count_nonzero_qwords((uintptr_t)r8 & ~(uintptr_t)4095u, 4096u, rd);
+            int line_nz = count_nonzero_qwords(node & ~(uintptr_t)63u, 64u, rd);
+            int p4k_nz = count_nonzero_qwords(node & ~(uintptr_t)4095u, 4096u, rd);
             if (line_nz >= 0) d.node_line_nz = (unsigned char)line_nz;
             if (p4k_nz >= 0) d.node_page4k_nz = (uint16_t)p4k_nz;
             if (link_val != 0) {
@@ -1213,8 +1231,8 @@ void cs2_probe_t1_with_io(uint64_t token, unsigned tid, uintptr_t site, uintptr_
             } else if (p4k_nz > 0) {
                 d.node_zero_scope = CS_ZERO_LINE_64B;
             } else if (p4k_nz == 0) {
-                uintptr_t p16k = (uintptr_t)r8 & ~(uintptr_t)16383u;
-                uintptr_t p4k = (uintptr_t)r8 & ~(uintptr_t)4095u;
+                uintptr_t p16k = node & ~(uintptr_t)16383u;
+                uintptr_t p4k = node & ~(uintptr_t)4095u;
                 int all16 = 1;
                 for (unsigned sub = 0; sub < 4; sub++) {
                     uintptr_t sp = p16k + (uintptr_t)sub * 4096u;
@@ -1233,15 +1251,15 @@ void cs2_probe_t1_with_io(uint64_t token, unsigned tid, uintptr_t site, uintptr_
         d.node_zero_scope = CS_ZERO_UNREADABLE;
     }
 
-    /* 2. Queue state probe at r10 + bounded 8-hop walk for ABA / other NULLs */
-    d.queue_page = (unsigned char)pq((uintptr_t)r10);
+    /* 2. Queue state and bounded 8-hop walk for ABA / other NULLs */
+    d.queue_page = (unsigned char)pq(queue);
     uint64_t live_head = 0, live_tail = 0;
     struct { uint64_t head_ptr, head_cnt, tail_ptr, tail_cnt; int32_t count; } q;
-    if (d.queue_page == 0 && r10 >= 0x10000u && rd((uintptr_t)r10, &q, 36)) {
+    if (d.queue_page == 0 && queue >= 0x10000u && rd(queue, &q, 36)) {
         live_head = q.head_ptr;
         live_tail = q.tail_ptr;
-        d.head_eq_node = (q.head_ptr == r8) ? 1 : 0;
-        d.tail_eq_node = (q.tail_ptr == r8) ? 1 : 0;
+        d.head_eq_node = (q.head_ptr == node) ? 1 : 0;
+        d.tail_eq_node = (q.tail_ptr == node) ? 1 : 0;
         d.head_eq_tail = (q.head_ptr == q.tail_ptr) ? 1 : 0;
         d.queue_count = q.count;
         if (have_ext_regs)
@@ -1253,12 +1271,12 @@ void cs2_probe_t1_with_io(uint64_t token, unsigned tid, uintptr_t site, uintptr_
         /* Inspect [live_head+0] and [live_tail+0] */
         uint64_t hl = 0, tl = 0;
         if (live_head >= 0x10000u && rd((uintptr_t)live_head, &hl, 8))
-            d.live_head_link = classify_ptr_rel(hl, r8, r10, live_head);
+            d.live_head_link = classify_ptr_rel(hl, node, queue, live_head);
         else
             d.live_head_link = live_head ? CS_PTR_UNREADABLE : CS_PTR_NULL;
 
         if (live_tail >= 0x10000u && rd((uintptr_t)live_tail, &tl, 8))
-            d.live_tail_link = classify_ptr_rel(tl, r8, r10, live_head);
+            d.live_tail_link = classify_ptr_rel(tl, node, queue, live_head);
         else
             d.live_tail_link = live_tail ? CS_PTR_UNREADABLE : CS_PTR_NULL;
 
@@ -1268,26 +1286,29 @@ void cs2_probe_t1_with_io(uint64_t token, unsigned tid, uintptr_t site, uintptr_
             uint64_t nxt = 0;
             if (cur < 0x10000u || !rd((uintptr_t)cur, &nxt, 8)) break;
             d.walk_hops = (unsigned char)(hop + 1u);
-            if (nxt == r10) { d.walk_reached_q = 1; break; }
+            if (nxt == queue) { d.walk_reached_q = 1; break; }
             if (nxt == 0) {
-                if (cur != r8) d.walk_found_null = 1;
+                if (cur != node) d.walk_found_null = 1;
                 break;
             }
-            if (nxt == r8) { d.walk_found_node = 1; }
+            if (nxt == node) { d.walk_found_node = 1; }
             if (nxt == cur) break;
             cur = nxt;
         }
     }
 
-    /* 3. Register consistency + stack frame integrity + caller RVA ([rsp+0x48]) */
-    if (have_ext_regs) {
-        d.reg_consistent = (rbx == 0 && rax == r8 && rcx == rdx + 1u && r9 == r10) ? 1 : 0;
+    /* Only the render build has a known RSP frame. In tier0 R8 is &head,
+     * R9 is head.pNode, R10 is &tail and RAX is tail.pNode. */
+    if (have_ext_regs && s.image == CS_TIER) {
+        d.reg_consistent = rbx == 0 && rcx == rdx + 1u && r10 == queue + 16u && rax != node;
+    } else if (have_ext_regs) {
+        d.reg_consistent = (rbx == 0 && rax == node && rcx == rdx + 1u && r9 == queue) ? 1 : 0;
         if (rsp >= 0x10000u) {
             uint64_t saved_r8 = 0, saved_rdx = 0, saved_q = 0, ret_addr = 0;
             if (rd((uintptr_t)(rsp + 0x20u), &saved_r8, 8) &&
                 rd((uintptr_t)(rsp + 0x28u), &saved_rdx, 8) &&
                 rd((uintptr_t)(rsp + 0x60u), &saved_q, 8)) {
-                d.frame_intact = (saved_r8 == r8 && saved_rdx == rdx && saved_q == r10) ? 1 : 0;
+                d.frame_intact = (saved_r8 == node && saved_rdx == rdx && saved_q == queue) ? 1 : 0;
             }
             if (rd((uintptr_t)(rsp + 0x48u), &ret_addr, 8) && ret_addr >= 0x10000u) {
                 d.caller = cs2_wine_site(token, (uintptr_t)ret_addr);
@@ -1298,7 +1319,7 @@ void cs2_probe_t1_with_io(uint64_t token, unsigned tid, uintptr_t site, uintptr_
     /* 4. Wine VM backing, vprot, dead-reclaim, reclaim-recover */
     struct cs2_vm_class_out vmc;
     memset(&vmc, 0, sizeof vmc);
-    cs2_vm_classify_pair(atomic_load(&b->owner), (uintptr_t)r8, (uintptr_t)r10, &vmc);
+    cs2_vm_classify_pair(atomic_load(&b->owner), node, queue, &vmc);
     d.node_backing = vmc.node_backing;
     d.queue_backing = vmc.queue_backing;
     d.node_vprot = vmc.node_vprot;
@@ -1307,27 +1328,27 @@ void cs2_probe_t1_with_io(uint64_t token, unsigned tid, uintptr_t site, uintptr_
 
     struct cs2_reclaim_out rec;
     memset(&rec, 0, sizeof rec);
-    cs2_reclaim_check_pair((uintptr_t)r8, (uintptr_t)r10, &rec);
+    cs2_reclaim_check_pair(node, queue, &rec);
     d.reclaim_hit = rec.hit_mask;
     d.reclaim_total = rec.total;
     d.reclaim_guest_n = rec.guest_n;
     d.reclaim_fex_n = rec.fex_n;
 
-    /* 5. PE Volatile Metadata for rendersystemdx11.dll+0x4A690..+0x4A74E */
+    /* 5. PE Volatile Metadata of this faulting image. */
     uintptr_t img_base = 0;
     size_t img_size = 0;
-    if (cs2_wine_image_range(token, CS_RENDER, &img_base, &img_size))
-        probe_pe_vmeta(img_base, img_size, rd, &d);
+    if (cs2_wine_image_range(token, s.image, &img_base, &img_size))
+        probe_pe_vmeta(img_base, img_size, s, rd, &d);
 
     /* 6. Bounded VM lifecycle ring match */
-    match_vm_ring(b, token, (uintptr_t)r8, (uintptr_t)r10, tid, fault_ns, &d);
+    match_vm_ring(b, token, node, queue, tid, fault_ns, &d);
 
     /* 7. Sibling CS2 thread snapshot at crash (Darwin task_threads) */
-    cs2_peer_threads_probe(token, atomic_load(&b->owner), tid, (uintptr_t)r8, (uintptr_t)r10, &d);
+    cs2_peer_threads_probe(token, atomic_load(&b->owner), tid, node, queue, &d);
 
     /* Publish probe atomically into this thread's user_av slot (and c.fault if already live). */
     seqlock_begin(&slot->seq);
-    if (slot->f.tid == tid && is_render_null_site(slot->f.site)) {
+    if (slot->f.tid == tid && site_eq(slot->f.site, s) && !slot->f.access) {
         slot->f.node_link = (unsigned char)node_link;
         slot->f.link_eq_queue = (unsigned char)link_eq_q;
         slot->f.node_page = (unsigned char)node_page;
@@ -1337,7 +1358,7 @@ void cs2_probe_t1_with_io(uint64_t token, unsigned tid, uintptr_t site, uintptr_
 
     if (atomic_load(&b->ready)) {
         seqlock_begin(&b->fault_seq);
-        if (b->c.fault.tid == tid && is_render_null_site(b->c.fault.site)) {
+        if (b->c.fault.tid == tid && site_eq(b->c.fault.site, s) && !b->c.fault.access) {
             b->c.fault.node_link = (unsigned char)node_link;
             b->c.fault.link_eq_queue = (unsigned char)link_eq_q;
             b->c.fault.node_page = (unsigned char)node_page;
@@ -1351,19 +1372,19 @@ void cs2_probe_t1_with_io(uint64_t token, unsigned tid, uintptr_t site, uintptr_
 /* Fallback Mach-server probe if a fault bypassed prepare_exception_arm64ec.
  * Never overwrites an existing T1 post-RtCS probe. */
 void cs2_probe_mach_fallback(uint64_t token, unsigned tid, uintptr_t site, unsigned access,
-                             uintptr_t fault_addr, uintptr_t r8, uintptr_t r10, uint64_t rdx) {
-    if (!token || !tid || access != 0 || fault_addr != 8) return;
+                             uintptr_t fault_addr, uintptr_t r8, uintptr_t r10, uint64_t rdx, uintptr_t r9) {
+    if (!token || !tid || access != 0 || fault_addr >= 0x10000u) return;
     struct bank *b = live(token);
     if (!b) return;
     struct cs2_site s = cs2_wine_site(token, site);
-    if (!is_render_null_site(s)) { done(b); return; }
+    if (!is_queue_fault(s, fault_addr, r8, r10, r9)) { done(b); return; }
     struct cs2_fault existing;
-    if (find_user_av(b, tid, &existing) && existing.diag.t1_valid) {
+    if (find_user_av(b, tid, &existing) && site_eq(existing.site, s) && existing.diag.t1_valid) {
         done(b);
         return;
     }
     done(b);
-    cs2_probe_t1_with_io(token, tid, site, fault_addr, r8, r10, rdx, 0, 0, 0, 0, 0, 0,
+    cs2_probe_t1_with_io(token, tid, site, fault_addr, r8, r10, rdx, 0, 0, 0, 0, r9, 0,
                          darwin_read_mem, darwin_query_page);
     /* Mark probe_src bit 2 (mach) and clear t1_valid so real post-RtCS prepare can still upgrade it. */
     b = live(token);
@@ -1371,7 +1392,7 @@ void cs2_probe_mach_fallback(uint64_t token, unsigned tid, uintptr_t site, unsig
     for (unsigned i = 0; i < CS2_USER_AV_SLOTS; i++) {
         struct cs2_fault tmp;
         if (!seqlock_read_fault(&b->user_av[i].seq, &b->user_av[i].f, &tmp)) continue;
-        if (tmp.tid == tid && is_render_null_site(tmp.site)) {
+        if (tmp.tid == tid && site_eq(tmp.site, s) && !tmp.access) {
             seqlock_begin(&b->user_av[i].seq);
             b->user_av[i].f.diag.probe_src = (unsigned char)((b->user_av[i].f.diag.probe_src & ~2u) | 4u);
             b->user_av[i].f.diag.t1_valid = 0;
@@ -1517,8 +1538,10 @@ int unixcall_ios_cs2_av_note(void *args)
 
     cs2_av_at(token, tid, CS_USER_DISPATCH, (uintptr_t)p->site, p->access,
               (uintptr_t)p->fault_addr);
-    if ((p->have_regs & 1u) && p->access == 0 && p->fault_addr == 8) {
+    if ((p->have_regs & 1u) && p->access == 0 && p->fault_addr < 0x10000u) {
         int have_ext = (p->version >= 2 && (p->have_regs & 2u)) ? 1 : 0;
+        /* v1 has no R9. Preserve the T0 snapshot instead of guessing a tier0 node. */
+        if (!have_ext && cs2_wine_site(token, (uintptr_t)p->site).image == CS_TIER) return 0;
         cs2_probe_t1_with_io(token, tid, (uintptr_t)p->site, (uintptr_t)p->fault_addr,
                              p->r8, p->r10,
                              have_ext ? p->rdx : 0, have_ext ? p->rbx : 0,

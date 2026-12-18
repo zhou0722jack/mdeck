@@ -55,8 +55,8 @@ struct cs2_site cs2_wine_site(uint64_t token, uintptr_t site) {
 }
 
 int cs2_wine_image_range(uint64_t token, unsigned image_id, uintptr_t *base_out, size_t *size_out) {
-    if (!token || image_id != CS_RENDER) return 0;
-    if (base_out) *base_out = RENDER_BASE;
+    if (!token || (image_id != CS_RENDER && image_id != CS_TIER)) return 0;
+    if (base_out) *base_out = image_id == CS_TIER ? TIER_BASE : RENDER_BASE;
     if (size_out) *size_out = sizeof g_pe_buf;
     return 1;
 }
@@ -109,6 +109,10 @@ static int mock_read_mem(uintptr_t addr, void *dst, size_t len) {
     }
     if (addr >= s4 && addr + len <= s4 + sizeof g_stack_4k) {
         memcpy(dst, g_stack_4k + (addr - s4), len);
+        return 1;
+    }
+    if (addr >= TIER_BASE && addr + len <= TIER_BASE + sizeof g_pe_buf) {
+        memcpy(dst, g_pe_buf + (addr - TIER_BASE), len);
         return 1;
     }
     if (addr >= RENDER_BASE && addr + len <= RENDER_BASE + sizeof g_pe_buf) {
@@ -539,6 +543,43 @@ int main(void) {
     assert_privacy(out);
     assert(strstr(out, "evidence_class=transient-zero") && strstr(out, "zero_scope=link-nonzero"));
 
+    /* tier0 PopItem has moved between builds. R9 is the node, R8 the queue,
+     * R10 points to its tail. No render-specific frame offsets or RVA labels. */
+    for (unsigned i = 0; i < 2; i++) {
+        unsigned tok = 60 + i, rva = 0x56a0fu + i * 0x210u, fault_addr = i ? 16 : 8;
+        start_session(tok, peb);
+        build_synthetic_pe_vmeta(0, 0, 1);
+        write_u64(g_pe_buf + 0x80 + 0x30, TIER_BASE);
+        write_u64(g_pe_buf + 0x500, TIER_BASE + 0x600);
+        write_u32(g_pe_buf + 0x800, rva - 0x100u);
+        write_u32(g_pe_buf + 0x700, rva - 0x5cu);
+        write_u32(g_pe_buf + 0x704, i ? rva : rva + 1u);
+        memset(g_node_16k, 0, sizeof g_node_16k);
+        setup_queue(NODE_VA, 0x4116, NODE_VA + 0x100, 0x4118, 2);
+        cs2_probe_t0_segv(tok, 0x2f4, TIER_BASE + rva, fault_addr, QUEUE_VA, QUEUE_VA + 16, 0x4116, NODE_VA);
+        cs2_probe_t1_with_io(tok, 0x2f4, TIER_BASE + rva, fault_addr, QUEUE_VA, QUEUE_VA + 16, 0x4116, 0,
+                             STACK_VA, NODE_VA + 0x100, 0x4117, NODE_VA, 1, mock_read_mem, mock_query_page);
+        cs2_av_at(tok, 0x2f4, CS_USER_DISPATCH, TIER_CRASH + 8, 1, 0);
+        cs2_terminate(0xc0000005u);
+        cs2_end_child(tok, peb, 0xc0000005u);
+        assert(cs2_snapshot_counts(tok, &c));
+        assert(c.fault.site.offset == rva && c.fault.node_link == 0);
+        assert(c.fault.diag.t0_valid && c.fault.diag.t1_valid && c.fault.diag.reg_consistent == 1);
+        assert(c.fault.diag.head_eq_node == 1 && c.fault.diag.queue_count == 2);
+        assert(c.fault.diag.frame_intact == 99 && c.fault.diag.vmeta_fn_in_range == 1);
+        capture_summary(&c, out, sizeof out);
+        assert_privacy(out);
+        assert(strstr(out, "signature=tier0-other-rva") && strstr(out, "null_node") && strstr(out, "null_queue"));
+        assert(strstr(out, "vmeta_fault_minus_60=0 vmeta_fault_minus_5c=1"));
+        assert(strstr(out, i ? "vmeta_fault=1" : "vmeta_fault=0") && !strstr(out, "vmeta_4a6e4"));
+    }
+
+    start_session(62, peb);
+    cs2_probe_t0_segv(62, 0x2f4, GUEST_CRASH, 16, QUEUE_VA, QUEUE_VA + 16, 1, NODE_VA);
+    cs2_probe_t0_segv(62, 0x2f4, TIER_CRASH, 16, QUEUE_VA, QUEUE_VA + 32, 1, NODE_VA);
+    cs2_probe_t0_segv(62, 0x2f4, TIER_CRASH, 0x10000, QUEUE_VA, QUEUE_VA + 16, 1, NODE_VA);
+    assert(cs2_snapshot_counts(62, &c) && c.user_av_seen == 0);
+
     start_session(19, peb);
     cs2_av_at(19, 0x2f4, CS_USER_DISPATCH, TIER_CRASH, 1, 0);
     cs2_terminate(0xc0000005u);
@@ -573,6 +614,6 @@ int main(void) {
     assert(*gate == 0x2d0);
 
     puts("PASS cs2 refine offline (production cs2_crash.c + CS2CrashReport.h): "
-         "repeat 10s/20s, stale, concurrent slots, isolation, bank-leak, merge, probe-preserve, vmeta, vm-ring, zero-scope, aba, privacy");
+         "repeat 10s/20s, stale, concurrent slots, isolation, bank-leak, merge, probe-preserve, render/tier0 T0+T1 vmeta, vm-ring, zero-scope, aba, privacy");
     return 0;
 }

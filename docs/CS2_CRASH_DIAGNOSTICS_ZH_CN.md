@@ -1,6 +1,21 @@
 # CS2 崩溃诊断与实机复测
 
-这项诊断用于对照两类偶发退出。它保留游戏原来的异常处理、退出、画面和内存策略。当前源码基线为 Build 153（`cfcc107b`）。已安装的旧版本不会因增加配置项而获得新功能。
+这项诊断用于对照两类偶发退出。它保留游戏原来的异常处理、退出、画面和内存策略。已安装的旧版本不会因增加配置项而获得新功能。
+
+## FEX 内存顺序与复测
+
+默认仅对 `tier0.dll` 和 `rendersystemdx11.dll` 清除映射内的 PE `VolatileMetadataPointer`，让 FEX 对整个模块使用当前 TSO 设置。此策略独立于崩溃诊断开关，适用于同名 x64 映像，不依赖游戏版本、RVA 或是否启用 `MADEIRA_X64_IMAGE_NOCOPY`。不会改写磁盘文件或强制开启 TSO。
+
+在「所有设置」搜索 `ignore-volatile-metadata`，或编辑 `Documents/madeira.cfg` 的全局段。游戏启动配置优先。完全结束当前 Wine 会话并重新启动即可刷新。仅在同一 Steam 会话内重开游戏会继续使用已缓存的策略。
+
+| 配置值 | 影响范围 | 日志 |
+| --- | --- | --- |
+| 默认、删除键或空值 | 仅上述两个模块 | `policy=default` |
+| 开启、`1`、`all`、`true`、`*`、`yes`、`on` | 所有 x64 映像，可能增加 CPU 开销 | `policy=all` |
+| 关闭、`0`、`off`、`false`、`none`、`no` | 全部保留，供回退对照 | `policy=off` |
+| `tier0.dll, rendersystemdx11.dll;foo.dll` | 自定义名单替换默认名单。逗号或分号分隔，忽略两侧空白，按完整文件名匹配，英文大小写不敏感 | `policy=list` |
+
+之前用 `1` 排查的设备需切回「默认」并新建 Wine 会话，才能评估两个模块的策略。保持 TSO、图形和内存设置不变，检查主日志中的 `[fex-vmeta]`。带元数据的两个目标模块应显示 `cleared`，`client.dll`、`engine2.dll` 应显示 `kept`。`tier0_s64.dll` 不匹配默认名单。没有元数据的映像无此记录。对照同场景的帧时间和稳定性。
 
 ## 如何打开
 
@@ -12,7 +27,7 @@ env.MADEIRA_CS2_CRASH_DIAG = 1
 
 完全退出本次会话，再从游戏库经 Steam 客户端启动 CS2（AppID 730）。在 `Documents/madeira-log.txt` 搜索 `[cs2-crash]`。看到 `enabled=1` 才说明已经绑定 Wine 子进程。改成 0 或删除该行，重新开始会话即可关闭。无需开启 `MADEIRA_CS2_DIAG`，两者可以共存。没有修改游戏分区、内存、插帧、TSO 或 Wine 日志开关。主日志已有完整摘要和窗口，不再额外保存副本。
 
-全局值须恰好为 1。仅设置环境变量、加到游戏分区、单开 Steam、直启游戏或启动其他 AppID 都不会开启。新装默认 0，旧配置到构建 154 才补缺项，已有赋值、空值和注释均保留。构建号仍为 153。
+全局值须恰好为 1。仅设置环境变量、加到游戏分区、单开 Steam、直启游戏或启动其他 AppID 都不会开启。新装默认 0，旧配置到构建 154 才补缺项，已有赋值、空值和注释均保留。
 
 ## 先看摘要，再看窗口
 
@@ -42,7 +57,11 @@ env.MADEIRA_CS2_CRASH_DIAG = 1
 
 仅在同会话有唯一未处理访问冲突、异常线程随后 15 秒内请求自身以相同异常码终止、子进程也以该码结束且时间顺序吻合时匹配。优先使用原 Wine 未处理异常消息、FEX 重建后的用户态准备路径（`prepare_exception_arm64ec` 在 `ResetToConsistentState` 返回之后，`fault_source=user-dispatch`）、`segv_handler` T0 即时探针与 Mach/`call_user` 辅助挂钩，或 Wine 第二次机会。所有线程内挂钩严格核对 `cs2_thread_token()`（Mach 异常服务端核对 `pid` 与 `owner PEB`），避免 Steam/webhelper 串进程污染；一阶 `CS_USER_DISPATCH` 按线程独立暂存，仅当对应线程以 `0xC0000005` 终止或升级为未处理异常时才提升/合并到唯一崩溃槽位，避免其他线程历史上被 SEH/VEH 恢复的 AV 占槽或同异常重入导致 `fault_count>=2` 及清掉探针结果。`MADEIRA_X64_IMAGE_NOCOPY` 诊断侧表支持跨会话回收过期槽位、卸载时按 PEB 清理，并在槽满时为 `rendersystemdx11.dll` / `tier0.dll` 优先腾槽（另计 `nocopy_overflow`）。
 
-当故障已判定为 CS2 且命中 `rendersystemdx11.dll+0x4A74E` 读 `0x8` 时，除 `fault_detail`（含 `null_link` / `null_link_eq_queue` / `null_node_page` / `evidence_class`，不再因 `node_link=unknown` 吞掉 `reserved`/`free`/`unknown` 页面状态）外，还会落盘以下有界、匿名的空链溯源记录（绝不输出原始地址、寄存器值、内存原文、指令字节或任意线程/路径字符串）：
+`tier0.dll` 的空链探针不依赖固定 RVA。对读 `0x8` 的故障取 R9 为节点、R8 为队列头、RDX 为头序号。其他低于 64 KiB 的读还要求节点和队列地址不在低地址区且 R10 指向队列尾（R8 + 16）。渲染模块仍用 R8、R10 表示节点和队列。仅渲染模块检查固定栈槽与调用方。下文涉及的寄存器和绝对 RVA 均以渲染模块为例。
+
+`tier0.dll` 的 `vmeta_fn_range` 检查实际故障 RVA。`vmeta_fault_minus_60`、`vmeta_fault_minus_5c`、`vmeta_fault` 分别查询故障之前 0x60、0x5C 字节和故障位置的标注。在 `0x56A0F` 样本中对应 `0x569AF`、`0x569B3`、`0x56A0F`。新版本可能改变寄存器和相对偏移，需结合 `reg_ok` 和实际反汇编判断。元数据已清除时仅能看到指针缺失，需用映射日志核实原因。
+
+当故障已判定为 CS2 且命中上述 tier0 读或 `rendersystemdx11.dll+0x4A74E` 读 `0x8` 时，除 `fault_detail`（含 `null_link` / `null_link_eq_queue` / `null_node_page` / `evidence_class`，不再因 `node_link=unknown` 吞掉 `reserved`/`free`/`unknown` 页面状态）外，还会落盘以下有界、匿名的空链溯源记录（绝不输出原始地址、寄存器值、内存原文、指令字节或任意线程/路径字符串）：
 
 - **`[cs2-crash] null_node`**：对比 `segv_handler` 即时快照（T0）与 `prepare_exception_arm64ec`（T1）的 `[r8]` 与队列头状态，区分瞬态可见性竞态、并发出队与原地清零；记录 `r8` 周围零化粒度（`zero_scope=link-nonzero|field-only|line-64b|page-4k|page-16k|unreadable`、`line_nz`、`p4k_nz`）、地址带与距队列距离桶、Wine 视图背书（`anon`/`donor`/`swap-file`/`image`）、Wine `vprot`（可识别 iOS `MEM_DECOMMIT` 后仍可读写且全零的未提交页）、`dead_advised`（`IOS_VIEW_DEAD_ADVISED`）以及 `reclaim-recover` 精确 16KB 页命中与 guest/FEX 分带计数。
 - **`[cs2-crash] null_queue`**：记录队列 `r10` 当前页状态、`head_eq_node` / `tail_eq_node` / `head_eq_tail`、相对故障时刻 `rdx` 的 `head_cnt` 增量（区分是否已被并发出队或 ABA 复用）、`tail_cnt` 关系、队列计数、8 跳有界遍历（`walk_found_node` 检出 ABA 再入队、`walk_found_null` 检出多点空链、`walk_reached_q`）、调用方模块+RVA（`[rsp+0x48]`）、帧/寄存器一致性（`frame_intact`、`reg_ok`）以及只读解析 `rendersystemdx11.dll` PE `VolatileMetadata` 表（`vmeta`、`vmeta_fn_range`、`vmeta_loads`、`vmeta_4a6e4`、`vmeta_4a6e8`，判断 FEX 是否因缺少 volatile 标注对 `+0x4A6E4`/`+0x4A6E8` 省去了 acquire 屏障）。

@@ -27394,22 +27394,93 @@ static void ios_fft_arena_patch( char *base, const IMAGE_NT_HEADERS *nt, const I
 }
 #endif
 
-/* [fex-vmeta]: madeira.cfg ignore-volatile-metadata = 1 (opt-in). FEX runs an
- * image that carries PE volatile metadata (MSVC's /volatileMetadata, on by
- * default for x64 since VS 2019) without TSO ordering for every instruction the
- * metadata does not list, as Windows' x64 emulator does (FEX ImageTracker::
- * HandleImageMap -> AddForceTSOInformation). Code that orders plain loads and
- * stores through x86's own memory model then runs relaxed: one title's main
- * executable carries 5424 entries, another's concrt140.dll 1795, while many
- * executables carry none. With the
- * switch on, an x64 image's VolatileMetadataPointer is cleared here, after
- * relocation and before the PE side or FEX reads it, so FEX applies its own TSO
- * settings to the whole image. Off: nothing changes. */
-static void ios_ignore_volatile_metadata( char *base, SIZE_T total_size, IMAGE_NT_HEADERS *nt,
-                                          ULONG_PTR pref_base, const UNICODE_STRING *nt_name )
+/* [fex-vmeta] FEX relaxes unlisted accesses inside MSVC volatile ranges,
+ * even with TSO enabled. The two Source 2 queue implementations rely on
+ * x86 ordering for plain loads. Select by basename so updates can move them.
+ * map_image_into_view holds virtual_mutex across refresh and lookup. The
+ * bridge advances the generation once per Wine launch, including relaunches
+ * in the same app process. madeira_cfg_get gives the staged game file priority. */
+enum ios_vmeta_mode { VMETA_DEFAULT, VMETA_ALL, VMETA_OFF, VMETA_LIST };
+
+static enum ios_vmeta_mode ios_vmeta_policy( const char *name, int *clear )
 {
-    static int enabled = -1;
-    static unsigned said;
+    extern uint64_t madeira_mem_policy_session_gen( void );
+    static uint64_t cached_gen;
+    static enum ios_vmeta_mode mode;
+    static char list[4096], *end;
+    uint64_t gen = madeira_mem_policy_session_gen();
+    char *p;
+
+    if (!end || cached_gen != gen)
+    {
+        madeira_cfg_get( "ignore-volatile-metadata", list, sizeof(list) );
+        cached_gen = gen;
+        end = list;
+        if (!*list) mode = VMETA_DEFAULT;
+        else if (!strcmp( list, "1" ) || !strcmp( list, "*" ) || !strcasecmp( list, "all" ) ||
+                 !strcasecmp( list, "true" ) || !strcasecmp( list, "on" ) || !strcasecmp( list, "yes" ))
+            mode = VMETA_ALL;
+        else if (!strcmp( list, "0" ) || !strcasecmp( list, "off" ) || !strcasecmp( list, "none" ) ||
+                 !strcasecmp( list, "false" ) || !strcasecmp( list, "no" ))
+            mode = VMETA_OFF;
+        else
+        {
+            char *next = list;
+            mode = VMETA_LIST;
+            while ((p = strsep( &next, ",;" )))
+            {
+                size_t len;
+                madeira_cfg__trim( p );
+                if (!*p) continue;
+                len = strlen( p ) + 1;
+                memmove( end, p, len );
+                end += len;
+            }
+        }
+    }
+    *clear = mode == VMETA_ALL;
+    if (mode == VMETA_DEFAULT)
+        *clear = !strcasecmp( name, "tier0.dll" ) || !strcasecmp( name, "rendersystemdx11.dll" );
+    else if (mode == VMETA_LIST)
+        for (p = list; p < end; p += strlen( p ) + 1)
+            if (!strcasecmp( name, p )) { *clear = 1; break; }
+    return mode;
+}
+
+/* The server supplies a counted, not necessarily terminated NT file name.
+ * A section without one still has its original mapping fd on Darwin. */
+static const char *ios_vmeta_basename( const UNICODE_STRING *path, int fd, char *buf )
+{
+    size_t n = path && path->Buffer ? path->Length / sizeof(WCHAR) : 0, start;
+    DWORD len;
+
+    while (n && !path->Buffer[n-1]) n--;
+    start = n;
+    while (start && path->Buffer[start-1] != '\\' && path->Buffer[start-1] != '/') start--;
+    if (start < n && !RtlUnicodeToUTF8N( buf, PATH_MAX - 1, &len, path->Buffer + start,
+                                         (n - start) * sizeof(WCHAR) ))
+    {
+        buf[len] = 0;
+        if (strlen( buf ) == len) return buf;
+    }
+#ifdef F_GETPATH
+    if (fd >= 0 && fcntl( fd, F_GETPATH, buf ) != -1)
+    {
+        const char *slash = strrchr( buf, '/' );
+        return slash ? slash + 1 : buf;
+    }
+#endif
+    return "";
+}
+
+static void ios_ignore_volatile_metadata( char *base, SIZE_T total_size, IMAGE_NT_HEADERS *nt,
+                                          ULONG_PTR pref_base, const UNICODE_STRING *nt_name, int fd )
+{
+    static const char *const sources[] = { "default", "all", "off", "list" };
+    char buf[PATH_MAX];
+    const char *name;
+    enum ios_vmeta_mode mode;
+    int clear;
     IMAGE_NT_HEADERS64 *nt64 = (IMAGE_NT_HEADERS64 *)nt;
     IMAGE_DATA_DIRECTORY *dir;
     IMAGE_LOAD_CONFIG_DIRECTORY64 *lc;
@@ -27417,14 +27488,18 @@ static void ios_ignore_volatile_metadata( char *base, SIZE_T total_size, IMAGE_N
     unsigned accesses = 0, ranges = 0;
     const SIZE_T need = offsetof( IMAGE_LOAD_CONFIG_DIRECTORY64, VolatileMetadataPointer ) + sizeof(ULONGLONG);
 
-    if (enabled < 0) enabled = madeira_cfg_bool( "ignore-volatile-metadata", 0 );
-    if (!enabled) return;
     if (nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
         nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
+        nt->FileHeader.SizeOfOptionalHeader < offsetof( IMAGE_OPTIONAL_HEADER64, DataDirectory ) +
+            (IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG + 1) * sizeof(*dir) ||
         nt64->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG) return;
     dir = &nt64->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG];
-    if (!dir->VirtualAddress || !dir->Size || dir->VirtualAddress >= total_size ||
+    if (!dir->VirtualAddress || dir->Size < need || dir->VirtualAddress >= total_size ||
         total_size - dir->VirtualAddress < need) return;
+    name = ios_vmeta_basename( nt_name, fd, buf );
+    mode = ios_vmeta_policy( name, &clear );
+    if (!clear && strcasecmp( name, "tier0.dll" ) && strcasecmp( name, "rendersystemdx11.dll" ) &&
+        strcasecmp( name, "client.dll" ) && strcasecmp( name, "engine2.dll" )) return;
     lc = (IMAGE_LOAD_CONFIG_DIRECTORY64 *)(base + dir->VirtualAddress);
     if (lc->Size < need || !(va = lc->VolatileMetadataPointer)) return;
     /* A VA: relocated with the image, or still at the preferred base (ml949). */
@@ -27438,11 +27513,11 @@ static void ios_ignore_volatile_metadata( char *base, SIZE_T total_size, IMAGE_N
         accesses = md[3] / 4;
         ranges = md[5] / 8;
     }
-    lc->VolatileMetadataPointer = 0;
-    if (said++ < 32)
-        dprintf( 2, "[fex-vmeta] %s at %p: volatile metadata (%u accesses, %u ranges) cleared; FEX orders "
-                    "the whole image by its TSO settings (ignore-volatile-metadata)\n",
-                 debugstr_us(nt_name), base, accesses, ranges );
+    if (clear) lc->VolatileMetadataPointer = 0;
+    dprintf( 2, "[fex-vmeta] %s at %p: volatile metadata (%u accesses, %u ranges) %s "
+                "(ignore-volatile-metadata) policy=%s\n",
+             *name ? name : "?", base, accesses, ranges,
+             clear ? "cleared; FEX orders the whole image by its TSO settings" : "kept", sources[mode] );
 }
 
 
@@ -27566,6 +27641,10 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
                 do { IOS_IMG_FAIL(5); goto done; } while (0);  /* Windows refuses to load in that case too */
         }
 
+#ifdef WINE_IOS
+        /* Flat images skip relocation and the regular section path below. */
+        ios_ignore_volatile_metadata( ptr, total_size, nt, (ULONG_PTR)image_info->base, nt_name, fd );
+#endif
         /* set the image protections */
         set_vprot( view, ptr, total_size, VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY | VPROT_EXEC );
 
@@ -27867,8 +27946,8 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
     }
     /* madeira-bcd: [sc-rph], before the protections and the JIT-pool copy. */
     ios_sc_render_handler_patch( ptr, total_size, nt, sec, nt_name );
-    /* [fex-vmeta], likewise (opt-in, ignore-volatile-metadata). */
-    ios_ignore_volatile_metadata( ptr, total_size, nt, (ULONG_PTR)image_info->base, nt_name );
+    /* After relocation, before protection, the JIT copy or the no-copy path. */
+    ios_ignore_volatile_metadata( ptr, total_size, nt, (ULONG_PTR)image_info->base, nt_name, fd );
 
     /* madeira-bcd [x64-image]: decided before any protection is set, so both
      * the section pass and the eager copy loop below see the mark (see

@@ -1293,10 +1293,11 @@ OVERLAY = {
                         "Apple9 GPUs (A17 Pro, A18, M3 and later) and wave operations (OPTIONS1) only from Apple7 (A14, M1), for "
                         "an engine that picks shader paths the GPU cannot run."},
     "ignore-volatile-metadata": {"category": "x86 emulation (FEX)", "title": "FEX: x86 ordering for the whole image", "kind": "bool",
-                "default": "0",
-                "note": "Default off. 1: an x64 image's PE volatile metadata (MSVC /volatileMetadata) is cleared when it is "
-                        "mapped, so FEX orders every instruction of it by its TSO settings instead of only the listed ones. "
-                        "Slower; for testing memory-ordering bugs. Logged as [fex-vmeta]. Read at session start."},
+                "default": "tier0.dll, rendersystemdx11.dll",
+                "note": "Default clears PE volatile metadata only for tier0.dll and rendersystemdx11.dll so FEX applies its "
+                        "TSO settings throughout each image. On (1) covers all x64 images and may reduce performance. Off (0)"
+                        " clears none. A comma-separated list of filenames in madeira.cfg replaces the defaults. Changes take"
+                        " effect next Wine session. See [fex-vmeta]."},
     "env.MADEIRA_AUDIO_RESUME": {"category": "Audio", "title": "Bring game audio back after an interruption", "kind": "bool",
                 "default": "0",
                 "note": "Default off: after a call, Siri, an alarm or a suspension the sound stays off until the game restarts. "

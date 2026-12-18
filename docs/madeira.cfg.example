@@ -45,6 +45,10 @@ steam-launcher-swap = 1
 # during library Steam launches (default 1, clamped 1..64); does not change global swap-min-mb.
 # steam-launcher-swap-min-mb = 1
 
+# Default (unset or empty) applies FEX TSO throughout tier0.dll and rendersystemdx11.dll.
+# Use 1 for all x64 images, 0 for none, or replace the list for the next Wine session.
+# ignore-volatile-metadata = tier0.dll,rendersystemdx11.dll
+
 # emulator environment (FEX reads FEX_* from the process environment)
 env.FEX_TSOENABLED = 1
 env.FEX_EXTENDEDVOLATILEMETADATA = oo2core_5_win64.dll:bink2w64.dll

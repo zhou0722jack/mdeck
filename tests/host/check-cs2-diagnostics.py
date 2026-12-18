@@ -133,6 +133,26 @@ with tempfile.TemporaryDirectory(prefix='cs2-offline-') as td:
     assert 'PASS cs2 refine offline' in out, out
     print(out.strip())
 
+# Compile the mapper against Wine's real PE definitions and Madeira's cfg reader.
+mapper = vm[vm.index('static NTSTATUS map_image_into_view('):vm.index(' *             get_mapping_info')]
+assert mapper.index('ios_sc_render_handler_patch(') < mapper.rindex('ios_ignore_volatile_metadata(') < mapper.index('if (ios_x64_image_nocopy_enabled()')
+assert mapper.index('ios_ignore_volatile_metadata(') < mapper.index('/* no relocations are performed on non page-aligned binaries */')
+assert 'OPERAND IS FULL WIDTH -> the LOAD lost the high half' not in sig
+policy = vm[vm.index('enum ios_vmeta_mode {'):vm.index('/*****', vm.index('static void ios_ignore_volatile_metadata('))]
+with tempfile.TemporaryDirectory(prefix='cs2-vmeta-') as td:
+    Path(td, 'mapper.h').write_text(policy)
+    exe = Path(td, 'vmeta')
+    subprocess.run([cc, '-std=gnu11', '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
+                    '-fshort-wchar', '-I', td, '-isystem', wine / 'include',
+                    off.with_name('vmeta_offline.c'), '-o', exe], check=True)
+    result = subprocess.run([exe], cwd=td, text=True, capture_output=True, check=True)
+    for name, action, mode in [('tier0.dll', 'cleared', 'default'), ('client.dll', 'kept', 'default'),
+                               ('tier0.dll', 'kept', 'off'), ('client.dll', 'cleared', 'all'),
+                               ('foo.dll', 'cleared', 'list')]:
+        assert any(f'[fex-vmeta] {name} ' in line and f'(2 accesses, 1 ranges) {action}' in line
+                   and f'policy={mode}' in line for line in result.stderr.splitlines()), result.stderr
+    print(result.stdout.strip())
+
 # Production virtual_ios.c nocopy table check: cross-session reclaim + priority eviction + image_range.
 mapping = vm[vm.index('#define IOS_JIT_MAX_MAPPINGS'):vm.index('/* JIT pool head bump allocator')]
 nocopy_body = vm[vm.index('    if (cs2_enabled() && cs2_thread_token()'):vm.index('    /* iOS: data sections were mapped MAP_PRIVATE')]

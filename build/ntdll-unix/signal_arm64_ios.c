@@ -10502,10 +10502,11 @@ dispatch:
             uintptr_t fault = rec.NumberParameters >= 2 ? (uintptr_t)rec.ExceptionInformation[1] : 0;
             cs2_av_at( token, (unsigned)wine_tid, CS_USER_DISPATCH,
                        (uintptr_t)rec.ExceptionAddress, access, fault );
-            if (access == EXCEPTION_READ_FAULT && fault == 8)
+            if (access == EXCEPTION_READ_FAULT && fault < 0x10000u)
                 cs2_probe_mach_fallback( token, (unsigned)wine_tid, (uintptr_t)rec.ExceptionAddress,
                                          access, fault, (uintptr_t)state->__x[2],
-                                         (uintptr_t)state->__x[4], (uint64_t)state->__x[1] );
+                                         (uintptr_t)state->__x[4], (uint64_t)state->__x[1],
+                                         (uintptr_t)state->__x[3] );
         }
     }
 
@@ -12831,32 +12832,17 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *sigcontext )
                     ERR("  [guest-state] plausible-ptr gregs=%d/16 (low => uninitialised frame, "
                         "high => only rsp clobbered)\n", plausible);
 
-                    /* ml962 (Astra step 3): capture the OPERAND, not the innocent
-                     * final load.
-                     *
-                     * The faulting block is EMP.dll rva 0x13bd8b:
-                     *   mov   rdx, [r10]          <- loads the pointer
-                     *   ...
-                     *   movzx r11w, byte ptr [rdx] <- faults
-                     * so RDX/x1 is the faulting pointer and it was LOADED from
-                     * [R10]; this block does not create it. Four runs show the
-                     * fault address equals (latest allocation + 0x10) truncated to
-                     * 32 bits, so something upstream discards the high half -- but
-                     * NOT this block (verified: the host lowering is a 64-bit
-                     * `ldapr x1,[x4]`).
-                     *
-                     * Printing the eight bytes actually in memory at [R10] splits
-                     * the two remaining possibilities:
-                     *   - operand already low in memory  => trace its WRITER;
-                     *   - operand full width in memory   => the load returned low,
-                     *     i.e. our own emulation/aliasing path is at fault.
-                     * Failure-returning read, so an unmapped R10 cannot fault the
-                     * handler. R10 has been 0x...1b6 in every run: mod 8 == 6, i.e.
-                     * an UNALIGNED 8-byte access, which is why FEX's lowering is an
-                     * acquire form at all and why this goes through our unaligned
-                     * backpatch path. Surrounding bytes included per Astra. */
+                    /* ml962: EMP.dll loads RDX from an unaligned [R10], then
+                     * reads a byte through RDX. Match the live SRA registers
+                     * (the frame can be stale) and exclude null-page faults.
+                     * Memory sampled after the fault cannot prove truncation. */
+                    if ((esr >> 26 & 0x3f) == 0x24 && !(esr & (1u << 6)) &&
+                        (uintptr_t)siginfo->si_addr >= 0x10000u &&
+                        (uintptr_t)siginfo->si_addr <= UINT32_MAX &&
+                        (uintptr_t)siginfo->si_addr == REGn_sig(1, context) &&
+                        (REGn_sig(4, context) & 7u) == 6u)
                     {
-                        const uint64_t r10v = cs[1+10], rdxv = cs[1+2];
+                        const uint64_t r10v = REGn_sig(4, context), rdxv = REGn_sig(1, context);
                         uint64_t at_r10 = 0;
                         unsigned char around[40];
                         mach_vm_size_t g4 = 0, g5 = 0;
@@ -12875,8 +12861,9 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *sigcontext )
                                 (unsigned long long)r10v, (unsigned)(r10v & 7u),
                                 (unsigned long long)at_r10, (unsigned long long)rdxv,
                                 (unsigned long long)(at_r10 >> 32),
-                                (at_r10 >> 32) ? "OPERAND IS FULL WIDTH -> the LOAD lost the high half"
-                                               : "OPERAND ALREADY TRUNCATED IN MEMORY -> trace its WRITER");
+                                (uint32_t)at_r10 != rdxv ? "operand low half differs from fault address" :
+                                (at_r10 >> 32) ? "full-width operand sampled after fault"
+                                               : "32-bit operand sampled after fault");
                         else
                             ERR("  [operand] ml962 R10=0x%llx (mod8=%u) [R10] UNREADABLE got=%llu RDX=0x%llx\n",
                                 (unsigned long long)r10v, (unsigned)(r10v & 7u),
@@ -12917,7 +12904,7 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *sigcontext )
                             mach_vm_size_t g6 = 0;
                             const uint64_t lo32 = (uint64_t)(uint32_t)at_r10;
 
-                            if (ok8 && lo32 && r10v >= 128 &&
+                            if (ok8 && lo32 == rdxv && r10v >= 128 &&
                                 mach_vm_read_overwrite( mach_task_self(),
                                                         (mach_vm_address_t)(r10v - 128),
                                                         sizeof(win), (mach_vm_address_t)win,
@@ -13582,12 +13569,12 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *sigcontext )
 #ifdef WINE_IOS
     ERR("setup_exception for SEGV at pc=%p addr=%p (virtual_handle_fault failed)\n",
         (void*)PC_sig(context), siginfo->si_addr);
-    /* CS2 crash diag T0: capture immediate [r8] + queue snapshot (~1us after
+    /* CS2 crash diag T0: capture immediate node + queue snapshot (~1us after
      * fault, before FEX ResetToConsistentState) using only signal-safe Mach
      * reads and lock-free atomics. Never alters fault handling. */
     if (cs2_enabled() && rec.ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
         rec.NumberParameters >= 2 && rec.ExceptionInformation[0] == EXCEPTION_READ_FAULT &&
-        rec.ExceptionInformation[1] == 8)
+        rec.ExceptionInformation[1] < 0x10000u)
     {
         uint64_t cs2_tok = cs2_thread_token();
         if (cs2_tok)
@@ -13609,7 +13596,7 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *sigcontext )
                                    (uintptr_t)rec.ExceptionInformation[1],
                                    (uintptr_t)REGn_sig(2, context),
                                    (uintptr_t)REGn_sig(4, context),
-                                   (uint64_t)REGn_sig(1, context) );
+                                   (uint64_t)REGn_sig(1, context), (uintptr_t)REGn_sig(3, context) );
             }
         }
     }

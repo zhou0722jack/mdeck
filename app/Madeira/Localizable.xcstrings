@@ -15253,13 +15253,13 @@
         }
       }
     },
-    "Default off. 1: an x64 image's PE volatile metadata (MSVC /volatileMetadata) is cleared when it is mapped, so FEX orders every instruction of it by its TSO settings instead of only the listed ones. Slower; for testing memory-ordering bugs. Logged as [fex-vmeta]. Read at session start.": {
+    "Default clears PE volatile metadata only for tier0.dll and rendersystemdx11.dll so FEX applies its TSO settings throughout each image. On (1) covers all x64 images and may reduce performance. Off (0) clears none. A comma-separated list of filenames in madeira.cfg replaces the defaults. Changes take effect next Wine session. See [fex-vmeta].": {
       "extractionState": "manual",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "忽略 PE 易失元数据提示，对整个映像使用 FEX 的内存顺序设置，默认关闭。"
+            "value": "默认仅清除 tier0.dll 和 rendersystemdx11.dll 的 PE 易失元数据，让 FEX 对整个映像应用 TSO 内存顺序设置。开启（1）会清除所有 x64 映像的元数据，可能降低性能。关闭（0）则全部保留。可在 madeira.cfg 中用逗号分隔的文件名列表替换默认名单。下一次 Wine 会话生效。日志标记为 [fex-vmeta]。"
           }
         }
       }

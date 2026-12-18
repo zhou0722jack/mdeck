@@ -282,7 +282,7 @@ static void crashSummary(const struct crash_row *r, double start, int haveStatus
                 "head_eq_node=%s tail_eq_node=%s head_eq_tail=%s head_cnt=%s+%u tail_cnt=%s qcnt=%s "
                 "live_head_link=%s live_tail_link=%s walk_hops=%u walk_found_node=%u walk_found_null=%u walk_reached_q=%u "
                 "caller_mod=%s caller_rva=%s frame_intact=%s reg_ok=%s "
-                "vmeta=%s vmeta_entries=%u vmeta_fn_range=%s vmeta_loads=0x%02x vmeta_4a6e4=%s vmeta_4a6e8=%s\n",
+                "vmeta=%s vmeta_entries=%u vmeta_fn_range=%s vmeta_loads=0x%02x %s=%s %s=%s%s\n",
                 c->pid, crashPageName(d->queue_page), crashBandName(d->queue_band),
                 crashBackingName(d->queue_backing), crashVprotName(d->queue_vprot),
                 crashTri(d->head_eq_node), crashTri(d->tail_eq_node), crashTri(d->head_eq_tail),
@@ -295,8 +295,12 @@ static void crashSummary(const struct crash_row *r, double start, int haveStatus
                 crashTri(d->frame_intact), crashTri(d->reg_consistent),
                 crashVmetaName(d->vmeta_status), d->vmeta_entries, crashTri(d->vmeta_fn_in_range),
                 (unsigned)d->vmeta_loads_mask,
-                d->vmeta_status == 2 ? ((d->vmeta_loads_mask & (1u << 3)) ? "1" : "0") : "unknown",
-                d->vmeta_status == 2 ? ((d->vmeta_loads_mask & (1u << 4)) ? "1" : "0") : "unknown");
+                f->site.image == CS_TIER ? "vmeta_fault_minus_60" : "vmeta_4a6e4",
+                d->vmeta_status == 2 ? crashTri((d->vmeta_loads_mask >> 3) & 1u) : "unknown",
+                f->site.image == CS_TIER ? "vmeta_fault_minus_5c" : "vmeta_4a6e8",
+                d->vmeta_status == 2 ? crashTri((d->vmeta_loads_mask >> 4) & 1u) : "unknown",
+                f->site.image != CS_TIER ? "" : d->vmeta_status != 2 ? " vmeta_fault=unknown" :
+                (d->vmeta_loads_mask & (1u << 6)) ? " vmeta_fault=1" : " vmeta_fault=0");
 
         fprintf(stderr,"[cs2-crash] vm_history pid=%x ring_total=%u node_hits=%u queue_hits=%u "
                 "decommits=%u releases=%u mem_resets=%u dead_reclaims=%u swap_rels=%u\n",
