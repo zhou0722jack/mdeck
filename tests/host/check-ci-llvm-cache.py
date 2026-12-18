@@ -81,8 +81,16 @@ with tempfile.TemporaryDirectory(prefix='madeira-ci-llvm-') as tmp:
     (gnutls / 'obj').mkdir(parents=True)
     script = gnutls / 'build.sh'
     script.write_text((root / 'build/gnutls-ios/build.sh').read_text())
-    for stage in ['gmp', 'nettle', 'gnutls']:
-        (gnutls / 'obj' / (stage + '.done')).touch()
+    # Only GMP uses an empty marker. Nettle and GnuTLS validate the sources
+    # on every run, including a cache hit.
+    sources = root / 'build/gnutls-ios/src'
+    (gnutls / 'src').symlink_to(sources, target_is_directory=True)
+    hashes = {name.split('-')[0]: digest for digest, name in
+              (line.split() for line in (sources / 'SHA256SUMS').read_text().splitlines())}
+    (gnutls / 'obj/gmp.done').touch()
+    (gnutls / 'obj/nettle.done').write_text(hashes['nettle'] + '\n')
+    stamp = gnutls / 'obj/gnutls.done'
+    stamp.write_text(f"{hashes['gnutls']}:{hashes['nettle']}\n")
     prefix = fixture / 'toolchains/gnutls-ios/lib'
     prefix.mkdir(parents=True)
     for lib in ['gmp', 'nettle', 'hogweed', 'gnutls']:
@@ -97,6 +105,11 @@ with tempfile.TemporaryDirectory(prefix='madeira-ci-llvm-') as tmp:
         path.chmod(0o755)
     assert subprocess.run(['bash', str(script)], env=env, capture_output=True).returncode == 0
     assert not trace.exists(), 'restored GnuTLS stage markers must prevent a rebuild'
+    stamp.write_text(f"{hashes['gnutls']}:stale-nettle\n")
+    assert subprocess.run(['bash', str(script)], env=env, capture_output=True).returncode != 0
+    assert trace.exists(), 'GnuTLS must rebuild when the linked Nettle source changes'
+    trace.unlink()
+    stamp.write_text(f"{hashes['gnutls']}:{hashes['nettle']}\n")
     (gnutls / 'obj/gmp.done').unlink()
     assert subprocess.run(['bash', str(script)], env=env, capture_output=True).returncode != 0
     assert trace.exists(), 'missing stage markers must request a real build'

@@ -26,30 +26,28 @@ if [ "${1:-}" = --revert ]; then
     done
     exit 0
 fi
-# Later hooks change earlier context (including 0010/0012). Check for
-# existing patches in reverse on disposable copies before a repeated build.
-if ! git -C "$S" apply --check "${patches[0]}" 2>/dev/null; then
-    scratch=$(mktemp -d)
-    trap 'rm -rf "$scratch"' EXIT
-    while read -r file; do
-        mkdir -p "$scratch/$(dirname "$file")"
-        cp "$S/$file" "$scratch/$file"
-    done < <(awk '/^--- a\// {print substr($2,3)}' "${patches[@]}" | sort -u)
-    for ((i = ${#patches[@]} - 1; i >= 0; i--)); do
-        p="${patches[$i]}"
-        if git -C "$scratch" apply --reverse --check "$p" 2>/dev/null; then
-            git -C "$scratch" apply --reverse "$p"
-            applied[$i]=1
-        fi
-    done
-fi
-for ((i = 0; i < ${#patches[@]}; i++)); do
-    p="${patches[$i]}"
-    if [ "${applied[$i]:-0}" = 1 ]; then
-        echo "dxmt-patches: $(basename "$p") already applied"
-        continue
+# Patches stack on the same files, so a lower one cannot be reverse-checked while a
+# later one is in (204: 0009 and 0010 change lines of 0001). Test from the top down
+# in a scratch copy of the touched files, reversing each one found there.
+scratch="$(mktemp -d)"
+trap 'rm -rf "$scratch"' EXIT
+git -C "$scratch" init -q
+while IFS= read -r f; do
+    [ -f "$S/$f" ] || continue
+    mkdir -p "$scratch/$(dirname "$f")"
+    cp "$S/$f" "$scratch/$f"
+done < <(sed -n 's#^+++ b/\([^\t]*\).*#\1#p' "${patches[@]}" | sort -u)
+applied=()
+for ((i = ${#patches[@]} - 1; i >= 0; i--)); do
+    applied[$i]=0
+    if git -C "$scratch" apply --reverse --check "${patches[$i]}" 2>/dev/null; then
+        git -C "$scratch" apply --reverse "${patches[$i]}"
+        applied[$i]=1
     fi
-    if git -C "$S" apply --reverse --check "$p" 2>/dev/null; then
+done
+for i in "${!patches[@]}"; do
+    p="${patches[$i]}"
+    if [ "${applied[$i]}" = 1 ]; then
         echo "dxmt-patches: $(basename "$p") already applied"
     elif git -C "$S" apply --check "$p" 2>/dev/null; then
         git -C "$S" apply "$p"

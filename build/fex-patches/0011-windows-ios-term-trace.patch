@@ -1,0 +1,80 @@
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -1554,9 +1554,12 @@
+   /* Recorder emitted only for this executable, before CTX/JIT creation. */
+   const auto HistoryName = fextl::string {AppConfigName};
+   const char* HistoryOpt = getenv("MADEIRA_FEX_BRANCH_HISTORY");
++  /* madeira [term-trace]: MADEIRA_FEX_BRANCH_HISTORY = 1 records for any executable
++   * (a per-game config line; BO3's self-exit). Unset keeps the old rule. */
+   FEXCore::Core::IosGuestBranchTraceEnabled =
+-    _stricmp(HistoryName.c_str(), "Launcher.exe") == 0 && !(HistoryOpt && HistoryOpt[0] == '0');
+-  LogMan::Msg::IFmt("FEX: branch-history-v1 madeira-bcd enabled={} exe={}",
++    (HistoryOpt && HistoryOpt[0] == '1') ||
++    (_stricmp(HistoryName.c_str(), "Launcher.exe") == 0 && !(HistoryOpt && HistoryOpt[0] == '0'));
++  LogMan::Msg::IFmt("FEX: branch-history-v1 madeira-cmp enabled={} exe={}",
+                    FEXCore::Core::IosGuestBranchTraceEnabled != 0, AppConfigName);
+ #endif
+ 
+@@ -1705,7 +1708,7 @@
+      * when FEX never sets FPCR.NEP or FPCR.AH. MADEIRA_FEX_EC_EXIT_LEAN=0 keeps ExitFunctionEC. */
+     const char* LeanOpt = getenv("MADEIRA_FEX_EC_EXIT_LEAN");
+     IosEcExitLean = !HostFeatures.SupportsAFP && !(LeanOpt && strcmp(LeanOpt, "0") == 0);
+-    LogMan::Msg::IFmt("FEX: ec-exit-lean-v3 madeira-bcd enabled={} afp={} (jit exit translates, in-pool fast-out, L1 all ways)", IosEcExitLean != 0, HostFeatures.SupportsAFP);
++    LogMan::Msg::IFmt("FEX: ec-exit-lean-v3 madeira-cmp enabled={} afp={} (jit exit translates, in-pool fast-out, L1 all ways)", IosEcExitLean != 0, HostFeatures.SupportsAFP);
+     const char* FfsPeekOpt = getenv("MADEIRA_FFS_PEEK_FIXUP");
+     IosFfsPeekFixup = (FfsPeekOpt && strcmp(FfsPeekOpt, "0") == 0) ? 0 : 1;
+     LogMan::Msg::IFmt("FEX: ffs-peek enabled={}", IosFfsPeekFixup);
+@@ -1723,7 +1726,7 @@
+     const char* BitMapOpt = getenv("MADEIRA_FEX_EC_BITMAP_CACHE");
+     IosEcCodeBitMapValue = reinterpret_cast<uint64_t>(reinterpret_cast<__TEB*>(IOSLoadTEB())->Peb->EcCodeBitMap);
+     IosEcCodeBitMapCached = IosEcCodeBitMapValue && !(BitMapOpt && strcmp(BitMapOpt, "0") == 0);
+-    LogMan::Msg::IFmt("FEX: ec-bitmap-cache-v1 madeira-bcd enabled={} map={:#x}", IosEcCodeBitMapCached != 0,
++    LogMan::Msg::IFmt("FEX: ec-bitmap-cache-v1 madeira-cmp enabled={} map={:#x}", IosEcCodeBitMapCached != 0,
+                       IosEcCodeBitMapValue);
+   }
+ #endif
+@@ -1738,7 +1741,7 @@
+      * InitCore, which emits the dispatcher. MADEIRA_FEX_EC_RET=0 keeps BR and the loop-top re-entry. */
+     const char* EcRetOpt = getenv("MADEIRA_FEX_EC_RET");
+     IosEcReturnWithRet = !(EcRetOpt && strcmp(EcRetOpt, "0") == 0);
+-    LogMan::Msg::IFmt("FEX: ec-ret-v1 madeira-bcd enabled={}", IosEcReturnWithRet != 0);
++    LogMan::Msg::IFmt("FEX: ec-ret-v1 madeira-cmp enabled={}", IosEcReturnWithRet != 0);
+   }
+ #endif
+ 
+@@ -1797,7 +1800,7 @@
+      * MADEIRA_FEX_CALLRET_ELIDE=0 keeps the stack. */
+     const char* CallRetOpt = getenv("MADEIRA_FEX_CALLRET_ELIDE");
+     IosCallRetStackElided = !(CallRetOpt && strcmp(CallRetOpt, "0") == 0);
+-    LogMan::Msg::IFmt("FEX: callret-elide-v1 madeira-bcd enabled={}", IosCallRetStackElided != 0);
++    LogMan::Msg::IFmt("FEX: callret-elide-v1 madeira-cmp enabled={}", IosCallRetStackElided != 0);
+   }
+ #endif
+   CTX->InitCore();
+@@ -1808,7 +1811,7 @@
+      * tests it on an L1 miss. MADEIRA_FEX_EC_RET_DIRECT=0 keeps the test in RetToEntryThunk. */
+     const char* RetDirectOpt = getenv("MADEIRA_FEX_EC_RET_DIRECT");
+     IosRetToJit = !(RetDirectOpt && strcmp(RetDirectOpt, "0") == 0);
+-    LogMan::Msg::IFmt("FEX: ec-ret-direct-v1 madeira-bcd enabled={}", IosRetToJit != 0);
++    LogMan::Msg::IFmt("FEX: ec-ret-direct-v1 madeira-cmp enabled={}", IosRetToJit != 0);
+   }
+ #endif
+ #ifdef FEX_IOS_HOST
+@@ -1816,7 +1819,7 @@
+     /* madeira-bcd: smc-store-fastpath v1. MADEIRA_FEX_SMC_FASTPATH=0 restores the locked path. */
+     const char* SmcFastOpt = getenv("MADEIRA_FEX_SMC_FASTPATH");
+     IosSmcFastPath = !(SmcFastOpt && strcmp(SmcFastOpt, "0") == 0);
+-    LogMan::Msg::IFmt("FEX: smc-store-fastpath-v1 madeira-bcd enabled={}", IosSmcFastPath);
++    LogMan::Msg::IFmt("FEX: smc-store-fastpath-v1 madeira-cmp enabled={}", IosSmcFastPath);
+   }
+ #endif
+   InvalidationTracker.emplace(*CTX, Threads);
+@@ -2508,7 +2511,7 @@
+       fextl::string ModuleName = fextl::string {FEX::Windows::BaseName(ModulePath)};
+       InvalidationTracker->HandleImageMap(ModuleName, reinterpret_cast<uint64_t>(Address));
+       if (N <= 32) {
+-        LogMan::Msg::EFmt("[img-map] madeira-bcd #{} {} base={}: thread holds the code-invalidation mutex "
++        LogMan::Msg::EFmt("[img-map] madeira-cmp #{} {} base={}: thread holds the code-invalidation mutex "
+                           "shared -- intervals only, no ImageTracker (would wait on itself)",
+                           N, ModuleName, Address);
+       }
