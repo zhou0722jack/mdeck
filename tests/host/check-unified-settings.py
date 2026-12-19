@@ -119,6 +119,37 @@ let row: [String:Any] = ["id": UUID().uuidString, "relativePath":"x.exe", "bits"
 var linux = try LibraryEntry.fromMetadata(["id": UUID().uuidString, "relativePath":"Games/Foo/Play.exe",
                                             "bits":64, "title":"Linux fixture", "engine":"linux"])
 precondition(linux.supportsLinux && linux.showsEngineChoice && linux.runsOnWineLinux)
+for source in ["steam", "client", "gog", "itch", "desktop", "epic", "ea", "manual"] {
+    var entry = linux
+    switch source {
+    case "steam": entry.steamAppID = 123
+    case "client": entry.steamClientAppID = 123
+    case "gog": entry.gogProductID = "42"
+    case "itch": entry.itchGameID = 444
+    case "desktop": entry.desktop = true
+    case "epic": entry.epicAppName = "Sugar"
+    case "ea": entry.eaOfferID = "test"
+    default: break
+    }
+    let eligible = ["epic", "ea", "manual"].contains(source)
+    precondition(entry.supportsLinux == eligible && entry.runsOnWineLinux == eligible)
+    precondition(entry.showsEngineChoice == eligible)
+    ObeliskLinuxSession.bundled = false
+    ObeliskLinuxSession.gameUnavailable = "missing payload"
+    precondition(!entry.runsOnWineLinux && entry.showsEngineChoice == eligible)
+    entry.engine = nil
+    precondition(!entry.showsEngineChoice && !entry.runsOnWineLinux)
+    ObeliskLinuxSession.bundled = true
+    ObeliskLinuxSession.gameUnavailable = nil
+    precondition(!entry.runsOnWineLinux)
+    if source == "epic" { precondition(entry.showsEngineChoice) }
+}
+precondition(linux.wineLinuxCustomFolderAndProgram?.folder == "Games/Foo")
+precondition(linux.wineLinuxCustomFolderAndProgram?.program == "Play.exe")
+var invalid = linux
+invalid.relativePath = "Games/../Play.exe"
+precondition(invalid.wineLinuxCustomFolderAndProgram == nil)
+print("PASS Wine Linux origin, selection, missing payload and custom folder")
 linux.graphicsPreset = "faster"
 linux = try linux.saveSettings()
 precondition(linux.graphicsPreset == "faster" && linux.engine == "linux")

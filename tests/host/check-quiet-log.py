@@ -127,7 +127,7 @@ check(fd.find("static char *srv_open_fd_name(") < fd.find("fd->unix_name = srv_o
 
 br = BRIDGE.read_text(encoding="utf-8")
 check("volatile int g_madeira_srv_fgetpath = 0;" in br, "the bridge defines g_madeira_srv_fgetpath, off")
-i_env = br.find('fprintf(stderr, "[madeira-env] game %s=%s\\n", k.UTF8String, v.UTF8String);')
+i_env = br.find('fprintf(stderr, "[madeira-env] game %s set\\n", k.UTF8String);')
 i_set = br.find('g_madeira_srv_fgetpath = (fp && fp[0] == \'1\') ? 1 : 0;')
 check(0 <= i_env < i_set and 'const char *fp = getenv("MADEIRA_SRV_FGETPATH");' in br[i_env:i_set + 10],
       "the bridge sets it from MADEIRA_SRV_FGETPATH after the game's env lines are applied")

@@ -556,10 +556,11 @@ struct EAInstalledGame: Codable, Sendable {
             "EALaunchUserAuthToken": opaque, "EAAccessTokenJWS": session.accessToken,
         ]
         Self.clearEnvironment()
-        for (name, value) in environment { setenv(name, value, 1) }
         try EAService.shared.start(EAServiceContext(
             offerID: id, contentID: record.contentID, title: record.title, version: record.version, multiplayerID: record.multiplayerID,
             userID: session.userID, personaID: session.personaID, displayName: session.displayName, profile: profile, hashVersion: activation.hashVersion))
+        // A failed local listener must not leave launch tokens in the process.
+        for (name, value) in environment { setenv(name, value, 1) }
         launched = id
         startTimer()
         let hasUserToken = !opaque.isEmpty

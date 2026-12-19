@@ -1862,12 +1862,15 @@ OVERLAY = {
                         "32-bit program's request inside its 4 GB window (ENOMEM), the first refused range, which Wine's tables "
                         "call free, is unmapped and mapped again without overwriting; if that fails the request fails as before. "
                         "0: no last resort. Read when a program starts."},
+    "env.FEX_X87REDUCEDPRECISION": {"kind": "text", "default": "",
+                "note": "Set 1 for reduced x87 precision or 0 for full precision. Leave empty to use automatic detection."},
+    "env.MADEIRA_DELPHI_X87": {"kind": "bool", "default": "1",
+                "note": "Use full x87 precision for 32-bit Delphi programs detected at launch, unless a precision is already selected."},
+    "env.MADEIRA_UNITY_VDCFG": {"kind": "bool", "default": "1",
+                "note": "Request the virtual display path for Unity players unless a display path setting is already specified."},
     "env.MADEIRA_VDCFG_PATH": {"category": "Windows, display & input", "title": "QueryDisplayConfig lists the monitor's path",
-                "kind": "bool", "default": "0",
-                "note": "Default off: success with no path, as before. 1: QueryDisplayConfig returns the virtual monitor's one path "
-                        "(source and target mode, the desktop size) and DisplayConfigGetDeviceInfo names its source, target and "
-                        "adapter and answers its preferred mode and colour info, for a game that builds its fullscreen window from "
-                        "the paths (Unity, e.g. REPLACED: white screen)."},
+                "kind": "bool", "default": "1",
+                "note": "Enabled by default. QueryDisplayConfig returns the virtual monitor path and DisplayConfigGetDeviceInfo reports its preferred mode and colour. Disable to omit the path for legacy games."},
     "env.MADEIRA_REDELIV_CHILD_ONLY": {"category": "Exceptions & threads", "title": "A fault storm in a helper program ends only that program",
                 "kind": "bool", "default": "1",
                 "note": "Default on: when the fault-storm guard gives up on a thread of a program the session started (a "

@@ -108,7 +108,8 @@ enum MadeiraConfig {
     static func bool(_ key: String, default dflt: Bool = false) -> Bool { values[key].map { ["1", "on", "true", "yes"].contains($0) } ?? dflt }
     @discardableResult static func set(_ key: String, _ value: String?) -> Bool { values[key] = value; return true }
     static var game: String?   // stands in for the file MADEIRA_CFG_GAME names
-    @discardableResult static func applyGame(_ text: String?) throws -> [String: String] { game = text; return [:] }
+''' + block((root / 'app/Madeira/MadeiraConfig.swift').read_text(), '    static func parse(_ text: String)') + r'''
+    @discardableResult static func applyGame(_ text: String?) throws -> [String: String] { game = text; return parse(text ?? "") }
 }
 enum LogLevel { case info, error }
 final class LogStore { static let shared = LogStore(); var lines: [String] = []; func log(_ s: String, level: LogLevel = .info) { lines.append(s) } }
@@ -151,7 +152,10 @@ func env(_ name: String) -> String? { getenv(name).map { String(cString: $0) } }
 '''
 swift += block(lib, 'enum LaunchArgumentText {') + '\n'
 swift += block(pad_assist, 'struct PadAssistSettings: Codable, Equatable, Sendable') + '\n'
-swift += block(lib, 'struct LibraryEntry: Codable, Identifiable') + '\n'
+# Keep the production Windows path conversion but point the drive at the fixture.
+entry = block(lib, 'struct LibraryEntry: Codable, Identifiable')
+drive = block(entry, '    static var hostDrive: URL {')
+swift += entry.replace(drive, '    static var hostDrive: URL { URL(fileURLWithPath: CommandLine.arguments[1]) }') + '\n'
 swift += 'enum SteamClient {\n' + re.search(r'    static let installerID = .*', steam_client)[0] + '\n'
 swift += 'static func entry(install:Bool, appID:Int?)->LibraryEntry { var e = LibraryEntry(title:"Steam", relativePath:"Program Files/Steam Client/Steam.exe", bits:64);e.startServices=true;e.launchMode="desktop";return e }\n'
 swift += block(steam_client, '    static func normalizeLaunch(') + '\n}\n'
@@ -296,6 +300,39 @@ MadeiraConfig.values = ["inproc-sync": "1", "env.MADEIRA_FASTSYNC": "auto"]
 unsetenv("MADEIRA_FASTSYNC"); unsetenv("MADEIRA_FASTSYNC_SEM"); game.applyEnvironment()
 expect(env("MADEIRA_FASTSYNC") == nil && env("MADEIRA_FASTSYNC_SEM") == nil, "Madsync on: the game's fastsync switches are not exported")
 MadeiraConfig.values = [:]; game.fastSync = nil; game.semaphoreFastPath = nil
+var auto = LibraryEntry(title: "Automatic", relativePath: "Games/Auto/a.exe", bits: 32)
+let executable = LibraryEntry.hostURL(ofWindowsPath: auto.launchWindowsPath)!
+let folder = executable.deletingLastPathComponent()
+try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+let player = folder.appendingPathComponent("UnityPlayer.dll")
+try Data().write(to: player)
+var pe = Data(repeating: 0, count: (4 << 20) - 5)
+pe[0] = 0x4d; pe[1] = 0x5a; pe[60] = 64
+pe.replaceSubrange(64..<70, with: [0x50, 0x45, 0, 0, 0x4c, 1] as [UInt8])
+pe.append(contentsOf: [0xdf, 0x28, 0xdf, 0x68, 8, 0xdf, 0x68, 16, 0xdf, 0x68, 24])
+try pe.write(to: executable)
+auto.applyEnvironment()
+expect(env("FEX_X87REDUCEDPRECISION") == "0" && env("MADEIRA_VDCFG_PATH") == "1", "Delphi signature spanning chunks, sibling Unity player")
+auto.x87Precision = .reduced; auto.applyEnvironment()
+expect(env("FEX_X87REDUCEDPRECISION") == "1", "explicit x87 picker wins")
+auto.x87Precision = .automatic
+for cfg in [["env.FEX_X87REDUCEDPRECISION":"1", "env.MADEIRA_VDCFG_PATH":"0"],
+            ["env.MADEIRA_DELPHI_X87":"0", "env.MADEIRA_UNITY_VDCFG":"0"]] {
+    MadeiraConfig.values = cfg; auto.applyEnvironment()
+    expect(env("FEX_X87REDUCEDPRECISION") == nil && env("MADEIRA_VDCFG_PATH") == nil, "explicit config or opt-out wins")
+}
+MadeiraConfig.values = [:]
+auto.config = "env.FEX_X87REDUCEDPRECISION = 1\nenv.MADEIRA_VDCFG_PATH = 0\nenv.FIXTURE_KEY = PRIVATE_TEST_VALUE"
+auto.applyEnvironment()
+expect(env("FEX_X87REDUCEDPRECISION") == nil && env("MADEIRA_VDCFG_PATH") == nil, "per-game settings precede launch detection")
+expect(LogStore.shared.lines.contains(where: { $0.contains("env.FIXTURE_KEY") }) &&
+       !LogStore.shared.lines.contains(where: { $0.contains("PRIVATE_TEST_VALUE") }), "launch diagnostics retain keys only")
+auto.config = nil
+pe[68] = 0x64; pe[69] = 0x86
+try pe.write(to: executable)
+try FileManager.default.removeItem(at: player)
+auto.applyEnvironment()
+expect(env("FEX_X87REDUCEDPRECISION") == nil && env("MADEIRA_VDCFG_PATH") == nil, "64-bit programs ignored and Unity setting cleared")
 game.x87Precision = .reduced; game.applyEnvironment()
 expect(env("FEX_X87REDUCEDPRECISION") == "1" && game.reducedX87, "reduced x87 exported when chosen")
 game.x87Precision = .full; game.applyEnvironment()
@@ -616,7 +653,7 @@ int main(void) {
 with tempfile.TemporaryDirectory() as tmp:
     sp = Path(tmp) / 'frontend.swift'
     sp.write_text(swift)
-    r = subprocess.run(['swift', str(sp)], capture_output=True, text=True)
+    r = subprocess.run(['swift', str(sp), str(Path(tmp) / 'drive')], capture_output=True, text=True)
     sys.stdout.write(r.stdout)
     if r.returncode:
         sys.stdout.write(r.stderr[-4000:])

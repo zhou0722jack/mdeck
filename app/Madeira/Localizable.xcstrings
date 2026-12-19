@@ -86343,6 +86343,50 @@
           }
         }
       }
+    },
+    "Enabled by default. QueryDisplayConfig returns the virtual monitor path and DisplayConfigGetDeviceInfo reports its preferred mode and colour. Disable to omit the path for legacy games.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "默认开启。QueryDisplayConfig 返回虚拟显示器路径，DisplayConfigGetDeviceInfo 报告首选模式和色彩信息。兼容旧游戏时可关闭此项以隐藏该路径。"
+          }
+        }
+      }
+    },
+    "Set 1 for reduced x87 precision or 0 for full precision. Leave empty to use automatic detection.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "设为 1 使用降低的 x87 精度，设为 0 使用完整精度。留空时自动检测。"
+          }
+        }
+      }
+    },
+    "Use full x87 precision for 32-bit Delphi programs detected at launch, unless a precision is already selected.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "为启动时检测到的 32 位 Delphi 程序使用完整 x87 精度。已指定精度时尊重原有选择。"
+          }
+        }
+      }
+    },
+    "Request the virtual display path for Unity players unless a display path setting is already specified.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "为 Unity 游戏请求虚拟显示器路径。已配置显示路径时沿用原有选择。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

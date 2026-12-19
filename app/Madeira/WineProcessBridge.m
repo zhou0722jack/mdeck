@@ -2718,8 +2718,7 @@ static void *wine_process_thread(void *arg) {
                     for (size_t i = 0; i < per_launch_count; i++)
                         if (game_set[i] && !strcmp(k.UTF8String, per_launch[i])) kept = YES;
                     if (kept) {
-                        fprintf(stderr, "[madeira-env] ml1184 %s=%s kept (the game's own setting); madeira.cfg's %s ignored\n",
-                                k.UTF8String, getenv(k.UTF8String), v.UTF8String);
+                        fprintf(stderr, "[madeira-env] ml1184 %s kept (the game's own setting)\n", k.UTF8String);
                         continue;
                     }
                     if (madeira_env_is_locked(k.UTF8String)) {
@@ -2731,8 +2730,8 @@ static void *wine_process_thread(void *arg) {
                         if (!strcmp(k.UTF8String, vrr_key)) vrr_source = "global-cfg";
                         if (!strcmp(k.UTF8String, fg_key)) fg_source = "global-cfg";
                     }
-                    LOG("madeira.cfg env: %{public}s=%{public}s", k.UTF8String, v.UTF8String);
-                    fprintf(stderr, "[madeira-env] ml1062 %s=%s\n", k.UTF8String, v.UTF8String);
+                    LOG("madeira.cfg env: %{public}s set", k.UTF8String);
+                    fprintf(stderr, "[madeira-env] ml1062 %s set\n", k.UTF8String);
                 }
                 /* The game's own lines ($MADEIRA_CFG_GAME): madeira-bcd's per-game file
                  * (GameProfiles.swift, Application Support/GameConfigs), or the
@@ -2765,8 +2764,8 @@ static void *wine_process_thread(void *arg) {
                         if (!strcmp(k.UTF8String, vrr_key)) vrr_source = graphics_profile_source(g_graphics_launch.vrr_profile_source);
                         if (!strcmp(k.UTF8String, fg_key)) fg_source = graphics_profile_source(g_graphics_launch.fg_profile_source);
                     }
-                    LOG("game config env: %{public}s=%{public}s", k.UTF8String, v.UTF8String);
-                    fprintf(stderr, "[madeira-env] game %s=%s\n", k.UTF8String, v.UTF8String);
+                    LOG("game config env: %{public}s set", k.UTF8String);
+                    fprintf(stderr, "[madeira-env] game %s set\n", k.UTF8String);
                 }
                 int vrr = madeira_vrr_refresh_launch_mode();
                 int fg = madeira_fg_refresh_launch_mode();

@@ -323,7 +323,7 @@ final class ObeliskLinuxSession: ObservableObject {
         if mode == .game { showDesktop = false }
         if mode == .game {
             status = "\(gameTitle) (Wine Linux) ended with status \(code). Restart Madeira before another session."
-            gameFinished()
+            gameFinished(code)
         } else if mode == .notepad {
             status = "Linux Notepad ended with status \(code). Restart before another session."
         } else {
@@ -413,12 +413,16 @@ final class ObeliskLinuxSession: ObservableObject {
 
     @MainActor private func installSessionInput(_ loaded: Core) {
         linuxPointer = CGPoint(x: desktopSize.width / 2, y: desktopSize.height / 2)
-        SessionInput.install(key: { vk, down in DispatchQueue.main.async { self.routeKey(vk, down: down != 0) } },
-            pointer: { x, y, flags, data in DispatchQueue.main.async { self.routePointer(x, y, flags, data) } },
+        SessionInput.install(key: { vk, down in DispatchQueue.main.async { if self.running { self.routeKey(vk, down: down != 0) } } },
+            pointer: { x, y, flags, data in DispatchQueue.main.async { if self.running { self.routePointer(x, y, flags, data) } } },
             text: { scalar, vk, shift in DispatchQueue.main.async {
-                guard let scalar = UnicodeScalar(scalar) else { return }
+                guard self.running, let scalar = UnicodeScalar(scalar) else { return }
                 self.typeText(code: Self.macKey(vk) ?? 0xff, shift: shift != 0, text: String(scalar))
-            } }, cancel: { DispatchQueue.main.async { self.releaseKeys() } })
+            } }, cancel: { DispatchQueue.main.async {
+                guard self.running else { return }
+                self.linuxKeys.removeAll()
+                self.releaseKeys()
+            } })
         GamepadInput.shared.setLinuxOutput { slot, state in
             loaded.hostState(slot, Int32(state?.connected ?? 0), state?.buttons ?? 0,
                              state?.left_trigger ?? 0, state?.right_trigger ?? 0,
@@ -834,6 +838,7 @@ extension ObeliskLinuxSession {
             status = error.localizedDescription + " Restart Madeira."
             endSessionInput()
             LibraryModel.shared.launchFailed(status)
+            EALibrary.shared.reconcileSession()
             writeResult(exitCode: nil, verified: false)
             return
         }
@@ -942,6 +947,7 @@ extension ObeliskLinuxSession {
                     self.status = error.localizedDescription + " Restart Madeira before another session."
                     self.endSessionInput()
                     LibraryModel.shared.launchFailed(self.status)
+                    EALibrary.shared.reconcileSession()
                     self.writeResult(exitCode: nil, verified: false)
                 }
             }
@@ -975,10 +981,10 @@ extension ObeliskLinuxSession {
         }
     }
 
-    @MainActor fileprivate func gameFinished() {
+    @MainActor fileprivate func gameFinished(_ code: Int32) {
         endSessionInput()
-        EALibrary.clearEnvironment()
-        LibraryModel.shared.finishLinuxSession()
+        LibraryModel.shared.finishLinuxSession(exitCode: code, shown: shownFrames > 0 || presentations > 0)
+        EALibrary.shared.reconcileSession()
         UIApplication.shared.isIdleTimerDisabled = false
         Self.removeGameArguments()
     }

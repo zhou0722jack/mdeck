@@ -2613,6 +2613,14 @@ struct ContentView: View {
     /// applies the entry's launch profile and runs the same full sequence as the
     /// developer interface's buttons.
     private func startWineLinuxEntry(_ entry: LibraryEntry) {
+        // A JIT continuation can resume after a different launch. Check again
+        // before requesting an Epic code or creating the EA local service.
+        guard !ObeliskLinuxSession.shared.running, !ObeliskLinuxSession.shared.requiresRestart,
+              library.current == nil, LibraryModel.sessionsThisRun == 0, !StikJITHelper.poolTaken,
+              wine_process_is_running() == 0, wineserver_is_running() == 0 else {
+            library.restartNotice = "请重新打开 Madeira 后再启动 Wine Linux。"
+            return
+        }
         if entry.isAddedByHand { startWineLinuxCustomEntry(entry); return }
         if entry.eaOfferID != nil { startWineLinuxEAEntry(entry); return }
         guard let app = entry.epicAppName, let record = EpicLibrary.shared.installed[app] else {
@@ -2673,6 +2681,9 @@ struct ContentView: View {
             library.error = "This EA game is not installed."; return
         }
         Task { @MainActor in
+            // No session starts when the prefix, guest program or renderer is
+            // unavailable. Stop the prepared service on every such return.
+            defer { EALibrary.shared.reconcileSession() }
             do { try await EALibrary.shared.prepareLaunch(entry) } catch {
                 library.error = "This EA game could not be prepared: \(error.localizedDescription)"; return
             }

@@ -927,6 +927,49 @@ struct LibraryEntry: Codable, Identifiable {
         }
     }
 
+    /// delphi-x87: true when the program is a 32-bit Delphi build, found by Delphi's System.Move
+    /// loop (fild qword [eax], [eax+8], [eax+16], [eax+24]: DF 28 DF 68 08 DF 68 10 DF 68 18) in
+    /// the first 24 MB of the file. With FEX's reduced x87 (the 32-bit default) fild/fistp of a
+    /// 64-bit chunk goes through a double and low bits change, so copied strings come out
+    /// garbled (BD2StarterSetup.exe: "Hile not fpund", D:\windows\systdm32\thell320dll.dll).
+    /// Off with env.MADEIRA_DELPHI_X87 = 0 in madeira.cfg; a game's own x87 choice or
+    /// env.FEX_X87REDUCEDPRECISION line still wins over this.
+    private func delphiNeedsFullX87(_ pairs: [String: String]) -> Bool {
+        guard !isBatch, servicesScript == nil, pairs["env.FEX_X87REDUCEDPRECISION"] == nil,
+              MadeiraConfig.get("env.FEX_X87REDUCEDPRECISION") == nil,
+              (pairs["env.MADEIRA_DELPHI_X87"] ?? MadeiraConfig.get("env.MADEIRA_DELPHI_X87")) != "0",
+              let url = Self.hostURL(ofWindowsPath: launchWindowsPath), Self.peMachine(url) == 0x14c,
+              let handle = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? handle.close() }
+        let signature = Data([0xDF, 0x28, 0xDF, 0x68, 0x08, 0xDF, 0x68, 0x10, 0xDF, 0x68, 0x18])
+        let chunkSize = 4 << 20, limit = 24 << 20
+        var carry = Data()
+        var total = 0
+        while total < limit, let part = try? handle.read(upToCount: chunkSize), !part.isEmpty {
+            total += part.count
+            let window = carry + part
+            if window.range(of: signature) != nil {
+                LogStore.shared.log("[delphi-x87] 32-bit Delphi program: full x87 for it (env.MADEIRA_DELPHI_X87 = 0 turns this off)")
+                return true
+            }
+            carry = Data(window.suffix(signature.count - 1))
+        }
+        return false
+    }
+
+    /// Older Wine builds need an explicit path for Unity. Never override a profile.
+    private func unityNeedsVdcfgPath(_ pairs: [String: String]) -> Bool {
+        guard !isBatch, servicesScript == nil,
+              (pairs["env.MADEIRA_UNITY_VDCFG"] ?? MadeiraConfig.get("env.MADEIRA_UNITY_VDCFG")) != "0",
+              pairs["env.MADEIRA_VDCFG_PATH"] == nil,
+              MadeiraConfig.get("env.MADEIRA_VDCFG_PATH") == nil,
+              let url = Self.hostURL(ofWindowsPath: launchWindowsPath) else { return false }
+        let player = url.deletingLastPathComponent().appendingPathComponent("UnityPlayer.dll")
+        guard FileManager.default.fileExists(atPath: player.path) else { return false }
+        LogStore.shared.log("[unity-vdcfg] Unity player: env.MADEIRA_VDCFG_PATH = 1 for it (env.MADEIRA_UNITY_VDCFG = 0 turns this off)")
+        return true
+    }
+
     /// Runs on the launch worker, before the JIT pool is taken.
     func applyEnvironment() {
         configureLaunch()
@@ -1006,13 +1049,19 @@ struct LibraryEntry: Codable, Identifiable {
         }
         GraphicsPresets.atLaunch(entry: self)
         madeira_set_vsync_locked(effectiveFPSMode)
+        // Discard a previous launch's detection even when writing this profile fails.
+        unsetenv("MADEIRA_VDCFG_PATH")
         // This game's own lines; a launch without any unsets the previous game's.
         do {
             TestDefaults.applyForGame(exe: relativePath, steamAppID: steamAppID)
             let pairs = try MadeiraConfig.applyGame(gameConfigText)
+            if x87Precision == .automatic && delphiNeedsFullX87(pairs) {
+                setenv("FEX_X87REDUCEDPRECISION", "0", 1)
+            }
+            if unityNeedsVdcfgPath(pairs) { setenv("MADEIRA_VDCFG_PATH", "1", 1) }
             TestDefaults.logFixesForGame(pairs)
             if !pairs.isEmpty {
-                LogStore.shared.log("[game-cfg] " + pairs.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " "))
+                LogStore.shared.log("[game-cfg] " + pairs.keys.sorted().joined(separator: " "))
             }
         } catch {
             LogStore.shared.log("[game-cfg] this game's config could not be written: \(error.localizedDescription)")
@@ -2462,8 +2511,10 @@ final class LibraryModel: ObservableObject {
         save(entry)
         sessionSettingsBase = try? entry.fields()
     }
-    func finishLinuxSession() {
+    func finishLinuxSession(exitCode: Int32, shown: Bool) {
         guard activeEntry?.runsOnWineLinux == true else { return }
+        // Wine iOS process and presentation counters never advance in this session.
+        LogTrail.end("Wine Linux exit \(exitCode)", requested: quitRequested, failed: exitCode != 0, shown: shown)
         finish()
         restartNotice = ObeliskLinuxSession.shared.status
     }
@@ -2474,7 +2525,9 @@ final class LibraryModel: ObservableObject {
         var exitStatus: UInt32 = 0
         let crash = sawProcess && activeEntry?.runsOnWineLinux != true && wine_crash_exit_status(&exitStatus) != 0
         let shown = madeira_frame_count() > launchPresent || winios_surface_present_count() > launchSurface
-        LogTrail.end(crash ? "Windows error" : "session ended", requested: quitRequested, failed: crash, shown: shown)
+        if activeEntry?.runsOnWineLinux != true {
+            LogTrail.end(crash ? "Windows error" : "session ended", requested: quitRequested, failed: crash, shown: shown)
+        }
         HardwareInput.shared.cs2Session(false)
         winios_cs2_diag_end(0, 0)
         madeira_config_end()

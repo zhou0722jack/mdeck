@@ -3,6 +3,7 @@
     "check-localization.py",
     "check-config-catalog.py",
     "check-obelisk.py",
+    "check-linux-session.py",
     "check-port-business.py",
     "check-port-policies.py",
     "check-ini-editor.py",

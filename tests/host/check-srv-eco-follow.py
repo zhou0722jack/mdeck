@@ -162,7 +162,7 @@ check("extern volatile int ios_eco_gen;" in FD and "extern int madeira_get_eco( 
 check(follow.find("if (!follow && !ios_srv_qos_set) return;") < follow.find("madeira_get_eco()"),
       "madeira_get_eco is reached only with the switch on (it latches madeira.cfg on its first call)")
 check("getenv" not in follow and "getenv" not in idle, "the server reads neither switch from the environment itself")
-i_env = BRIDGE.find('fprintf(stderr, "[madeira-env] game %s=%s\\n", k.UTF8String, v.UTF8String);')
+i_env = BRIDGE.find('fprintf(stderr, "[madeira-env] game %s set\\n", k.UTF8String);')
 i_set = BRIDGE.find("g_madeira_srv_eco_follow = (ef && ef[0] == '1') ? 1 : 0;")
 i_idle = BRIDGE.find("g_madeira_srv_idle_us = idle > 0 ? idle : 0;")
 i_end = BRIDGE.find('unsetenv("MADEIRA_SRV_ECO_FOLLOW"); unsetenv("MADEIRA_SRV_DIRECT");')
