@@ -4950,10 +4950,11 @@ void *ios_jit_teb_trampoline = NULL;  /* RX address of slot 0 trampoline (offset
  * is already reserved in full; slots above 255 require no new mapping or
  * pool budget. Keep lifetime-monotonic allocation; never recycle a slot
  * whose trampoline may still be referenced.
- * The page's last 64 bytes are not TEB slots: they hold the shared
- * RtlPcToFileHeader trampoline ([pc2fh-slot], IOS_JIT_PC2FH_SLOT_OFF). */
-#define IOS_JIT_PC2FH_SLOT_OFF (0x4000 - 64)
-#define IOS_JIT_MAX_SLOTS (IOS_JIT_PC2FH_SLOT_OFF / IOS_JIT_TRAMPOLINE_SIZE)
+ * Keep the shared RtlPcToFileHeader slot in the next page: taking its
+ * 64 bytes from the first one made threads 1021-1024 overwrite slot 0. */
+#define IOS_JIT_MAX_SLOTS (0x4000 / IOS_JIT_TRAMPOLINE_SIZE)
+#define IOS_JIT_PC2FH_SLOT_OFF 0x4000
+#define IOS_JIT_RESERVED_SIZE 0x8000
 static volatile int32_t ios_jit_next_slot = 0;  /* Next slot to allocate */
 
 /* Allocate a per-thread trampoline slot. Returns slot index (0-based). */
@@ -7540,7 +7541,7 @@ static int ios_iat_skip_exec_dest( void )
  * the trampoline's first word.
  *
  * The RtlPcToFileHeader trampoline normally lives in the pool's reserved
- * first page, which aliases no image. Only when that slot is out of BL reach
+ * second page, which aliases no image. Only when that slot is out of BL reach
  * does it go back to the padding, and then it is entered here: the PE -> pool
  * copies step around it. An entry counts only while the instruction that
  * branches to it still does, so a pool range that a reclaimed copy gave back
@@ -7756,8 +7757,8 @@ static int ios_sync_ntdll_data_patch( const void *image, size_t image_size,
  * function alone. Idempotent.
  *
  * [pc2fh-slot] Where the trampoline lives. It is the same for every ntdll
- * copy, so one copy of it sits in the last 64 bytes of the pool's reserved
- * first page (IOS_JIT_PC2FH_SLOT_OFF), which is no image's alias: no guest
+ * copy, so one copy of it sits in the first 64 bytes of the pool's reserved
+ * second page (IOS_JIT_PC2FH_SLOT_OFF), which is no image's alias: no guest
  * protect, write or SMC on an image reaches it. A copy that is out of BL
  * reach of that slot (+-128 MB) puts it in the padding after ntdll's .text,
  * as before, and enters it in the owned-padding table so the protect sync
@@ -7850,7 +7851,8 @@ int ios_patch_rtl_pc_to_file_header( void *module, const void *export_addr )
     tw = (uint32_t *)body_rx;
     own_rx = (char *)ios_jit_rx_base_global + IOS_JIT_PC2FH_SLOT_OFF;
     own_rw = (char *)ios_jit_rw_base_global + IOS_JIT_PC2FH_SLOT_OFF;
-    own_ok = own_wanted && ios_pc2fh_bl( body_rx + 8, own_rx, &own_bl );
+    own_ok = own_wanted && ios_jit_pool_size_global >= IOS_JIT_RESERVED_SIZE &&
+             ios_pc2fh_bl( body_rx + 8, own_rx, &own_bl );
     slack_ok = slack_ok && ios_pc2fh_bl( body_rx + 8, base_rx + tramp_rva, &slack_bl );
     if ((own_ok && tw[2] == own_bl) || (slack_ok && tw[2] == slack_bl)) return 0;   /* this copy is already patched */
     if (tw[0] != 0xa9be53f3 || tw[1] != 0xa9017bf5 || tw[2] != 0xaa0003f4)
@@ -7886,7 +7888,7 @@ int ios_patch_rtl_pc_to_file_header( void *module, const void *export_addr )
     {
         tramp_rx = own_rx;
         bl = own_bl;
-        where = "the pool's reserved first page, no image's alias";
+        where = "the pool's reserved second page, no image's alias";
     }
     else
     {
@@ -22446,7 +22448,7 @@ static inline int mprotect_exec( void *base, size_t size, int unix_prot )
                     ios_jit_teb_trampoline = (char *)jit_rx_base + 8;
                     /* Page-align the offset so PE images stay page-aligned
                      * (mprotect requires page-aligned addresses). */
-                    jit_pool_offset = 0x4000;  /* one 16KB iOS page */
+                    jit_pool_offset = jit_pool_size >= IOS_JIT_RESERVED_SIZE ? IOS_JIT_RESERVED_SIZE : 0x4000;
                     ERR("iOS JIT: TEB trampoline at %p (pool+8)\n", ios_jit_teb_trampoline);
                 }
 

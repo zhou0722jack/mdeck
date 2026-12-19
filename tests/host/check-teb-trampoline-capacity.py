@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the production slot allocator and TEB accessors. The old 256-slot
-limit must reproduce shared-slot collisions; the full preallocated page must
-retain every thread's identity without touching the following image."""
+limit must reproduce shared-slot collisions; all 1024 threads must retain
+their identity without touching the shared trampoline or the following image."""
 from pathlib import Path
 import os
 import re
@@ -10,9 +10,14 @@ import tempfile
 
 root = Path(__file__).resolve().parents[2]
 source = (root / 'build/ntdll-unix/virtual_ios.c').read_text()
-assert 'jit_pool_offset = 0x4000;  /* one 16KB iOS page */' in source
-defines = '\n'.join(re.findall(r'^#define IOS_JIT_(?:TRAMPOLINE_SIZE|MAX_SLOTS) .*$', source, re.M))
+assert 'jit_pool_offset = jit_pool_size >= IOS_JIT_RESERVED_SIZE ? IOS_JIT_RESERVED_SIZE : 0x4000;' in source
+defines = '\n'.join(re.findall(r'^#define IOS_JIT_(?:TRAMPOLINE_SIZE|MAX_SLOTS|RESERVED_SIZE|PC2FH_SLOT_OFF) .*$', source, re.M))
 assert '#define IOS_JIT_MAX_SLOTS (0x4000 / IOS_JIT_TRAMPOLINE_SIZE)' in defines
+
+
+assert 'own_ok = own_wanted && ios_jit_pool_size_global >= IOS_JIT_RESERVED_SIZE &&' in source
+assert 'own_rx = (char *)ios_jit_rx_base_global + IOS_JIT_PC2FH_SLOT_OFF;' in source
+assert 'own_rw = (char *)ios_jit_rw_base_global + IOS_JIT_PC2FH_SLOT_OFF;' in source
 
 
 def body(signature):
@@ -39,7 +44,7 @@ harness = r'''
 static void *ios_jit_rw_base_global, *ios_jit_rx_base_global;
 static volatile int32_t ios_jit_next_slot;
 static unsigned cache_calls;
-static _Alignas(16) unsigned char backing[0x4000 + 64];
+static _Alignas(16) unsigned char backing[0x8000 + 64];
 static void sys_icache_invalidate(void *p, size_t size)
 {
     assert(size == 8 && (uintptr_t)p >= (uintptr_t)backing + 32 + 8);
@@ -48,6 +53,9 @@ static void sys_icache_invalidate(void *p, size_t size)
 }
 ''' + defines + '\n' + functions + r'''
 enum { WORKERS = 16, EACH = 64, TOTAL = WORKERS * EACH };
+_Static_assert(TOTAL * IOS_JIT_TRAMPOLINE_SIZE <= IOS_JIT_PC2FH_SLOT_OFF, "TEB slot overlap");
+_Static_assert(IOS_JIT_PC2FH_SLOT_OFF + 64 <= IOS_JIT_RESERVED_SIZE, "shared slot overlap");
+_Static_assert(IOS_JIT_RESERVED_SIZE == 0x8000, "two 16KB pages");
 static int slots[TOTAL];
 static uint64_t tebs[TOTAL];
 static void *allocate(void *p)
@@ -106,6 +114,8 @@ int main(int argc, char **argv)
         assert(!ios_jit_get_trampoline(0) && !memcmp(before, backing, sizeof(before)));
     }
     for (unsigned i = 0; i < 32; ++i) assert(backing[i] == 0xa5 && backing[32 + 0x4000 + i] == 0xa5);
+    for (unsigned i = IOS_JIT_PC2FH_SLOT_OFF; i < IOS_JIT_RESERVED_SIZE + 32; ++i)
+        assert(backing[32 + i] == 0xa5);
     printf("PASS: %s %u allocations, collisions=%u incorrect_TEB=%u; guards intact\n",
            legacy ? "old limit" : "full page", TOTAL, collisions, incorrect_tebs);
 }
