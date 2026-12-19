@@ -57,6 +57,7 @@ program = r'''
 #include <stddef.h>
 #include <stdlib.h>
 #include <assert.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
@@ -100,9 +101,25 @@ int main(void) {
     assert(get_teb64(0x302000)==(TEB *)((char *)teb32+0x2000));
     teb32->WowTebOffset=-0x2000;
     assert(madeira_gl_wow64_calls == 4 && thunk_calls == 4);
+    /* The truncated address, translated twice, may land on a readable
+     * mapping on macOS. Use another guest window whose double translation
+     * lands in our own protected page. Check both valid paths there too. */
+    const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    assert(page && page <= 0x4000 && !(0xc000 % page));
+    if ((ULONG)(uintptr_t)teb32 <= 0x8000) {
+        teb32 = (TEB32 *)(storage+0x8000);
+        teb32->WowTebOffset=-0x6000;
+    }
+    unsigned char *guard = storage + ((ULONG)(uintptr_t)teb32 == 0x4000 ? 0x4000 : 0xc000);
+    assert(!mprotect(guard, 0x4000, PROT_NONE));
+    window = (uintptr_t)guard - (ULONG)(uintptr_t)teb32;
+    assert(ios_wow_host_ptr((ULONG)(uintptr_t)teb32) == guard);
+    assert(get_teb64((uintptr_t)teb32) == teb64);
+    assert(get_teb64((ULONG)((uintptr_t)teb32-window)) == teb64);
     pid_t child=fork();assert(child>=0);
     if(!child) { volatile TEB *p=old_get_teb64_from((ULONG)(uintptr_t)teb32, __func__);(void)p;_exit(0); }
     int status=0;assert(waitpid(child,&status,0)==child && WIFSIGNALED(status));
+    assert(WTERMSIG(status)==SIGSEGV || WTERMSIG(status)==SIGBUS);
     puts("PASS: real high-host and embedded guest TEB pointers resolve once; signed offsets and thread_attach work; old code faults");
 #else
     /* Without iOS relocation the helper retains the original zero-extension. */
