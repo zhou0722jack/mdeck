@@ -228,7 +228,10 @@ require('SteamClient.owns(entry)' in component_gate
 play = function(content, "private func launchPreparedLibraryEntry(")
 require("guard jitReadyForLaunch(inLibrary: true, entry: entry.id, then: launch) else { return }" in play
         and 'if let steamRequest, !steamPreparation.permitsLaunch(steamRequest)' in play
-        and play.index("cloudClear(") < play.index("jitReadyForLaunch(")
+        and play.index("cloudClear(") < play.index("jitReadyForLaunch(inLibrary: true, entry: entry.id, then: launch)")
+        and play.index("if entry.runsOnWineLinux {") < play.index("guard !EpicCloud.shared.isBusy, !LinuxRuntimeModel.shared.busy")
+        < play.index("guard ObeliskLinuxSession.installed else") < play.index("jitReadyForLaunch(")
+        and "then: { startWineLinuxEntry(target) }) else { return }" in play
         and "then: { startDock(game, compactPool: compactPool, profile: profile) }) else { return }" in content,
         "Play and Dock starts continue after JIT without repeating the checks already passed")
 

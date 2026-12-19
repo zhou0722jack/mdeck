@@ -55,6 +55,14 @@ enum PrivacyScrub {
     /// In order: a container path before the home-folder rule, a URL login
     /// before the e-mail rule (both have an @), field values before long ids.
     static let rules: [Rule] = [
+        // Handle the complete quoted form before matching single-token arguments.
+        // Redact credential values even when they consist only of a few digits.
+        Rule("credential", hints: ["pass", "secret", "auth", "cookie", "access_key", "token", "session_key", "api_key", "signature="],
+             #"((?:^|[^A-Za-z0-9])["']?[a-zA-Z0-9_-]*(?:password|passwd|token|secret|authcode|access_key|session_key|api_key|signature)["']?\s*[:=]\s*)(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s"'&;,]+)"#,
+             "$1<redacted>", caseInsensitive: true),
+        Rule("private-header", hints: ["cookie", "authorization", "x-madeira-key"],
+             #"((?:^|\s)(?:set-cookie|cookie|authorization|x-madeira-key)\s*:\s*).+"#,
+             "$1<redacted>", caseInsensitive: true),
         Rule("service-auth", hints: ["eaauthcode", "signature=", "authcode", "access_key", "refresh_token", "auth_password", "session_key"],
              #"((?:EAAuthCode|authcode|access_key|refresh_token|session_key|AUTH_PASSWORD|signature)["']?\s*[:=]\s*["']?)[^\s"'&;,]+"#, "$1<redacted>", caseInsensitive: true),
         // RULE container

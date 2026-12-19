@@ -380,9 +380,13 @@ final class ObeliskLinuxSession: ObservableObject {
             }
         }
         if mode == .game { readLoadingLog(); return }
-        guard let url = logURL, let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return }
-        output = String(decoding: data.suffix(64 * 1024), as: UTF8.self).components(separatedBy: .newlines)
-            .filter { !$0.uppercased().contains("AUTH_" + "PASSWORD") }.joined(separator: "\n")
+        guard let url = logURL, let file = try? FileHandle(forReadingFrom: url) else { return }
+        defer { try? file.close() }
+        guard let end = try? file.seekToEnd() else { return }
+        let start = end > 65536 ? end - 65536 : 0
+        guard (try? file.seek(toOffset: start)) != nil, let data = try? file.read(upToCount: 65536) else { return }
+        let lines = String(decoding: data, as: UTF8.self).components(separatedBy: .newlines)
+        output = lines.dropFirst(start == 0 ? 0 : 1).map(PrivacyScrub.line).joined(separator: "\n")
     }
 
     func desktopLayer() -> CAMetalLayer? {

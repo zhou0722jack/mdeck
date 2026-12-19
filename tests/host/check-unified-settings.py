@@ -16,6 +16,9 @@ launch = library[library.index('    private static var active = false', library.
                  library.index('    static func pollCS2(')]
 entry = library[library.index('struct LibraryEntry:'):library.index('    var gameConfigText:')]
 entry = entry[:entry.index('    var settingsWindowsPath:')] + entry[entry.index('    var controlOpacity:'):]
+# LibraryEntry's Linux routing also needs the production batch path and launch target.
+entry += library[library.index('    var isBatch: Bool {'):library.index("    /// ml1163's launch options apply")]
+entry += library[library.index('    var startsSteamGameDirectly: Bool {'):library.index('    var launchWindowsPath: String')]
 entry += r'''
     var windowsPath: String { "C:\\" + relativePath.replacingOccurrences(of: "/", with: "\\") }
 }
@@ -23,6 +26,10 @@ entry += r'''
 entry += library[library.index('extension LibraryEntry {\n    static let settingFields'):library.index('/// Writes madeira-library.json')]
 swift = r'''
 import Foundation
+enum ObeliskLinuxSession {
+    static var gameUnavailable: String? = nil
+    static var bundled = true
+}
 typealias GestureZone = String
 typealias TouchControl = String
 typealias ControlAction = String
@@ -109,6 +116,17 @@ precondition(b["env.MADEIRA_VRR"] == "2" && MadeiraConfig.gameValue("onlyA") == 
 _ = try MadeiraConfig.applyGame(nil)
 precondition(getenv("MADEIRA_CFG_GAME") == nil)
 let row: [String:Any] = ["id": UUID().uuidString, "relativePath":"x.exe", "bits":64, "title":"Title", "steamAppID":42, "fpsMode":4, "arguments":"OLD", "avx":true]
+var linux = try LibraryEntry.fromMetadata(["id": UUID().uuidString, "relativePath":"Games/Foo/Play.exe",
+                                            "bits":64, "title":"Linux fixture", "engine":"linux"])
+precondition(linux.supportsLinux && linux.showsEngineChoice && linux.runsOnWineLinux)
+linux.graphicsPreset = "faster"
+linux = try linux.saveSettings()
+precondition(linux.graphicsPreset == "faster" && linux.engine == "linux")
+ObeliskLinuxSession.gameUnavailable = "unsupported"
+precondition(!linux.runsOnWineLinux && linux.showsEngineChoice)
+ObeliskLinuxSession.gameUnavailable = nil
+linux.relativePath = "Games/Foo/Start.cmd"
+precondition(!linux.supportsLinux && !linux.runsOnWineLinux)
 var e = try LibraryEntry.fromMetadata(row)
 precondition(e.fpsMode == 1 && e.arguments.isEmpty && e.avx == nil && e.title == "Title")
 store.update("entry", [("fpsMode", "3"), ("performance", "true")])

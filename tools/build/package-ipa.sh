@@ -79,6 +79,19 @@ for resource in game-config-folders.txt run-status.json; do
     exit 1
   }
 done
+# Check the actual Mach-O export trie. A linker flag alone cannot prove
+# that the optional core will find its one host symbol at dlopen time.
+if [[ -n "${MADEIRA_OBELISK_PAYLOAD:-}" ]]; then
+  xcrun dyld_info -exports "$APP/Madeira" | grep -E '(^|[[:space:]])__mh_execute_header([[:space:]]|$)' >/dev/null || {
+    echo "ERROR: Madeira is missing the ObeliskCore host export" >&2
+    exit 1
+  }
+fi
+linked_images="$(xcrun otool -L "$APP/Madeira")"
+if printf '%s\n' "$linked_images" | grep -E '/(ObeliskCore|DXMTNative)\.framework/' >/dev/null; then
+  echo "ERROR: an optional framework was linked into the main executable" >&2
+  exit 1
+fi
 for resource in Frameworks/ObeliskCore.framework Frameworks/DXMTNative.framework obelisk-guestfiles; do
   if [[ -n "${MADEIRA_OBELISK_PAYLOAD:-}" ]]; then
     [[ -d "$APP/$resource" ]] || { echo "ERROR: optional resource missing: $resource" >&2; exit 1; }

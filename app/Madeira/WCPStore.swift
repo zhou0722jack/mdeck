@@ -3,7 +3,7 @@ import Foundation
 /// wcp-import: installed packages live in <Application Support>/WCP/<name>/ (DLLs named as the bundle names them).
 /// Nothing in a game's prefix is written; WineProcessBridge.m links from this folder when the game's own line says
 /// `d3d11-package = <name>` (DXVK) or `d3d12-package = <name>` (vkd3d-proton). Undo = remove(name).
-/// Off: env.MADEIRA_WCP_IMPORT = 0. DRAFT: Swift not compiled; the C part (SwiftWCP/wcp_untar.c) is host-tested.
+/// Off: env.MADEIRA_WCP_IMPORT = 0.
 enum WCPStore {
     struct Meta: Codable { var type: String; var versionName: String }
 
@@ -23,7 +23,7 @@ enum WCPStore {
 
     /// Package name safe as a folder and as a config value (letters, digits, "-" and "." only).
     static func folderName(_ p: WCPProfile) -> String {
-        var raw = "\(p.type)-\(p.versionName)".lowercased().map { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "." ? $0 : "_" }
+        var raw = "\(p.type)-\(p.versionName)".lowercased().map { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == ".") ? $0 : "_" }
         if raw.count > 100 { raw = Array(raw.prefix(100)) }
         return String(raw).replacingOccurrences(of: "..", with: "_")
     }
@@ -47,7 +47,10 @@ enum WCPStore {
         case 5, 6: throw Failure.io
         default: throw Failure.damaged
         }
-        let profile = try WCPProfile.parse(Data(contentsOf: work.appendingPathComponent("profile.json")))
+        let profileURL = work.appendingPathComponent("profile.json")
+        let size = try profileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize
+        guard let size, size <= 1 << 20 else { throw Failure.tooBig }
+        let profile = try WCPProfile.parse(Data(contentsOf: profileURL))
         let name = folderName(profile)
         let tmp = root.appendingPathComponent(".new-" + UUID().uuidString, isDirectory: true)
         try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
@@ -67,11 +70,25 @@ enum WCPStore {
             }
             try JSONEncoder().encode(Meta(type: profile.type, versionName: profile.versionName)).write(to: tmp.appendingPathComponent("meta.json"))
             let dest = root.appendingPathComponent(name, isDirectory: true)
-            try? fm.removeItem(at: dest)
-            try fm.moveItem(at: tmp, to: dest)
+            try publish(tmp, to: dest)
         } catch { try? fm.removeItem(at: tmp); throw error }
         LogStore.shared.log("[wcp] imported \(name) (\(profile.files.count) files listed, \(required(profile.type).count) kept)", level: .info)
         return name
+    }
+
+    /// Keep the working package when replacement fails on the same volume.
+    static func publish(_ staged: URL, to dest: URL) throws {
+        let fm = FileManager.default
+        let old = dest.deletingLastPathComponent().appendingPathComponent(".old-" + UUID().uuidString)
+        let replacing = fm.fileExists(atPath: dest.path)
+        if replacing { try fm.moveItem(at: dest, to: old) }
+        do {
+            try fm.moveItem(at: staged, to: dest)
+        } catch {
+            if replacing { try fm.moveItem(at: old, to: dest) }
+            throw error
+        }
+        if replacing { try? fm.removeItem(at: old) }
     }
 
     static func kindName(_ k: Int32) -> String {
@@ -108,7 +125,10 @@ enum WCPStore {
 
     /// `config` with the game's line for `key` set to `name` (nil: line removed). Other lines untouched.
     static func setLine(_ config: String, key: String, to name: String?) -> String {
-        var lines = config.components(separatedBy: "\n").filter { !($0.trimmingCharacters(in: .whitespaces).hasPrefix(key + " ") || $0.trimmingCharacters(in: .whitespaces).hasPrefix(key + "=")) }
+        var lines = config.components(separatedBy: "\n").filter { line in
+            guard let eq = line.firstIndex(of: "=") else { return true }
+            return line[..<eq].trimmingCharacters(in: .whitespaces) != key
+        }
         while lines.last == "" { lines.removeLast() }
         if let name { lines.append("\(key) = \(name)") }
         return lines.joined(separator: "\n") + "\n"

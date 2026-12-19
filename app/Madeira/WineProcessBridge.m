@@ -7,6 +7,7 @@
 #import <os/log.h>
 #import <pthread.h>
 #import "WineProcessBridge.h"
+#import "SwiftWCP/wcp_untar.h"
 
 /* quit-ends-children: set by wine_session_quit_asked() (Quit game), cleared per launch. */
 static int g_madeira_quit_asked;
@@ -1550,14 +1551,18 @@ static NSString *madeira_wcp_stack(NSString *key, NSArray<NSString *> *needed, N
 
     if (off && !strcmp(off, "0")) return fallback;
     if (!madeira_cfg_get(key.UTF8String, v, sizeof v) || !v[0]) return fallback;
-    if (strchr(v, '/') || strstr(v, "..")) return fallback;
+    if (strspn(v, "abcdefghijklmnopqrstuvwxyz0123456789._-") != strlen(v) || strstr(v, "..") || v[0] == '.') return fallback;
     NSString *base = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
     NSString *dir = [[base stringByAppendingPathComponent:@"WCP"] stringByAppendingPathComponent:[NSString stringWithUTF8String:v]];
-    for (NSString *f in needed)
-        if (access([dir stringByAppendingPathComponent:f].fileSystemRepresentation, R_OK) != 0) {
-            dprintf(STDERR_FILENO, "[wcp] %s = %s: %s missing, bundle DLLs stay\n", key.UTF8String, v, f.UTF8String);
+    struct stat info;
+    if (!dir || lstat(dir.fileSystemRepresentation, &info) || !S_ISDIR(info.st_mode)) return fallback;
+    for (NSString *f in needed) {
+        const char *path = [dir stringByAppendingPathComponent:f].fileSystemRepresentation;
+        if (lstat(path, &info) || !S_ISREG(info.st_mode) || wcp_pe_kind(path) != WCP_PE_ARM64EC) {
+            dprintf(STDERR_FILENO, "[wcp] %s: %s missing or incompatible, bundle DLLs stay\n", key.UTF8String, f.UTF8String);
             return fallback;
         }
+    }
     dprintf(STDERR_FILENO, "[wcp] %s = %s: using the imported package for this session\n", key.UTF8String, v);
     return dir;
 }

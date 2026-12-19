@@ -611,6 +611,9 @@ struct Image {}''').replace('struct JITSetupView: View { var body: some View { E
         method_file.write_text('import SwiftUI\n' + methods)
         sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
         sampler = library[library.index('@MainActor enum DeckSteamLocalCovers {'):library.index('\nstruct LibraryView: View {')]
+        snapshot = (app / 'LogStore.swift').read_text()
+        share = folder / 'PrivateLogShare.swift'
+        share.write_text('import SwiftUI\n' + snapshot[snapshot.index('struct PrivateLogShare: View'):])
         sampler_file = folder / 'NativeFrames.swift'
         sampler_file.write_text('import SwiftUI\nimport UIKit\nimport ImageIO\n' + sampler)
         ios_fixture = folder / 'IOSDependencies.swift'
@@ -621,6 +624,7 @@ struct Image {}''').replace('struct JITSetupView: View { var body: some View { E
         subprocess.run(['xcrun', 'swiftc', '-typecheck', '-sdk', sdk, '-target', 'arm64-apple-ios18.0',
                         '-import-objc-header', str(bridge),
                         str(app / 'DeckStartup.swift'), str(app / 'DeckDesign.swift'), str(method_file), str(ios_fixture),
-                        str(app / 'DeckSteamLoading.swift'), str(app / 'AppEntryJIT.swift'), str(sampler_file)], check=True)
+                        str(app / 'DeckSteamLoading.swift'), str(app / 'AppEntryJIT.swift'), str(sampler_file),
+                        str(share), str(app / 'PrivacyScrub.swift'), str(app / 'LogSlim.swift'), str(app / 'CrashReportsCore.swift')], check=True)
         print('PASS: native loading views, actual window-census C bridge, startup and AVPlayer typechecked against iOS SDK')
 print('No IPA build, network download, signing, installation or physical-device test performed.')

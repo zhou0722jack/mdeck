@@ -1,7 +1,7 @@
 import Foundation
 
 /// Reads and checks a Winlator-style .wcp profile.json. Pure parsing and path checks, no file writes.
-/// DRAFT: not compiled. Off switch: env.MADEIRA_WCP_IMPORT = 0.
+/// Off switch: env.MADEIRA_WCP_IMPORT = 0.
 struct WCPProfile {
     struct Entry { let source: String; let target: String }
     let type: String, versionName: String, versionCode: Int, files: [Entry]
@@ -53,6 +53,8 @@ struct WCPProfile {
 
     /// Relative, no "..", no absolute path, no backslash tricks.
     static func safe(_ p: String) -> Bool {
-        !p.isEmpty && !p.contains("$") && !p.hasPrefix("/") && !p.contains("\\") && !p.split(separator: "/").contains("..")
+        !p.isEmpty && !p.contains("$") && !p.hasPrefix("/") && !p.contains("\\") && !p.contains(":") &&
+            !p.unicodeScalars.contains(where: { $0.value < 32 }) &&
+            p.split(separator: "/", omittingEmptySubsequences: false).allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." }
     }
 }

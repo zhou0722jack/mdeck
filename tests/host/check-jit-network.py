@@ -120,7 +120,16 @@ def free_port():
 
 with tempfile.TemporaryDirectory() as tmp:
     src = Path(tmp) / 'main.swift'
-    src.write_text('import Darwin\nimport Foundation\n' + probe + '\n' + main)
+    imports = 'import Darwin\nimport Foundation\n'
+    if sys.platform == 'linux':
+        imports = 'import Glibc\nimport Foundation\nimport CoreFoundation\n'
+        probe = (probe.replace('Darwin.connect(', 'Glibc.connect(')
+                 .replace('addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)', '')
+                 .replace('SOCK_DGRAM, IPPROTO_UDP', 'Int32(SOCK_DGRAM.rawValue), Int32(IPPROTO_UDP)')
+                 .replace('SOCK_STREAM, IPPROTO_TCP', 'Int32(SOCK_STREAM.rawValue), Int32(IPPROTO_TCP)')
+                 .replace('setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))',
+                          'signal(SIGPIPE, SIG_IGN)'))
+    src.write_text(imports + probe + '\n' + main)
     exe = Path(tmp) / 'probe'
     build = subprocess.run([SWIFTC, '-O', str(src), '-o', str(exe)], capture_output=True, text=True)
     if build.returncode != 0:

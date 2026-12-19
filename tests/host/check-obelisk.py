@@ -5,6 +5,7 @@ import zipfile
 import io
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import tarfile
@@ -15,6 +16,24 @@ app = root / "app/Madeira"
 pin = json.loads((root / "runtime/linux-runtime.json").read_text())
 with tempfile.TemporaryDirectory() as tmp:
     tmp = Path(tmp)
+    # Compare the C header, exported symbols and the real Swift call types.
+    # Keep the dylib unloaded. Swift imports the C prototypes through the
+    # bridge and checks assignment to the exact @convention(c) aliases.
+    native = root / "integration/ObeliskCore"
+    loader = (app / "ObeliskLinux.swift").read_text()
+    block = loader[loader.index("    private typealias Done"):loader.index("    func start(mode:")]
+    names = re.findall(r'symbol\("(md_obelisk_\w+)", (\w+)\.self\)', block)
+    exports = {s.removeprefix("_") for s in (native / "exports.txt").read_text().split()}
+    assert len(names) == 27 and exports - {n for n, _ in names} == {
+        "md_obelisk_arena_used", "md_obelisk_metal_counters"}
+    assert "guard version() == 5" in block
+    loader_check = tmp / "Loader.swift"
+    bindings = "".join(f"let _: Core.{alias} = {name}\n" for name, alias in names)
+    loader_check.write_text("import Foundation\nprivate enum Loader {\n" + block
+                            + "static func checkBindings() {\n" + bindings + "}\n}\n")
+    subprocess.run(["swiftc", "-j1", "-typecheck", "-import-objc-header", native / "ObeliskCore.h",
+                    loader_check], check=True)
+    print("PASS: Swift loader and 27 C call signatures, ABI 5 and export set")
     for bad in (False, True):
         with tarfile.open(tmp / ("bad" if bad else "good"), "w") as tar:
             for path in ["runtime.json", "linux/root/usr/bin/dash", "linux/windows/dxgi.dll",
@@ -134,7 +153,34 @@ print("PASS: Linux policy, pin, streaming tar, missing files, link containment, 
             assert counts == {"dock": 2, "kosmickrisp": 3, "mesa-d3d12": 6, "moltenvk": 6,
                               "vulkan-pe": 10, "windows": 880, "zink": 3}
             print("PASS: historical run status, game folders and 910 IPA component hashes")
-        guest = tmp / "payload/obelisk-guestfiles"
+        payload = tmp / "payload"
+        guest = payload / "obelisk-guestfiles"
+        image = payload / "Frameworks/ObeliskCore.framework/ObeliskCore"
+        image.chmod(0o644)
+        assert subprocess.run(tool, capture_output=True).returncode
+        image.chmod(0o755)
+        extra = payload / "Frameworks/Unrelated.framework"
+        extra.mkdir()
+        assert subprocess.run(tool, capture_output=True).returncode
+        extra.rmdir()
+        env["MADEIRA_OBELISK_PAYLOAD"] = str(payload)
+        if os.uname().sysname == "Darwin":
+            env["CODE_SIGNING_ALLOWED"] = "NO"
+            subprocess.run(phase, env=env, check=True)
+            assert all(p.is_dir() for p in old)
+            for p in old[:2]:
+                subprocess.run(["codesign", "--verify", "--strict", p], check=True)
+            assert (old[-1] / "runtime-id.txt").read_bytes() == (guest / "runtime-id.txt").read_bytes()
+        else:
+            # Linux must fail at the real signing step. No replacement codesign.
+            no_sign = subprocess.run(phase, env=env, capture_output=True, text=True)
+            assert no_sign.returncode != 0 and "codesign" in no_sign.stderr
+            assert (old[0] / "ObeliskCore").is_file()
+            print("SKIP: signing and complete embed require macOS, Linux verified refusal without codesign")
+        assert unrelated.is_dir()
+        subprocess.run(phase, env=dict(env, MADEIRA_OBELISK_PAYLOAD=""), check=True)
+        assert not any(p.exists() for p in old) and unrelated.is_dir()
+        print("PASS: optional input rejection, signed-build requirements and universal cleanup")
         for name in ("runtime-id.txt", "wine/bin/wine"):
             file = guest / name
             data = file.read_bytes()

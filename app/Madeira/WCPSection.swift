@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// wcp-import: the "Graphics packages" section of a game's Mods page. DRAFT: not compiled.
+/// wcp-import: the "Graphics packages" section of a game's Mods page.
 /// Import a .wcp (DXVK or vkd3d-proton, ARM64EC), then "Use for this game" writes the game's own line; Remove deletes the
 /// package and the line. Hidden entirely when env.MADEIRA_WCP_IMPORT = 0.
 struct WCPSection: View {
@@ -16,7 +16,7 @@ struct WCPSection: View {
             Section {
                 ForEach(packages, id: \.name) { p in
                     let key = WCPStore.key(forType: p.meta.type)
-                    let using = config.contains("\(key) = \(p.name)")
+                    let using = MadeiraConfig.parse(config)[key] == p.name
                     VStack(alignment: .leading, spacing: 6) {
                         Text(verbatim: "\(p.meta.type.uppercased()) \(p.meta.versionName)").font(.headline)
                         HStack {
@@ -62,7 +62,7 @@ struct WCPSection: View {
     private func remove(_ p: WCPStore.Installed) {
         // This game's line goes too; another game that names the package falls back to the bundle's DLLs (logged).
         let key = WCPStore.key(forType: p.meta.type)
-        if game.readConfig().contains("\(key) = \(p.name)") { game.writeConfig(WCPStore.setLine(game.readConfig(), key: key, to: nil)) }
+        if MadeiraConfig.parse(game.readConfig())[key] == p.name { game.writeConfig(WCPStore.setLine(game.readConfig(), key: key, to: nil)) }
         WCPStore.remove(p.name)
         packages = WCPStore.installed(); config = game.readConfig()
     }

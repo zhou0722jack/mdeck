@@ -28,10 +28,18 @@ assert not duplicates, duplicates
 objects = plistlib.loads(subprocess.check_output(['plutil', '-convert', 'xml1', '-o', '-', str(project)]))['objects']
 sources = objects['A3000002']['files']
 paths = [objects[objects[key]['fileRef']]['path'] for key in sources]
-for name in ['PhonePointer.m', 'GestureZones.swift']:
+for name in ['PhonePointer.m', 'GestureZones.swift', 'ObeliskLinux.swift', 'ObeliskLinuxDisplay.swift',
+             'LinuxRuntimeInstaller.swift', 'LinuxRuntimeStore.swift', 'SessionInput.swift',
+             'SwiftWCP/wcp_untar.c', 'SwiftSteam/Content/DualNetworkDownload.swift']:
     if (root / 'app/Madeira' / name).exists():
         assert paths.count(name) == 1, (name, paths.count(name))
-print('PASS unique project IDs and source membership for present pointer/gesture files')
+for name in ['SwiftWCP/wcp_untar.c', 'LinuxRuntimeStore.swift', 'ObeliskLinux.swift', 'ObeliskLinuxDisplay.swift']:
+    assert paths.count(name) == 1
+resources = [objects[objects[key]['fileRef']]['path'] for key in objects['A3000003']['files']]
+for name in ('game-config-folders.txt', 'run-status.json'):
+    assert resources.count(name) == 1
+assert not any('ObeliskCore.framework' in p or 'DXMTNative.framework' in p for p in paths + resources)
+print('PASS unique project IDs, bridge and source membership, resources and optional Linux bundle separation')
 
 virtual = (root / 'build/ntdll-unix/virtual_ios.c').read_text()
 adapter_path = root / 'build/win32u-unix/vulkan_ios.c'

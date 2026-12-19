@@ -98,11 +98,12 @@ static void init_kernel_event(struct event *e, const char *name) {
     pthread_cond_init(&e->cv, NULL);
 }
 
-void *open_named_object(struct object *parent, const void *ops,
-                        const struct unicode_str *name, unsigned int attr) {
+// Wine 11.22 passes the name via a single object_params record.
+struct object_params { struct unicode_str name; };
+void *open_named_object(const struct object_params *params) {
+    const struct unicode_str *name = &params->name;
     char ascii[128];
     unsigned i, n = name ? name->len / sizeof(WCHAR) : 0;
-    (void)parent; (void)ops; (void)attr;
     if (n >= sizeof(ascii)) n = sizeof(ascii) - 1;
     for (i = 0; i < n; i++) ascii[i] = (char)name->str[i];
     ascii[n] = '\0';
@@ -188,6 +189,13 @@ static PEB *ios_jit_current_peb(void) { return NULL; }
 #include "build/madeira_cfg.h"
 #ifdef __APPLE__
 #include <sys/sysctl.h>
+#else
+static int sysctlbyname(const char *key, void *out, size_t *size, void *input, size_t input_size) {
+    assert(!strcmp(key,"hw.memsize") && *size == sizeof(uint64_t) && !input && !input_size);
+    uint64_t physical = 8192ull << 20;  /* same simulated device as the policy engine below */
+    memcpy(out, &physical, sizeof physical);
+    return 0;
+}
 #endif
 ''' + chromium_fn + "\n" + avail_fn + r'''
 
@@ -821,6 +829,9 @@ print("PASS: 151->152 migration, graphics/swap-x64/avail-phys preservation, idem
 
 if __name__ == "__main__":
     test_wineserver_and_policy()
-    test_gpu_repeated_memory_warnings()
     test_swift_151_to_152_migration()
-    print("check-memory-management: PASS")
+    if sys.platform == "linux" and sys.argv[1:] == ["--portable"]:
+        print("SKIP: Metal GPU pressure tests require Apple SDK and device")
+    else:
+        test_gpu_repeated_memory_warnings()
+        print("check-memory-management: PASS")

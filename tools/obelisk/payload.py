@@ -75,18 +75,30 @@ def inspect_macho(name, data, version):
 
 def verify(root):
     require(not root.is_symlink(), "unexpected payload link")
+    require({p.name for p in root.iterdir()} == {"Frameworks", GUEST}, "unexpected payload contents")
+    require({p.name for p in (root / "Frameworks").iterdir()} == {n + ".framework" for n in FRAMEWORKS},
+            "unexpected framework directory")
     for path in root.rglob("*"):
         require(not path.is_symlink() and (path.is_file() or path.is_dir()), str(path))
     for name, (minimum, binary, info) in FRAMEWORKS.items():
         directory = root / "Frameworks" / (name + ".framework")
         require({p.name for p in directory.iterdir()} == {name, "Info.plist"}, "unexpected framework contents")
-        data = (directory / name).read_bytes()
+        image = directory / name
+        require(image.stat().st_mode & 0o111 and image.stat().st_size <= 32 << 20,
+                "invalid executable size or mode: " + name)
+        require((directory / "Info.plist").stat().st_size < 65536, "oversized framework plist")
+        data = image.read_bytes()
         plist = (directory / "Info.plist").read_bytes()
         require(hashlib.sha256(data).hexdigest() == binary and hashlib.sha256(plist).hexdigest() == info,
                 "unexpected bytes in " + name)
         require(plistlib.loads(plist)["MinimumOSVersion"] == minimum, name)
         inspect_macho(name, data, minimum)
+    verify_guest(root)
+
+
+def verify_guest(root):
     guest = root / GUEST
+    require((guest / "runtime-id.txt").stat().st_size <= 128, "oversized guest ID")
     require((guest / "runtime-id.txt").read_text().strip() == RUNTIME_ID, "wrong runtime-id")
     digest = hashlib.sha256()
     count = 0
@@ -95,7 +107,9 @@ def verify(root):
             continue
         digest.update(str(path.relative_to(guest)).encode() + b"\0")
         if path.is_file():
-            digest.update(path.read_bytes())
+            with path.open("rb") as source:
+                for block in iter(lambda: source.read(1 << 20), b""):
+                    digest.update(block)
             count += 1
     require(count == 956 and digest.hexdigest() == TREE_SHA, "guest digest mismatch " + digest.hexdigest())
     print(GUEST, count + 1, "files", RUNTIME_ID)
@@ -109,6 +123,7 @@ def extract(ipa, root):
         require(digest.hexdigest() == IPA, "expected the unmodified 215 public-id IPA")
         files = {f"Frameworks/{name}.framework/{leaf}" for name in FRAMEWORKS for leaf in (name, "Info.plist")}
         with zipfile.ZipFile(source) as archive:
+            expanded = 0
             for item in archive.infolist():
                 if not item.filename.startswith("Payload/Madeira.app/") or item.is_dir():
                     continue
@@ -117,6 +132,8 @@ def extract(ipa, root):
                     continue
                 mode = item.external_attr >> 16
                 require(stat.S_ISREG(mode) and ".." not in key.split("/") and "\\" not in key, key)
+                expanded += item.file_size
+                require(item.file_size <= 32 << 20 and expanded <= 300 << 20, "oversized optional payload")
                 dest = root / key
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 with archive.open(item) as src, dest.open("xb") as out:
