@@ -89,6 +89,12 @@ core = virtual[virtual.index(begin_marker) + len(begin_marker):virtual.index(end
 
 begin = virtual.index('static struct thread_data *ios_map_thread_data(void)')
 map_thread = virtual[begin:virtual.index('\n}\n', begin)+3]
+begin = virtual.index("static void ios_dead_reclaim_flush_batch(")
+flush = virtual[begin:virtual.index("\n}\n", begin) + 3]
+# Exercise the actual diagnostic predicate separately from the conservative
+# exclusion of processed views from further reclaim and swap operations.
+diagnostic = next(line.strip() for line in virtual.splitlines() if "fl |= CS_VF_DEAD_ADVISED;" in line)
+view_flags = "\n".join(line for line in virtual.splitlines() if line.startswith("#define IOS_VIEW_"))
 HARNESS = r'''
 #include <assert.h>
 #include <pthread.h>
@@ -119,12 +125,7 @@ typedef unsigned char BYTE;
 #define SEC_RESERVE 0x04000000
 #define SEC_COMMIT  0x08000000
 
-#define IOS_VIEW_QUARANTINED  0x4
-#define IOS_VIEW_WOW_CPU      0x8
-#define IOS_VIEW_DEAD_ADVISED 0x10
-#define IOS_VIEW_JIT_ALIASED  0x20
-#define IOS_VIEW_THREAD_STACK 0x40
-#define IOS_VIEW_TEB 0x80
+''' + view_flags + r'''
 
 struct file_view
 {
@@ -205,6 +206,63 @@ static int mock_madvise( void *addr, size_t len, int advice )
     advise_log[advise_log_n].advice = advice;
     advise_log_n++;
     return mock_advise_fail ? -1 : 0;
+}
+
+#define page_size 4096
+#define host_page_size test_host_step
+#define get_page_vprot mock_get_page_vprot
+#define get_host_page_vprot mock_get_host_page_vprot
+#define madvise mock_madvise
+''' + flush + r'''
+#undef madvise
+#undef get_host_page_vprot
+#undef get_page_vprot
+#undef host_page_size
+#undef page_size
+
+static int reported_advice( const struct file_view *nv )
+{
+    enum { CS_VF_DEAD_ADVISED = 1 };
+    unsigned char fl = 0;
+    ''' + diagnostic + r'''
+    return !!fl;
+}
+
+static void test_batch_accounting(void)
+{
+    static struct ios_dead_futex_queue queues[IOS_DEAD_FUTEX_BUCKETS] __attribute__((aligned(128)));
+    struct file_view view = { .base = (void *)0x7200000000ULL, .size = TEST_PAGES * 4096 };
+    struct file_view *views[] = { &view };
+    struct ios_dead_range range = { (uintptr_t)view.base, (uintptr_t)view.base + view.size };
+    unsigned int count = 0, unlinked = 0;
+    uint64_t bytes = 0;
+
+    test_view_base = view.base;
+    test_host_step = 16384;
+    memset(test_vprots, VPROT_COMMITTED | VPROT_WRITE, sizeof(test_vprots));
+    advise_log_n = 0;
+    queues[0].lock = -1;
+    ios_dead_reclaim_flush_batch(queues, views, &range, 1, &count, &bytes, &unlinked);
+    assert(!view.ios_flags && !reported_advice(&view) && !advise_log_n && !count && !bytes);
+    queues[0].lock = 0;
+
+    mock_advise_fail = 1;
+    ios_dead_reclaim_flush_batch(queues, views, &range, 1, &count, &bytes, &unlinked);
+    assert(advise_log_n == 1 && !count && !bytes && !unlinked);
+    assert((view.ios_flags & IOS_VIEW_DEAD_ADVISED) && !reported_advice(&view));
+
+    mock_advise_fail = 0;
+    view.ios_flags = 0;
+    memset(test_vprots, 0, sizeof(test_vprots));
+    ios_dead_reclaim_flush_batch(queues, views, &range, 1, &count, &bytes, &unlinked);
+    assert(advise_log_n == 1 && !count && !bytes && !reported_advice(&view));
+
+    view.ios_flags = 0;
+    memset(test_vprots, VPROT_COMMITTED | VPROT_WRITE, sizeof(test_vprots));
+    ios_dead_reclaim_flush_batch(queues, views, &range, 1, &count, &bytes, &unlinked);
+    assert(advise_log_n == 2 && count == 1 && bytes == view.size && !unlinked);
+    assert((view.ios_flags & IOS_VIEW_DEAD_ADVISED) && reported_advice(&view));
+    puts("PASS: busy, failed, empty and successful reclaim batch accounting");
 }
 
 static void test_initial_peb_and_grace_period( void )
@@ -621,6 +679,7 @@ int main( int argc, char **argv )
     test_eligibility_and_jit_pool_exclusion();
     test_run_coalescing_and_host_page_exec_guard();
     test_futex_queue_unlink();
+    test_batch_accounting();
     printf( "PASS: dead-reclaim core unit tests\n" );
     return 0;
 }

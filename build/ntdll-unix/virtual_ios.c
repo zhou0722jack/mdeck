@@ -9225,7 +9225,8 @@ struct file_view
 };
 #define IOS_VIEW_QUARANTINED  0x4   /* a dead thread's stack held by the stack quarantine */
 #define IOS_VIEW_WOW_CPU      0x8   /* [wow-cpu-pool]: the WoW64 CPU module (xtajit.dll) */
-#define IOS_VIEW_DEAD_ADVISED 0x10  /* [dead-reclaim]: MADV_FREE applied after owner process exited */
+#define IOS_VIEW_DEAD_ADVISED 0x10  /* Processed dead view: keep out of swap and repeat sweeps even on failure. */
+#define IOS_VIEW_DEAD_ADVICE_OK 0x100 /* At least one MADV_FREE run succeeded. */
 #define IOS_VIEW_JIT_ALIASED  0x20  /* [dead-reclaim]: view had anon-RWX vm_remap onto JIT pool (never MADV_FREE) */
 #define IOS_VIEW_THREAD_STACK 0x40  /* [dead-reclaim]: thread stack view (may host shared futex_entry nodes) */
 #define IOS_VIEW_TEB 0x80           /* Shared TEB blocks can contain live threads from other PEBs. */
@@ -15491,6 +15492,7 @@ static void ios_dead_reclaim_flush_batch( void *futex_queues,
         view->ios_flags |= IOS_VIEW_DEAD_ADVISED;
         if (got)
         {
+            view->ios_flags |= IOS_VIEW_DEAD_ADVICE_OK;
 #ifdef CS2_CRASH_VM_HOOKS
             if (cs2_enabled())
                 cs2_vm_note( CS_VM_DEAD_RECLAIM, CS_VMSUB_NONE, (uintptr_t)view->base,
@@ -28472,7 +28474,7 @@ void cs2_vm_classify_pair( void *owner_peb, uintptr_t node_addr, uintptr_t queue
     if (nv)
     {
         unsigned char fl = 0;
-        if (nv->ios_flags & IOS_VIEW_DEAD_ADVISED) fl |= CS_VF_DEAD_ADVISED;
+        if (nv->ios_flags & IOS_VIEW_DEAD_ADVICE_OK) fl |= CS_VF_DEAD_ADVISED;
         if (owner_peb && nv->owner_peb == owner_peb) fl |= CS_VF_OWNER_CS2;
         else if (nv->owner_peb) fl |= CS_VF_OWNER_OTHER;
         if (qv && nv == qv) fl |= CS_VF_SAME_VIEW;
