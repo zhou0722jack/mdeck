@@ -42,6 +42,7 @@ cases = {
     'steam-cef-pools': ('build/ntdll-unix/steam_cef_pools.c', {'ipa'}),
     'steam-cef-alloc-result': ('build/ntdll-unix/virtual_ios.c', {'ipa'}),
     'steam-cef-process-exit': ('build/ntdll-unix/process_ios.c', {'ipa'}),
+    'wine-arm64ec-modules': ('build/wine-pe/arm64ec-module-archs.patch', {'wine-host', 'ipa'}),
     'wine-ios-unix-patch': ('build/ntdll-unix/patches/0001-opengl-wow64-teb-host-pointer.patch', {'ipa'}),
     'dxmt': ('pin:dxmt', {'i386', 'dxmt', 'ipa'}),
     'dxmt-patches': ('build/dxmt-patches/0001-d3d9-index-range-per-draw.patch', {'i386', 'dxmt', 'ipa'}),

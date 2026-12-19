@@ -107,7 +107,8 @@ def test_wine_patch_stack():
         print(f"SKIP Wine tree apply check (no Wine checkout at {wine_dir})")
         return
 
-    all_patches = win_patches + unix_patches
+    arch_patch = ROOT / "build/wine-pe/arm64ec-module-archs.patch"
+    all_patches = win_patches + [arch_patch] + unix_patches
     touched = set()
     for p in all_patches:
         for line in p.read_text().splitlines():
@@ -125,6 +126,18 @@ def test_wine_patch_stack():
         for p in all_patches:
             run(["git", "apply", "--check", str(p)], cwd=td_path)
             run(["git", "apply", str(p)], cwd=td_path)
+        # Exercise the pinned module makefiles, without modifying the submodule.
+        modules = {line[6:].split('/')[1] for line in arch_patch.read_text().splitlines() if line.startswith("+++ b/")}
+        assert len(modules) == 19 and {"crtdll", "msvcp70", "d3d8", "dplay"} <= modules
+        for module in modules:
+            rel = Path('dlls') / module / 'Makefile.in'
+            before = (wine_dir / rel).read_text()
+            assert "ENABLE_ARCHS = i386\n" in before
+            assert (td_path / rel).read_text() == before.replace("ENABLE_ARCHS = i386\n", "ENABLE_ARCHS = i386 arm64ec\n")
+            assert (ROOT / "app/Madeira/arm64ec-windows" / (module + ".dll")).is_file()
+        tool = (ROOT / "tools/build/build-wine.sh").read_text()
+        assert tool.index("arm64ec-module-archs.patch") < tool.index("../configure")
+        print("PASS Wine ARM64EC targets restored for 19 legacy modules with i386 intact")
         for p in reversed(all_patches):
             run(["git", "apply", "--reverse", "--check", str(p)], cwd=td_path)
             run(["git", "apply", "--reverse", str(p)], cwd=td_path)
@@ -184,7 +197,7 @@ int main(void) {
              "-fsanitize=address,undefined", str(gl_test), "-o", str(gl_bin)])
         print(run([str(gl_bin)]).stdout.strip())
 
-    print("PASS all 10 Wine 11.22 patches (sequential fwd+rev apply + ABI checks)")
+    print(f"PASS all {len(all_patches)} Wine 11.22 patches (sequential fwd+rev apply + ABI checks)")
 
 
 def test_futex_layout_and_headers():
