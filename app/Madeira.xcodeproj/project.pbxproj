@@ -297,6 +297,8 @@
 		A1000960 /* LibraryGridLevels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000960 /* LibraryGridLevels.swift */; };
 		A1000401 /* GuestDisplay.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000401 /* GuestDisplay.swift */; };
 		A1000243 /* GamepadInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000243 /* GamepadInput.swift */; };
+		E21600010000000000000003 /* ControllersSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = E21600010000000000000004 /* ControllersSettings.swift */; };
+		E21600010000000000000005 /* LocalAutoTune.swift in Sources */ = {isa = PBXBuildFile; fileRef = E21600010000000000000006 /* LocalAutoTune.swift */; };
 		A1000260 /* PadKeyboardMouse.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000260 /* PadKeyboardMouse.swift */; };
 		A1000F51 /* PadAssist.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000F51 /* PadAssist.swift */; };
 		A1000244 /* Winios/WiniosGamepad.c in Sources */ = {isa = PBXBuildFile; fileRef = A2000244 /* Winios/WiniosGamepad.c */; };
@@ -679,6 +681,8 @@
 		A2000960 /* LibraryGridLevels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "LibraryGridLevels.swift"; sourceTree = "<group>"; };
 		A2000401 /* GuestDisplay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GuestDisplay.swift; sourceTree = "<group>"; };
 		A2000243 /* GamepadInput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "GamepadInput.swift"; sourceTree = "<group>"; };
+		E21600010000000000000004 /* ControllersSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ControllersSettings.swift"; sourceTree = "<group>"; };
+		E21600010000000000000006 /* LocalAutoTune.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "LocalAutoTune.swift"; sourceTree = "<group>"; };
 		A2000260 /* PadKeyboardMouse.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PadKeyboardMouse.swift"; sourceTree = "<group>"; };
 		A2000F51 /* PadAssist.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PadAssist.swift"; sourceTree = "<group>"; };
 		A2000244 /* Winios/WiniosGamepad.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "Winios/WiniosGamepad.c"; sourceTree = "<group>"; };
@@ -909,6 +913,8 @@
 				A2000203 /* HardwareInput.swift */,
 				A2000281 /* Winios/WiniosCursor.c */,
 				A2000243 /* GamepadInput.swift */,
+				E21600010000000000000004 /* ControllersSettings.swift */,
+				E21600010000000000000006 /* LocalAutoTune.swift */,
 				A2000260 /* PadKeyboardMouse.swift */,
 				A2000F51 /* PadAssist.swift */,
 				A2000002 /* ContentView.swift */,
@@ -1479,6 +1485,8 @@
 				A1000203 /* HardwareInput.swift in Sources */,
 				A1000281 /* Winios/WiniosCursor.c in Sources */,
 				A1000243 /* GamepadInput.swift in Sources */,
+				E21600010000000000000003 /* ControllersSettings.swift in Sources */,
+				E21600010000000000000005 /* LocalAutoTune.swift in Sources */,
 				A1000260 /* PadKeyboardMouse.swift in Sources */,
 				A1000F51 /* PadAssist.swift in Sources */,
 				A1000002 /* ContentView.swift in Sources */,

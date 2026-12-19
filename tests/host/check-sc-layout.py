@@ -168,7 +168,7 @@ assert swift_code.count('rwAliasHint()') == 5 and swift_code.count('!rwAliasKeep
 assert '_ = rwAliasHint()' in swift_code
 assert 'configurationValue("env.MADEIRA_SC_PA_POOLS")' in swift
 assert 'return MadeiraConfig.gameValue(key) ?? MadeiraConfig.get(key)' in swift
-assert 'guard v.hasPrefix("2") else { return 0x7000000000 }' in swift
+assert 'guard v.hasPrefix("2") else { return defaultRwAliasHint() }' in swift
 print('PASS: the app moves the RW alias and holds 0x7000000000 only for env.MADEIRA_SC_PA_POOLS = 2')
 
 harness = r'''

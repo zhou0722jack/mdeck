@@ -34,7 +34,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ipa-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name == 'workflow_dispatch' && inputs.build_ipa && 'build' || 'check' }}-${{ inputs.runner || 'xcode-27' }}
+  group: ipa-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name == 'workflow_dispatch' && inputs.build_ipa && 'build' || 'check' }}-${{ inputs.runner || 'xcode-27' }}-${{ github.event_name == 'workflow_dispatch' && inputs.verify_components && !inputs.build_ipa && 'verify' || 'normal' }}
   cancel-in-progress: true
 
 # Keep recursive checkout on the pinned rpmalloc commit even if the original

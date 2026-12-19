@@ -1041,8 +1041,8 @@ final class SteamOwnedLibrary: ObservableObject {
         let install: URL
         if MadeiraConfig.flag("MADEIRA_EXTERNAL_VERIFY_CACHE") {
             (external, install) = try await Task.detached(priority: .utility) {
-                (try ExternalDrives.externalRoot(for: library),
-                 try ExternalDrives.nativeURL(library + "/common/" + installDir))
+                (try ExternalDrives.externalRoot(for: library, cached: true),
+                 try ExternalDrives.nativeURL(library + "/common/" + installDir, cached: true))
             }.value
         } else {
             external = try ExternalDrives.externalRoot(for: library)

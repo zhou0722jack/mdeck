@@ -1519,6 +1519,9 @@ static void mad_format_info(DXGI_FORMAT f, UINT *bytes, UINT *block);
 static UINT64 mad_res_row_bytes(const struct mad_resource *r);
 static int mad_map_texture_format(DXGI_FORMAT f, D3D12_RESOURCE_FLAGS flags, enum WMTPixelFormat *out, int *is_depth);
 static int mad_texinfo_from_desc(const D3D12_RESOURCE_DESC *desc, struct WMTTextureInfo *ti, enum WMTPixelFormat *pf, int *is_depth);   /* ml1145 */
+static int mad_rg32_atomic_allowed(unsigned w, unsigned h);   /* d3d12-rg32-apple9, defined after g_target */
+static int mad_rg32_apple9_on(void);
+static void mad_resolve_target(struct mad_device *d);
 static void mad_alias_desc(const struct mad_resource *r, char *o, size_t cap);   /* madeira-bcd */
 static void mad_res_short(const struct mad_resource *r, char *o, size_t cap);
 struct mad_memheap;
@@ -12990,6 +12993,7 @@ static D3D12_RESOURCE_ALLOCATION_INFO * STDMETHODCALLTYPE device_GetResourceAllo
                         (d->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : (d->DepthOrArraySize ? d->DepthOrArraySize : 1));
             device_GetCopyableFootprints(This, d, 0, subs, 0, NULL, NULL, NULL, &bytes);
             if (d->SampleDesc.Count > 1) a = D3D12_DEFAULT_MSAA_RESOURCE_PLACEMENT_ALIGNMENT;
+            if (mad_rg32_apple9_on()) mad_resolve_target(md);   /* d3d12-rg32-apple9: Metal validates this descriptor too */
             if (mad_texinfo_from_desc(d, &ti, &pf, &isd) && ((ti.width && ti.height) || !mad_zero_extent_guard()))   /* d3d12-zero-extent-guard: Metal aborts on a zero extent */
                 MadeiraMTLDevice_heapTextureSizeAndAlign(md->mtl_device, &ti, &msz, &mal);   /* ml1145 */
         }
@@ -13217,9 +13221,31 @@ static int mad_typed_uav_atomic(void) {
  * documents. Before the first view a probe (mad_texbuf_probe in
  * mad_kernels.metal) reads texture buffers made at +4 and +20 (R32), +2 (R16)
  * and +1 (R8) over the bytes 0, 1, 2, ...; element sizes whose reads come back
- * right start exactly, the others at a 16-byte boundary as with 16. */
+ * right start exactly, the others at a 16-byte boundary as with 16.
+ *
+ * typed-view-exact (madeira.cfg, default 0 in Madeira; upstream PR #664 default 1): the exact start of
+ * typed-view-align = 4 for every typed-view-align value. The converted shaders
+ * do not apply the element offset at all, whatever the boundary: Horizon Zero
+ * Dawn's bone palettes (fixed by 16), Persona 3 Reload's flashing UVs, and
+ * Ghost of Tsushima, where at 16 (its recommended setting) 1579 R8Sint and 61
+ * RGBA16Snorm views over GPU-written DEFAULT memory carry offsets and the
+ * scene flickers; 4 removes the flicker, 256 breaks geometry. typed-view-shadow
+ * copies only UPLOAD views a shader does not write, so it cannot cover those.
+ * So the probe runs before the first view whatever the boundary, and an element
+ * size it passed starts exactly at the view's first element (element offset
+ * 0); the other sizes use the typed-view-align boundary as before. A view
+ * Metal refuses at its exact start is retried at 16, then 64, whatever
+ * typed-view-align says. With typed-uav-atomic (opt-in), Metal refusing
+ * ShaderAtomic at an exact start drops atomic as before rather than moving to
+ * a boundary, which would bring back an offset the shaders ignore. The probe
+ * reads R32, R16 and R8; its R32 result stands for every element size of 4
+ * bytes and more (RGBA16Snorm in Ghost of Tsushima read right at 4). A view
+ * still made with an element offset is logged (8 lines) and counted.
+ * typed-view-exact = 0 is the behaviour before it, for every typed-view-align
+ * value. */
 static int g_tv_align = -1;
-static int g_tv_exact = -1;   /* typed-view-align = 4, the probe's result: -1 not run; bit 0: 4-byte and wider elements, bit 1: 2-byte, bit 2: 1-byte */
+static int g_tv_exact_on = -1;   /* typed-view-exact (see mad_tv_exact_on) */
+static int g_tv_exact = -1;   /* typed-view-align = 4 or typed-view-exact, the probe's result: -1 not run; bit 0: 4-byte and wider elements, bit 1: 2-byte, bit 2: 1-byte */
 static SRWLOCK g_tv_probe_lock = SRWLOCK_INIT;
 static UINT16 g_tv_floor[1024];   /* Metal's minimum per pixel format; 0 = not asked yet */
 static volatile LONG g_tv_said, g_tv_fallback, g_tv_eoff_views, g_tv_exact_views;
@@ -13272,6 +13298,21 @@ static int mad_tv_mode(void) {
     }
     return g_tv_align;
 }
+/* typed-view-exact-1 (Dec 18 2026): from upstream Madeira PR #664 by samuaz.
+ * Madeira change: OFF by default (upstream default 1). Per game: typed-view-exact = 1
+ * (madeira.cfg key, in the game's own config).
+ * 1 = exact starts where the probe passed, whatever typed-view-align says. */
+static int mad_tv_exact_on(void) {
+    if (g_tv_exact_on < 0) {
+        int a = mad_tv_mode();
+        int on = mad_cfg_int_pe("typed-view-exact", 0) ? 1 : 0;
+        if (on)
+            d3d12_log("[typed-view] rev=typed-view-exact-1 typed-view-exact = 1: typed-buffer views start exactly at their first element where the probe passed "
+                      "(typed-view-align %d for the rest); typed-view-exact = 0 restores the old behaviour\n", a == 4 ? 16 : a);
+        g_tv_exact_on = on;
+    }
+    return g_tv_exact_on;
+}
 /* typed-view-align = 4: four texture buffers off a 16-byte boundary, read on
  * the GPU once; returns the g_tv_exact bits. A texture Metal refuses is made
  * at offset 0 instead so the kernel still runs, and its element size fails. */
@@ -13284,9 +13325,9 @@ static int mad_tv_probe(struct mad_device *d) {
     obj_handle_t fn = 0, pso = 0, err = 0, src = 0, dst = 0, tex[4] = { 0 }, cb = 0, enc = 0, pool;
     const UINT32 *o; int mask = 0, made = 0, ran = 0, i, n = 0;
     char what[96];
-    d3d12_log("[typed-view] typed-view-align = 4: probing texture buffers that start off a 16-byte boundary\n");
+    d3d12_log("[typed-view] typed-view-align = 4 or typed-view-exact: probing texture buffers that start off a 16-byte boundary\n");
     if (!mad_kernels_ready(d) || !d->k_lib || !(fn = MTLLibrary_newFunction(d->k_lib, "mad_texbuf_probe"))) {
-        d3d12_log("[typed-view] probe: no helper kernel in this build; views start at a 16-byte boundary\n");
+        d3d12_log("[typed-view] probe: no helper kernel in this build; views start at the typed-view-align boundary (16 for 4)\n");
         return 0;
     }
     pool = NSAutoreleasePool_alloc_init();
@@ -13339,11 +13380,11 @@ static int mad_tv_probe(struct mad_device *d) {
         if (mask & 1) n += snprintf(what + n, sizeof what - (size_t)n, "4-byte and wider elements");
         if (mask & 2) n += snprintf(what + n, sizeof what - (size_t)n, "%s2-byte", n ? ", " : "");
         if (mask & 4) snprintf(what + n, sizeof what - (size_t)n, "%s1-byte", n ? ", " : "");
-        if (!mask) snprintf(what, sizeof what, "none (a 16-byte boundary, as with typed-view-align = 16)");
+        if (!mask) snprintf(what, sizeof what, "none (the typed-view-align boundary; 16 for 4)");
         d3d12_log("[typed-view] probe %s: R32 at +4 read %08x %08x (right: 07060504 0b0a0908), at +20 %08x (17161514); R16 at +2 %04x "
                   "(0302); R8 at +1 %02x (01); Metal made %d of the 4 textures off the boundary -> exact starts for %s\n",
                   ran ? "ran" : "did NOT run", o[0], o[1], o[2], o[3], o[4], __builtin_popcount((unsigned)made & 15u), what);
-    } else d3d12_log("[typed-view] probe: could not make its pipeline or buffers; views start at a 16-byte boundary\n");
+    } else d3d12_log("[typed-view] probe: could not make its pipeline or buffers; views start at the typed-view-align boundary (16 for 4)\n");
     for (i = 0; i < 4; i++) if (tex[i]) NSObject_release(tex[i]);
     if (cb) NSObject_release(cb);
     if (dst) NSObject_release(dst);
@@ -13359,12 +13400,14 @@ static void mad_tv_probe_once(struct mad_device *d) {
     ReleaseSRWLockExclusive(&g_tv_probe_lock);
 }
 static UINT mad_tv_align(struct mad_device *d, enum WMTPixelFormat pf, UINT bytes) {
-    UINT want, fl;
+    UINT want, fl; int ex;
     want = (UINT)mad_tv_mode();
-    if (want == 4) {   /* exact: the element size itself where the probe passed */
-        if (g_tv_exact > 0 && ((bytes >= 4 && (g_tv_exact & 1)) || (bytes == 2 && (g_tv_exact & 2)) || (bytes == 1 && (g_tv_exact & 4))))
+    ex = mad_tv_exact_on();
+    if (want == 4 || ex) {   /* exact: the element size itself where the probe passed (typed-view-exact: only power-of-two sizes, not typed-view-rgb32's 12) */
+        if (g_tv_exact > 0 && (!ex || !(bytes & (bytes - 1))) &&
+            ((bytes >= 4 && (g_tv_exact & 1)) || (bytes == 2 && (g_tv_exact & 2)) || (bytes == 1 && (g_tv_exact & 4))))
             return bytes >= 16 ? 16 : bytes;
-        want = 16;
+        if (want == 4) want = 16;
     }
     if (want == 64 && g_view_census <= 0) return 64;   /* the default: as before, Metal is not asked */
     if ((UINT)pf >= sizeof g_tv_floor / sizeof g_tv_floor[0]) return 64;
@@ -13452,8 +13495,8 @@ static void mad_vc_report(void) {
         for (pf = 0; pf < sizeof g_tv_eoff_pf / sizeof g_tv_eoff_pf[0] && n < (int)sizeof by - 32; pf++)
             if (g_tv_eoff_pf[pf]) n += snprintf(by + n, sizeof by - (size_t)n, " %u:%ld", pf, (long)g_tv_eoff_pf[pf]);
         d3d12_log("[view-census] typed views made with an element offset (texture started before the view): %ld%s%s; started exactly "
-                  "below a 16-byte boundary: %ld (typed-view-align %d)\n", (long)g_tv_eoff_views, n ? ", by pixel format:" : "", by,
-                  (long)g_tv_exact_views, mad_tv_mode());
+                  "below a 16-byte boundary: %ld (typed-view-align %d, typed-view-exact %d)\n", (long)g_tv_eoff_views,
+                  n ? ", by pixel format:" : "", by, (long)g_tv_exact_views, mad_tv_mode(), mad_tv_exact_on());
     }
     if (g_tvs_on > 0)   /* madeira-bcd typed-view-shadow */
         d3d12_log("[view-census] typed-view-shadow: %ld views read an aligned copy (%u refreshed, %lld KB), %ld copies made at "
@@ -13825,7 +13868,7 @@ static int mad_typed_buffer_view(struct mad_device *d, struct mad_resource *r, D
         if (!bytes || block != 1) { if (why) *why = 4; return 0; }
     }
     byte_off = first * bytes;
-    if (mad_tv_mode() == 4) mad_tv_probe_once(d);   /* madeira-bcd typed-view-align = 4: before the first view, outside the lock */
+    if (mad_tv_exact_on() || mad_tv_mode() == 4) mad_tv_probe_once(d);   /* madeira-bcd typed-view-align = 4 / typed-view-exact: before the first view, outside the lock */
     EnterCriticalSection(&d->view_lock);   /* ml1049: creation races creation on another thread */
     k = mad_tvh_find(r, (UINT)fmt, byte_off, num, (UINT)uav);   /* tv-hash */
     if (k == r->ntview) {
@@ -13908,6 +13951,14 @@ static int mad_typed_buffer_view(struct mad_device *d, struct mad_resource *r, D
         if (elem_off) {   /* madeira-bcd: what typed-view-align leaves to the converter (view-census reports it) */
             InterlockedIncrement(&g_tv_eoff_views);
             if ((UINT)pf < sizeof g_tv_eoff_pf / sizeof g_tv_eoff_pf[0]) InterlockedIncrement(&g_tv_eoff_pf[pf]);
+            if (g_tv_exact_on > 0) {   /* typed-view-exact: a residual offset, which the converted shaders do not apply */
+                static volatile LONG said_eoff;
+                if (InterlockedIncrement(&said_eoff) <= 8)
+                    d3d12_log("[typed-view] view fmt %u first %llu num %llu of r#%u keeps an element offset of %llu (pixel format %u, "
+                              "%u-byte elements, %s, %s): converted shaders ignore it\n", (unsigned)fmt, (unsigned long long)first,
+                              (unsigned long long)num, r->serial, (unsigned long long)elem_off, (unsigned)pf, bytes,
+                              r->heap == D3D12_HEAP_TYPE_UPLOAD ? "UPLOAD" : "GPU-written", uav ? "UAV" : "SRV");
+            }
         }
         if (al < 16 && (aligned & 15)) InterlockedIncrement(&g_tv_exact_views);   /* an exact start off a 16-byte boundary */
         mad_vmap_put_locked(d, ti.gpu_resource_id, (UINT32)num, (UINT32)elem_off);
@@ -15655,8 +15706,18 @@ static int mad_texinfo_from_desc(const D3D12_RESOURCE_DESC *desc, struct WMTText
         /* ml1149: texture atomics (InterlockedMax on R32 UAVs, 64-bit max on
          * RG32Uint visibility buffers) are defined only with ShaderAtomic usage,
          * which Metal allows on exactly these three formats (with PixelFormatView). */
+        /* d3d12-rg32-apple9 (env.MADEIRA_D3D12_RG32_APPLE9 = 1, off by default):
+         * 64-bit (ulong) texture atomics exist only on Apple9 GPUs (A17 Pro and
+         * later) and Apple8 Macs. On an A15/A16 iPhone Metal aborts the whole
+         * app at texture creation: "-[MTLTextureDescriptorInternal
+         * validateWithDevice:] failed assertion `Texture Descriptor Validation
+         * This device does not support ulong texture atomics, so
+         * MTLPixelFormatRG32Uint cannot be used with texture atomics"
+         * (MoltenVK issue 2414, fixed by MoltenVK PR 2415 with the same rule).
+         * With the switch, an RG32Uint UAV texture on such a GPU is made
+         * without ShaderAtomic usage, so it is created instead of aborting. */
         if (ti->pixel_format == WMTPixelFormatR32Uint || ti->pixel_format == WMTPixelFormatR32Sint ||
-            ti->pixel_format == WMTPixelFormatRG32Uint)
+            (ti->pixel_format == WMTPixelFormatRG32Uint && mad_rg32_atomic_allowed((unsigned)ti->width, (unsigned)ti->height)))
             ti->usage = (enum WMTTextureUsage)(ti->usage | WMTTextureUsageShaderAtomic);
     }
     /* Views may reinterpret typeless and sRGB/linear pairs. */
@@ -15693,6 +15754,7 @@ static HRESULT mad_create_resource_at(struct mad_device *d, D3D12_HEAP_TYPE heap
         struct WMTTextureInfo ti;
         enum WMTPixelFormat pf;
         int is_depth;
+        if (mad_rg32_apple9_on()) mad_resolve_target(d);   /* d3d12-rg32-apple9: know the GPU family before the usage is chosen */
         if (!mad_texinfo_from_desc(desc, &ti, &pf, &is_depth)) { free(r); mad_refuse_log(desc, heap_type, "texture format has no Metal mapping"); return E_NOTIMPL; }
         /* d3d12-zero-extent-guard (mad_zero_extent_guard): a texture with a zero width or height aborts the whole
          * process in Metal's descriptor validation. Direct3D 12 refuses such a description with E_INVALIDARG; so does
@@ -17505,6 +17567,31 @@ static int mad_family_wave_ops(struct mad_device *d) {
 static int mad_family_atomics64(struct mad_device *d) {
     mad_resolve_target(d);
     return g_target.family >= MAD_IR_FAMILY_APPLE9;
+}
+
+/* d3d12-rg32-apple9 (mad_texinfo_from_desc). env.MADEIRA_D3D12_RG32_APPLE9 = 1
+ * turns it on; unset or 0 keeps the old rule (ShaderAtomic on every RG32Uint
+ * UAV texture). Only GPUs below Apple9 that are not Macs are affected; on an
+ * Apple9 iPhone or iPad, or a Mac, nothing changes. */
+static int mad_rg32_apple9_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        char e[8] = "";
+        DWORD n = GetEnvironmentVariableA("MADEIRA_D3D12_RG32_APPLE9", e, sizeof e);   /* 1: RG32Uint textures get 64-bit atomic usage only on GPUs that have it; unset/0: always, as before */
+        v = n == 1 && e[0] == '1';
+        if (v) d3d12_log("[d3d12-rg32-apple9] on (MADEIRA_D3D12_RG32_APPLE9): RG32Uint UAV textures get ShaderAtomic only on Apple9 GPUs and Macs\n");
+    }
+    return v;
+}
+static int mad_rg32_atomic_allowed(unsigned w, unsigned h) {
+    static LONG said;
+    if (!mad_rg32_apple9_on()) return 1;
+    if (!g_target.resolved) return 1;   /* no device seen yet: old rule */
+    if (g_target.os == MADEIRA_IR_OS_MACOS || g_target.family >= MAD_IR_FAMILY_APPLE9) return 1;
+    if (InterlockedIncrement(&said) <= 8)
+        d3d12_log("[d3d12-rg32-apple9] RG32Uint UAV texture %ux%u made without ShaderAtomic: GPU family %u has no 64-bit texture atomics\n",
+                  w, h, (unsigned)g_target.family);
+    return 0;
 }
 
 static const char *mad_ir_status_name(uint32_t st) {
@@ -22592,10 +22679,10 @@ struct mad_swapchain {
     enum WMTPixelFormat pf;
     struct mad_resource *buffers[MAD_SWAP_MAX_BUFFERS];
     UINT nbuf, index;
-    UINT64 presents;
+    UINT64 presents, enq_presents;
     UINT max_latency;
     HANDLE latency_event;
-    UINT64 present_serial[8];   /* ml1070: GPU serial the frame presented N ago must have passed */
+    volatile LONG64 present_serial[8];   /* ml1070: GPU serial the frame presented N ago must have passed */
     LONG64 cap_next;   /* madeira-bcd fps-gov: QPC time the next frame may start (0 = no cap running) */
     /* MetalFX spatial upscaling of the presented image (madeira.cfg metalfx-upscale) */
     obj_handle_t fx_scaler, fx_out, fx_view[MAD_SWAP_MAX_BUFFERS];
@@ -22969,6 +23056,21 @@ static HRESULT swap_Present_pool(IDXGISwapChain4 *T, UINT sync, UINT flags) {
     if (pool) NSObject_release(pool);
     return hr;
 }
+/* d3d12-latency-on-present-1 (Dec 18 2026): from upstream Madeira PR #659 by
+ * TimmyTurner51 (only its frame-latency half; the command-list snapshot half
+ * was not taken). Madeira change: OFF by default. Per game, madeira.cfg key
+ * d3d12-latency-on-present = 1 (game's own config): with async submission the
+ * ml1070 frame-latency GPU wait runs on the game's Present thread instead of
+ * the replay worker, so the worker never sleeps while the next frame's lists wait. */
+static int g_lat_on_present = -1;
+static int mad_lat_on_present(void) {
+    if (g_lat_on_present < 0) {
+        int on = mad_cfg_int_pe("d3d12-latency-on-present", 0) ? 1 : 0;
+        if (on) d3d12_log("[perf] rev=d3d12-latency-on-present-1 on: ml1070 frame-latency wait on the Present thread\n");
+        g_lat_on_present = on;
+    }
+    return g_lat_on_present;
+}
 static HRESULT swap_Present_inner(IDXGISwapChain4 *T, UINT sync, UINT flags) {
     struct mad_swapchain *s = (struct mad_swapchain *)T;
     struct mad_queue *q = s->queue;
@@ -22984,6 +23086,22 @@ static HRESULT swap_Present_inner(IDXGISwapChain4 *T, UINT sync, UINT flags) {
             EnterCriticalSection(&q->sub_lock); q->sub_presents++; LeaveCriticalSection(&q->sub_lock);
             mad_sub_enqueue(q, j);
             mad_present_throttle(q);
+            /* Move ml1070 frame-latency GPU wait off mad_sub_worker onto the
+             * calling Present thread so the worker never sleeps while frame
+             * N+1's command lists are waiting to replay. */
+            if (!q->device->device_lost && mad_lat_on_present() && !(g_sd_state > 0 && g_fence_strict >= 2)) {
+                struct mad_device *dv = q->device;
+                UINT lat = s->max_latency ? s->max_latency : 2; if (lat > 3) lat = 3;
+                UINT64 ep = s->enq_presents++;
+                UINT64 need = (ep >= lat) ? (UINT64)InterlockedCompareExchange64(&s->present_serial[(ep - lat) & 7], 0, 0) : 0;
+                if (dv->gpu_event && need && (UINT64)mad_gpu_completed(dv) < need) {
+                    LONG64 tl = mad_qpc();
+                    MTLSharedEvent_waitUntilSignaledValue(dv->gpu_event, need, 1000);
+                    InterlockedIncrement64(&g_xp.n_lat); InterlockedExchangeAdd64(&g_xp.t_lat, mad_qpc() - tl);
+                }
+            } else {
+                s->enq_presents++;
+            }
             return q->device->device_lost ? DXGI_ERROR_DEVICE_REMOVED : S_OK;
         }
         mad_queue_drain(q);
@@ -23075,10 +23193,11 @@ static void mad_present_run(struct mad_swapchain *s, UINT idx) {
          * batches of frame N-latency (default 2, honouring 1..3). */
         struct mad_device *dv = s->queue->device;
         UINT lat = s->max_latency ? s->max_latency : 2; if (lat > 3) lat = 3;
-        UINT64 need = s->present_serial[(s->presents + 8 - lat) & 7];
-        s->present_serial[s->presents & 7] = (UINT64)dv->gpu_serial_committed;
+        UINT64 need = (UINT64)InterlockedCompareExchange64(&s->present_serial[(s->presents + 8 - lat) & 7], 0, 0);
+        int async_paced = (mad_lat_on_present() && s->queue && s->queue->sub_thread && !(g_sd_state > 0 && g_fence_strict >= 2));
+        InterlockedExchange64(&s->present_serial[s->presents & 7], (LONG64)dv->gpu_serial_committed);
         if (g_sd_state > 0 && g_fence_strict >= 2) need = (UINT64)dv->gpu_serial_committed;   /* madeira-bcd: fence-strict 2, the frame being presented */
-        if (dv->gpu_event && need && (UINT64)mad_gpu_completed(dv) < need) {
+        if (!async_paced && dv->gpu_event && need && (UINT64)mad_gpu_completed(dv) < need) {
             static LONG waits, said;
             LONG64 tl = mad_qpc();   /* ml1128 */
             UINT64 tw = mad_tick();

@@ -7165,6 +7165,10 @@ struct LibraryDetail: View {
                 Text("Turn this off to edit this game's display, controls and compatibility settings. Its saved settings are kept while it follows the global profile.")
             }
         }
+        if !isSteamGlobal && !entry.runsOnWineLinux {
+            LocalFixSection(path: entry.windowsPath, disabled: model.current != nil || model.startingScreen || inheritsSteamSettings,
+                            changed: { reloadBCD() })
+        }
         if isSteamGlobal {
             Section("Performance") {
                 Toggle("Code cache lookup optimization (experimental)", isOn: Binding(get: {

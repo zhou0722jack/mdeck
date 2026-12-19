@@ -117,7 +117,7 @@ struct MadeiraApp: App {
                 .onAppear {
                     let device = UIDevice.current
                     LogRuns.device = "\(device.model) \(device.systemName) \(device.systemVersion)"
-                    ExternalDrives.shared.mountAll()
+                    ExternalDrives.shared.mountAllAtLaunch()
                     SharedConfigs.refresh()
                     RemoteRecs.refresh()
                     RemoteRunStatus.refresh()

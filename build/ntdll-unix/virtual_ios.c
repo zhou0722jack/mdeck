@@ -2734,12 +2734,63 @@ static size_t    ios_jumbo_hold_min;
 
 static void *anon_mmap_tryfixed( void *start, size_t size, int prot, int flags );
 
+/* FEX's ios_reserve_fex_arena() plan[] searches upward from 0x0200000000 (8 GB)
+ * with a 2 GB minimum entry. Because opt-in jumbo-mb runs before the arena, keep
+ * at least one 64 KB-aligned >= 2 GB hole above 8 GB free so a huge jumbo-mb on
+ * a tight 63 GB map can never starve FEX into "ml774 NO ARENA RESERVED". */
+/* jumbo-first-1 (Dec 18 2026): from upstream Madeira PR #679 by Muhammad Mugni
+ * Hadi (mugnimaestra), issue #667. Madeira change: the new order (holdback BEFORE
+ * FEX's arena) and the arena-headroom refusal are OFF by default; madeira.cfg
+ * jumbo-first = 1 in the game's own config turns them on. Off = ml997 order as
+ * before. The negative/overflow guards on jumbo-mb / jumbo-keep-mb and the
+ * 64 KB-aligned hole scan are always in (same result for valid values). */
+int ios_jumbo_first_on( void )
+{
+    static int v = -1;
+    if (v < 0) v = madeira_cfg_int( "jumbo-first", 0 ) == 1 ? 1 : 0;
+    return v;
+}
+#define IOS_JUMBO_ARENA_FLOOR 0x0200000000ull
+#define IOS_JUMBO_ARENA_MIN   0x080000000ull
+
+static void ios_jumbo_hole_consider( unsigned long long hole_lo, unsigned long long hole_hi,
+                                     unsigned long long *best, unsigned long long *best_lo,
+                                     unsigned long long *best_hi, unsigned long long *best_arena,
+                                     unsigned long long *other_arena )
+{
+    unsigned long long aligned_lo, aligned_hi, aligned_len, arena_lo, arena_len;
+
+    if (hole_hi <= hole_lo || hole_lo > ~0xffffull) return;
+    aligned_lo = (hole_lo + 0xffffull) & ~0xffffull;
+    aligned_hi = hole_hi & ~0xffffull;
+    if (aligned_hi <= aligned_lo) return;
+    aligned_len = aligned_hi - aligned_lo;
+
+    arena_lo = (aligned_lo < IOS_JUMBO_ARENA_FLOOR) ? IOS_JUMBO_ARENA_FLOOR : aligned_lo;
+    arena_len = (aligned_hi > arena_lo) ? (aligned_hi - arena_lo) : 0;
+
+    if (aligned_len > *best)
+    {
+        if (*best_arena > *other_arena) *other_arena = *best_arena;
+        *best = aligned_len;
+        *best_lo = aligned_lo;
+        *best_hi = aligned_hi;
+        *best_arena = arena_len;
+    }
+    else if (arena_len > *other_arena)
+    {
+        *other_arena = arena_len;
+    }
+}
+
 void ios_jumbo_holdback_init( void )
 {
     static int done;
+    long long jumbo_mb, keep_mb;
     unsigned long long want = 0, ceiling = 0;
-    mach_vm_address_t addr = 0, prev_end = 0, best_at = 0;
-    unsigned long long best = 0;
+    mach_vm_address_t addr = 0, prev_end = 0;
+    unsigned long long best = 0, best_lo = 0, best_hi = 0;
+    unsigned long long best_arena = 0, other_arena = 0;
     task_vm_info_data_t vmi;
     mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
     void *got;
@@ -2747,8 +2798,10 @@ void ios_jumbo_holdback_init( void )
     if (done) return;
     done = 1;
 
-    want = (size_t)(madeira_cfg_int( "jumbo-mb", 0 ) * 1024ll * 1024ll);   /* ml1095: madeira.cfg jumbo-mb = N */
-    if (!want) return;                       /* opt-in: absent or 0 => off */
+    jumbo_mb = madeira_cfg_int( "jumbo-mb", 0 );   /* ml1095: madeira.cfg jumbo-mb = N */
+    if (jumbo_mb <= 0) return;                     /* opt-in: absent, 0, or invalid negative => off */
+    if ((unsigned long long)jumbo_mb > ((unsigned long long)(~(size_t)0) >> 20)) return;
+    want = (unsigned long long)jumbo_mb << 20;
     if (ios_jumbo_hold_size)                 /* madeira-bcd: env.MADEIRA_RDR2_VA_HOLD's hold, from virtual_init */
     {
         dprintf( 2, "[jumbo-hold] jumbo-mb = %llu ignored: 0x%llx +%llu MB is already held (MADEIRA_RDR2_VA_HOLD)\n",
@@ -2758,7 +2811,9 @@ void ios_jumbo_holdback_init( void )
     }
 
     /* ml1029: the keep floor, same units. ml1095: madeira.cfg jumbo-keep-mb = N */
-    ios_jumbo_hold_keep = (size_t)(madeira_cfg_int( "jumbo-keep-mb", 0 ) * 1024ll * 1024ll);
+    keep_mb = madeira_cfg_int( "jumbo-keep-mb", 0 );
+    if (keep_mb > 0 && (unsigned long long)keep_mb <= ((unsigned long long)(~(size_t)0) >> 20))
+        ios_jumbo_hold_keep = (size_t)((unsigned long long)keep_mb << 20);
     if (ios_jumbo_hold_keep)
         dprintf( 2, "[jumbo-hold] ml1029 keep floor from jumbo-keep-mb: "
                     "%llu MB (the rest of the holdback may be carved off the top)\n",
@@ -2768,7 +2823,7 @@ void ios_jumbo_holdback_init( void )
         ceiling = (unsigned long long)vmi.max_address;
     if (!ceiling) ceiling = 0x1000000000ull;
 
-    /* largest free hole below the ceiling */
+    /* largest 64 KB-aligned free hole below the ceiling */
     while (addr < ceiling)
     {
         mach_vm_size_t size = 0;
@@ -2780,23 +2835,19 @@ void ios_jumbo_holdback_init( void )
                                     (vm_region_recurse_info_t)&info, &c2 ) != KERN_SUCCESS)
             break;
         if (addr >= ceiling) break;
-        if (addr > prev_end && (unsigned long long)(addr - prev_end) > best)
-        {
-            best = (unsigned long long)(addr - prev_end);
-            best_at = prev_end;
-        }
+        if (addr > prev_end)
+            ios_jumbo_hole_consider( (unsigned long long)prev_end, (unsigned long long)addr,
+                                     &best, &best_lo, &best_hi, &best_arena, &other_arena );
+        if (size == 0 || addr > ceiling - size) { prev_end = ceiling; break; }
         prev_end = addr + size;
         addr = prev_end;
     }
-    if (prev_end < ceiling && (unsigned long long)(ceiling - prev_end) > best)
-    {
-        best = (unsigned long long)(ceiling - prev_end);
-        best_at = prev_end;
-    }
+    if (prev_end < ceiling)
+        ios_jumbo_hole_consider( (unsigned long long)prev_end, ceiling,
+                                 &best, &best_lo, &best_hi, &best_arena, &other_arena );
 
     dprintf( 2, "[jumbo-hold] ml996 want=%llu MB; largest free hole 0x%llx +%llu MB "
-             "(ceiling 0x%llx)\n", want >> 20, (unsigned long long)best_at, best >> 20,
-             ceiling );
+             "(ceiling 0x%llx)\n", want >> 20, best_lo, best >> 20, ceiling );
     if (best < want)
     {
         dprintf( 2, "[jumbo-hold] ml996 NOT holding: the largest hole is smaller than the "
@@ -2804,17 +2855,30 @@ void ios_jumbo_holdback_init( void )
         return;
     }
 
-    /* place at the TOP of the hole: Wine's furniture and the PEB band grow from
-     * the bottom, so leaving the bottom free is what keeps them out of here. */
+    /* place at the TOP of the 64 KB-aligned sub-range [best_lo, best_hi): Wine's
+     * furniture and the PEB band grow from the bottom, and because best_hi and
+     * want are 64 KB-aligned with best_hi - best_lo >= want, [base, base + want)
+     * is guaranteed 64 KB-aligned and strictly inside the free hole. */
     {
-        uintptr_t base = (uintptr_t)(best_at + (best - want));
-        base &= ~(uintptr_t)0xffff;          /* 64K granule */
-        got = anon_mmap_tryfixed( (void *)base, (size_t)want, PROT_NONE, MAP_NORESERVE );
+        unsigned long long base = best_hi - want;
+        unsigned long long rem_lo = (best_lo < IOS_JUMBO_ARENA_FLOOR) ? IOS_JUMBO_ARENA_FLOOR : best_lo;
+        unsigned long long rem_arena = (base > rem_lo) ? (base - rem_lo) : 0;
+        unsigned long long arena_headroom = (rem_arena > other_arena) ? rem_arena : other_arena;
+
+        if (ios_jumbo_first_on() && arena_headroom < IOS_JUMBO_ARENA_MIN)   /* jumbo-first-1: only when the holdback runs before the arena */
+        {
+            dprintf( 2, "[jumbo-hold] ml996 NOT holding: %llu MB would leave at most %llu MB "
+                     "above 0x%llx for FEX's arena (need >= %llu MB)\n",
+                     want >> 20, arena_headroom >> 20, IOS_JUMBO_ARENA_FLOOR,
+                     IOS_JUMBO_ARENA_MIN >> 20 );
+            return;
+        }
+        got = anon_mmap_tryfixed( (void *)(uintptr_t)base, (size_t)want, PROT_NONE, MAP_NORESERVE );
         if (got == MAP_FAILED)
         {
             dprintf( 2, "[jumbo-hold] ml996 reserve of 0x%llx +%llu MB FAILED errno=%d -- not "
                      "overwriting anything; the guest reservation will fail as before\n",
-                     (unsigned long long)base, want >> 20, errno );
+                     base, want >> 20, errno );
             return;
         }
         ios_jumbo_hold_base = (uintptr_t)got;
@@ -9536,10 +9600,42 @@ int ios_small_map;
 uintptr_t ios_guest_band_lo = 0x7000000000ULL, ios_guest_band_hi = 0x8000000000ULL;      /* fault addresses */
 uintptr_t ios_guest_band_pc_lo = 0x7000000000ULL;                                         /* fault pcs */
 
+/* short-map-wow-slot (env.MADEIRA_SHORT_MAP_WOW_SLOT = 1 in a game's own config; off by default):
+ * on a map that ends at 0x7180000000 (454 GB) the only 4 GB-aligned guest-window slot is
+ * [0x7000000000, 0x7100000000), and the JIT pool's RW alias sat in it, so no 32-bit program could
+ * start (Isaac 215 log: "JIT pool: RX=0x148000000, RW=0x7000000000", "[wow-window] refused: map too
+ * small (5708 MB free VA ...)", "BOOT FAILED at stage 'guest-window-reserve'", Dock code 45). The app
+ * (StikJITHelper) then holds that slot PROT_NONE before the pool is made, maps the alias above it and
+ * publishes the hold's base here. 0 = no hold. */
+static int ios_short_map_hold_released;   /* given back at session start: the floor and pick go back to normal */
+static ULONG_PTR ios_short_map_wow_hold_base(void)
+{
+    static int done;
+    static ULONG_PTR base;
+
+    if (__atomic_load_n( &ios_short_map_hold_released, __ATOMIC_ACQUIRE )) return 0;
+    if (!__atomic_load_n( &done, __ATOMIC_ACQUIRE ))
+    {
+        const char *e = getenv( "WINE_IOS_SHORT_MAP_WOW_HOLD" );
+        ULONG_PTR b = (e && *e) ? (ULONG_PTR)strtoull( e, NULL, 16 ) : 0;
+        if (b != (ULONG_PTR)0x7000000000ULL) b = 0;   /* the only layout the app makes */
+        base = b;
+        __atomic_store_n( &done, 1, __ATOMIC_RELEASE );
+    }
+    return base;
+}
+
 /* The floor as on a 512 GB map (ios_wow_band uses it to detect a small map). */
 static inline ULONG_PTR ios_usable_va_floor_big(void)
 {
     size_t sz = ios_jit_pool_size_global;
+    /* short-map-wow-slot: the alias sits above the held slot; the furniture starts where it ends,
+     * not inside the slot (the Nov 17 review of short-map-rw-alias, item 1). */
+    if (sz && ios_short_map_wow_hold_base())
+    {
+        ULONG_PTR rw = (ULONG_PTR)ios_jit_rw_base_global;
+        if (rw >= (ULONG_PTR)0x7100000000ULL && rw + sz < (ULONG_PTR)0x7400000000ULL) return rw + sz;
+    }
     if (ios_sc_layout_mode == 2 && ios_sc2_rdr2) return (ULONG_PTR)0x7010000000ULL;   /* IOS_SC2_RDR2_FLOOR */
     if (ios_sc_layout_mode == 2) return (ULONG_PTR)0x7100000000ULL;   /* IOS_SC2_FLOOR */
     /* madeira-bcd pool-low: the RW reservation starts with region C's alias, so the
@@ -13208,6 +13304,18 @@ static ULONG_PTR ios_wow_window_pick( unsigned *guard_owned )
     ULONG_PTR floor, ceil;
     ULONG_PTR cand;
 
+    /* short-map-wow-slot: the slot made from the app's hold lies below the band's floor (the
+     * furniture starts above the alias), so the band walk would never reach it: offer it first. */
+    if (ios_short_map_wow_hold_base())
+    {
+        unsigned i;
+        for (i = 0; i < ios_wow_placeholder_count; i++)
+            if (!ios_wow_placeholders[i].adopted &&
+                ios_wow_placeholders[i].base == ios_short_map_wow_hold_base() &&
+                ios_wow_window_try( ios_wow_placeholders[i].base, guard_owned ))
+                return ios_wow_placeholders[i].base;
+    }
+
     ios_wow_band( &floor, &ceil );
     if (ceil <= floor || ceil - floor < IOS_WOW_WINDOW_SIZE) return 0;
 
@@ -13292,6 +13400,64 @@ static void ios_wow_reserve_placeholders( unsigned max )
     pthread_mutex_unlock( &ios_wow_mutex );
 }
 
+/* short-map-wow-slot: is [base, +4 GB) still the app's untouched PROT_NONE hold? */
+static int ios_short_map_hold_intact( ULONG_PTR base )
+{
+    mach_vm_address_t a = base;
+    mach_vm_size_t size = 0;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t obj = MACH_PORT_NULL;
+
+    if (mach_vm_region( mach_task_self(), &a, &size, VM_REGION_BASIC_INFO_64,
+                        (vm_region_info_t)&info, &cnt, &obj ) != KERN_SUCCESS) return 0;
+    return a == base && size >= IOS_WOW_WINDOW_SIZE && info.protection == VM_PROT_NONE;
+}
+
+/* short-map-wow-slot: turn the app's hold into this session's placeholder (want > 0), or give it
+ * back to the 64-bit side (want == 0: no 32-bit program is expected). Replaced in place, never
+ * unmapped, so nothing else can land in it between the two steps. Returns 1 when a placeholder
+ * was made. */
+static int ios_wow_short_map_hold_take( unsigned want )
+{
+    ULONG_PTR base = ios_short_map_wow_hold_base();
+
+    if (!base) return 0;
+    if (!ios_short_map_hold_intact( base ))
+    {
+        dprintf( 2, "[short-map-wow] the app's hold at %p is not an untouched 4 GB PROT_NONE range -- "
+                    "left alone, usual window rules\n", (void *)base );
+        return 0;
+    }
+    if (!want)
+    {
+        mach_vm_deallocate( mach_task_self(), base, IOS_WOW_WINDOW_SIZE );
+        __atomic_store_n( &ios_short_map_hold_released, 1, __ATOMIC_RELEASE );
+        dprintf( 2, "[short-map-wow] no 32-bit program expected: the held slot %p..%p goes back to the "
+                    "64-bit side\n", (void *)base, (void *)(base + IOS_WOW_WINDOW_SIZE) );
+        return 0;
+    }
+    pthread_mutex_lock( &ios_wow_mutex );
+    if (ios_wow_placeholder_count >= IOS_WOW_MAX_WINDOWS ||
+        anon_mmap_fixed( (void *)base, IOS_WOW_WINDOW_SIZE, PROT_NONE, MAP_NORESERVE ) == MAP_FAILED)
+    {
+        pthread_mutex_unlock( &ios_wow_mutex );
+        dprintf( 2, "[short-map-wow] could not take over the held slot %p (%s) -- usual window rules\n",
+                 (void *)base, strerror( errno ) );
+        return 0;
+    }
+    mmap_add_reserved_area( (void *)base, IOS_WOW_WINDOW_SIZE );
+    ios_wow_placeholders[ios_wow_placeholder_count].base        = base;
+    ios_wow_placeholders[ios_wow_placeholder_count].guard_owned = 0;   /* the guard is the window's top page */
+    ios_wow_placeholders[ios_wow_placeholder_count].adopted     = 0;
+    ios_wow_placeholder_count++;
+    pthread_mutex_unlock( &ios_wow_mutex );
+    dprintf( 2, "[short-map-wow] placeholder reserved B=%p..%p from the app's hold (JIT RW alias at %p); "
+                "the free-VA rule is not applied to it (env.MADEIRA_SHORT_MAP_WOW_SLOT = 0 turns this off)\n",
+             (void *)base, (void *)(base + IOS_WOW_WINDOW_SIZE), ios_jit_rw_base_global );
+    return 1;
+}
+
 /***********************************************************************
  *           ios_wow_session_start
  *
@@ -13333,11 +13499,18 @@ static void ios_wow_session_start(void)
         dprintf( 2, "[wow-window] MADEIRA_WOW_HOLD_WINDOWS=%s: holding %u guest-window placeholder%s for a 32-bit "
                     "program this session starts later\n", hold, want, want == 1 ? "" : "s" );
     }
-    else return;
+    else
+    {
+        ios_wow_short_map_hold_take( 0 );   /* short-map-wow-slot: give an unneeded hold back */
+        return;
+    }
 
     ios_wow_session_arm();
-    if (!ios_wow_map_allows_window()) return;
-    ios_wow_reserve_placeholders( want );
+    if (!ios_wow_short_map_hold_take( want ))
+    {
+        if (!ios_wow_map_allows_window()) return;
+        ios_wow_reserve_placeholders( want );
+    }
 
     /* the held placeholders go only to the game's own 32-bit programs (see ios_wow_hold_for) */
     if (hold_n && !ios_main_image_i386 && ios_wow_env_ulong( "MADEIRA_WOW_PLACEHOLDERS", 0 ) != 1)

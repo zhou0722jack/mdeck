@@ -198,6 +198,26 @@ with tempfile.TemporaryDirectory() as tmp:
     start = drives.index('private static func validate(')
     end = drives.index('\n    private func save(', start)
     validate = drives[start:end].replace('private static func', 'static func', 1)
+    deep = drives[drives.index('    private static let copyWords:'):drives.index('    /// Adds ', drives.index('    private static let copyWords:'))]
+    validate += """
+    static func nativeURL(_ relative: String) throws -> URL { URL(fileURLWithPath: relative) }
+    """ + deep.replace('nonisolated private static func deepSearch', 'static func deepSearch').replace('nativeURL("External/', 'nativeURL("')
+    assert 'cached: cached && !write' in drives
+    assert 'Self.verifiedAt.removeAll()' in drives and 'guard generation == mountGeneration' in drives
+    # A nested library, a backup, an outside link and an incomplete library.
+    main = main.replace('exit(failures == 0 ? 0 : 1)', r"""
+let disk = tmp.appendingPathComponent("probe-disk")
+for name in ["Second/SteamLib", "backup/SteamLib", "Partial", "Outside"] {
+    let base = disk.appendingPathComponent(name + "/steamapps")
+    try fm.createDirectory(at: base.appendingPathComponent("common"), withIntermediateDirectories: true)
+    if name != "Partial" { try Data().write(to: base.appendingPathComponent("appmanifest_111.acf")) }
+}
+try fm.moveItem(at: disk.appendingPathComponent("Outside"), to: tmp.appendingPathComponent("outsideLibrary"))
+try fm.createSymbolicLink(at: disk.appendingPathComponent("Linked"), withDestinationURL: tmp.appendingPathComponent("outsideLibrary"))
+let nested = RegistrationFixture.deepSearch(name: disk.path, previous: [])
+check(nested?.libraries == ["Second/SteamLib/steamapps"], "two-level library scan excludes copies, symlinks and empty folders")
+exit(failures == 0 ? 0 : 1)
+""")
     source.write_text('import Foundation\n' + folder + '\nenum RegistrationFixture {\n' + validate + '\n}\n' + main)
     executable = Path(tmp) / 'check'
     subprocess.run([swiftc, '-swift-version', '5', '-sanitize=address', str(source),

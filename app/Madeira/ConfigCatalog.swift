@@ -30,9 +30,10 @@ struct ConfigOption: Identifiable {
     // Preserve imported keys even for 215 screens, tester controls and upload services
     // which are absent from DroidDeck. Do not suggest that editing them activates a service.
     var compatibilityOnly: Bool {
+        if ["env.MADEIRA_AUTO_FIX_LOG_RULES", "env.MADEIRA_AUTO_FIX_TWICE", "env.MADEIRA_AUTO_FIX_SELF"].contains(key) { return false }
         if key.hasPrefix("env.MADEIRA_GET_HELP") || key.hasPrefix("env.MADEIRA_AUTO_FIX_") { return true }
         if ["env.MADEIRA_ONBOARDING", "env.MADEIRA_ONBOARDING_TRANSLATE", "env.MADEIRA_FLUX_LOOK",
-            "env.MADEIRA_CONTROLLERS_TAB", "env.MADEIRA_GRID_LIBRARY", "env.MADEIRA_PRESS_TO_PLAY",
+            "env.MADEIRA_GRID_LIBRARY", "env.MADEIRA_PRESS_TO_PLAY",
             "env.MADEIRA_LOG_OUTBOX", "env.MADEIRA_GAME_PAGE_FIX", "env.MADEIRA_AUTO_TEST"].contains(key) { return true }
         let absent = ["GetHelpView", "PadHighlight", "NewLook", "FluxLook", "AutoTest", "LogsView", "VersionLine", "AutoTune"]
         return !sources.isEmpty && sources.allSatisfy { path in absent.contains { path == "app/Madeira/" + $0 + ".swift" } }
@@ -95,6 +96,14 @@ struct AllSettingsView: View {
                             .font(.footnote).foregroundStyle(.secondary)
                         if changed {
                             Text("Restart Madeira (close it from the app switcher) for changes to apply.").font(.footnote).foregroundStyle(.orange)
+                        }
+                    }
+                    if values["env.MADEIRA_CONTROLLERS_TAB"] == "1" && search.isEmpty {
+                        NavigationLink {
+                            Form { ControllersSettingsPage() }
+                                .navigationTitle("Controllers")
+                        } label: {
+                            Label("Controllers", systemImage: "gamecontroller")
                         }
                     }
                     ForEach(ConfigCatalog.categories, id: \.self) { category in

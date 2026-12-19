@@ -138,7 +138,7 @@ struct ControlLayout {
 
 /// The server's community layouts (Get Help server, /layouts/...).
 enum CommunityLayouts {
-    static var enabled: Bool { MadeiraConfig.flag("MADEIRA_LAYOUT_SHARE", fallback: false) }
+    static var enabled: Bool { ControllersTab.layoutShareOn }
     static var server: URL? {
         guard let value = Bundle.main.infoDictionary?["MadeiraLayoutsURL"] as? String,
               let url = URL(string: value), url.scheme == "https", url.host != nil,

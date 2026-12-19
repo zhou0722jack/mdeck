@@ -47,3 +47,11 @@ Note: former local patches `0001-d3d9-index-range-per-draw.patch` and
 
 A patch must apply on the current `dxmt` pin. When the pin moves, rebase the
 patches onto it (or drop a patch the new pin already covers).
+
+## Madeira 216
+
+- 0030 accepts the current virtual desktop mode for D3D9 fullscreen when requested.
+- 0031 integrates the 216 occlusion and event query changes with 0027. A pending
+  event with a known chunk uses one bounded wait policy when selected. Other
+  queries retain the existing backoff. The CS2 Map diagnostics remain in place.
+- 0032 bounds the linear texture upload by the destination row length on opt-in.

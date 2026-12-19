@@ -25,6 +25,8 @@ final class ExternalDrives: ObservableObject {
     @Published private(set) var folders: [ExternalFolder] = []
     /// Folders opened this launch, by id, with the path they resolved to.
     @Published private(set) var mounted: [UUID: URL] = [:]
+    /// The note shown after adding a folder where no Steam library was found.
+    @Published var steamNote: String?
 
     private static var store: URL { LibraryModel.documents.appendingPathComponent("madeira-external.json") }
     static var linkRoot: URL { MadeiraDock.drive.appendingPathComponent("External", isDirectory: true) }
@@ -38,6 +40,16 @@ final class ExternalDrives: ObservableObject {
     private static var installTarget: String?
     private static var installMissing: String?
     private static var opened: [String: (root: URL, identity: String?)] = [:]
+    /// When each opened root last passed validateRoot (a directory read and a
+    /// marker-file read on the drive). A drive busy with a download can take
+    /// seconds to answer, and the Steam cloud check asked on the main thread
+    /// (iOS killed Madeira for that, 0x8BADF00D, Nov 17). Only callers that pass
+    /// `cached: true` (read-only Steam cloud lookups) reuse a pass, for 30 s.
+    /// Off with `env.MADEIRA_EXTERNAL_VERIFY_CACHE = 0`.
+    private static var verifiedAt: [String: Date] = [:]
+    private static let verifyCacheSeconds: TimeInterval = 30
+    private static var mountGeneration: UInt64 = 0
+    private var pendingMount = UUID()
     private var loadFailure: Error?
     static var steamLibraries: [String] { lock.lock(); defer { lock.unlock() }; return libraries }
     /// The library Madeira's Steam downloads go to, or nil for drive_c's own.
@@ -82,14 +94,35 @@ final class ExternalDrives: ObservableObject {
         let next = Dictionary(uniqueKeysWithValues: folders.compactMap { folder in
             mounted[folder.id].map { (folder.name, (root: $0, identity: folder.libraryID)) }
         })
-        Self.lock.lock(); Self.opened = next; Self.lock.unlock()
+        Self.lock.lock()
+        Self.opened = next
+        Self.verifiedAt.removeAll()
+        Self.mountGeneration &+= 1
+        Self.lock.unlock()
     }
 
-    static func externalRoot(for relative: String) throws -> (root: URL, identity: String?)? {
+    static func externalRoot(for relative: String, cached: Bool = false) throws -> (root: URL, identity: String?)? {
         guard let name = driveName(library: relative) else { return nil }
-        lock.lock(); let folder = opened[name]; lock.unlock()
-        guard let folder else { throw ExternalStorageError.unavailable }
-        try validateRoot(folder.root, identity: folder.identity)
+        let allowReuse = cached && MadeiraConfig.flag("MADEIRA_EXTERNAL_VERIFY_CACHE")
+        lock.lock()
+        let record = opened[name], generation = mountGeneration
+        let lastCheck = verifiedAt[name]
+        lock.unlock()
+        guard let folder = record else { throw ExternalStorageError.unavailable }
+        if allowReuse, let lastCheck {
+            let age = Date().timeIntervalSince(lastCheck)
+            if age >= 0 && age < verifyCacheSeconds { return folder }
+        }
+        do { try validateRoot(folder.root, identity: folder.identity) }
+        catch {
+            lock.lock()
+            if generation == mountGeneration { verifiedAt[name] = nil }
+            lock.unlock()
+            throw error
+        }
+        lock.lock(); defer { lock.unlock() }
+        guard generation == mountGeneration else { throw ExternalStorageError.unavailable }
+        if allowReuse { verifiedAt[name] = Date() }
         return folder
     }
 
@@ -110,9 +143,9 @@ final class ExternalDrives: ObservableObject {
         if let identity { try ExternalStorageIdentity.verify(identity, root: root, useStat: useStat) }
     }
 
-    static func nativeURL(_ relative: String, write: Bool = false) throws -> URL {
+    static func nativeURL(_ relative: String, write: Bool = false, cached: Bool = false) throws -> URL {
         _ = try ExternalStoragePath.components(relative)
-        guard let external = try externalRoot(for: relative) else { return MadeiraDock.drive.appendingPathComponent(relative) }
+        guard let external = try externalRoot(for: relative, cached: cached && !write) else { return MadeiraDock.drive.appendingPathComponent(relative) }
         if write, try external.root.resourceValues(forKeys: [.volumeIsReadOnlyKey]).volumeIsReadOnly == true {
             throw CocoaError(.fileWriteVolumeReadOnly)
         }
@@ -122,7 +155,55 @@ final class ExternalDrives: ObservableObject {
 
     /// Opens every saved folder and refreshes the links. Safe to call again; it
     /// must run before the wineserver starts for Windows to list the drives.
+    /// Resolve security-scoped bookmarks on a worker at app entry. Starting Wine
+    /// still calls mountAll synchronously and invalidates any pending result.
+    @MainActor func mountAllAtLaunch() {
+        guard MadeiraConfig.flag("MADEIRA_EXTERNAL_LAUNCH_ASYNC") else { mountAll(); return }
+        guard !folders.isEmpty, loadFailure == nil, wine_process_is_running() == 0 else { return }
+        let token = UUID()
+        pendingMount = token
+        let pending = folders.filter { mounted[$0.id] == nil }
+        Task { @MainActor in
+            for folder in pending {
+                guard token == pendingMount else { return }
+                let result = await Task.detached(priority: .utility) { () -> (URL, Data?)? in
+                    var stale = false
+                    guard let url = try? URL(resolvingBookmarkData: folder.bookmark, bookmarkDataIsStale: &stale),
+                          url.startAccessingSecurityScopedResource() else { return nil }
+                    do {
+                        try Self.validateRoot(url, identity: folder.libraryID)
+                        return (url, stale ? try url.bookmarkData() : nil)
+                    } catch {
+                        url.stopAccessingSecurityScopedResource()
+                        return nil
+                    }
+                }.value
+                guard token == pendingMount, wine_process_is_running() == 0, mounted[folder.id] == nil,
+                      let index = folders.firstIndex(where: { $0.id == folder.id && $0.bookmark == folder.bookmark }) else {
+                    result?.0.stopAccessingSecurityScopedResource()
+                    continue
+                }
+                guard let (url, updated) = result else { unlink(folder); continue }
+                do {
+                    try link(folder, to: url, owned: true)
+                    mounted[folder.id] = url
+                    if let updated {
+                        var next = folders
+                        next[index].bookmark = updated
+                        do { try save(next) } catch { LogStore.shared.log("[external] could not refresh bookmark") }
+                    }
+                    publishOpened()
+                } catch { url.stopAccessingSecurityScopedResource() }
+            }
+            guard token == pendingMount, wine_process_is_running() == 0 else { return }
+            refreshSteam()
+            SteamOwnedLibrary.shared.externalStorageReconnected()
+            SteamGamesModel.shared.refresh()
+        }
+    }
+
     @MainActor func mountAll() {
+        pendingMount = UUID()
         guard loadFailure == nil, wine_process_is_running() == 0 else { return }
         let fm = FileManager.default
         try? fm.createDirectory(at: Self.linkRoot, withIntermediateDirectories: true)
@@ -131,6 +212,7 @@ final class ExternalDrives: ObservableObject {
         for i in folders.indices {
             let folder = folders[i]
             if let root = mounted[folder.id], (try? Self.validateRoot(root, identity: folder.libraryID)) != nil { continue }
+            deepCache[folder.id] = nil
             mounted.removeValue(forKey: folder.id)?.stopAccessingSecurityScopedResource()
             do {
                 var stale = false
@@ -159,10 +241,13 @@ final class ExternalDrives: ObservableObject {
     func refreshSteam() {
         let fm = FileManager.default
         var found: [String] = [], target: String?, missing: String?
+        var deepOnes: Set<String> = []          // libraries from the two-level search: kept out of the log loop below (no disk read)
+        loadDeepCacheOnce()
         for folder in folders {
             if folder.steamInstalls == true { target = "External/\(folder.name)/SteamLibrary/steamapps" }
             guard mounted[folder.id] != nil, Self.isConnected(folder.name) else {
                 if folder.steamInstalls == true { missing = folder.name }
+                deepCache[folder.id] = nil          // a drive that is not here has no libraries to keep
                 continue
             }
             if folder.steamInstalls == true {
@@ -179,9 +264,31 @@ final class ExternalDrives: ObservableObject {
                     found.append("External/\(folder.name)/" + apps)
                 }
             }
+            // The folder holds none of the usual libraries: a search one and two folders down for a real "steamapps"
+            // (a drive added from its root, or from a folder above Steam's) runs OFF the main thread; this pass only reads its
+            // kept result. env.MADEIRA_EXTERNAL_DEEP_SEARCH = 0 turns the search and its alert off.
+            // It runs for every folder (a library Madeira made itself, SteamLibrary, must not hide the others), and its result
+            // is kept until a newer successful search replaces it, so a refresh in between never drops those games.
+            if Self.deepSearchOn {
+                let cached = deepCache[folder.id]
+                if cached.map({ Date().timeIntervalSince($0.at) > Self.deepRecheckAfter }) ?? true { startDeepSearch(folder) }
+                let usual = found.filter { $0.hasPrefix("External/\(folder.name)/") }
+                for path in cached?.libraries ?? [] {
+                    let full = "External/\(folder.name)/" + path
+                    // Not one the usual places already gave, and not inside one of them.
+                    if usual.contains(where: { $0.caseInsensitiveCompare(full) == .orderedSame }) { continue }
+                    // A usual library at the folder's top (External/<name>/steamapps) is the one pair already allowed beside others.
+                    let rootDir = "External/\(folder.name)/".lowercased()
+                    if usual.contains(where: { u in
+                        let dir = String(u.dropLast("steamapps".count)).lowercased()
+                        return dir != rootDir && full.lowercased().hasPrefix(dir)
+                    }) { continue }
+                    found.append(full); deepOnes.insert(full)
+                }
+            }
         }
         // What each drive library holds, to tell a moved game's state from the log.
-        for library in found {
+        for library in found where !deepOnes.contains(library) {
             let apps = MadeiraDock.drive.appendingPathComponent(library)
             let records = ((try? fm.contentsOfDirectory(atPath: apps.path)) ?? []).filter { $0.hasPrefix("appmanifest_") }
             let folders = (try? fm.contentsOfDirectory(atPath: apps.appendingPathComponent("common").path)) ?? []
@@ -192,20 +299,198 @@ final class ExternalDrives: ObservableObject {
         LogStore.shared.log("[external] steam libraries=\(found.count) install=\(target ?? "drive_c")")
     }
 
-    /// Adds `C:\<folder>` entries for the libraries Valve's client does not list yet.
+    // MARK: Two-level Steam library search (off the main thread)
+
+    static var deepSearchOn: Bool { MadeiraConfig.flag("MADEIRA_EXTERNAL_DEEP_SEARCH", fallback: true) }
+    /// A search result is re-made (off the main thread, which also drops a library that went away) when it is older than this.
+    private static let deepRecheckAfter: TimeInterval = 20
+    /// Result of the last successful search per folder (libraries relative to the folder; empty = looked, found none).
+    /// A failed read never replaces it (a drive that is busy for a moment must not make its games vanish); it is dropped
+    /// when the folder is removed or unmounted.
+    private var deepCache: [UUID: (libraries: [String], at: Date)] = [:]
+    private var deepRunning: Set<UUID> = []
+    /// Folders just added whose "no Steam games" note has not been decided yet, and the ones already told (once each).
+    private var notePending: Set<UUID> = []
+    private var noteGiven: Set<UUID> = []
+
+    /// The last search results are kept in UserDefaults (no drive read), so the first scan after a launch already lists those
+    /// libraries; they count as old, so a new search starts at once and replaces them.
+    private static let deepKey = "madeiraExternalDeepLibraries.v1"
+    private var deepLoaded = false
+    private func loadDeepCacheOnce() {
+        guard !deepLoaded else { return }
+        deepLoaded = true
+        guard let stored = UserDefaults.standard.dictionary(forKey: Self.deepKey) as? [String: [String]] else { return }
+        for (key, libraries) in stored {
+            guard let id = UUID(uuidString: key), folders.contains(where: { $0.id == id }) else { continue }
+            let valid = libraries.filter { path in
+                guard let parts = try? ExternalStoragePath.components(path) else { return false }
+                return (2...3).contains(parts.count) && parts.last == "steamapps" && parts.joined(separator: "/") == path
+            }
+            deepCache[id] = (valid, .distantPast)
+        }
+    }
+    private func saveDeepCache() {
+        var stored: [String: [String]] = [:]
+        for (id, value) in deepCache where !value.libraries.isEmpty { stored[id.uuidString] = value.libraries }
+        UserDefaults.standard.set(stored, forKey: Self.deepKey)
+    }
+
+    private func startDeepSearch(_ folder: ExternalFolder) {
+        guard !deepRunning.contains(folder.id) else { return }
+        deepRunning.insert(folder.id)
+        let id = folder.id, name = folder.name
+        let previous = deepCache[id]?.libraries ?? []
+        let mount = pendingMount
+        Task { @MainActor [weak self] in
+            let result = await Task.detached(priority: .utility) {
+                Self.deepSearch(name: name, previous: previous)
+            }.value
+            guard let self else { return }
+            guard self.pendingMount == mount else {
+                self.deepRunning.remove(id)
+                if let current = self.folders.first(where: { $0.id == id }), self.mounted[id] != nil {
+                    self.startDeepSearch(current)
+                }
+                return
+            }
+            self.finishDeepSearch(id: id, name: name, result: result)
+        }
+    }
+
+    @MainActor private func finishDeepSearch(id: UUID, name: String, result: (libraries: [String], checked: Int, failed: Int)?) {
+        deepRunning.remove(id)
+        let decide = notePending.remove(id) != nil          // the note is decided once, by the first search that ends
+        guard folders.contains(where: { $0.id == id && $0.name == name }), mounted[id] != nil else { deepCache[id] = nil; return }
+        guard let result else {
+            // The drive could not be read at all: the last good result stays, and nothing is searched again before the next refresh.
+            LogStore.shared.log("[external] \(name): the two-level search could not read the drive; the last result is kept")
+            return
+        }
+        var libraries = result.libraries
+        if result.failed > 0 {
+            // Some folders could not be read: keep what was known before, so a library in one of them is not lost.
+            for old in deepCache[id]?.libraries ?? [] where !libraries.contains(old) { libraries.append(old) }
+        }
+        let before = deepCache[id]?.libraries
+        deepCache[id] = (libraries, Date())
+        saveDeepCache()
+        if before != libraries {
+            LogStore.shared.log("[external] \(name): two-level search for 'steamapps' looked in \(result.checked) places (\(result.failed) unreadable), found \(libraries.isEmpty ? "none" : libraries.joined(separator: ", "))")
+            refreshSteam()
+            SteamGamesModel.shared.refresh()
+        }
+        guard decide, libraries.isEmpty, result.failed == 0, !noteGiven.contains(id) else { return }
+        // After the picker and the Find games sheet have closed: an alert shown now can be dropped. Re-checked then.
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            guard Self.deepSearchOn, !self.noteGiven.contains(id),
+                  let folder = self.folders.first(where: { $0.id == id }), self.mounted[id] != nil,
+                  let cached = self.deepCache[id], cached.libraries.isEmpty,
+                  !Self.steamLibraries.contains(where: { $0.hasPrefix("External/\(folder.name)/") }) else { return }
+            self.noteGiven.insert(id)
+            self.steamNote = LF("No Steam games found in '%@'. If your Steam games are on this drive, remove it and add the folder that contains 'steamapps'.", folder.name)
+        }
+    }
+
+    /// Words in a folder name that mark a copy rather than a live library.
+    private static let copyWords: Set<String> = ["backup", "backups", "bak", "old", "copy", "trash", "recycle", "archive", "archived"]
+    private static func looksLikeCopy(_ name: String) -> Bool {
+        name.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).contains { copyWords.contains(String($0)) }
+    }
+    /// Folders no library is looked for in (hidden, the recycle bin, system folders).
+    private static func skipped(_ name: String) -> Bool {
+        name.hasPrefix(".") || name.hasPrefix("$") || name.contains(":") || ["system volume information", "lost+found", "found.000", "common", "recovery"].contains(name.lowercased())
+    }
+
+    /// The libraries one and two folders below External/<name>, or nil when the folder itself cannot be read; a folder below that
+    /// cannot be read is skipped and counted in `failed`. Disk reads: off the main thread only.
+    /// A library is a plain Steam one: a folder called steamapps that holds a "common" folder and an appmanifest_*.acf, in a path
+    /// whose names do not say backup/old/copy/trash. Never a library and one inside it. No cap on how many folders are looked at.
+    nonisolated private static func deepSearch(name: String, previous: [String]) -> (libraries: [String], checked: Int, failed: Int)? {
+        let fm = FileManager.default
+        guard let root = try? nativeURL("External/\(name)"), let top = try? fm.contentsOfDirectory(atPath: root.path) else { return nil }
+        func folderNames(_ url: URL) -> [String]? {
+            guard let names = try? fm.contentsOfDirectory(atPath: url.path) else { return nil }
+            return names.sorted().filter { child in
+                var isDir: ObjCBool = false
+                guard !skipped(child), let safe = try? ExternalStoragePath.native(child, root: url) else { return false }
+                return fm.fileExists(atPath: safe.path, isDirectory: &isDir) && isDir.boolValue
+            }
+        }
+        var libraries: [String] = [], checked = 0, failed = 0
+        for first in top.sorted() where !skipped(first) {
+            var isDir: ObjCBool = false
+            guard let firstURL = try? ExternalStoragePath.native(first, root: root),
+                  fm.fileExists(atPath: firstURL.path, isDirectory: &isDir), isDir.boolValue else { continue }
+            let seconds: [String] = folderNames(firstURL) ?? { failed += 1; return [] }()
+            for path in [first + "/steamapps"] + seconds.map({ first + "/" + $0 + "/steamapps" }) {
+                checked += 1
+                if path.split(separator: "/").contains(where: { looksLikeCopy(String($0)) }) { continue }
+                guard let url = try? ExternalStoragePath.native(path, root: root),
+                      let commonURL = try? ExternalStoragePath.native(path + "/common", root: root) else { continue }
+                var apps: ObjCBool = false
+                guard fm.fileExists(atPath: url.path, isDirectory: &apps), apps.boolValue else { continue }
+                guard let inside = try? fm.contentsOfDirectory(atPath: url.path) else { failed += 1; continue }
+                var common: ObjCBool = false
+                guard inside.contains(where: { $0.hasPrefix("appmanifest_") && $0.hasSuffix(".acf") }),
+                      fm.fileExists(atPath: commonURL.path, isDirectory: &common), common.boolValue else { continue }
+                if libraries.contains(where: { path.hasPrefix($0.dropLast("steamapps".count)) }) { continue }
+                libraries.append(path)
+            }
+        }
+        // A library found last time and not now: it is dropped only when it is really gone. A stat that failed for another
+        // reason (the drive hiccuped) counts as unreadable, which keeps it.
+        for old in previous where !libraries.contains(old) {
+            guard let oldURL = try? ExternalStoragePath.native(old, root: root) else { continue }
+            do { _ = try fm.attributesOfItem(atPath: oldURL.path) }
+            catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError { continue }
+            catch { failed += 1 }
+        }
+        return (libraries, checked, failed)
+    }
+
+    /// Adds `C:\<folder>` entries for the libraries Valve's client does not list yet, and
+    /// drops a leftover External entry above one of them (ExternalSteamLibraries.staleParents).
+    /// Both of the client's libraryfolders.vdf files are written: config/ is the one Valve's
+    /// client reads, steamapps/ its copy (the same pair Big Picture's ml2230 writes).
     private static func listInSteamClient(_ relative: [String]) {
         guard !relative.isEmpty else { return }
-        let vdf = MadeiraDock.drive.appendingPathComponent(SteamRuntimeFiles.relativeRoot + "/steamapps/libraryfolders.vdf")
-        do {
-            let existing: Data?
-            do { existing = try Data(contentsOf: vdf) }
-            catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError { existing = nil }
-            let paths = [SteamRuntimeFiles.relativeRoot] + relative
-            let data = try ExternalSteamLibraries.add(paths: paths, to: existing)
-            guard data != existing else { return }
-            try FileManager.default.createDirectory(at: vdf.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try data.write(to: vdf, options: .atomic)
-        } catch { LogStore.shared.log("[external] Steam library metadata was kept: \(error.localizedDescription)") }
+        let paths = [SteamRuntimeFiles.relativeRoot] + relative
+        // DJMAX RESPECT V (Sentry Nov 16, 0.2.26): a drive held a library at its top (SteamLibrary_Win) and Madeira's
+        // own one inside it (SteamLibrary_Win/SteamLibrary); both were written, but Valve's client later listed only the
+        // top one and the game in the inner one stopped with code 41. Log such pairs so the next report shows whether
+        // the client dropped the inner library (cause not proven).
+        // env.MADEIRA_EXTERNAL_NESTED_LOG = 0 turns the line off.
+        for outer in relative where MadeiraConfig.flag("MADEIRA_EXTERNAL_NESTED_LOG", fallback: true) {
+            for inner in relative where inner.hasPrefix(outer + "/") {
+                LogStore.shared.log("[external] nested libraries: C:\\\(outer.replacingOccurrences(of: "/", with: "\\")) holds C:\\\(inner.replacingOccurrences(of: "/", with: "\\")); both are listed in libraryfolders.vdf")
+            }
+        }
+        // Drive libraries: a leftover entry above a drive's Steam library (C:\External\steam
+        // when the games are in C:\External\steam\SteamLibrary) is removed from Steam's
+        // libraryfolders.vdf, so Valve's client lists the real library and Dock does not stop
+        // with code 41. 0 keeps every entry.
+        let prune = MadeiraConfig.flag("MADEIRA_EXTERNAL_PRUNE_PARENT_LIBRARIES", fallback: true)
+        // Drive libraries: Madeira also lists them in Steam's config/libraryfolders.vdf (the
+        // file Valve's client reads), when it exists, beside steamapps/libraryfolders.vdf.
+        // 0 writes steamapps/ only.
+        let subfolders = MadeiraConfig.flag("MADEIRA_EXTERNAL_STEAM_CONFIG_VDF", fallback: true) ? ["config", "steamapps"] : ["steamapps"]
+        for sub in subfolders {
+            let vdf = MadeiraDock.drive.appendingPathComponent(SteamRuntimeFiles.relativeRoot + "/" + sub + "/libraryfolders.vdf")
+            do {
+                let existing: Data?
+                do { existing = try Data(contentsOf: vdf) }
+                catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError { existing = nil }
+                // config/ is Valve's own: only an existing one is updated, never created.
+                if sub == "config" && existing == nil { continue }
+                let data = try ExternalSteamLibraries.add(paths: paths, to: existing, pruneParents: prune)
+                guard data != existing else { continue }
+                try FileManager.default.createDirectory(at: vdf.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try data.write(to: vdf, options: .atomic)
+                LogStore.shared.log("[external] \(sub)/libraryfolders.vdf updated (libraries=\(relative.count) prune=\(prune ? 1 : 0))")
+            } catch { LogStore.shared.log("[external] Steam \(sub) library metadata was kept: \(error.localizedDescription)") }
+        }
     }
 
     /// "External/<name>/..." -> "<name>", or nil for drive_c.
@@ -218,14 +503,19 @@ final class ExternalDrives: ObservableObject {
     }
     /// Places a Steam game can be installed or moved to: this device's own
     /// library and <folder>/SteamLibrary on each connected drive.
-    static let thisDevice = "This iPhone"
+    static let thisDevice: String = {
+        var system = utsname()
+        uname(&system)
+        let model = withUnsafeBytes(of: &system.machine) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        return L(MadeiraConfig.flag("MADEIRA_THIS_DEVICE_NAME") && model.hasPrefix("iPad") ? "This iPad" : "This iPhone")
+    }()
     var steamTargets: [(name: String, library: String)] {
-        [("This iPhone", SteamInstallPaths.libraryRelative)] + folders.filter { mounted[$0.id] != nil }
+        [(ExternalDrives.thisDevice, SteamInstallPaths.libraryRelative)] + folders.filter { mounted[$0.id] != nil }
             .map { ($0.name, "External/\($0.name)/SteamLibrary/steamapps") }
     }
     /// Places a non-Steam game can be moved to: drive_c/Games, or <folder>/Games.
     var gameTargets: [(name: String, root: String)] {
-        [("This iPhone", "Games")] + folders.filter { mounted[$0.id] != nil }.map { ($0.name, "External/\($0.name)/Games") }
+        [(ExternalDrives.thisDevice, "Games")] + folders.filter { mounted[$0.id] != nil }.map { ($0.name, "External/\($0.name)/Games") }
     }
 
     /// Sends Madeira's Steam downloads to this folder (nil: back to drive_c).
@@ -238,6 +528,7 @@ final class ExternalDrives: ObservableObject {
 
     /// Adds a folder picked with the folder picker and links it right away.
     func add(_ url: URL) throws {
+        steamNote = nil
         if let loadFailure { throw loadFailure }
         guard wine_process_is_running() == 0 else { throw LibraryError.message(L("Close the running game before adding a drive.")) }
         guard url.startAccessingSecurityScopedResource() else { throw LibraryError.message(L("Madeira could not open that folder.")) }
@@ -270,6 +561,8 @@ final class ExternalDrives: ObservableObject {
             mounted[folder.id] = url
         } catch { url.stopAccessingSecurityScopedResource(); throw error }
         publishOpened()
+        // The two-level search (off the main thread) decides, when it ends, whether this folder gets a "no Steam games" note.
+        if Self.deepSearchOn { notePending.insert(folder.id) }
         refreshSteam()
         LogStore.shared.log("[external] added \(letter.uppercased()): \(name) -> \(url.path)")
     }
@@ -292,6 +585,7 @@ final class ExternalDrives: ObservableObject {
         }
         unlink(folder)
         mounted.removeValue(forKey: id)?.stopAccessingSecurityScopedResource()
+        deepCache[id] = nil; notePending.remove(id); saveDeepCache()
         publishOpened()
         refreshSteam()
         Task { @MainActor in SteamGamesModel.shared.refresh() }
@@ -458,11 +752,14 @@ struct ExternalDrivesSection: View {
                 }
             }
             Button("Add drive or folder") { picking = true }
+            if let note = drives.steamNote {
+                Text(note).font(.footnote).foregroundStyle(.secondary)
+            }
             if !drives.folders.isEmpty {
                 Picker("Install Steam games on", selection: Binding(
                     get: { drives.folders.first { $0.steamInstalls == true }?.id },
                     set: { drives.setSteamInstalls($0) })) {
-                    Text("This iPhone").tag(UUID?.none)
+                    Text(ExternalDrives.thisDevice).tag(UUID?.none)
                     ForEach(drives.folders) { Text($0.name).tag(UUID?.some($0.id)) }
                 }
             }

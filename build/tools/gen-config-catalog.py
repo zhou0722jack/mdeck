@@ -2170,7 +2170,7 @@ def scan():
         out = subprocess.run(["git", "-C", base, "ls-files", "--"] + dirs,
                              capture_output=True, text=True).stdout.split()
         for rel in out:
-            path = os.path.normpath(os.path.join(repo, rel))
+            path = os.path.normpath(os.path.join(repo, rel)).replace(os.sep, "/")
             if not path.endswith(EXT) or any(s in path for s in SKIP):
                 continue
             try:
@@ -2288,7 +2288,8 @@ def main():
             return 1
         print("ConfigCatalog.generated.swift is current")
         return 0
-    open(OUT, "w").write(text)
+    with open(OUT, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
     print(f"wrote {OUT}")
     return 0
 

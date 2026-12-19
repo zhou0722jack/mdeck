@@ -2772,6 +2772,286 @@
         "build/ntdll-unix/virtual_ios.c"
       ],
       "choices": []
+    },
+    "env.MADEIRA_AUTO_TUNE": {
+      "key": "env.MADEIRA_AUTO_TUNE",
+      "title": "Local compatibility suggestions",
+      "category": "App & front end",
+      "note": "Check failed runs on this device. Review suggestions in the game’s advanced settings.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/LocalAutoTune.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_AUTO_FIX_SELF": {
+      "key": "env.MADEIRA_AUTO_FIX_SELF",
+      "title": "Try verified fixes automatically",
+      "category": "App & front end",
+      "note": "Allow a local trial for a known problem. Existing settings are preserved. A failed trial is rolled back.",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "app/Madeira/LocalAutoTune.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_AUTO_FIX_LOG_RULES": {
+      "key": "env.MADEIRA_AUTO_FIX_LOG_RULES",
+      "title": "Include 216 log rules",
+      "category": "App & front end",
+      "note": "Match 24 bundled rules against this game’s logs locally. No logs are uploaded.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/LocalAutoTune.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_AUTO_FIX_TWICE": {
+      "key": "env.MADEIRA_AUTO_FIX_TWICE",
+      "title": "Require two matching failures",
+      "category": "App & front end",
+      "note": "Wait for the same issue twice before offering a fix.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/LocalAutoTune.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_BO3_LIST": {
+      "key": "env.MADEIRA_BO3_LIST",
+      "title": "Black Ops III recommendations",
+      "category": "App & front end",
+      "note": "Use the bundled settings for Call of Duty Black Ops III.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/GameRecommendations.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_EXTERNAL_LAUNCH_ASYNC": {
+      "key": "env.MADEIRA_EXTERNAL_LAUNCH_ASYNC",
+      "title": "Open external drives in the background",
+      "category": "App & front end",
+      "note": "Resolve saved folders in the background at startup. Recheck the drive before starting Wine.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/ExternalDrives.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_THIS_DEVICE_NAME": {
+      "key": "env.MADEIRA_THIS_DEVICE_NAME",
+      "title": "Use the device name for local storage",
+      "category": "App & front end",
+      "note": "Show This iPad on iPad and This iPhone on iPhone.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/ExternalDrives.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_DRAG_PREMOVE_MS": {
+      "key": "env.MADEIRA_DRAG_PREMOVE_MS",
+      "title": "Move before pressing (ms)",
+      "category": "Windows, display & input",
+      "note": "Wait up to 300 ms after moving the pointer before pressing in absolute mode. Zero keeps immediate presses.",
+      "kind": "int",
+      "default": "0",
+      "sources": [
+        "app/Madeira/ContentView.swift"
+      ],
+      "choices": [],
+      "testDefault": "50"
+    },
+    "env.MADEIRA_EXE_WINDOW_CARVE": {
+      "key": "env.MADEIRA_EXE_WINDOW_CARVE",
+      "title": "Keep space for fixed game images",
+      "category": "Memory & JIT pool",
+      "note": "Retain part of the early reservation when enlarging the executable window.",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "app/Madeira/StikJITHelper.swift"
+      ],
+      "choices": [],
+      "testDefault": "1"
+    },
+    "env.MADEIRA_SHORT_MAP_WOW_SLOT": {
+      "key": "env.MADEIRA_SHORT_MAP_WOW_SLOT",
+      "title": "Reserve a 32-bit guest window",
+      "category": "Memory & JIT pool",
+      "note": "On compatible short address maps, leave a 4 GB window for 32-bit processes.",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "app/Madeira/StikJITHelper.swift"
+      ],
+      "choices": []
+    },
+    "pool-pair-below-wins": {
+      "key": "pool-pair-below-wins",
+      "title": "Prefer the larger split pool",
+      "category": "Memory & JIT pool",
+      "note": "With pool-split and pool-pair-below enabled, compare both layouts and choose the larger pool.",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "app/Madeira/StikJITHelper.swift"
+      ],
+      "choices": []
+    },
+    "jumbo-first": {
+      "key": "jumbo-first",
+      "title": "Reserve large blocks before FEX",
+      "category": "Memory & JIT pool",
+      "note": "Reserve jumbo-mb first only if enough contiguous space remains for the FEX arena.",
+      "kind": "int",
+      "default": "0",
+      "sources": [
+        "build/ntdll-unix/virtual_ios.c"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_FUTEX_FASTPATH": {
+      "key": "env.MADEIRA_FUTEX_FASTPATH",
+      "title": "Skip unused wake locks",
+      "category": "Wine core",
+      "note": "Keep the mdeck wake fast path when no thread is waiting. Turn off to test compatibility.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "wine/dlls/ntdll/sync.c"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_CPU_COUNT_RANDOM": {
+      "key": "env.MADEIRA_CPU_COUNT_RANDOM",
+      "title": "Match the reported processor count",
+      "category": "Wine core",
+      "note": "Use the configured CPU count for interrupt information when fewer processors are reported.",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "wine/dlls/ntdll/unix/system.c"
+      ],
+      "choices": [],
+      "testDefault": "1"
+    },
+    "env.MADEIRA_D3D9_DESKTOP_MODE": {
+      "key": "env.MADEIRA_D3D9_DESKTOP_MODE",
+      "title": "D3D9 desktop resolution",
+      "category": "Direct3D 9/10/11 (DXMT)",
+      "note": "Accept the current desktop resolution for full-screen games.",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "dxmt/src/d3d9/d3d9_interface.cpp"
+      ],
+      "choices": [],
+      "testDefault": "1"
+    },
+    "env.MADEIRA_D3D11_GETDATA_PARK": {
+      "key": "env.MADEIRA_D3D11_GETDATA_PARK",
+      "title": "Bound D3D11 query waits",
+      "category": "Direct3D 9/10/11 (DXMT)",
+      "note": "Wait briefly for submitted event queries during rapid polling. Replaces the usual backoff for those calls.",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "dxmt/src/d3d11/d3d11_context_imm.cpp"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_D3D11_OCCLUSION_NO_FLUSH": {
+      "key": "env.MADEIRA_D3D11_OCCLUSION_NO_FLUSH",
+      "title": "Avoid extra occlusion flushes",
+      "category": "Direct3D 9/10/11 (DXMT)",
+      "note": "Skip the automatic flush hint when ending an occlusion query.",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "dxmt/src/d3d11/d3d11_context_impl.cpp"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_DXMT_LINEAR_PITCH_CLAMP": {
+      "key": "env.MADEIRA_DXMT_LINEAR_PITCH_CLAMP",
+      "title": "Limit linear texture row copies",
+      "category": "Direct3D 9/10/11 (DXMT)",
+      "note": "Limit each upload to the destination row length.",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "dxmt/src/d3d11/d3d11_texture_linear.cpp"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_D3D12_RG32_APPLE9": {
+      "key": "env.MADEIRA_D3D12_RG32_APPLE9",
+      "title": "Check RG32 atomic support",
+      "category": "Direct3D 12",
+      "note": "Only request 64-bit texture atomics on supported GPU families.",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "madeira-d3d12/src/pe/madeira_d3d12.c"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_D3D12_WAVESIZE_FIX": {
+      "key": "env.MADEIRA_D3D12_WAVESIZE_FIX",
+      "title": "Retry compatible WaveSize shaders",
+      "category": "Direct3D 12",
+      "note": "Retry a rejected shader only when its wave size permits 32 lanes.",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "madeira-d3d12/src/unix/madeira_ir_unix.mm"
+      ],
+      "choices": []
+    },
+    "typed-view-exact": {
+      "key": "typed-view-exact",
+      "title": "Exact typed buffer offsets",
+      "category": "Direct3D 12",
+      "note": "Use the exact view offset where the device probe allows it.",
+      "kind": "int",
+      "default": "0",
+      "sources": [
+        "madeira-d3d12/src/pe/madeira_d3d12.c"
+      ],
+      "choices": []
+    },
+    "d3d12-latency-on-present": {
+      "key": "d3d12-latency-on-present",
+      "title": "Frame wait on Present",
+      "category": "Direct3D 12",
+      "note": "Move frame latency waits off the replay worker for asynchronous submission.",
+      "kind": "int",
+      "default": "0",
+      "sources": [
+        "madeira-d3d12/src/pe/madeira_d3d12.c"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_RW_ALIAS_RETRY": {
+      "key": "env.MADEIRA_RW_ALIAS_RETRY",
+      "title": "Retry writable mapping",
+      "category": "Memory & JIT pool",
+      "note": "Retry with another address if the preferred mapping cannot fit.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/StikJITHelper.swift"
+      ],
+      "choices": []
     }
   }
 }

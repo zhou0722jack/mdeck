@@ -2242,6 +2242,21 @@ NTSTATUS load_main_exe( UNICODE_STRING *nt_name, USHORT load_machine, void **mod
      * (only while the prefix is being created; 11.4 had that test inside is_builtin_path) */
     if (loadorder != LO_NATIVE && is_prefix_bootstrap && is_system_dir)
     {
+        /* Madeira (msiexec64-bundle): the 64-bit msiexec.exe in the farm is used only with
+         * env MADEIRA_MSIEXEC64=1 (default off; per game). Off = as before this fix: not found. */
+        static const WCHAR msiexecW[] = {'m','s','i','e','x','e','c','.','e','x','e',0};
+        if (search_machine != IMAGE_FILE_MACHINE_I386 && nt_name->Length >= 11 * sizeof(WCHAR) &&
+            !wcsnicmp( nt_name->Buffer + nt_name->Length / sizeof(WCHAR) - 11, msiexecW, 11 ) &&
+            (nt_name->Length == 11 * sizeof(WCHAR) || nt_name->Buffer[nt_name->Length / sizeof(WCHAR) - 12] == '\\'))
+        {
+            const char *e = getenv( "MADEIRA_MSIEXEC64" );
+            if (!e || strcmp( e, "1" ))
+            {
+                dprintf(2, "[msiexec64] 64-bit msiexec.exe not used (env.MADEIRA_MSIEXEC64 = 1 turns it on)\n");
+                return STATUS_DLL_NOT_FOUND;
+            }
+            dprintf(2, "[msiexec64] 64-bit msiexec.exe from the farm (search_machine=0x%x)\n", search_machine);
+        }
         status = find_builtin_dll( nt_name, NULL, module, &size, &main_image_info, 0, 0,
                                    search_machine, load_machine, FALSE, 0 );
         dprintf(2, "[main-exe] builtin-path retry: find_builtin_dll(search_machine=0x%x) = 0x%x Machine=0x%x\n",
@@ -3561,6 +3576,32 @@ static void start_main_thread(void)
     init_thread_stack( teb, 0, 0, 0 );
     NtCreateKeyedEvent( &keyed_event, GENERIC_READ | GENERIC_WRITE, NULL, 0 );
     ios_default_keyed_event_register( keyed_event );
+    /* Issue #667: reserve opt-in guest jumbo-mb holdback BEFORE FEX's host arena.
+     *
+     * Default jumbo-mb = 0 is a no-op (and MADEIRA_RDR2_VA_HOLD from virtual_init
+     * is left untouched), so default launches keep the 16 GB FEX high band.
+     * When jumbo-mb = 49152 is set on a 512 GB iPad map (one 48 GB hole at
+     * [0x73ffff0000, 0x8000000000) + a ~7.2 GB hole at [0x7038xxxxxx, 0x71ffe00000)),
+     * running ios_reserve_fex_arena() first grabs the top-down 16 GB band and
+     * splits the 48 GB hole down to ~32 GB, breaking UE5 FMallocBinned3 reserves.
+     * Holding jumbo-mb first keeps the 48 GB hole intact while FEX falls through
+     * (via ml801 / arena-mb = 4096) into the remaining ~7.2 GB hole.
+     *
+     * ml997/rdr65 safety on 63 GB maps: ios_jumbo_holdback_init() refuses to hold
+     * unless >= 2 GB of 64 KB-aligned VA remains above 0x0200000000 (FEX's minimum
+     * plan[] arena). Thus a 63 GB map with 4162/4992/9946 MB holes still holds
+     * 9216 MB while ml801 gives FEX a 4 GB arena, and a starved single-hole map
+     * declines the holdback instead of triggering "ml774 NO ARENA RESERVED". */
+    {
+        extern void ios_jumbo_holdback_init( void );
+        extern int ios_jumbo_first_on( void );
+        if (ios_jumbo_first_on())   /* jumbo-first-1: madeira.cfg jumbo-first = 1; off = ml997 order below */
+        {
+            WINE_IOS_LOG("ios_jumbo_holdback_init (jumbo-first = 1, before the FEX arena)...");
+            dprintf( 2, "[jumbo-hold] rev=jumbo-first-1 jumbo-first = 1: holdback before FEX's arena\n" );
+            ios_jumbo_holdback_init();
+        }
+    }
     /* ml756: take FEX's host arena BEFORE any PE module is placed.
      *
      * This is the whole point of the placeholder: once guest DLLs start
@@ -3571,11 +3612,10 @@ static void start_main_thread(void)
      * first PE placement. */
     WINE_IOS_LOG("ios_reserve_fex_arena...");
     ios_reserve_fex_arena();
-    /* ml997: the guest jumbo holdback runs AFTER the arena, never before.
+    /* ml997 (default order): the guest jumbo holdback runs AFTER the arena.
      * rdr65 held 9216 MB at jit-pool-init and the arena then found nothing in 9
-     * candidates ("ml774 NO ARENA RESERVED"), which cost FEX its private band
-     * and produced 683 failed 64KB RWX CodeBuffer allocations. The arena is
-     * small and must win; the holdback takes what is left. */
+     * candidates ("ml774 NO ARENA RESERVED"). With jumbo-first = 1 it already
+     * ran above and this call is a no-op (its done flag). */
     {
         extern void ios_jumbo_holdback_init( void );
         ios_jumbo_holdback_init();

@@ -19,6 +19,7 @@ assert re.search(
 assert "build: ${{ github.event_name == 'workflow_dispatch' && inputs.build_ipa && 'true' || 'false' }}" in workflow
 assert "inputs.build_ipa && 'build' || 'check'" in workflow, 'check runs must not cancel an explicitly requested build'
 assert "${{ inputs.runner || 'xcode-27' }}" in workflow.split('concurrency:\n', 1)[1].split('\n\n', 1)[0]
+assert "inputs.verify_components && !inputs.build_ipa && 'verify' || 'normal'" in workflow
 parts = re.split(r'^  ([a-z0-9_-]+):\n', workflow.split('jobs:\n', 1)[1], flags=re.M)
 jobs = dict(zip(parts[1::2], parts[2::2]))
 assert set(jobs) == {'plan', 'checks', 'reuse', 'llvm', 'fex', 'i386', 'runtime', 'app'}
@@ -91,7 +92,7 @@ assert checks.index('name: Run check group') < checks.index('name: Retain succes
 groups = json.loads((root / 'tools/build/ci-check-groups.json').read_text())
 assert set(groups) == {'frontend', 'runtime', 'build'}
 names = [name for group in groups.values() for name in group]
-assert len(names) == len(set(names)) == 72
+assert len(names) == len(set(names)) == 74
 assert {"check-config-catalog.py", "check-obelisk.py", "check-linux-session.py", "check-port-business.py",
         "check-port-policies.py", "check-ini-editor.py", "check-game-setup-share.py"} <= set(groups["frontend"])
 assert 'check-d3d12-fences.py' in groups['runtime']

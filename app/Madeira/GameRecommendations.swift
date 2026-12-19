@@ -919,6 +919,28 @@ enum GameRecommendations {
         env.MADEIRA_EC_HOOK_TRACE = 0
         """,
         olderNvidia: true, resolution: "1280x720")
+    /// Call of Duty: Black Ops III (Steam 311210, blackops3.exe, a 471 MB x64 exe).
+    /// (bo3-recommended-list, Dec 18 2026) Lines from the owner's last runs that drew frames
+    /// (0.2.100 iPad, 17 s with frames; 0.2.91 iPhone), traces left out. Without them a player's
+    /// 215 iPad run died in the game's kernelbase export walk: `CALL blackops3.exe+0x212d84c`,
+    /// Rdi=0x59b, then `Unhandled exception code c0000005 flags 0 addr 0x0` (the Nov 20 wall that
+    /// LDR_WINDOWS_ORDER got past); another failed its pool copy (`[jit-pool] EXHAUSTED (image
+    /// ...+0x1d75bc00)`, c0000017), which NOCOPY avoids. The self-quit ~30-50 s in is still open.
+    static let blackOps3 = GameRecommendation(
+        id: "black-ops-3", title: "Call of Duty: Black Ops III", version: 1,
+        config: """
+        # Madeira's recommended settings for Call of Duty: Black Ops III.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        env.MADEIRA_LDR_WINDOWS_ORDER = 1
+        env.MADEIRA_KB_STUBS = 1
+        env.MADEIRA_X64_IMAGE_NOCOPY = 1
+        pool-split = 1
+        arena-mb = 4096
+        env.MADEIRA_JUMBO_FIT_GB = 4
+        exe-window-mb = 480
+        env.MADEIRA_FEX_CPUID_FREQ = 1
+        """)
     /// Horizon Forbidden West (Complete Edition, Steam 2420110), community builds
     /// 517-534 (2026-10-13/14). The game needs AVX. Memory it frees is released at
     /// once (with the free delay it reserved the same aligned addresses again and
@@ -1122,6 +1144,69 @@ enum GameRecommendations {
     /// (the farm has none for 64-bit: msvproc is i386 only), and no D3D11 video device. Without these a new
     /// world stayed on "Loading" (0xc00d36bb, then 0xc00d5212); with them it opened in 24 s (0.2.180 iPad,
     /// Nov 27 2026). Off for this game: env.MADEIRA_WG_64BIT = 0.
+    /// (fix-reuse-2026-12-15) A.A.U. Black Site: Unity 64-bit, same video wall as Silksong/Planet Crafter (log: WindowsVideoMedia error 0xc00d36bb). Off for this game: env.MADEIRA_WG_64BIT = 0.
+    /// Matched by the Dec 15 2026 fix-reuse sweep (reports/fix-reuse-2026-12-15/REPORT.md). Not device-tested for this game.
+    static let aauBlackSite = GameRecommendation(
+        id: "aau-black-site", title: "A.A.U. Black Site", version: 1,
+        config: """
+        # Madeira's recommended settings for A.A.U. Black Site.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        env.MADEIRA_WG_64BIT = 1
+        env.MADEIRA_WG_VIDEO_FORMAT = argb32
+        env.MADEIRA_D3D11_NO_VIDEO_DEVICE = 1
+        """)
+
+    /// (fix-reuse-2026-12-15) Hollow Knight: Unity 64-bit, same video wall as Silksong/Planet Crafter (log: WindowsVideoMedia error 0xc00d36bb). Off for this game: env.MADEIRA_WG_64BIT = 0.
+    /// Matched by the Dec 15 2026 fix-reuse sweep (reports/fix-reuse-2026-12-15/REPORT.md). Not device-tested for this game.
+    static let hollowKnight = GameRecommendation(
+        id: "hollow-knight", title: "Hollow Knight", version: 1,
+        config: """
+        # Madeira's recommended settings for Hollow Knight.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        env.MADEIRA_WG_64BIT = 1
+        env.MADEIRA_WG_VIDEO_FORMAT = argb32
+        env.MADEIRA_D3D11_NO_VIDEO_DEVICE = 1
+        """)
+
+    /// (fix-reuse-2026-12-15) Library Of Ruina: Unity 64-bit, same video wall as Silksong/Planet Crafter (log: WindowsVideoMedia error 0xc00d36bb). Off for this game: env.MADEIRA_WG_64BIT = 0.
+    /// Matched by the Dec 15 2026 fix-reuse sweep (reports/fix-reuse-2026-12-15/REPORT.md). Not device-tested for this game.
+    static let libraryOfRuina = GameRecommendation(
+        id: "library-of-ruina", title: "Library Of Ruina", version: 1,
+        config: """
+        # Madeira's recommended settings for Library Of Ruina.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        env.MADEIRA_WG_64BIT = 1
+        env.MADEIRA_WG_VIDEO_FORMAT = argb32
+        env.MADEIRA_D3D11_NO_VIDEO_DEVICE = 1
+        """)
+
+    /// (fix-reuse-2026-12-15) White Knuckle: Unity 64-bit, same video wall as Silksong/Planet Crafter (log: WindowsVideoMedia error 0xc00d36bb). Off for this game: env.MADEIRA_WG_64BIT = 0.
+    /// Matched by the Dec 15 2026 fix-reuse sweep (reports/fix-reuse-2026-12-15/REPORT.md). Not device-tested for this game.
+    static let whiteKnuckle = GameRecommendation(
+        id: "white-knuckle", title: "White Knuckle", version: 1,
+        config: """
+        # Madeira's recommended settings for White Knuckle.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        env.MADEIRA_WG_64BIT = 1
+        env.MADEIRA_WG_VIDEO_FORMAT = argb32
+        env.MADEIRA_D3D11_NO_VIDEO_DEVICE = 1
+        """)
+
+    /// (fix-reuse-2026-12-15) Lunar Eclipse: Unreal D3D12, same dual-source blend error as The Complex / Dragonwilds (log: Fragment shader does not write to render target color(0), index(1) that is required for blending). Off for this game: dxil-dual-source = 0.
+    /// Matched by the Dec 15 2026 fix-reuse sweep (reports/fix-reuse-2026-12-15/REPORT.md). Not device-tested for this game.
+    static let lunarEclipse = GameRecommendation(
+        id: "lunar-eclipse", title: "Lunar Eclipse", version: 1,
+        config: """
+        # Madeira's recommended settings for Lunar Eclipse.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        dxil-dual-source = 1
+        """)
+
     static let planetCrafter = GameRecommendation(
         id: "planet-crafter", title: "The Planet Crafter", version: 1,
         config: """
@@ -1481,7 +1566,7 @@ enum GameRecommendations {
                       ghostOfTsushima, godOfWar, horizonZeroDawn, horizonForbiddenWest, ratchetClankRiftApart, crysisRemastered,
                       crysis2Remastered, crysis3Remastered, rockstarLauncher, rockstarLauncherSetup, battleNet, battleNetSetup,
                       steamBigPicture, rocketLeague,
-                      darkSoulsRemastered, darkSoulsIII, falloutNewVegas, fallout3, blackOps1, blackOps2, borderlands2, standard, melonLoader]
+                      darkSoulsRemastered, darkSoulsIII, falloutNewVegas, fallout3, blackOps1, blackOps2, blackOps3, borderlands2, standard, melonLoader]
         + steamTitles.map(\.list)
 
     // MARK: Recognising a game
@@ -1497,6 +1582,8 @@ enum GameRecommendations {
     static let borderlands2AppID = 49520
     /// The first Black Ops (its untested multiplayer, 42710, shares the folder).
     static let blackOps1AppID = 42700
+    /// Black Ops III (its multiplayer and Zombies run from the same blackops3.exe).
+    static let blackOps3AppID = 311210
     /// GTA V Legacy, the edition every Steam copy of GTA V also carries.
     static let gta5LegacyAppID = 271590
     /// Grand Theft Auto IV: The Complete Edition.
@@ -1540,6 +1627,8 @@ enum GameRecommendations {
             if blackOps2AppIDs.contains(steamAppID ?? 0) || installFolder == "call of duty black ops ii" { return blackOps2 }
             if steamAppID == borderlands2AppID || installFolder == "borderlands 2" { return borderlands2 }
             if steamAppID == blackOps1AppID || (steamAppID == nil && installFolder == "call of duty black ops") { return blackOps1 }
+            if MadeiraConfig.flag("MADEIRA_BO3_LIST") && (steamAppID == blackOps3AppID
+                || (steamAppID == nil && installFolder == "call of duty black ops iii")) { return blackOps3 }
             if steamAppID == horizonForbiddenWestAppID || installFolder == "horizon forbidden west complete edition" {
                 return horizonForbiddenWest
             }
@@ -1671,6 +1760,16 @@ extension GameRecommendations {
     }
 
     static let steamTitles: [SteamTitle] = [
+        SteamTitle(appIDs: [3607440], folders: ["aau"],
+                   programs: ["a.a.u black site.exe"], steamPrograms: [], list: aauBlackSite),
+        SteamTitle(appIDs: [367520], folders: ["hollow knight"],
+                   programs: ["hollow_knight.exe"], steamPrograms: [], list: hollowKnight),
+        SteamTitle(appIDs: [1256670], folders: ["library of ruina"],
+                   programs: ["libraryofruina.exe"], steamPrograms: [], list: libraryOfRuina),
+        SteamTitle(appIDs: [3195790], folders: ["white knuckle"],
+                   programs: ["white knuckle.exe"], steamPrograms: [], list: whiteKnuckle),
+        SteamTitle(appIDs: [3507560], folders: ["lunar eclipse demo"],
+                   programs: ["lunareclipse.exe", "lunareclipse-win64-shipping.exe"], steamPrograms: [], list: lunarEclipse),
         SteamTitle(appIDs: [976730], folders: ["halo the master chief collection"],
                    programs: ["mcclauncher.exe", "mcc-win64-shipping.exe"], steamPrograms: [], list: haloMCC),
         SteamTitle(appIDs: [1030300], folders: ["hollow knight silksong"],
@@ -1683,6 +1782,8 @@ extension GameRecommendations {
                    programs: ["flightsimulator2024.exe"], steamPrograms: [], list: msfs2024),
         SteamTitle(appIDs: [730], folders: ["counter-strike global offensive"],
                    programs: ["cs2.exe"], steamPrograms: [], list: counterStrike2),
+        SteamTitle(appIDs: [2059530], folders: ["defiantimmortals"],
+                   programs: ["defiantimmortalssteam-win64-shipping.exe"], steamPrograms: [], list: dawnOfDefiance),
         SteamTitle(appIDs: [432940], folders: ["breakneck"],
                    programs: ["breakneck.exe"], steamPrograms: [], list: breakneck),
         SteamTitle(appIDs: [418530], folders: ["spelunky 2"],
@@ -1812,6 +1913,8 @@ extension GameRecommendations {
                    programs: [], steamPrograms: ["lis-win64-shipping.exe"], list: lifeIsStrangeRemastered),
         SteamTitle(appIDs: [532210], folders: ["life is strange 2"],
                    programs: [], steamPrograms: ["lis2-win64-shipping.exe"], list: lifeIsStrange2),
+        SteamTitle(appIDs: [1778820], folders: ["tekken 8"],
+                   programs: [], steamPrograms: ["polaris-win64-shipping.exe"], list: tekken8),
         // (zomboid-any-store) Matched by program wherever it is installed: a copy outside Steam
         // (C:\Project Zomboid\ProjectZomboid64.exe, 0.2.29 report) got no list, so Java's ZGC asked
         // for 48 GB of address space and stopped ("Failed to reserve 3G address space for Java heap").
@@ -2056,6 +2159,24 @@ extension GameRecommendations {
         """,
         avx: false, nvidia: false, wineVCRT: false, display: "fit")
 
+    /// Dawn of Defiance (Steam App ID 2059530, Unreal Engine 5, Direct3D 12). A player's Get Help report
+    /// (0.2.181, a 12 GB iPhone, iOS's limit 8191 MB, 2026-12-15) loaded the main menu map, then the
+    /// footprint jumped from 5865 MB to 8133 MB in about 2 s (iOS memory warning at 6718 MB in use) and
+    /// Madeira closed with no crash line: most likely iOS ending it for memory (unproven, no JetsamEvent).
+    /// Before the jump ~3 GB of it was the game's own memory and ~1.3 GB compressed, so the swap file
+    /// (the heavy D3D12 games' lines) takes that out of the memory iOS counts. NOT device-tested.
+    static let dawnOfDefiance = GameRecommendation(
+        id: "dawn-of-defiance", title: "Dawn of Defiance", version: 1,
+        config: """
+        # Madeira's recommended settings for Dawn of Defiance.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        swap-mb = 8192
+        swap-mode = 2
+        swap-min-mb = 1
+        swap-images = 1
+        """)
+
     /// Breakneck (Steam App ID 432940). Ported on 2026-10-26 from the tested list for it in thebcd69's BCD (its version 1);
     /// not device-tested here.
     static let breakneck = GameRecommendation(
@@ -2278,13 +2399,20 @@ extension GameRecommendations {
     /// Minecraft Dungeons (Steam 1672970, Dungeons-Win64-Shipping.exe). mcd-ntdll-guards (build 213): the startup and
     /// sign-in guards are ONLY on in this game's own config (env.MADEIRA_MCD_FIXES = 1); everywhere else they do nothing.
     /// Port of PR #677 by zeolsas; not device-tested by us. Off: env.MADEIRA_MCD_FIXES = 0.
+    /// mcd-list-v2 (Dec 18): version 2 adds the three lines of PR #677's own Dungeons list (zeolsas: "A player reached
+    /// gameplay on a custom 0.2.203 build after enabling mfplay"). Player 212 logs with MCD_FIXES = 1 got past the old
+    /// startup crash, then logged L"mfplay.dll" status=c0000135 and ended at UE4's CreateSwapChain fatal (exit 3).
+    /// mfplay as that fatal's cause is NOT proven. Off: drop the three lines (or env.MADEIRA_OPTIN_DLLS = 0).
     static let minecraftDungeons = GameRecommendation(
-        id: "minecraft-dungeons", title: "Minecraft Dungeons", version: 1,
+        id: "minecraft-dungeons", title: "Minecraft Dungeons", version: 2,
         config: """
         # Madeira's recommended settings for Minecraft Dungeons.
         # Reset to Recommended, at the bottom of the game's settings, brings them back.
         env.MADEIRA_EC_HOOK_TRACE = 0
         env.MADEIRA_MCD_FIXES = 1
+        env.MADEIRA_OPTIN_DLLS = mfplay
+        env.MADEIRA_WG_64BIT = 1
+        env.MADEIRA_X64_IMAGE_NOCOPY = 1
         """)
 
     /// s&box (Steam 590830). Its one-time install runs dotnet-runtime-win-x64.exe, whose 64-bit Windows Installer package
@@ -3047,12 +3175,20 @@ extension GameRecommendations {
     /// reservations) takes the game's data and its pure-x64 images out of the memory iOS counts, and the game is
     /// told it has 768 MB of video memory (the automatic budget was 1024 MB on the 6 GB iPad and trimmed itself
     /// to 768 MB before the end), so Unreal's texture pool starts smaller. The lines Grounded's tested list uses.
+    /// d3d12-rg32-atomic-apple9 (Dec 18): the last two lines matter only on GPUs below Apple9 (A16 and older iPhones;
+    /// no effect on A17 Pro and later or on M-series iPads that are Apple9+). A 212 Get Help report from an iPhone14,3
+    /// (A15) ended at "-[MTLTextureDescriptorInternal validateWithDevice:]:1421: failed assertion `Texture Descriptor
+    /// Validation" after 2.5 minutes; Madeira gives RG32Uint UAV textures 64-bit atomic usage, which A15/A16 lack.
+    /// RG32_APPLE9 drops that usage there; CAPS_BY_FAMILY stops claiming 64-bit atomics, so Unreal keeps off the
+    /// shader paths that need them. NOT device-tested.
     static let satisfactorySmallRAMLines = """
         swap-mb = 8192
         swap-mode = 2
         swap-images = 1
         vram-mb = 768
         env.MADEIRA_SWAP_MIN_KB = 64
+        env.MADEIRA_D3D12_RG32_APPLE9 = 1
+        env.MADEIRA_D3D12_CAPS_BY_FAMILY = 1
         """
 
     /// Red Dead Redemption (Steam) (Steam App ID 2668510). Ported on 2026-10-26 from thebcd69's (BCD) tested list for
@@ -3132,6 +3268,19 @@ extension GameRecommendations {
 
     /// Life is Strange 2 (Steam App ID 532210). Ported on 2026-10-26 from the tested list for it in thebcd69's BCD (its
     /// version 1); not device-tested here.
+    /// TEKKEN 8 (Steam App ID 1778820, Unreal Engine 5, Direct3D 12). (d3d12-wavesize, Dec 18 2026) A 212 player report
+    /// (iPad16,3, black screen, one frame in 5 minutes) has `[madeira-d3d12] CS conversion failed: compile/link failed
+    /// (dxil backend, code 6)` x4: code 6 is Apple's converter refusing a compute shader's [WaveSize]. The line lets
+    /// Madeira drop a WaveSize that allows 32 (Apple's SIMD width) and convert again. Whether those shaders are what
+    /// keeps the screen black is NOT proven; NOT device-tested.
+    static let tekken8 = GameRecommendation(
+        id: "tekken-8", title: "TEKKEN 8", version: 1,
+        config: """
+        # Madeira's recommended settings for TEKKEN 8.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        env.MADEIRA_D3D12_WAVESIZE_FIX = 1
+        """)
+
     static let lifeIsStrange2 = GameRecommendation(
         id: "life-is-strange-2", title: "Life is Strange 2", version: 1,
         config: """
@@ -3148,15 +3297,19 @@ extension GameRecommendations {
         """)
 
     /// Project Zomboid (Steam App ID 108600). Ported on 2026-10-26 from the tested list for it in thebcd69's BCD (its
-    /// version 1); not device-tested here.
+    /// version 1); v3 (Nov 28) changed the Java lines for the menu crash. v4 (Dec 18, zomboid-swap-v4): a 4 GB swap
+    /// file, whole reservations (swap-mode 2), because the 202 and 212 iPhone logs both end right after "iOS memory
+    /// warning ... swap file 0 MB" while a world loads. Swap lines not device-tested on this game yet.
     static let projectZomboid = GameRecommendation(
-        id: "project-zomboid", title: "Project Zomboid", version: 3,
+        id: "project-zomboid", title: "Project Zomboid", version: 4,
         config: """
         # Madeira's recommended settings for Project Zomboid.
         # Reset to Recommended, at the bottom of the game's settings, brings them back.
         env.MADEIRA_EC_HOOK_TRACE = 0
         env._JAVA_OPTIONS = -XX:-UseZGC -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -XX:CICompilerCount=1 -XX:-BackgroundCompilation
         env.MADEIRA_X64_RWX_PLAIN = 1
+        swap-mb = 4096
+        swap-mode = 2
         # The defaults this list was tested with (upstream's differ).
         env.MADEIRA_FREE_DELAY_MS = 2000
         env.MADEIRA_CTX_CPU_AREA = 2

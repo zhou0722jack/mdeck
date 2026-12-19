@@ -12,6 +12,7 @@ enum LogTrail {
         var title: String?
         var windowsPath: String?
         var offset: UInt64?
+        var allowChanges = false
         var started = Date()
         var steps: [(String, Double)] = []
         var crash: String?
@@ -19,6 +20,7 @@ enum LogTrail {
         var dockResult: String?
     }
     private static var session = Session()
+    private static let tuning = DispatchQueue(label: "mdeck.local-tuning", qos: .utility)
     static func clip(_ text: String, _ length: Int = 48) -> String { String(PrivacyScrub.line(text).prefix(length)) }
     static func clock(_ date: Date) -> String { PlainTime.text(date, utc: false, withDate: false) }
 
@@ -26,7 +28,9 @@ enum LogTrail {
         guard enabled else { return }
         let offset = sizeOfLog()
         lock.lock()
-        session = Session(title: entry.title, windowsPath: entry.windowsPath, offset: offset)
+        session = Session(title: entry.title, windowsPath: entry.windowsPath, offset: offset,
+                          allowChanges: dock == false && !entry.runsOnWineLinux &&
+                            (entry.steamAppID == nil || entry.startsSteamGameDirectly || entry.steamUseGlobalSettings == false))
         lock.unlock()
         LogRuns.start(title: entry.title, store: dock ? "Madeira Dock" : "", windowsPath: entry.windowsPath,
                       settings: RunLedger.settingsText(entry))
@@ -56,17 +60,14 @@ enum LogTrail {
         // LogRuns.ended drains the recorder once. Never call runEnded from its own queue.
         LogRuns.ended(clip(words, 300), seconds: Date().timeIntervalSince(previous.started), quit: quit)
         RunBadge.lastRun(windowsPath: previous.windowsPath, stopped: stopped ? true : (shown ? false : nil))
-        guard stopped, MadeiraConfig.flag("MADEIRA_AUTO_TUNE"), let path = previous.windowsPath,
+        guard let path = previous.windowsPath, let title = previous.title,
               let offset = previous.offset, let end = sizeOfLog() else { return }
         let url = LogStore.shared.logURL
-        DispatchQueue.global(qos: .utility).async {
-            let rules = AutoTuneCore.builtIn.rules
-            guard let scan = AutoTuneCore.scan(fileAt: url, from: offset, rules: rules, through: end) else { return }
-            let config = MadeiraConfig.all().merging(GameProfile(windowsPath: path).values) { _, game in game }
-            guard let rule = AutoTuneCore.pick(rules, scan: scan, ending: .crashed, build: BuildStamp.text,
-                                               config: config, getHelpKeys: [], tried: []) else { return }
-            let lines = rule.lines.map { "\($0.key) = \($0.value)" }.joined(separator: ", ")
-            LogStore.shared.log("[auto-tune] \(rule.id) · \(rule.reason) · suggested only: \(lines)")
+        let seconds = Date().timeIntervalSince(previous.started)
+        tuning.async {
+            LocalAutoTune.ended(path: path, title: title, start: previous.started, seconds: seconds, shown: shown,
+                                ending: stopped ? .crashed : .played, log: url, offset: offset, end: end,
+                                allowChanges: previous.allowChanges)
         }
     }
     static func see(_ line: String) {

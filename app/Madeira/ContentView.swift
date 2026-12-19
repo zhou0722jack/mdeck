@@ -609,6 +609,33 @@ final class MetalBackedView: UIView {
         return CGPoint(x: pts.reduce(0) { $0 + $1.x } / n, y: pts.reduce(0) { $0 + $1.y } / n)
     }
 
+    // drag-premove (Balatro, Dec 18; CAUSE UNPROVEN): an Absolute-mode finger-down sent the
+    // pointer jump and the left press in ONE event (`winios_post_touch_down`:
+    // MOVE|LEFTDOWN|ABSOLUTE), and so did a Touch-mode drag start. A game that works out what is
+    // under the pointer once per frame (Balatro picks the card it hovered last frame) sees the
+    // press before the pointer has arrived, so a drag only works after a tap has moved the
+    // pointer there first (Discord report, Dec 17, 212/215). Now the pointer moves first and the
+    // press follows `env.MADEIRA_DRAG_PREMOVE_MS` later; finger moves in between are held and
+    // sent after the press. Default 0 = off (the old single event). Same idea as tap-premove.
+    private var dragPremoveDown: (Int32, Int32)?
+    private var dragPremoveLast: (Int32, Int32)?
+    private var dragPremoveToken = 0
+    private static var dragPremoveLogged = 0
+    private static func dragPremove() -> Double {
+        let raw = MadeiraConfig.gameValue("env.MADEIRA_DRAG_PREMOVE_MS") ?? MadeiraConfig.get("env.MADEIRA_DRAG_PREMOVE_MS")
+        let ms = raw.flatMap(Double.init) ?? 0
+        return ms.isFinite ? max(0, min(ms, 300)) / 1000 : 0
+    }
+    /// Sends a press still held back by drag-premove (then the last held move). Safe to call any time.
+    private func flushDragPremove() {
+        guard let down = dragPremoveDown else { return }
+        dragPremoveDown = nil
+        dragPremoveToken &+= 1
+        postSurfaceTouchDown(down.0, down.1)
+        if let last = dragPremoveLast { postSurfaceTouchMove(last.0, last.1) }
+        dragPremoveLast = nil
+    }
+
     private func tmCommitDrag(_ t: UITouch) {
         guard !tmResolved else { return }
         tmResolved = true
@@ -635,6 +662,7 @@ final class MetalBackedView: UIView {
             tmGestureDownPoint = t.location(in: self)
             let (x, y) = mapPoint(tmGestureDownPoint)
             winios_cursor_move(x, y)
+            if Self.dragPremove() > 0 { postSurfaceTouchMove(x, y) }   // drag-premove
             tmGeneration += 1
             let gen = tmGeneration
             DispatchQueue.main.asyncAfter(deadline: .now() + Self.tmHoldDelay) { [weak self, weak t] in
@@ -879,7 +907,23 @@ final class MetalBackedView: UIView {
         guard desktopMode else {
             guard let t = touches.first else { return }
             let (x, y) = mapTouch(t)
-            postSurfaceTouchDown(x, y)
+            flushDragPremove()
+            let lead = Self.dragPremove()
+            guard lead > 0 else { postSurfaceTouchDown(x, y); return }
+            // drag-premove: the pointer arrives first, the press follows after `lead` seconds.
+            postSurfaceTouchMove(x, y)
+            dragPremoveDown = (x, y)
+            dragPremoveLast = nil
+            dragPremoveToken &+= 1
+            let token = dragPremoveToken
+            if Self.dragPremoveLogged < 5 {
+                Self.dragPremoveLogged += 1
+                fputs("[drag-premove] move first, press after \(Int(lead * 1000)) ms\n", stderr)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + lead) { [weak self] in
+                guard let self, self.dragPremoveToken == token else { return }
+                self.flushDragPremove()
+            }
             return
         }
         let now = Date().timeIntervalSinceReferenceDate
@@ -927,6 +971,7 @@ final class MetalBackedView: UIView {
         guard desktopMode else {
             guard let t = touches.first else { return }
             let (x, y) = mapTouch(t)
+            if dragPremoveDown != nil { dragPremoveLast = (x, y); return }   // drag-premove: sent after the press
             postSurfaceTouchMove(x, y)
             return
         }
@@ -1010,6 +1055,7 @@ final class MetalBackedView: UIView {
         guard desktopMode else {
             guard let t = touches.first else { return }
             let (x, y) = mapTouch(t)
+            flushDragPremove()
             postSurfaceTouchUp(x, y)
             return
         }
@@ -1055,6 +1101,12 @@ final class MetalBackedView: UIView {
         guard desktopMode else {
             guard let t = touches.first else { return }
             let (x, y) = mapTouch(t)
+            if dragPremoveDown != nil {
+                dragPremoveToken &+= 1
+                dragPremoveDown = nil
+                dragPremoveLast = nil
+                return
+            }
             postSurfaceTouchUp(x, y)
             return
         }
@@ -3034,6 +3086,9 @@ struct ContentView: View {
         EpicLibrary.shared.sessionChanged(active: true)
         EALibrary.shared.sessionChanged(active: true)
         /* ml2100: XInput (default) or the HID controller; before the wineserver starts. */
+        GamepadInput.sessionGameFolder = profile.flatMap {
+            GamepadInput.gameFolder(relativePath: $0.relativePath, startsDirectly: $0.startsSteamGameDirectly, drive: LibraryModel.drive)
+        }
         GamepadInput.shared.beginPadSession()
         /* ml1990: player 1 exists before the game enumerates XInput. */
         GamepadInput.shared.reserveSessionSlot(touchControls: TouchControlsModel.shared.offersControllerInput)
@@ -4378,6 +4433,7 @@ struct TouchControl: Codable, Identifiable, Equatable {
     /// (PadKeyboardMouse): "A", "RT", "D↑", ...; "LS"/"RS" for a key stick.
     /// Optional, so layouts saved before it existed still decode.
     var padBinding: String?
+    var gyroHold: Bool?
     /// Locked in place: the editor selects it but will not move or resize it.
     var locked: Bool?
 }
@@ -5081,7 +5137,12 @@ struct TouchControlButton: View {
                 }
             }
         }
-        .onDisappear { if control.action.isPad { padVector = .zero; isDown = false } }
+        .onDisappear {
+            GyroTouchGate.shared.set(control.id, false)
+            if control.action.isPad { padVector = .zero; isDown = false }
+        }
+        .onChange(of: m.editing) { _, _ in GyroTouchGate.shared.set(control.id, false) }
+        .onChange(of: control.action) { _, _ in GyroTouchGate.shared.set(control.id, false) }
         .onChange(of: m.editing) { _, _ in if control.action.isPad { padVector = .zero; isDown = false } }
         .onChange(of: screen) { _, _ in if control.action.isPad { padVector = .zero; isDown = false } }
         .onChange(of: control.action) { old, new in
@@ -5170,6 +5231,9 @@ struct TouchControlButton: View {
     /// Haptic on the DOWN edge only — a held movement key would otherwise buzz
     /// continuously for as long as you walk.
     private func press(_ down: Bool) {
+        if control.gyroHold == true && MadeiraConfig.flag("MADEIRA_GYRO_BUTTONS") {
+            GyroTouchGate.shared.set(control.id, down)
+        }
         if down && TouchControlsModel.shared.hapticsEnabled {
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
         }
@@ -5340,6 +5404,11 @@ struct MappingPanel: View {
         VStack(alignment: .leading, spacing: 12) {
             if GamepadInput.keyboardMouseAvailable, !control.action.isPad, control.action != .none, control.action != .keyboardToggle {
                 bindingSection
+            }
+            if MadeiraConfig.flag("MADEIRA_GYRO_BUTTONS"), !control.action.isPad, control.action.stickKeys == nil {
+                Toggle("Gyro button (hold to aim)", isOn: Binding(get: { control.gyroHold == true }, set: { on in
+                    if let i = m.index(of: control.id) { m.controls[i].gyroHold = on ? true : nil }
+                }))
             }
             section("Pointer, sticks & special", [
                 ("L click", .mouseLeft), ("R click", .mouseRight),

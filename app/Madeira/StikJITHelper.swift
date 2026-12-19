@@ -255,13 +255,84 @@ enum StikJITHelper {
     private static let scLayout2HoldSize: vm_size_t = 0x100000000
     private static var scHoldTaken = false
 
+    /// The usual RW alias hint, 0x7000000000. On a short address map (max address above 0x7000000000 and
+    /// below 0x7200000000, e.g. 0x7180000000 = 454 GB) the 4 GB-aligned slot [0x7000000000, 0x7100000000) is the
+    /// only one a 32-bit program's guest window can take, and an alias placed there blocks it
+    /// ("[wow-window] SHORT MAP ... free only when the JIT pool is elsewhere", then Dock code 45). The alias has no
+    /// placement requirement of its own (ml1037), so on such a map the hint is 0x7100000000, the 2 GB above that slot.
+    /// DEFAULT OFF (187): env.MADEIRA_SHORT_MAP_ALIAS = 1 turns it on; unset or 0 keeps 0x7000000000.
+    private static func defaultRwAliasHint() -> vm_address_t {
+        var low: UInt64 = 0, high: UInt64 = 0
+        guard (configurationValue("env.MADEIRA_SHORT_MAP_ALIAS") == "1" || shortMapWowHoldTaken), jit_task_map_range(&low, &high),
+              high > 0x7000000000, high < 0x7200000000 else { return 0x7000000000 }
+        if !shortMapAliasLogged {
+            shortMapAliasLogged = true
+            LogStore.shared.log(String(format: "[short-map-alias] the map ends at 0x%llx: RW alias hint 0x7100000000, so the 4 GB slot at 0x7000000000 stays free for a 32-bit program's window", high))
+        }
+        return 0x7100000000
+    }
+    private static var shortMapAliasLogged = false
+
+    /// short-map-wow-slot (fix folder pending-prs/short-map-wow-slot): `env.MADEIRA_SHORT_MAP_WOW_SLOT = 1`
+    /// in a game's own config, OFF by default. On a map that ends below 0x7200000000 (0x7180000000 = 454 GB)
+    /// a 32-bit program's guest window can only take [0x7000000000, +4 GB), and the RW alias landed there
+    /// (Isaac 215: "JIT pool: RX=0x148000000, RW=0x7000000000", then "BOOT FAILED at stage
+    /// 'guest-window-reserve'", Dock code 45). Hold that slot PROT_NONE BEFORE the pool is made, send the
+    /// alias above it (defaultRwAliasHint, 0x7100000000), and tell ntdll (WINE_IOS_SHORT_MAP_WOW_HOLD),
+    /// which turns the hold into the session's guest-window placeholder, or gives it back when no 32-bit
+    /// program is expected. Never on a 512 GB or 63 GB map, never with Social Club layout 2.
+    private static let shortMapWowHoldBase: vm_address_t = 0x7000000000
+    private static let shortMapWowHoldSize: vm_size_t = 0x100000000
+    private static var shortMapWowHoldTaken = false
+    private static func takeShortMapWowHold() {
+        guard !shortMapWowHoldTaken else { return }
+        unsetenv("WINE_IOS_SHORT_MAP_WOW_HOLD")
+        let v = (configurationValue("env.MADEIRA_SHORT_MAP_WOW_SLOT") ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard v == "1", !scHoldTaken else { return }
+        let sc = (configurationValue("env.MADEIRA_SC_PA_POOLS") ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sc.hasPrefix("2") else { return }
+        var low: UInt64 = 0, high: UInt64 = 0
+        // The alias (up to ~1.1 GB) must fit above the slot: the map has to reach past 0x7140000000.
+        guard jit_task_map_range(&low, &high), high > 0x7140000000, high < 0x7200000000 else { return }
+        var a = shortMapWowHoldBase
+        let kr = vm_allocate(mach_task_self_, &a, shortMapWowHoldSize, 0 /* VM_FLAGS_FIXED */)
+        guard kr == KERN_SUCCESS, a == shortMapWowHoldBase else {
+            if kr == KERN_SUCCESS { vm_deallocate(mach_task_self_, a, shortMapWowHoldSize) }
+            LogStore.shared.log(String(format: "[short-map-wow] the map ends at 0x%llx but [0x%lx,+4GB) is not free (kr=%d) -- usual placement",
+                                       high, Int(shortMapWowHoldBase), kr), level: .error)
+            return
+        }
+        guard vm_protect(mach_task_self_, a, shortMapWowHoldSize, 0, VM_PROT_NONE) == KERN_SUCCESS else {
+            vm_deallocate(mach_task_self_, a, shortMapWowHoldSize)
+            return
+        }
+        shortMapWowHoldTaken = true
+        setenv("WINE_IOS_SHORT_MAP_WOW_HOLD", String(format: "%lx", Int(shortMapWowHoldBase)), 1)
+        LogStore.shared.log(String(format: "[short-map-wow] the map ends at 0x%llx: [0x%lx,+4GB) held for a 32-bit program's window; RW alias goes above it",
+                                   high, Int(shortMapWowHoldBase)))
+    }
+
+    /// The alias did not fit above the held slot: give the slot back so the alias can be placed as
+    /// before (the 32-bit program then fails as it did; a 64-bit game is unaffected). True if released.
+    private static func dropShortMapWowHold(_ kr: kern_return_t) -> Bool {
+        guard shortMapWowHoldTaken else { return false }
+        guard vm_deallocate(mach_task_self_, shortMapWowHoldBase, shortMapWowHoldSize) == KERN_SUCCESS else { return false }
+        shortMapWowHoldTaken = false
+        unsetenv("WINE_IOS_SHORT_MAP_WOW_HOLD")
+        LogStore.shared.log(String(format: "[short-map-wow] the RW alias did not fit above the held slot (kr=%d) -- hold released, usual placement", kr),
+                            level: .error)
+        return true
+    }
+
     /// The RW alias hint: 0x7900000000 with the hold taken for layout 2, else the
     /// usual 0x7000000000.
     private static func rwAliasHint() -> vm_address_t {
         if scHoldTaken { return scLayout2Alias }
         let v = (configurationValue("env.MADEIRA_SC_PA_POOLS") ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard v.hasPrefix("2") else { return 0x7000000000 }
+        guard v.hasPrefix("2") else { return defaultRwAliasHint() }
         var a = scLayout2Hold
         let kr = vm_allocate(mach_task_self_, &a, scLayout2HoldSize, 0 /* VM_FLAGS_FIXED */)
         guard kr == KERN_SUCCESS, a == scLayout2Hold else {
@@ -280,7 +351,7 @@ enum StikJITHelper {
             LogStore.shared.log(String(format: "[sc-cef] layout 2: [0x%lx,+4GB) is not free (kr=%d; first region 0x%lx+0x%lx prot=%d/%d, region kr=%d) -- usual RW alias placement",
                                        Int(scLayout2Hold), kr, Int(ra), Int(rs), Int(info.protection), Int(info.max_protection), rkr),
                                 level: .error)
-            return 0x7000000000
+            return defaultRwAliasHint()
         }
         _ = vm_protect(mach_task_self_, a, scLayout2HoldSize, 0, VM_PROT_NONE)
         scHoldTaken = true
@@ -401,7 +472,9 @@ enum StikJITHelper {
                 poolFailure = LF("The JIT pool was prepared at app entry with a %@ MB executable window. Set the required exe-window-mb in Steam runtime config and reopen mdeck before starting this program.", String(preparedWindowMB))
                 return nil
             }
-            let keys = ["pool-split", "pool-page-fit", "pool-pair", "pool-mid", "pool-low", "pool-low-margin", "env.MADEIRA_SC_PA_POOLS"]
+            let keys = ["pool-split", "pool-page-fit", "pool-pair", "pool-mid", "pool-low", "pool-low-margin",
+                    "pool-pair-below", "pool-pair-below-wins", "env.MADEIRA_SC_PA_POOLS", "env.MADEIRA_EXE_WINDOW_CARVE",
+                    "env.MADEIRA_SHORT_MAP_ALIAS", "env.MADEIRA_SHORT_MAP_WOW_SLOT"]
             let changed = keys.filter { (configurationValue($0) ?? "") != (preparedValues[$0] ?? "") }
             if requestedPoolSize != preparedRequest || !changed.isEmpty {
                 LogStore.shared.log("[jit-entry-pool] using the existing process pool; pool/layout changes apply after reopening mdeck (\(changed.joined(separator: ", ")))")
@@ -417,7 +490,9 @@ enum StikJITHelper {
             poolFailure = noDebuggerMessage
             return nil
         }
-        let keys = ["pool-split", "pool-page-fit", "pool-pair", "pool-mid", "pool-low", "pool-low-margin", "env.MADEIRA_SC_PA_POOLS"]
+        let keys = ["pool-split", "pool-page-fit", "pool-pair", "pool-mid", "pool-low", "pool-low-margin",
+                    "pool-pair-below", "pool-pair-below-wins", "env.MADEIRA_SC_PA_POOLS", "env.MADEIRA_EXE_WINDOW_CARVE",
+                    "env.MADEIRA_SHORT_MAP_ALIAS", "env.MADEIRA_SHORT_MAP_WOW_SLOT"]
         let values = Dictionary(uniqueKeysWithValues: keys.compactMap { key in configurationValue(key).map { (key, $0) } })
         let pool = allocateFreshPool(poolSize: requestedPoolSize)
         if let pool {
@@ -450,6 +525,8 @@ enum StikJITHelper {
         // (the debugger's pool regions, ml78/ml596). rwAliasHint() is
         // idempotent once the hold is taken; a no-op without layout 2.
         _ = rwAliasHint()
+        // short-map-wow-slot: hold the 454 GB map's only guest-window slot first, for the same reason.
+        if !contiguousOnly { takeShortMapWowHold() }
 
         let debuggerAttached = isDebuggerAttached()
         LogStore.shared.log("[jit-debugger] attached=\(debuggerAttached ? 1 : 0) at the pool request")
@@ -685,13 +762,45 @@ enum StikJITHelper {
         var pairA: (base: vm_address_t, size: vm_address_t)? = nil
         var pairARunEnd: vm_address_t = 0
         var pairSingle = 0
+        var pairBelow = false   // pool-pair-below: A below the window, B above it
+        let pairBelowOn = ["1", "on", "true", "yes"].contains((configurationValue("pool-pair-below") ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        // pool-pair-below-wins (opt-in, `pool-pair-below-wins = 1` with pool-pair-below = 1; default off): the below
+        // pair is also tried when a pair ABOVE the window was found, and replaces it when it is larger. Demon Slayer
+        // Hinokami Chronicles 215 (iPhone18,1, 2 player logs): "pair above the window: A=0x161000000+192MB
+        // B=0x16e0a0000+272MB total=464MB (single best was 304MB at 0x12c118000, below the window ...)" then
+        // "[jit-pool] EXHAUSTED"; the below pair (that 304-336 MB run + the ~288 MB run above) was never considered
+        // because the pair above existed. Off: pool-pair-below-wins = 0 (or unset) = 215 behaviour.
+        let pairBelowWins = pairBelowOn && ["1", "on", "true", "yes"].contains((configurationValue("pool-pair-below-wins") ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
         let earlyPoolBase = vm_address_t(madeira_early_pool_base)
         let earlyPoolSize = vm_address_t(madeira_early_pool_size)
+        // exe-window-carve (LEGO Batman LotDK 215 log, Metaphor Dock run): the widening
+        // below runs AFTER the placeholder is unmapped, so anything that maps first-fit in
+        // between lands at 0x148000000 ("first blocker ... region 0x148000000+4096KB
+        // user_tag=2", malloc). With env.MADEIRA_EXE_WINDOW_CARVE = 1 the part of the
+        // placeholder the window needs is never unmapped: it becomes the extension.
+        // Off by default. Never relinquish an extension that has already been reserved.
+        let carveOn = (configurationValue("env.MADEIRA_EXE_WINDOW_CARVE") ?? ProcessInfo.processInfo.environment["MADEIRA_EXE_WINDOW_CARVE"]) == "1"
+        let carveWanted: vm_address_t = (exeWinWantedMB > 0 && windowHeld && vm_address_t(exeWinWantedMB) << 20 > exeWinSize)
+            ? (vm_address_t(exeWinWantedMB) << 20) - exeWinSize : 0
+        var carvedExt: vm_address_t = 0
         if earlyPoolBase != 0 && earlyPoolReleased {
             LogStore.shared.log(String(format: "ml1234: the early pool placeholder 0x%lx+%luMB was released by an earlier pool request in this run; not unmapped again",
                                        Int(earlyPoolBase), Int(earlyPoolSize >> 20)))
         } else if earlyPoolBase != 0 {
-            vm_deallocate(mach_task_self_, earlyPoolBase, vm_size_t(earlyPoolSize))
+            if carveOn && carveWanted > 0 && earlyPoolBase == exeWinBase + exeWinSize && earlyPoolSize > carveWanted,
+               vm_deallocate(mach_task_self_, earlyPoolBase + carveWanted, vm_size_t(earlyPoolSize - carveWanted)) == KERN_SUCCESS {
+                carvedExt = carveWanted
+                LogStore.shared.log(String(format: "[exe-window-carve] rev=1 kept 0x%lx+%luMB of the early pool placeholder as the window's extension; released the rest 0x%lx+%luMB",
+                                           Int(earlyPoolBase), Int(carveWanted >> 20), Int(earlyPoolBase + carveWanted),
+                                           Int((earlyPoolSize - carveWanted) >> 20)), level: .success)
+            } else {
+                if carveOn && carveWanted > 0 {
+                    LogStore.shared.log(String(format: "[exe-window-carve] rev=1 on, but not used: placeholder 0x%lx+%luMB does not start at the window's end 0x%lx or is not larger than the %luMB the window needs",
+                                               Int(earlyPoolBase), Int(earlyPoolSize >> 20), Int(exeWinBase + exeWinSize),
+                                               Int(carveWanted >> 20)), level: .error)
+                }
+                vm_deallocate(mach_task_self_, earlyPoolBase, vm_size_t(earlyPoolSize))
+            }
             earlyPoolReleased = true
             LogStore.shared.log(String(format: "ml1040: released the early pool placeholder 0x%lx+%luMB for the debugger",
                                        Int(earlyPoolBase), Int(earlyPoolSize >> 20)))
@@ -732,7 +841,14 @@ enum StikJITHelper {
         // just released, so the run directly above it is free; take the extension
         // before the census and the pool request see it. Fails visibly, never fatally:
         // the window then stays 128MB, as without the setting.
-        if exeWinWantedMB > 0 && windowHeld {
+        if exeWinWantedMB > 0 && windowHeld && carvedExt > 0 {
+            // exe-window-carve: the extension has been held since image load (PROT_NONE).
+            exeWinSize += carvedExt
+            setenv("WINE_IOS_EXE_WINDOW", String(format: "%lx:%lx", Int(exeWinBase), Int(exeWinSize)), 1)
+            LogStore.shared.log(String(format: "[exe-window] widened to [0x%lx,0x%lx) %luMB for a large fixed-base image "
+                + "(exe-window-carve: kept from the placeholder); the pool is placed above it", Int(exeWinBase),
+                Int(exeWinBase + exeWinSize), Int(exeWinSize >> 20)), level: .success)
+        } else if exeWinWantedMB > 0 && windowHeld {
             let wanted = vm_address_t(exeWinWantedMB) << 20
             var ext = exeWinBase + exeWinSize
             let extSize = wanted - exeWinSize
@@ -835,17 +951,60 @@ enum StikJITHelper {
                             bestB = (base: bRun.base, size: bFit)
                         }
                     }
+                    // [pool-pair-below] OPT-IN (`pool-pair-below = 1` in the game's file or madeira.cfg; default off): when no
+                    // pair above the window beats the single run, take region A BELOW the window and B above it, the window
+                    // lying in the hole between them (RE Requiem 182: 364MB below + 286MB above = 650MB, against 352MB). Region A
+                    // is a run below the window, B is as takeSecondRegion picks it (the largest run above A, which must lie
+                    // above the window), and pool-mid = 1 may still add the run between them. The pair is used only when it
+                    // beats the single run by 64MB or more; the placement checks and the fallback below are the pool-pair ones.
+                    let abovePair = pairA.map { (base: $0.base, size: $0.size, total: best) }
+                    if (pairA == nil || pairBelowWins) && pairBelowOn {
+                        let winEnd = exeWinBase + exeWinSize
+                        for run in holes where run.base >= vm_address_t(goodLow) && run.base + run.size <= exeWinBase {
+                            let aFit = min(poolRunSize(available: run.size, wanted: vm_address_t(poolSize), pageFit: pageFit),
+                                           vm_address_t(poolSize))
+                            guard aFit >= 64 << 20, aFit < vm_address_t(poolSize) else { continue }
+                            let aEnd = run.base + aFit
+                            var bRun: (base: vm_address_t, size: vm_address_t) = (base: aEnd, size: run.base + run.size - aEnd)
+                            for h in holes where h.base > run.base && h.base < ceiling && min(h.base + h.size, ceiling) - h.base > bRun.size {
+                                bRun = (base: h.base, size: min(h.base + h.size, ceiling) - h.base)
+                            }
+                            guard bRun.base >= winEnd else { continue }
+                            let bFit = poolRunSize(available: bRun.size, wanted: vm_address_t(poolSize) - aFit, pageFit: pageFit)
+                            if bFit >= 64 << 20 && aFit + bFit >= singleFit + (64 << 20) && aFit + bFit > best {
+                                best = aFit + bFit
+                                pairA = (base: run.base, size: aFit)
+                                bestB = (base: bRun.base, size: bFit)
+                                pairARunEnd = run.base + run.size
+                                pairBelow = true
+                            }
+                        }
+                        if pairBelow, let ap = abovePair {
+                            LogStore.shared.log(String(format: "[pool-pair-below] pool-pair-below-wins: the pair below (%luMB) beats "
+                                + "the pair above the window (A=0x%lx+%luMB, %luMB in all)",
+                                Int(best >> 20), Int(ap.base), Int(ap.size >> 20), Int(ap.total >> 20)), level: .success)
+                        } else if pairBelowWins, let ap = abovePair {
+                            LogStore.shared.log(String(format: "[pool-pair-below] pool-pair-below-wins: no pair below beats the pair above "
+                                + "the window (%luMB, A=0x%lx); it stays", Int(ap.total >> 20), Int(ap.base)))
+                        }
+                        if pairBelow {
+                            LogStore.shared.log(String(format: "[pool-pair-below] A=0x%lx+%luMB below the window, B=0x%lx+%luMB above it, "
+                                + "total=%luMB (single best was %luMB at 0x%lx; pool-pair-below = 0 turns this off)",
+                                Int(pairA!.base), Int(pairA!.size >> 20), Int(bestB.base), Int(bestB.size >> 20),
+                                Int(best >> 20), Int(singleFit >> 20), Int(s.base)), level: .success)
+                        }
+                    }
                     if let pa = pairA {
                         pairSingle = Int(singleFit)
                         poolSize = Int(pa.size)
-                        LogStore.shared.log(String(format: "[pool-split] ml1036 pair above the window: A=0x%lx+%luMB B=0x%lx+%luMB "
+                        if !pairBelow { LogStore.shared.log(String(format: "[pool-split] ml1036 pair above the window: A=0x%lx+%luMB B=0x%lx+%luMB "
                             + "total=%luMB (single best was %luMB at 0x%lx, %@; "
                             + "pool-pair = 0 turns this off)",
                             Int(pa.base), Int(pa.size >> 20), Int(bestB.base), Int(bestB.size >> 20), Int(best >> 20),
                             Int(singleFit >> 20), Int(s.base),
                             s.base + s.size <= exeWinBase ? "below the window, where the pool cannot split"
                                                           : "above the window, with a run below it the split could not reach"),
-                            level: .success)
+                            level: .success) }
                         if best < 500 << 20 {
                             LogStore.shared.log("⚠️ SMALL JIT POOL (\(best >> 20)MB) on this launch: expect ~1 s freezes in heavy games. "
                                 + "Quit and relaunch the app for a smooth session.", level: .error)
@@ -1013,7 +1172,7 @@ enum StikJITHelper {
             }
             if got == pa.base {
                 pairSecond = takeSecondRegion(above: got + vm_address_t(poolSize), want: requestedPoolSize - poolSize, pageFit: pageFit,
-                                              exeWindow: (exeWinBase, exeWinSize))
+                                              exeWindow: (exeWinBase, exeWinSize), gapMayHoldWindow: pairBelow)
             }
             if let second = pairSecond {
                 let midNote = poolMid.map { String(format: ", region M 0x%lx+%luMB (pool-mid)", Int($0.base), Int($0.size >> 20)) } ?? ""
@@ -1031,7 +1190,7 @@ enum StikJITHelper {
                     // A region that missed A's run may sit in the hole the single pool
                     // needs: give it back first. Region A at its run stays held until the
                     // replacement is good (it cannot be in the way: it is above the window).
-                    if got != pa.base {
+                    if got != pa.base || pairBelow {
                         let dkr = vm_deallocate(mach_task_self_, got, vm_size_t(poolSize))
                         LogStore.shared.log("[pool-split] ml1036 pair: region released (kr=\(dkr))")
                         rxPtrOpt = nil
@@ -1437,6 +1596,11 @@ enum StikJITHelper {
         // then take the kernel's choice. On a 512 GB map the first request
         // (above: the high hint, or layout 2's fixed alias) succeeds as before.
         // Places the JIT pool's RW alias lower when the 0x7000000000 hint is past the end of the address map (63 GB maps): just above the RX pool, then where the kernel chooses; 0 fails at the hint as before.
+        if kr1 != KERN_SUCCESS && dropShortMapWowHold(kr1) {
+            rwAddr = 0x7000000000
+            kr1 = vm_remap(mach_task_self_, &rwAddr, vm_size_t(poolSize), 0, VM_FLAGS_ANYWHERE,
+                           mach_task_self_, vm_address_t(bitPattern: rxPtr), 0, &curProt, &maxProt, VM_INHERIT_NONE)
+        }
         let aliasRetry = MadeiraConfig.flag("MADEIRA_RW_ALIAS_RETRY")
         if kr1 == KERN_NO_SPACE && aliasRetry {
             for hint in [rxAddrV + vm_address_t(poolSize), 0] {
@@ -1601,11 +1765,13 @@ enum StikJITHelper {
     /// nothing else lands inside the pool's span. Returns nil, holding nothing,
     /// when no run qualifies or the region landed anywhere else.
     private static func takeSecondRegion(above aEnd: vm_address_t, want: Int, pageFit: Bool,
-                                         exeWindow: (base: vm_address_t, size: vm_address_t))
+                                         exeWindow: (base: vm_address_t, size: vm_address_t), gapMayHoldWindow: Bool = false)
         -> (base: vm_address_t, size: vm_address_t)? {
         guard want > 0 else { return nil }
         let ceiling: vm_address_t = 0x180000000           // SHARED_REGION_BASE_ARM64
-        let runs = freeRuns(aEnd, ceiling, minSize: 64 << 20)
+        // The fixed-base executable can occupy the gap only for the explicit below-window pair.
+        let floor = gapMayHoldWindow ? max(aEnd, exeWindow.base + exeWindow.size) : aEnd
+        let runs = freeRuns(floor, ceiling, minSize: 64 << 20)
         let desc = runs.map { String(format: "0x%lx+%luMB", Int($0.base), Int($0.size >> 20)) }.joined(separator: " ")
         guard let best = runs.max(by: { $0.size < $1.size }) else {
             LogStore.shared.log("[pool-split] no free run of 64MB or more between the pool and 0x180000000 — the pool stays "
@@ -1615,7 +1781,7 @@ enum StikJITHelper {
         let size = poolRunSize(available: best.size, wanted: vm_address_t(want), pageFit: pageFit)
         // The part between the regions must never hold the executable window:
         // the fixed-base main image would then sit inside the pool's span.
-        let gapHitsWindow = aEnd < exeWindow.base + exeWindow.size && best.base > exeWindow.base
+        let gapHitsWindow = floor < exeWindow.base + exeWindow.size && best.base > exeWindow.base
         guard size >= 64 << 20, !gapHitsWindow else {
             LogStore.shared.log("[pool-split] free runs above the pool: \(desc) — "
                 + (gapHitsWindow ? "the gap would hold the executable window" : "none fits 64MB")
@@ -1697,19 +1863,19 @@ enum StikJITHelper {
                 Int(b), Int(size >> 20), desc, Int(b - aEnd) >> 10, held >> 10))
             return (b, size)
         }
-        if b < aEnd || b + size > ceiling || (aEnd < exeWindow.base + exeWindow.size && b > exeWindow.base) {
+        if b < floor || b + size > ceiling || (floor < exeWindow.base + exeWindow.size && b > exeWindow.base) {
             let dkr = vm_deallocate(mach_task_self_, b, vm_size_t(size))
             LogStore.shared.log(String(format: "[pool-split] the second region landed at 0x%lx, not in the run at 0x%lx — "
                 + "released (kr=%d); retrying once with re-censused size", Int(b), Int(best.base), dkr), level: .error)
-            if let retryBest = freeRuns(aEnd, ceiling, minSize: 64 << 20).max(by: { $0.size < $1.size }) {
+            if let retryBest = freeRuns(floor, ceiling, minSize: 64 << 20).max(by: { $0.size < $1.size }) {
                 let retryAvail = retryBest.size > (68 << 20) ? retryBest.size - (4 << 20) : retryBest.size
                 let retrySize = poolRunSize(available: retryAvail, wanted: vm_address_t(want), pageFit: pageFit)
-                let retryGapHitsWindow = aEnd < exeWindow.base + exeWindow.size && retryBest.base > exeWindow.base
+                let retryGapHitsWindow = floor < exeWindow.base + exeWindow.size && retryBest.base > exeWindow.base
                 if retrySize >= 64 << 20 && !retryGapHitsWindow,
                    let p2 = requestSecondRegion(below: retryBest.base, size: retrySize),
                    p2 != UnsafeMutableRawPointer(bitPattern: 0) {
                     let b2 = vm_address_t(bitPattern: p2)
-                    if b2 >= aEnd && b2 + retrySize <= ceiling && !(aEnd < exeWindow.base + exeWindow.size && b2 > exeWindow.base) {
+                    if b2 >= floor && b2 + retrySize <= ceiling && !(floor < exeWindow.base + exeWindow.size && b2 > exeWindow.base) {
                         return finishSecond(b: b2, size: retrySize)
                     }
                     let dkr2 = vm_deallocate(mach_task_self_, b2, vm_size_t(retrySize))
@@ -1876,6 +2042,10 @@ enum StikJITHelper {
             rw = 0x7000000000
             kr = vm_allocate(mach_task_self_, &rw, vm_size_t(span), VM_FLAGS_ANYWHERE)
         }
+        if kr != KERN_SUCCESS && dropShortMapWowHold(kr) {
+            rw = 0x7000000000
+            kr = vm_allocate(mach_task_self_, &rw, vm_size_t(span), VM_FLAGS_ANYWHERE)
+        }
         if kr == KERN_NO_SPACE && MadeiraConfig.flag("MADEIRA_RW_ALIAS_RETRY") {
             rw = 0
             kr = vm_allocate(mach_task_self_, &rw, vm_size_t(span), VM_FLAGS_ANYWHERE)
@@ -1935,6 +2105,10 @@ enum StikJITHelper {
             kr = vm_allocate(mach_task_self_, &rw, vm_size_t(span), VM_FLAGS_ANYWHERE)
         } else if kr == KERN_SUCCESS && !rwAliasKeep(rw) {
             vm_deallocate(mach_task_self_, rw, vm_size_t(span))
+            rw = 0x7000000000
+            kr = vm_allocate(mach_task_self_, &rw, vm_size_t(span), VM_FLAGS_ANYWHERE)
+        }
+        if kr != KERN_SUCCESS && dropShortMapWowHold(kr) {
             rw = 0x7000000000
             kr = vm_allocate(mach_task_self_, &rw, vm_size_t(span), VM_FLAGS_ANYWHERE)
         }

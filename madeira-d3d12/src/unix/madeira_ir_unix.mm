@@ -334,6 +334,9 @@ static void mad_air_entry_name(const unsigned char *b, size_t len, char *out, si
 /* ml1149: madeira_ags.cpp (LLVM 15, plain C++ like the IA resolver). */
 extern "C" int madeira_ags_rewrite(const void *bc, size_t len, void **out, size_t *out_len,
                                    char *note, size_t note_cap);
+/* d3d12-wavesize: madeira_ags.cpp too (same LLVM reader/writer). */
+extern "C" int madeira_wavesize_rewrite(const void *bc, size_t len, unsigned simd, void **out, size_t *out_len,
+                                        char *note, size_t note_cap);
 
 extern "C" int madeira_sm5_resolve_ia(const void *bc, size_t bclen,
                                       const struct madeira_ir_input_layout *L,
@@ -1634,6 +1637,21 @@ static int mad_dxil_dual_source_enabled(void)
     return cached;
 }
 
+/* d3d12-wavesize (Dec 18 2026, TEKKEN 8): when the converter refuses a shader
+ * with IRErrorCodeUnsupportedWaveSize, remove a [WaveSize] that allows 32 and
+ * convert once more. OFF unless the game's own config has
+ * env.MADEIRA_D3D12_WAVESIZE_FIX = 1 (0 or unset = old behaviour). */
+static int mad_wavesize_fix_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("MADEIRA_D3D12_WAVESIZE_FIX");
+        on = (v && v[0] == '1') ? 1 : 0;
+        if (on) fprintf(stderr, "[madeira-ir] d3d12-wavesize: on (env MADEIRA_D3D12_WAVESIZE_FIX = 1)\n");
+    }
+    return on;
+}
+
 /* ml1149: read once; madeira.cfg ags-rewrite = 0 turns the rewrite off. */
 static int mad_ags_enabled(void)
 {
@@ -1776,6 +1794,9 @@ extern "C" int madeira_ir_convert_impl(struct madeira_ir_convert_args *a) {
     IRMetalLibBinary *lib = NULL;
     IRShaderReflection *refl = NULL;
     void *ags_buf = NULL;   /* ml1149: rewritten container, borrowed by `input` */
+    void *wave_buf = NULL;  /* d3d12-wavesize: rewritten container, borrowed by `input` */
+    const void *in_bytes = NULL;   /* d3d12-wavesize: what `input` was made from */
+    size_t in_len = 0;
     int status = MADEIRA_IR_COMPILE_FAILED;
     const char *entry = (const char *)(uintptr_t)a->entry_point;
     IRShaderStage stage = IRShaderStageInvalid;
@@ -1815,7 +1836,8 @@ extern "C" int madeira_ir_convert_impl(struct madeira_ir_convert_args *a) {
         size_t hit_len = 0;
         env.converter_ident = g_ir.ident;
         env.build_stamp = MAD_SC_BUILD;
-        env.ags_rewrite = (uint32_t)mad_ags_enabled();
+        /* bit 1: d3d12-wavesize; 0 while it is off, so existing cache keys stay */
+        env.ags_rewrite = (uint32_t)mad_ags_enabled() | (mad_wavesize_fix_on() ? 2u : 0u);
         env.compat_flags = mad_ir_compat_flags();
         env.dual_source = (uint32_t)dxil_ds;
         mad_dxc_key(a, &env, &dxc_key, &dxc_check);
@@ -1941,6 +1963,8 @@ extern "C" int madeira_ir_convert_impl(struct madeira_ir_convert_args *a) {
         }
         input = rc == 1 ? g_ir.IRObjectCreateFromDXIL((const uint8_t *)ags_buf, ags_len, IRBytecodeOwnershipNone)
                         : g_ir.IRObjectCreateFromDXIL(src, src_len, IRBytecodeOwnershipNone);
+        in_bytes = rc == 1 ? (const void *)ags_buf : (const void *)src;   /* d3d12-wavesize */
+        in_len = rc == 1 ? ags_len : src_len;
     }
     if (!input) { status = MADEIRA_IR_BAD_DXIL; goto done; }
 
@@ -1991,6 +2015,27 @@ extern "C" int madeira_ir_convert_impl(struct madeira_ir_convert_args *a) {
 
     output = g_ir.IRCompilerAllocCompileAndLink(compiler, (entry && entry[0]) ? entry : NULL,
                                                 input, &err);
+    /* d3d12-wavesize: refused for its [WaveSize] -> drop a WaveSize that allows
+     * 32 (Apple's SIMD width) and convert once more. */
+    if (!output && err && g_ir.IRErrorGetCode(err) == IRErrorCodeUnsupportedWaveSize && mad_wavesize_fix_on()) {
+        void *wb = NULL;
+        size_t wl = 0;
+        char wn[160];
+        int wr = madeira_wavesize_rewrite(in_bytes, in_len, 32, &wb, &wl, wn, sizeof wn);
+        IRObject *in2 = wr == 1 ? g_ir.IRObjectCreateFromDXIL((const uint8_t *)wb, wl, IRBytecodeOwnershipNone) : NULL;
+        if (in2) {
+            g_ir.IRErrorDestroy(err); err = NULL;
+            g_ir.IRObjectDestroy(input);
+            input = in2;
+            wave_buf = wb;
+            output = g_ir.IRCompilerAllocCompileAndLink(compiler, (entry && entry[0]) ? entry : NULL, input, &err);
+        } else {
+            free(wb);
+        }
+        if (a->out_buf || dxc_slot)   /* the conversion that is reported, as ml1149 does */
+            dprintf(2, "[madeira-ir] d3d12-wavesize: %s -> %s\n", wn[0] ? wn : "nothing to do",
+                    output ? "converted" : "still refused");
+    }
     if (!output) {
         a->ret_error_code = err ? g_ir.IRErrorGetCode(err) : 0;
         status = MADEIRA_IR_COMPILE_FAILED;
@@ -2221,6 +2266,7 @@ done:
     free(irr);
     free(irp);
     free(ags_buf);
+    free(wave_buf);   /* d3d12-wavesize: after `input`, which borrowed it */
     free(dxc_blob);
     free(lib_bytes);
     free(lib2_bytes);

@@ -86420,6 +86420,1260 @@
           }
         }
       }
+    },
+    "%@, charging": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@，充电中"
+          }
+        }
+      }
+    },
+    "%@, not charging": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@，未充电"
+          }
+        }
+      }
+    },
+    "A 64-bit installer this game runs (for example .NET) hung because Madeira was missing the 64-bit Windows installer program.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "安装程序未能启动所需的 64 位 MSI 辅助进程。"
+          }
+        }
+      }
+    },
+    "A DirectX 12 shader failed to build on Metal because it uses dual-source blending.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "DirectX 12 着色器使用了双源混合，转换为 Metal 时失败。"
+          }
+        }
+      }
+    },
+    "Accept the current desktop resolution for full-screen games.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "允许全屏游戏使用当前虚拟桌面的分辨率。"
+          }
+        }
+      }
+    },
+    "Allow a local trial for a known problem. Existing settings are preserved. A failed trial is rolled back.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "遇到已知问题时，允许在本机试用修复。保留已有设置，试用失败时自动撤销。"
+          }
+        }
+      }
+    },
+    "Applies at once, also in a running game. Lasts until the controller disconnects.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "立即生效，游戏中也可使用。断开手柄后失效。"
+          }
+        }
+      }
+    },
+    "Avoid extra occlusion flushes": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "避免遮挡查询额外刷新"
+          }
+        }
+      }
+    },
+    "Black Ops III closed during its start-up check: it looked for a Windows system function in a list that was in a different order than on Windows, found nothing and crashed.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "《黑色行动 III》启动时调用了缺失的 Windows 系统函数。"
+          }
+        }
+      }
+    },
+    "Black Ops III recommendations": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "黑色行动 III 推荐设置"
+          }
+        }
+      }
+    },
+    "Black Ops III's program file is very large (471 MB) and there was no single free space big enough to copy it into Madeira's translated-code memory, so it could not start.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "《黑色行动 III》主程序过大，连续地址空间不足。"
+          }
+        }
+      }
+    },
+    "Bound D3D11 query waits": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "限制 D3D11 查询等待时间"
+          }
+        }
+      }
+    },
+    "Button test": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按键测试"
+          }
+        }
+      }
+    },
+    "Changing the player swaps with whoever has it. Games that read only player 1 ignore the others.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更改玩家编号会与原来的玩家交换手柄。仅支持玩家 1 的游戏会忽略其他手柄。"
+          }
+        }
+      }
+    },
+    "Check RG32 atomic support": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "检查 RG32 原子操作支持"
+          }
+        }
+      }
+    },
+    "Check failed runs on this device. Review suggestions in the game’s advanced settings.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在本机分析失败的运行记录。可在游戏的高级设置中查看建议。"
+          }
+        }
+      }
+    },
+    "Community controller layouts": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "社区手柄布局"
+          }
+        }
+      }
+    },
+    "D3D9 desktop resolution": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "D3D9 桌面分辨率"
+          }
+        }
+      }
+    },
+    "Exact typed buffer offsets": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "精确的类型化缓冲区偏移"
+          }
+        }
+      }
+    },
+    "Frame wait on Present": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在 Present 线程等待帧完成"
+          }
+        }
+      }
+    },
+    "Full": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "电量已满"
+          }
+        }
+      }
+    },
+    "Game compatibility fix": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "游戏兼容性修复"
+          }
+        }
+      }
+    },
+    "Gyro button (hold to aim)": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "陀螺仪按键（按住瞄准）"
+          }
+        }
+      }
+    },
+    "Include 216 log rules": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用 216 日志规则"
+          }
+        }
+      }
+    },
+    "Keep space for fixed game images": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保留固定地址程序的空间"
+          }
+        }
+      }
+    },
+    "Keep the mdeck wake fast path when no thread is waiting. Turn off to test compatibility.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没有线程等待时沿用 mdeck 的快速唤醒逻辑。可关闭以排查兼容性问题。"
+          }
+        }
+      }
+    },
+    "Layouts": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "布局"
+          }
+        }
+      }
+    },
+    "Lights the player number on controllers that have player lights (PlayStation, Switch).": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在支持玩家指示灯的手柄上显示玩家编号，例如 PlayStation 和 Switch 手柄。"
+          }
+        }
+      }
+    },
+    "Limit each upload to the destination row length.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "纹理上传时，每行最多复制到目标行的末尾。"
+          }
+        }
+      }
+    },
+    "Limit linear texture row copies": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "限制线性纹理行复制长度"
+          }
+        }
+      }
+    },
+    "Local compatibility suggestions": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本地兼容性建议"
+          }
+        }
+      }
+    },
+    "Madeira's main settings file makes the code memory much smaller than normal, and this game ran out of it while loading its files.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "主配置文件中的 JIT 内存池太小，游戏启动时耗尽了可用空间。"
+          }
+        }
+      }
+    },
+    "Madeira's translated-code memory was only about 450-490 MB for this game, so system files stopped loading.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "游戏可用的 JIT 内存偏小，拆分内存池可能增加可用空间。"
+          }
+        }
+      }
+    },
+    "Match 24 bundled rules against this game’s logs locally. No logs are uploaded.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在本机用 24 条内置规则分析本游戏的日志。不会上传日志。"
+          }
+        }
+      }
+    },
+    "Match the reported processor count": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按报告的 CPU 数量返回信息"
+          }
+        }
+      }
+    },
+    "Minecraft Dungeons crashed right after it started, before its window showed.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "《我的世界：地下城》在显示游戏窗口前退出。"
+          }
+        }
+      }
+    },
+    "Move before pressing (ms)": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按下前移动指针（毫秒）"
+          }
+        }
+      }
+    },
+    "Move frame latency waits off the replay worker for asynchronous submission.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "异步提交时由 Present 线程等待帧完成，减少回放线程的阻塞。"
+          }
+        }
+      }
+    },
+    "No Steam games found in '%@'. If your Steam games are on this drive, remove it and add the folder that contains 'steamapps'.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未在“%@”中找到 Steam 游戏。如果游戏在此盘中，请移除这条登记，再添加包含 steamapps 的文件夹。"
+          }
+        }
+      }
+    },
+    "No controller connected": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未连接手柄"
+          }
+        }
+      }
+    },
+    "Off (madeira.cfg)": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关（由 madeira.cfg 指定）"
+          }
+        }
+      }
+    },
+    "On (madeira.cfg)": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "开（由 madeira.cfg 指定）"
+          }
+        }
+      }
+    },
+    "On compatible short address maps, leave a 4 GB window for 32-bit processes.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在支持的较小地址空间中，为 32 位进程保留 4 GB 窗口。"
+          }
+        }
+      }
+    },
+    "Only request 64-bit texture atomics on supported GPU families.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅在支持的 GPU 系列上请求 64 位纹理原子操作。"
+          }
+        }
+      }
+    },
+    "Open external drives in the background": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "后台打开外置盘"
+          }
+        }
+      }
+    },
+    "Player": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "玩家"
+          }
+        }
+      }
+    },
+    "Player %d": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "玩家 %d"
+          }
+        }
+      }
+    },
+    "Player lights": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "玩家指示灯"
+          }
+        }
+      }
+    },
+    "Players": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "玩家"
+          }
+        }
+      }
+    },
+    "Poppy Playtime's main program file (79 MB) did not fit in Madeira's translated-code memory by about 7 MB, so it could not start.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "《波比的游戏时间》主程序无法放入翻译代码内存池。"
+          }
+        }
+      }
+    },
+    "Prefer the larger split pool": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "优先使用较大的拆分内存池"
+          }
+        }
+      }
+    },
+    "Press a button to highlight it. The game sees this controller as player %d.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按下按键可在此高亮显示。游戏将此手柄识别为玩家 %d。"
+          }
+        }
+      }
+    },
+    "Project Zomboid used up the iPhone's memory while the world was loading, so iOS closed Madeira.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "《僵尸毁灭工程》加载世界时内存不足。"
+          }
+        }
+      }
+    },
+    "Require two matching failures": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同一故障出现两次后再建议"
+          }
+        }
+      }
+    },
+    "Reserve a 32-bit guest window": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "预留 32 位程序窗口"
+          }
+        }
+      }
+    },
+    "Reserve jumbo-mb first only if enough contiguous space remains for the FEX arena.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅当仍能为 FEX 留出足够的连续空间时，才优先预留 jumbo-mb。"
+          }
+        }
+      }
+    },
+    "Reserve large blocks before FEX": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在 FEX 前预留大块空间"
+          }
+        }
+      }
+    },
+    "Resolve saved folders in the background at startup. Recheck the drive before starting Wine.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "启动时在后台解析已保存的文件夹，启动 Wine 前重新检查磁盘。"
+          }
+        }
+      }
+    },
+    "Retain part of the early reservation when enlarging the executable window.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "扩大主程序地址窗口时，保留部分早期预留空间，防止其他分配抢占。"
+          }
+        }
+      }
+    },
+    "Retry a rejected shader only when its wave size permits 32 lanes.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只有着色器允许 32 通道时，才在 WaveSize 转换失败后重试。"
+          }
+        }
+      }
+    },
+    "Retry compatible WaveSize shaders": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重试兼容的 WaveSize 着色器"
+          }
+        }
+      }
+    },
+    "Retry with another address if the preferred mapping cannot fit.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "首选地址空间不足时，换用其他地址重试可写映射。"
+          }
+        }
+      }
+    },
+    "Retry writable mapping": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重试可写映射"
+          }
+        }
+      }
+    },
+    "Rumble did not start on this controller.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此手柄未能启动振动。"
+          }
+        }
+      }
+    },
+    "Rumble to find it": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "振动定位手柄"
+          }
+        }
+      }
+    },
+    "Settings changed. Review the game profile and try again.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "设置已变更，请检查游戏配置后重试。"
+          }
+        }
+      }
+    },
+    "Show This iPad on iPad and This iPhone on iPhone.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "根据设备显示“此 iPad”或“此 iPhone”。"
+          }
+        }
+      }
+    },
+    "Shows the Controller Layouts button on game pages, where you can use or share touch and controller layouts other players uploaded.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在游戏页面显示“手柄布局”按钮，可使用或分享触控与手柄布局。"
+          }
+        }
+      }
+    },
+    "Skip the automatic flush hint when ending an occlusion query.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "遮挡查询结束时跳过额外的自动刷新提示。"
+          }
+        }
+      }
+    },
+    "Skip unused wake locks": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "跳过没有等待者的唤醒锁"
+          }
+        }
+      }
+    },
+    "Some of this game's graphics shaders could not be converted for the iPhone/iPad GPU because they ask for a specific GPU wave size.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "着色器指定的线程组宽度无法直接转换到设备 GPU。"
+          }
+        }
+      }
+    },
+    "Swap Player %d and Player %d": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "交换玩家 %d 和玩家 %d 的手柄"
+          }
+        }
+      }
+    },
+    "The Witcher 3 asks Windows for a 32 GB block of address space at start.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "《巫师 3》启动时未能预留 32 GB 地址空间。"
+          }
+        }
+      }
+    },
+    "The game asked for a very large block of memory and did not get it.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "游戏请求预留大块内存时失败。"
+          }
+        }
+      }
+    },
+    "The game couldn't play one of its videos (Windows video error 0xc00d36bb), which can leave a black screen.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "游戏播放视频时遇到 Windows 媒体错误 0xc00d36bb。"
+          }
+        }
+      }
+    },
+    "The game crashed when iOS's graphics system refused a texture it asked for: this iPhone's graphics chip doesn't have a feature Madeira asked for.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "设备的 GPU 不支持游戏请求的 RG32 纹理原子操作。"
+          }
+        }
+      }
+    },
+    "The game ran out of JIT memory, so Madeira gave it a bigger pool.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "游戏耗尽了 JIT 内存，已尝试扩大内存池。"
+          }
+        }
+      }
+    },
+    "The game ran out of room for its translated code while starting and closed.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "游戏启动时耗尽了用于代码翻译的内存。"
+          }
+        }
+      }
+    },
+    "The game stopped on an AVX instruction, and AVX is off for it.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "游戏因执行 AVX 指令而停止，当前配置未开启 AVX。"
+          }
+        }
+      }
+    },
+    "The game stopped while loading one of its own files at start, because Madeira tried to make a piece of memory writable in a way this device does not allow.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "加载游戏文件时，系统拒绝了内存页权限更改。"
+          }
+        }
+      }
+    },
+    "The game was stuck repeating the same memory swap hundreds of thousands of times, so it loaded very slowly.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unity 的 Mono 运行时反复切换代码页状态。"
+          }
+        }
+      }
+    },
+    "The game's .NET runtime stopped on an internal check a few seconds after start.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": ".NET 运行时在设置可执行内存时失败。"
+          }
+        }
+      }
+    },
+    "The game's .NET runtime tried to reserve more memory space than iOS allows.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "游戏的 .NET 运行时未能预留所需的内存区域。"
+          }
+        }
+      }
+    },
+    "The game's program file (388 MB) has to load at one fixed address, and something else took part of that space first.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "主程序必须在固定地址加载，但该位置已被占用。"
+          }
+        }
+      }
+    },
+    "The game's sound mixer crashed on a divide by zero (a sound buffer with a broken format).": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "游戏的声音混音器处理异常的音频格式时发生除零错误。"
+          }
+        }
+      }
+    },
+    "The program stopped on an AVX instruction, which Madeira leaves off unless a game asks for it.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "程序使用了尚未启用的 AVX 指令。"
+          }
+        }
+      }
+    },
+    "This controller": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前手柄"
+          }
+        }
+      }
+    },
+    "This controller disconnected.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "手柄已断开连接。"
+          }
+        }
+      }
+    },
+    "This controller has no rumble iOS can reach.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iOS 无法控制此手柄的振动。"
+          }
+        }
+      }
+    },
+    "This game runs on NW.js (a built-in web browser) and started Game.exe 10 times; each copy took part of Madeira's translated-code memory until system files could not load.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "该 NW.js 游戏多次启动子进程，耗尽了可用空间。"
+          }
+        }
+      }
+    },
+    "This game's 32-bit program could not start because this device's memory map is smaller than usual and Madeira's own code memory sat in the only place it fits.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前设备可用的地址范围较小，32 位程序无法预留运行窗口。"
+          }
+        }
+      }
+    },
+    "This iPad": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此 iPad"
+          }
+        }
+      }
+    },
+    "Try on next launch": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "下次启动时试用"
+          }
+        }
+      }
+    },
+    "Try verified fixes automatically": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动尝试已验证的修复"
+          }
+        }
+      }
+    },
+    "Undo trial": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "撤销试用"
+          }
+        }
+      }
+    },
+    "Use the bundled settings for Call of Duty Black Ops III.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "为《使命召唤：黑色行动 III》使用内置推荐配置。"
+          }
+        }
+      }
+    },
+    "Use the configured CPU count for interrupt information when fewer processors are reported.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "限制 CPU 数量时，按报告的处理器数量返回中断信息，避免游戏启动时随机数初始化失败。"
+          }
+        }
+      }
+    },
+    "Use the device name for local storage": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按设备显示本地存储名称"
+          }
+        }
+      }
+    },
+    "Use the exact view offset where the device probe allows it.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在设备检测通过时，使用精确的缓冲区视图偏移。"
+          }
+        }
+      }
+    },
+    "Wait briefly for submitted event queries during rapid polling. Replaces the usual backoff for those calls.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "频繁轮询时短暂等待已提交的事件查询，避免叠加原有退避等待。"
+          }
+        }
+      }
+    },
+    "Wait for the same issue twice before offering a fix.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同一问题连续出现两次后再提供修复建议。"
+          }
+        }
+      }
+    },
+    "Wait up to 300 ms after moving the pointer before pressing in absolute mode. Zero keeps immediate presses.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "绝对定位模式中，先移动指针再按下，最长等待 300 毫秒。设为 0 立即按下。"
+          }
+        }
+      }
+    },
+    "While holding A": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按住 A 时"
+          }
+        }
+      }
+    },
+    "While holding B": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按住 B 时"
+          }
+        }
+      }
+    },
+    "While holding L3": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按住 L3 时"
+          }
+        }
+      }
+    },
+    "While holding R3": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按住 R3 时"
+          }
+        }
+      }
+    },
+    "While holding RT": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按住 RT 时"
+          }
+        }
+      }
+    },
+    "While holding X": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按住 X 时"
+          }
+        }
+      }
+    },
+    "While holding Y": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按住 Y 时"
+          }
+        }
+      }
+    },
+    "While holding a Gyro button": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按住陀螺仪按键时"
+          }
+        }
+      }
+    },
+    "While holding a touch Gyro button": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按住触控陀螺仪键时"
+          }
+        }
+      }
+    },
+    "Windows games see up to 4 controllers. Each one you pair gets the next free player. Pair more in iOS Settings › Bluetooth. Touch controls, when a game shows them, are player 1 as well.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Windows 游戏最多识别 4 个手柄。新配对的手柄会分配到下一个空闲玩家位。可在 iOS 设置的“蓝牙”里配对更多手柄。触控按钮也会控制玩家 1。"
+          }
+        }
+      }
+    },
+    "With pool-split and pool-pair-below enabled, compare both layouts and choose the larger pool.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "启用 pool-split 和 pool-pair-below 后，比较两种布局并选用更大的内存池。"
+          }
+        }
+      }
+    },
+    "Yakuza Kiwami 2 asks Windows for a 32 GB block of address space at start.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "《如龙 极 2》启动时未能预留 32 GB 地址空间。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

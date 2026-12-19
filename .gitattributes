@@ -12,4 +12,6 @@ build/mesa-ios/patches/*.patch upstream-patch
 build/openal-soft/patches/*.patch upstream-patch
 build/vkd3d-proton/patches/*.patch upstream-patch
 build/patches/**/*.patch upstream-patch
+build/windows-runtime/patches/*.patch upstream-patch
+build/ntdll-unix/patches/*.patch upstream-patch
 patches/*.patch upstream-patch
