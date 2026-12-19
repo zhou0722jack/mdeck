@@ -28,6 +28,21 @@ static uint32_t build(uint8_t *p, uint32_t n, uint32_t len) {
 }
 
 int main(void) {
+    struct rm_residency_batch batch = {0, RM_RESIDENCY_PROBE, 0};
+    CHECK(rm_residency_batch_valid(&batch, sizeof batch), "probe");
+    batch.set = 11;
+    CHECK(!rm_residency_batch_valid(&batch, sizeof batch), "invalid probe");
+    batch.action = RM_RESIDENCY_ADD;
+    batch.count = 2;
+    CHECK(rm_residency_batch_valid(&batch, sizeof batch + 16), "two resource handles");
+    CHECK(!rm_residency_batch_valid(&batch, sizeof batch + 8), "one handle missing");
+    batch.action = RM_RESIDENCY_REMOVE_ALL;
+    CHECK(!rm_residency_batch_valid(&batch, sizeof batch + 16), "remove-all takes no handles");
+    batch.count = 0;
+    CHECK(rm_residency_batch_valid(&batch, sizeof batch), "remove all");
+    CHECK(sizeof(struct rm_counter_new) == 16 && sizeof(struct rm_counter_resolve) == 24, "counter ABI");
+    CHECK(sizeof(struct rm_sample_attachment) == 24 && RM_MAX_BLIT_SAMPLES == 4, "blit sample ABI");
+
     static uint8_t buf[1 << 20];
     const struct rm_buffer_range *r; const uint8_t *d;
 

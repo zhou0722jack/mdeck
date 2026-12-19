@@ -44,6 +44,8 @@ cases = {
     'steam-cef-process-exit': ('build/ntdll-unix/process_ios.c', {'ipa'}),
     'wine-ios-unix-patch': ('build/ntdll-unix/patches/0001-opengl-wow64-teb-host-pointer.patch', {'ipa'}),
     'dxmt': ('pin:dxmt', {'i386', 'dxmt', 'ipa'}),
+    'dxmt-remote-wire': ('research/remote-metal/protocol.h', {'dxmt', 'ipa'}),
+    'dxmt-remote-decode': ('research/remote-metal/host/wmt_decode.h', {'dxmt', 'ipa'}),
     'dxmt-patches': ('build/dxmt-patches/0001-d3d9-index-range-per-draw.patch', {'i386', 'dxmt', 'ipa'}),
     'llvm': ('tools/build/build-llvm-ios.sh', {'llvm', 'dxmt', 'ipa'}),
     'mingw': ('tools/build/setup-llvm-mingw.sh', {'mingw', 'wine-host', 'i386', 'ipa'}),
