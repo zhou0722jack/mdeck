@@ -85,6 +85,15 @@ enum ClaudeHelp {
             let copy = folder.appendingPathComponent(log)
             if fm.isReadableFile(atPath: url.path), (try? PrivacyScrub.copy(from: url, to: copy)) != nil { out.append(copy) }
         }
+        // The summary only reads the scrubbed copy. Include the matching game
+        // settings in this manual export, never in an automatic network request.
+        if let log = out.first(where: { $0.lastPathComponent == "madeira-log.txt" }) {
+            let report = HelpReport.text(build: BuildStamp.text, device: LogRuns.device,
+                                         log: HelpReport.read(log), game: entry.map(gameText),
+                                         cfg: text, title: entry?.title)
+            let summary = folder.appendingPathComponent("session-report.txt")
+            if (try? report.write(to: summary, atomically: true, encoding: .utf8)) != nil { out.append(summary) }
+        }
         LogStore.shared.log("[claude-help] prepared files=\(out.count)")
         return out
     }

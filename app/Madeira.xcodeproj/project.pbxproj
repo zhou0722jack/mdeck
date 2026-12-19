@@ -7,6 +7,8 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		BE7022809FE474BC724EC7C5 /* DirectXPill.swift in Sources */ = {isa = PBXBuildFile; fileRef = 42ADC3C4A7E2C9C673BDD515 /* DirectXPill.swift */; };
+		17F71075DC27FD95B700B5E1 /* HelpReport.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD54F927D1B26CBE083C73B2 /* HelpReport.swift */; };
 		D589E2A28FC2D6F75B88F819 /* LayoutShare.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3B3EC1EBE8A259536D9D3C30 /* LayoutShare.swift */; };
 		7DCC73E425D06243F867C464 /* StorageManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10486686BECB7EB23B0F17C6 /* StorageManager.swift */; };
 		5968B6DE278AB8F522F39722 /* BatchUninstall.swift in Sources */ = {isa = PBXBuildFile; fileRef = 23E40E6C67D3855E4C25B30D /* BatchUninstall.swift */; };
@@ -364,6 +366,8 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		42ADC3C4A7E2C9C673BDD515 /* DirectXPill.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DirectXPill.swift"; sourceTree = "<group>"; };
+		AD54F927D1B26CBE083C73B2 /* HelpReport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "HelpReport.swift"; sourceTree = "<group>"; };
 		3B3EC1EBE8A259536D9D3C30 /* LayoutShare.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "LayoutShare.swift"; sourceTree = "<group>"; };
 		10486686BECB7EB23B0F17C6 /* StorageManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "StorageManager.swift"; sourceTree = "<group>"; };
 		23E40E6C67D3855E4C25B30D /* BatchUninstall.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "BatchUninstall.swift"; sourceTree = "<group>"; };
@@ -922,6 +926,8 @@
 				A2000911 /* GameRecommendations.swift */,
 				A2000912 /* GameRecommendationsApply.swift */,
 				A2000400 /* Library.swift */,
+				42ADC3C4A7E2C9C673BDD515 /* DirectXPill.swift */,
+				AD54F927D1B26CBE083C73B2 /* HelpReport.swift */,
 				3B3EC1EBE8A259536D9D3C30 /* LayoutShare.swift */,
 				10486686BECB7EB23B0F17C6 /* StorageManager.swift */,
 				23E40E6C67D3855E4C25B30D /* BatchUninstall.swift */,
@@ -1488,6 +1494,8 @@
 				A1000911 /* GameRecommendations.swift in Sources */,
 				A1000912 /* GameRecommendationsApply.swift in Sources */,
 				A1000400 /* Library.swift in Sources */,
+				BE7022809FE474BC724EC7C5 /* DirectXPill.swift in Sources */,
+				17F71075DC27FD95B700B5E1 /* HelpReport.swift in Sources */,
 				D589E2A28FC2D6F75B88F819 /* LayoutShare.swift in Sources */,
 				7DCC73E425D06243F867C464 /* StorageManager.swift in Sources */,
 				5968B6DE278AB8F522F39722 /* BatchUninstall.swift in Sources */,

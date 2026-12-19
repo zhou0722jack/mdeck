@@ -2002,6 +2002,8 @@ OVERLAY["env.MADEIRA_UNWIND_SELFLOOP"] = {"category": 'Wine core (ntdll)', "titl
                    "note": '[unwind-selfloop] Off by default (MetalSharp-Wine 0358, AGPL). 1: an ARM64 stack walk ends at a leaf function that returns to itself instead of looping forever. 0 / unset: off.'}
 OVERLAY["env.MADEIRA_NET_CONNECTION_COST"] = {"category": 'Wine libraries', "title": "Network: answer 'unmetered' for the connection cost", "kind": 'bool', "default": '0',
                    "note": '[net-connection-cost] Off by default (MetalSharp-Wine 0362, AGPL). 1: IConnectionProfile::GetConnectionCost answers Unrestricted instead of failing, for Unity and .NET games that ask whether the network is metered (VRChat). 0 / unset: off.'}
+OVERLAY["env.MADEIRA_DX_PILL"] = {"category": "App & front end", "kind": "bool", "default": "1",
+                   "note": "Show DirectDraw and Direct3D modules observed during the last game session in Game details. Off skips this scan."}
 OVERLAY["env.MADEIRA_DUAL_NETWORK_DOWNLOAD"] = {"category": "Steam & Dock", "kind": "bool", "default": "0",
                    "note": "Download Steam chunks using both Wi-Fi and cellular data. Carrier charges may apply. Off by default."}
 OVERLAY["env.MADEIRA_AUTO_TUNE"] = {"category": "Logs and reports", "kind": "bool", "default": "1",

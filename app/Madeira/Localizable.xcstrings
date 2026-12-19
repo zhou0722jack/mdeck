@@ -86332,6 +86332,17 @@
           }
         }
       }
+    },
+    "Show DirectDraw and Direct3D modules observed during the last game session in Game details. Off skips this scan.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在游戏详情中显示上次运行实际加载的 DirectDraw 和 Direct3D 模块。关闭后不扫描日志。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

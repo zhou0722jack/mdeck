@@ -216,6 +216,8 @@ struct LibraryEntry: Codable, Identifiable {
     var zones: [GestureZone]?
     var lastPlayed: Date?
     var graphicsAPI: String?
+    /// Observed DLLs from the last completed Wine run, independent of the executable scan.
+    var loadedDirectX: String?
     var folderBytes: Int64?
     var metadataChecked: Date?
     var metadataRevision: Int?
@@ -1372,6 +1374,34 @@ final class LibraryModel: ObservableObject {
     var blocksGameplayTouch: Bool { MainActor.assumeIsolated { DeckSteamLaunchPreparation.shared.presented } || preparing != nil || (current != nil && (menu || launching)) }
     private var timer: Timer?
     private var sawProcess = false
+    private var dxLogStart: UInt64?
+    private var dxScanRevision = UUID()
+    private func logOffset() -> UInt64? {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: LogStore.shared.logURL.path)
+        return (attributes?[.size] as? NSNumber)?.uint64Value
+    }
+
+    private func recordDirectX() {
+        guard let offset = dxLogStart, let end = logOffset(), end >= offset,
+              let entry = activeEntry, entry.desktop != true else { return }
+        let revision = dxScanRevision
+        let url = LogStore.shared.logURL
+        let appID = entry.steamClientAppID
+        let id = entry.id
+        Task { @MainActor [weak self] in
+            let found = await Task.detached(priority: .utility) {
+                DirectXPill.scan(url, from: offset, through: end)
+            }.value
+            guard let self, revision == self.dxScanRevision, let found else { return }
+            var next = self.entries
+            guard let index = next.firstIndex(where: { row in
+                if let appID { return row.steamAppID == appID }
+                return row.id == id
+            }), next[index].loadedDirectX != found else { return }
+            next[index].loadedDirectX = found
+            _ = self.persist(next, metadata: [next[index].id])
+        }
+    }
     // Why a session ended by itself (not Quit): the program the app launched
     // exited with a Windows error (wine_crash_exit_status, WineProcessBridge.m).
     // MADEIRA_EXIT_REPORT=0 returns to the library without a message.
@@ -1497,6 +1527,7 @@ final class LibraryModel: ObservableObject {
             next.firstIndex(where: { entry.itchGameID != nil && $0.itchGameID == entry.itchGameID }) ??
             next.firstIndex(where: { entry.epicAppName != nil && $0.epicAppName == entry.epicAppName }) ??
             next.firstIndex(where: { entry.eaOfferID != nil && $0.eaOfferID == entry.eaOfferID }) {
+            entry.loadedDirectX = next[i].loadedDirectX
             // A details sheet may predate an asynchronous metadata refresh.
             if (next[i].metadataChecked ?? .distantPast) > (entry.metadataChecked ?? .distantPast) {
                 entry.folderBytes = next[i].folderBytes; entry.graphicsAPI = next[i].graphicsAPI
@@ -2079,6 +2110,8 @@ final class LibraryModel: ObservableObject {
         dockShownFrames = madeira_shown_frame_count(); dockShownMovedAt = .distantPast
         LibraryController.shared.configure(enabled: enabled, ownsInput: false)
         Self.sessionsThisRun += 1
+        dxScanRevision = UUID()
+        dxLogStart = !entry.runsOnWineLinux && MadeiraConfig.flag("MADEIRA_DX_PILL") ? logOffset() : nil
         LogTrail.began(entry, dock: dock != nil)
         if !entry.runsOnWineLinux { SessionSummary.shared.begin(title: entry.title) }
         launchPresent = madeira_frame_count(); launchStarted = Date(); launchSlow = false; launchLogs = entry.liveLogs
@@ -2436,6 +2469,8 @@ final class LibraryModel: ObservableObject {
     }
     private func finish() {
         SessionSummary.shared.end()
+        if sawProcess { recordDirectX() }
+        dxLogStart = nil
         var exitStatus: UInt32 = 0
         let crash = sawProcess && activeEntry?.runsOnWineLinux != true && wine_crash_exit_status(&exitStatus) != 0
         let shown = madeira_frame_count() > launchPresent || winios_surface_present_count() > launchSurface
@@ -6844,6 +6879,9 @@ struct LibraryDetail: View {
             }
             if RunBadge.enabled && RunBadge.stoppedLastTime(entry) {
                 Label("上次运行异常停止", systemImage: "exclamationmark.triangle")
+            }
+            if MadeiraConfig.flag("MADEIRA_DX_PILL"), let api = entry.loadedDirectX {
+                LabeledContent("上次运行加载的图形接口", value: api)
             }
             let history = RunStatusStore.status(entry)
             if let result = history.result {
