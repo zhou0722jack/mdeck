@@ -2,7 +2,7 @@
 """Offline host regression suite for Stage 2A (Wine 11.22 runtime, patches, Unix core).
 
 Runs cleanly on Linux and macOS without requiring iOS SDK, Wine execution, or IPA builds:
-  1. All 10 Wine patches (windows-runtime 0001..0006 + ntdll-unix 0001..0004) forward &
+  1. All 12 Wine patches (windows-runtime 0001..0007 + ntdll-unix 0001..0005) forward &
      reverse check individually and as a sequential stack when WINE_SOURCE_DIR/wine exists,
      plus static/ABI checks on 0003 (crypt32 unix_funcs parity), 0004 (128B futex_queue
      layout for x86_64 & i386 + multithreaded SRW/WaitOnAddress stress), 0005 (cs2_crash
@@ -69,12 +69,14 @@ def test_wine_patch_stack():
         "0004-sync-fastpaths.patch",
         "0005-cs2-crash-user-dispatch.patch",
         "0006-cs2-volatile-metadata-opt-in.patch",
+        "0007-msi-server-exit.patch",
     ], [p.name for p in win_patches]
     assert [p.name for p in unix_patches] == [
         "0001-opengl-wow64-teb-host-pointer.patch",
         "0002-futex-queue-cachelines.patch",
         "0003-hard-error-text-log.patch",
         "0004-dircache-refresh.patch",
+        "0005-reported-cpu-count.patch",
     ], [p.name for p in unix_patches]
 
     # Verify 0006 volatile-metadata interlock semantics: explicit =1 opt-in only.
@@ -136,6 +138,15 @@ def test_wine_patch_stack():
         for p in all_patches:
             run(["git", "apply", "--check", str(p)], cwd=td_path)
             run(["git", "apply", str(p)], cwd=td_path)
+        msi = (td_path / "dlls/msi/custom.c").read_text()
+        assert "if (!DuplicateHandle" in msi
+        assert "WaitForSingleObject(watch->process, INFINITE)" in msi
+        assert "return madeira_ca_server_failed(package, arch)" in msi
+        system = (td_path / "dlls/ntdll/unix/system.c").read_text()
+        assert 'getenv( "MADEIRA_CPU_COUNT_RANDOM" )' in system
+        assert "len = madeira_peb_cpu_count * sizeof(SYSTEM_INTERRUPT_INFORMATION)" in system
+        sync = (td_path / "dlls/ntdll/sync.c").read_text()
+        assert sync.count("if (ios_futex_fastpath)") == 2 and 'L"MADEIRA_FUTEX_FASTPATH"' in sync
         for p in reversed(all_patches):
             run(["git", "apply", "--reverse", "--check", str(p)], cwd=td_path)
             run(["git", "apply", "--reverse", str(p)], cwd=td_path)
@@ -195,7 +206,7 @@ int main(void) {
              "-fsanitize=address,undefined", str(gl_test), "-o", str(gl_bin)])
         print(run([str(gl_bin)]).stdout.strip())
 
-    print("PASS all 10 Wine 11.22 patches (sequential fwd+rev apply + ABI checks)")
+    print("PASS all 12 Wine 11.22 patches (sequential fwd+rev apply + ABI checks)")
 
 
 def test_futex_layout_and_headers():

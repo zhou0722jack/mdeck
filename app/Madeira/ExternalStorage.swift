@@ -190,3 +190,64 @@ enum ExternalInstallTarget {
         existing ?? installed ?? requested ?? fallback
     }
 }
+
+/// Walk using each directory's own spelling. In particular, do not subtract
+/// "/var" from a path returned as "/private/var" by a URL enumerator.
+enum ExternalMoveListing {
+    static func files(at root: URL, walk: Bool = true) throws -> [(URL, Int64)] {
+        let fm = FileManager.default
+        var result: [(URL, Int64)] = []
+        func isDirectory(_ item: URL) throws -> Bool {
+            let info = try fm.attributesOfItem(atPath: item.path)
+            switch info[.type] as? FileAttributeType {
+            case .typeDirectory: return true
+            case .typeRegular:
+                guard let bytes = info[.size] as? NSNumber else { throw ExternalStorageError.unavailable }
+                result.append((item, bytes.int64Value))
+                return false
+            default: throw ExternalStorageError.unsafePath
+            }
+        }
+        guard try isDirectory(root) else { return result }
+        if walk {
+            var directories = [root]
+            while let directory = directories.popLast() {
+                for name in try fm.contentsOfDirectory(atPath: directory.path).sorted() {
+                    let child = directory.appendingPathComponent(name)
+                    if try isDirectory(child) { directories.append(child) }
+                }
+            }
+        } else {
+            var failure: Error?
+            guard let walker = fm.enumerator(at: root, includingPropertiesForKeys: nil, errorHandler: { _, error in
+                failure = error
+                return false
+            }) else { throw ExternalStorageError.unavailable }
+            let base = root.resolvingSymlinksInPath().standardizedFileURL.path
+            while let item = walker.nextObject() as? URL {
+                let path = item.standardizedFileURL.path
+                let prefix = path.hasPrefix(root.path + "/") ? root.path : base
+                guard path.hasPrefix(prefix + "/") else { throw ExternalStorageError.unsafePath }
+                let relative = String(path.dropFirst(prefix.count + 1))
+                _ = try isDirectory(root.appendingPathComponent(relative))
+            }
+            if let failure { throw failure }
+        }
+        return result
+    }
+
+    static func relative(_ file: URL, to root: URL) throws -> String {
+        if file.path == root.path { return "" }
+        guard file.path.hasPrefix(root.path + "/") else { throw ExternalStorageError.unsafePath }
+        return String(file.path.dropFirst(root.path.count + 1))
+    }
+
+    static func index(_ list: [(URL, Int64)], root: URL) throws -> [String: Int64] {
+        var index: [String: Int64] = [:]
+        for (file, size) in list {
+            let key = try relative(file, to: root)
+            guard index.updateValue(size, forKey: key) == nil else { throw ExternalStorageError.mappingConflict }
+        }
+        return index
+    }
+}

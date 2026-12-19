@@ -300,10 +300,12 @@ with tempfile.TemporaryDirectory(prefix='madeira-presets-') as tmp:
 gamepad = (app / 'GamepadInput.swift').read_text()
 for flag, where in (('MADEIRA_CONTROL_PRESETS', presets), ('MADEIRA_CONTROLS_EDITOR_DONE', content)):
     assert f'.flag("{flag}")' in where, flag + ' is a kill switch'
-# Defaults an existing user would notice are opt-in: the built-in is never applied
-# automatically and player 1 is not reserved unless the switch is set to 1.
-for flag, where in (('MADEIRA_CONTROLS_XBOX_DEFAULT', presets), ('MADEIRA_PAD_EARLY_SLOT', gamepad)):
-    assert f'.optIn("{flag}")' in where and f'.flag("{flag}")' not in where, flag + ' is opt-in'
+# The built-in touch layout still requires opt-in. A paired physical pad
+# can reserve player one by default, unless the session routes it elsewhere.
+assert '.optIn("MADEIRA_CONTROLS_XBOX_DEFAULT")' in presets
+assert '.flag("MADEIRA_CONTROLS_XBOX_DEFAULT")' not in presets
+assert 'let setting = MadeiraConfig.gameValue("env.MADEIRA_PAD_EARLY_SLOT")' in gamepad
+assert 'let touch = optedIn && touchControls && Self.touchEnabled' in gamepad
 assert '!= "0"' in function(gamepad, 'static func flag('), 'only "0" disables'
 assert '== "1"' in function(gamepad, 'static func optIn('), 'only "1" enables'
 assert 'Self.xboxDefault' in function(presets, 'var defaultPending: Bool {'), 'the automatic built-in needs the opt-in'

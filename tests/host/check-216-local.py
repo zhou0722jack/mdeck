@@ -24,6 +24,19 @@ for key in ['d3d12-latency-on-present', 'typed-view-exact', 'jumbo-first', 'pool
             'env.MADEIRA_BO3_LIST']:
     assert catalog.count(f'ConfigOption(key: "{key}"') == 1, key
 assert 'MADEIRA_LOG_EVERY_RUN' not in catalog
+graphics = (root / 'madeira-d3d12/src/pe/madeira_d3d12.c').read_text()
+for marker in ('mad_lat_on_present()', 'mad_rg32_atomic_allowed(', 'mad_tv_exact_on()',
+               'mad_queue_drain(q)', 'q->order_lock', 'd->fence_head', 'device_lost'):
+    assert marker in graphics, marker
+host = (root / 'build/ntdll-unix/virtual_ios.c').read_text()
+assert 'ios_jumbo_first_on() && arena_headroom < IOS_JUMBO_ARENA_MIN' in host
+assert 'ios_wow_short_map_hold_take( want )' in host
+assert 'ios_short_map_hold_intact( base )' in host
+swift = (app / 'StikJITHelper.swift').read_text()
+assert 'pairA == nil || pairBelowWins' in swift
+assert 'gapMayHoldWindow: pairBelow' in swift
+assert swift.count('&& dropShortMapWowHold(') == 3
+assert 'if !contiguousOnly { takeShortMapWowHold() }' in swift
 assert 'URLSession' not in (app / 'LocalAutoTune.swift').read_text()
 pad = (app / 'GamepadInput.swift').read_text()
 touch = (app / 'ContentView.swift').read_text()
@@ -48,7 +61,7 @@ with tempfile.TemporaryDirectory() as temp:
 
     test((root / 'tests/host/autotune-log-rules-test.swift').read_text(), 'AutoTuneCore.swift')
     settings = (app / 'MadeiraConfig.swift').read_text()
-    document = settings[settings.index('struct SettingsDocument {'):settings.index('struct ConfigPreferences {')]
+    document = settings[settings.index('struct SettingsDocument {'):settings.index('final class SettingsFile:')]
     file = settings[settings.index('final class SettingsFile:'):settings.index('    /// Keep all original bytes,')]
     parse = settings[settings.index('    static func parse(_ text: String)'):settings.index('    static func get(_ key: String)')]
     test('import Foundation\n' + document + file + '\n}\nenum MadeiraConfig {\n' + parse + r'''

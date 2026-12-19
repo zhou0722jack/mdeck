@@ -959,7 +959,8 @@ enum StoreFiles {
         if let name = ExternalDrives.driveName(library: newPath), !ExternalDrives.isConnected(name) {
             throw Failure(errorDescription: LF("%@ is not connected.", String(describing: (name))))
         }
-        let copy = items.map { (from: $0.from.resolvingSymlinksInPath(), to: $0.to) }
+        let drives = try [original.relativePath, newPath].compactMap { try ExternalDrives.externalRoot(for: $0) }
+        let copy = items
 
         moving = entry.id; progress = 0
         startedAt = Date()
@@ -967,10 +968,12 @@ enum StoreFiles {
         defer { moving = nil; MoveBackground.shared.ended() }
         LogStore.shared.log("[move] \(entry.title): \(entry.relativePath) -> \(newPath)")
         try await Task.detached(priority: .userInitiated) {
-            try Self.copyAndVerify(copy) { fraction in
+            try Self.copyAndVerify(copy, drives: drives) { fraction in
                 Task { @MainActor in GameMover.shared.progress = fraction; MoveBackground.shared.progress(fraction) }
             }
         }.value
+        // A disconnect or replacement between the copy and commit must leave both copies intact.
+        for drive in drives { try ExternalDrives.validateRoot(drive.root, identity: drive.identity) }
         entry.relativePath = newPath
         do {
             if let steamSource {
@@ -991,7 +994,14 @@ enum StoreFiles {
             LogStore.shared.log("[move] paths could not be saved: \(error.localizedDescription)", level: .error)
             throw error
         }
-        await Task.detached(priority: .utility) { Self.removeSources(copy) }.value
+        await Task.detached(priority: .utility) {
+            do {
+                for drive in drives { try ExternalDrives.validateRoot(drive.root, identity: drive.identity) }
+                Self.removeSources(copy)
+            } catch {
+                LogStore.shared.log("[move] external drive changed after commit, keeping the source", level: .error)
+            }
+        }.value
         if let appID = entry.steamAppID, let target {
             SteamOwnedLibrary.shared.installMoved(appID, to: target)
             if newPath.hasPrefix("External/") { ExternalDrives.shared.refreshSteam() }
@@ -1018,29 +1028,16 @@ enum StoreFiles {
         try output.synchronize()
     }
 
-    nonisolated private static func copyAndVerify(_ items: [(from: URL, to: URL)], progress: @escaping (Double) -> Void) throws {
+    nonisolated private static func copyAndVerify(_ items: [(from: URL, to: URL)],
+                                                  drives: [(root: URL, identity: String?)],
+                                                  progress: @escaping (Double) -> Void) throws {
         let fm = FileManager.default
-        func files(_ url: URL) -> [(URL, Int64)] {
-            var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { return [] }
-            if !isDir.boolValue { return [(url, Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0))] }
-            // Any folder that cannot be read fails the move: a skipped folder
-            // would be missing from the copy and then deleted with the original.
-            var out: [(URL, Int64)] = [], unreadable: URL?
-            let walker = fm.enumerator(at: url, includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .fileSizeKey]) { failed, _ in
-                unreadable = failed; return false
-            }
-            while let item = walker?.nextObject() as? URL {
-                let values = try? item.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .fileSizeKey])
-                if values?.isRegularFile == true { out.append((item, Int64(values?.fileSize ?? 0))) }
-                else if values?.isDirectory != true { unreadable = item; break }
-            }
-            if let unreadable { failure = LF("Could not read %@.", String(describing: (unreadable.lastPathComponent))) }
-            return out
+        let walk = MadeiraConfig.flag("MADEIRA_MOVE_CHECK_WALK")
+        func validateDrives() throws {
+            for drive in drives { try ExternalDrives.validateRoot(drive.root, identity: drive.identity) }
         }
-        var failure: String?
-        let sources = items.map { files($0.from) }
-        if let failure { throw Failure(errorDescription: failure) }
+        try validateDrives()
+        let sources = try items.map { try ExternalMoveListing.files(at: $0.from, walk: walk) }
         let total = sources.flatMap { $0 }.reduce(Int64(0)) { $0 + $1.1 }
         guard !sources.isEmpty, !(sources.first?.isEmpty ?? true) else { throw Failure(errorDescription: L("The game's files were not found.")) }
         for item in items where fm.fileExists(atPath: item.to.path) {
@@ -1060,9 +1057,9 @@ enum StoreFiles {
         var done: Int64 = 0, lastReport = Date.distantPast
         do {
             for (index, item) in items.enumerated() {
-                let base = item.from.path
+                try validateDrives()
                 for (file, size) in sources[index] {
-                    let relative = file.path == base ? "" : String(file.path.dropFirst(base.count + 1))
+                    let relative = try ExternalMoveListing.relative(file, to: item.from)
                     let dest = relative.isEmpty ? item.to : item.to.appendingPathComponent(relative)
                     try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
                     try copyFile(file, to: dest) { bytes in
@@ -1075,18 +1072,18 @@ enum StoreFiles {
             }
             // Check the whole copy before anything is deleted.
             for (index, item) in items.enumerated() {
-                func listing(_ list: [(URL, Int64)], base: URL) -> [String: Int64] {
-                    Dictionary(list.map { (String($0.0.path.dropFirst(base.path.count)), $0.1) }, uniquingKeysWith: { a, _ in a })
-                }
-                let copied = listing(files(item.to), base: item.to)
-                // The original is listed again, in case it changed or was only partly read.
-                let original = listing(files(item.from), base: item.from)
-                guard failure == nil, copied == original, original == listing(sources[index], base: item.from) else {
+                let copied = try ExternalMoveListing.index(ExternalMoveListing.files(at: item.to, walk: walk), root: item.to)
+                let original = try ExternalMoveListing.index(ExternalMoveListing.files(at: item.from, walk: walk), root: item.from)
+                let expected = try ExternalMoveListing.index(sources[index], root: item.from)
+                guard copied == original, original == expected else {
                     throw Failure(errorDescription: LF("The copy is incomplete (%@ of %@ files).", String(describing: (copied.count)), String(describing: (original.count))))
                 }
             }
         } catch {
-            for item in items { try? fm.removeItem(at: item.to) }
+            // Never clean a partial copy through a re-mounted or unavailable root.
+            if (try? validateDrives()) != nil {
+                for item in items { try? fm.removeItem(at: item.to) }
+            }
             throw error
         }
         progress(1)

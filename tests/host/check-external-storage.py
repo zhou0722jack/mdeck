@@ -214,6 +214,16 @@ for name in ["Second/SteamLib", "backup/SteamLib", "Partial", "Outside"] {
 }
 try fm.moveItem(at: disk.appendingPathComponent("Outside"), to: tmp.appendingPathComponent("outsideLibrary"))
 try fm.createSymbolicLink(at: disk.appendingPathComponent("Linked"), withDestinationURL: tmp.appendingPathComponent("outsideLibrary"))
+let live = disk.appendingPathComponent("Second")
+for walk in [true, false] {
+    let files = try ExternalMoveListing.files(at: live, walk: walk)
+    let indexes = try ExternalMoveListing.index(files, root: live)
+    check(indexes == ["SteamLib/steamapps/appmanifest_111.acf": 0], "move paths remain root relative")
+    rejects("move refuses symlink instead of skipping a tree") { _ = try ExternalMoveListing.files(at: disk, walk: walk) }
+}
+rejects("relative path cannot escape the move root") {
+    _ = try ExternalMoveListing.relative(tmp.appendingPathComponent("outsideLibrary"), to: live)
+}
 let nested = RegistrationFixture.deepSearch(name: disk.path, previous: [])
 check(nested?.libraries == ["Second/SteamLib/steamapps"], "two-level library scan excludes copies, symlinks and empty folders")
 exit(failures == 0 ? 0 : 1)
