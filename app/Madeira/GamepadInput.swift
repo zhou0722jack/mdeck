@@ -784,8 +784,9 @@ final class GamepadInput: @unchecked Sendable {
                 // sees a connected pad at rest.
                 if i == 0 {
                     let library = LibraryController.shared
-                    library.sample(buttons: labelButtons, lx: state.lx, ly: state.ly, lt: state.left_trigger, rt: state.right_trigger,
-                                   name: pad.controller?.vendorName)
+                    // DroidDeck navigates with the labelled face buttons and left stick.
+                    // Keep triggers and the remapped face buttons for the game below.
+                    library.sample(buttons: labelButtons, lx: state.lx, ly: state.ly)
                     if library.ownsInput {
                         state = winios_gamepad()
                         state.connected = 1

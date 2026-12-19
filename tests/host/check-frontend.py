@@ -164,6 +164,13 @@ swift += block(steam_client, '    static func normalizeLaunch(') + '\n}\n'
 swift += block(lib, 'enum SyncEngine: String, CaseIterable, Identifiable') + '\n'
 swift += '\n'.join(l for l in display.splitlines() if not l.startswith('import ')) + '\n'
 swift += block(lib, 'final class LibraryController: ObservableObject, @unchecked Sendable') + '\n'
+# Compile the production sampler call too, so a new upstream call signature
+# cannot quietly diverge from DroidDeck's library navigation API.
+sample_call = gamepad[gamepad.index('library.sample(buttons:'):gamepad.index('if library.ownsInput')].strip()
+assert 'buttons: labelButtons' in sample_call
+swift += 'func sampleFromPad(_ labelButtons: UInt16, _ state: (lx: Int16, ly: Int16)) {\n'
+swift += '    let library = LibraryController.shared\n    ' + sample_call + '\n}\n'
+
 swift += r'''
 var failed = 0
 func expect(_ cond: Bool, _ what: String) { print((cond ? "PASS: " : "FAIL: ") + what); if !cond { failed += 1 } }
@@ -587,7 +594,7 @@ func pump() { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
 c.configure(enabled: true, ownsInput: true)
 c.sample(buttons: 0x0001, lx: 0, ly: 0); c.sample(buttons: 0, lx: 0, ly: 0)
 c.sample(buttons: 0, lx: 30000, ly: 0); c.sample(buttons: 0, lx: 0, ly: 0)
-c.sample(buttons: 0x1000, lx: 0, ly: 0); c.sample(buttons: 0, lx: 0, ly: 0)
+sampleFromPad(0x1000, (lx: 0, ly: 0)); c.sample(buttons: 0, lx: 0, ly: 0)
 pump()
 expect(got == ["up", "right", "accept"], "library owns input: d-pad, stick and A navigate (\(got))")
 expect(c.ownsInput, "library owns input")
