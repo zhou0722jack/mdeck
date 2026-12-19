@@ -46,7 +46,8 @@ class PartTests(unittest.TestCase):
             for path in spec['support']:
                 f = self.write(path, b'build support\n')
                 f.chmod(0o755 if path.endswith('/winebuild') else 0o644)
-        for path in real_contract['windows']['required'] + real_contract['windows']['prebuilt']:
+        for path in (real_contract['windows']['required'] + real_contract['windows']['prebuilt']
+                     + sorted(helpers.runtime.extra_paths(real_contract['windows']))):
             self.write('app/Madeira/' + path, helpers.fixture(path))
         for spec in parts.PARTS.values():
             for path in spec['outputs']:
@@ -56,7 +57,8 @@ class PartTests(unittest.TestCase):
         # Representative paths covering every independent input owner.
         for path in ['build/fex-patches/probe.h', 'build/fex-wow64/build.sh', 'build/fex-arm64ec/build.sh',
                      'build/dxmt-patches/example.patch', 'build/windows-runtime/patches/example.patch',
-                     'build/faultrep/faultrep.c', 'build/luajit-x64/build.sh', 'madeira-d3d12/src/pe/test.c',
+                     'build/faultrep/faultrep.c', 'build/luajit-x64/build.sh', 'build/openal-soft/build.sh',
+                     'build/sdl3/build.sh', 'build/winemetalgl-ios/fetch.sh', 'madeira-d3d12/src/pe/test.c',
                      'tools/build/setup-llvm-mingw.sh', 'app/Madeira/Library.swift']:
             self.write(path, b'baseline\n')
         self.git('init', '-q')
@@ -113,6 +115,9 @@ class PartTests(unittest.TestCase):
             'build/dxmt-patches/example.patch': {'dxmt', 'd3d12'},
             'build/windows-runtime/patches/example.patch': {'wine', 'wine_imports', 'dxmt', 'd3d12'},
             'build/faultrep/faultrep.c': {'helpers'},
+            'build/openal-soft/build.sh': {'helpers'},
+            'build/sdl3/build.sh': {'helpers'},
+            'build/winemetalgl-ios/fetch.sh': {'helpers'},
             'build/luajit-x64/build.sh': {'luajit'},
             'madeira-d3d12/src/pe/test.c': {'d3d12'},
             'app/Madeira/Library.swift': set(),

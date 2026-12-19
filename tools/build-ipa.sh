@@ -71,5 +71,6 @@ if [[ "${GITHUB_ACTIONS:-}" != true ]]; then
   "$ROOT/build/wine-i386/build.sh"
 fi
 "$ROOT/tools/build/package-ipa.sh"
+[[ "${MADEIRA_VERIFY_ONLY:-0}" != 1 ]] || exit 0
 
 printf '\n\033[1;32mDone: %s/dist/Madeira.ipa\033[0m\n' "$ROOT"

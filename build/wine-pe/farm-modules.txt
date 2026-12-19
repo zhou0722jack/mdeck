@@ -23,5 +23,9 @@ comctl32_v6
 wkscli srvcli
 # 204: Media Foundation source handlers (RE Requiem, Silksong, RE7 videos); new files only
 mfmp4srcsnk mfasfsrcsnk mfsrcsnk
+# upstream651-gdiplus-mlang (willfaust/Madeira PR #651, RageMC): gdiplus + mlang (mlang is a delay import of
+# gdiplus) for programs that import them (MapleStory's CrashReporter.dll, #329). New files only. Off for one game:
+# add gdiplus,mlang=d to the game's env.WINEDLLOVERRIDES line (one line wins; keep its other entries).
 # 205: winedmo, which the three above import (204 log: "winedmo.dll ... not found"). Its unix side (FFmpeg) is not shipped.
 winedmo
+gdiplus mlang

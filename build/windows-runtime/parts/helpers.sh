@@ -11,3 +11,9 @@ bash "$R/build/faultrep/build.sh"
 "$TC/x86_64-w64-mingw32-clang" -shared -O2 -nostdlib -fno-stack-protector \
     -Wl,--entry,DllMainCRTStartup,--no-insert-timestamp \
     -o "$R/app/Madeira/arm64ec-windows/tftrace-x64.dll" "$R/build/tftrace/tftrace-x64.c" -lkernel32
+
+# Stage the iPhoneOS GL core and both audio architectures with their notices.
+# SDL uses the bin directory. OpenAL expects the toolchain root instead.
+WINEMETALGL_SDK=iphoneos bash "$R/build/winemetalgl-ios/fetch.sh"
+LLVM_MINGW="$TC" SDL3_WORK="$R/toolchains/sdl3" bash "$R/build/sdl3/build.sh"
+LLVM_MINGW="${TC%/bin}" bash "$R/build/openal-soft/build.sh"

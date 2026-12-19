@@ -11,6 +11,11 @@ on:
         type: boolean
         required: false
         default: false
+      verify_components:
+        description: 'Build all runtimes and link the iOS application without packaging an IPA'
+        type: boolean
+        required: false
+        default: false
       rerun_checks:
         description: 'Run all checks even when this exact source and environment already passed'
         type: boolean
@@ -51,6 +56,7 @@ jobs:
     runs-on: ${{ inputs.runner || 'xcode-27' }}
     outputs:
       build: ${{ github.event_name == 'workflow_dispatch' && inputs.build_ipa && 'true' || 'false' }}
+      compile: ${{ github.event_name == 'workflow_dispatch' && (inputs.build_ipa || inputs.verify_components) && 'true' || 'false' }}
       ipa: ${{ steps.key.outputs.ipa }}
       reuse: ${{ steps.ipa.outputs.cache-hit }}
       sdk: ${{ steps.sdk.outputs.key }}
@@ -157,7 +163,7 @@ jobs:
 
   llvm:
     needs: plan
-    if: needs.plan.outputs.build == 'true' && needs.plan.outputs.reuse != 'true'
+    if: needs.plan.outputs.compile == 'true' && needs.plan.outputs.reuse != 'true'
     runs-on: ${{ inputs.runner || 'xcode-27' }}
     env:
       MADEIRA_PLANNED_SDK: ${{ needs.plan.outputs.sdk }}
@@ -197,7 +203,7 @@ jobs:
 
   fex:
     needs: plan
-    if: needs.plan.outputs.build == 'true' && needs.plan.outputs.reuse != 'true'
+    if: needs.plan.outputs.compile == 'true' && needs.plan.outputs.reuse != 'true'
     runs-on: ${{ inputs.runner || 'xcode-27' }}
     env:
       MADEIRA_PLANNED_SDK: ${{ needs.plan.outputs.sdk }}
@@ -238,7 +244,7 @@ jobs:
   i386:
     # Take over the LLVM slot while checks and FEX can still run.
     needs: [plan, llvm]
-    if: needs.plan.outputs.build == 'true' && needs.plan.outputs.reuse != 'true'
+    if: needs.plan.outputs.compile == 'true' && needs.plan.outputs.reuse != 'true'
     runs-on: ${{ inputs.runner || 'xcode-27' }}
     env:
       MADEIRA_PLANNED_SDK: ${{ needs.plan.outputs.sdk }}
@@ -289,7 +295,7 @@ jobs:
   runtime:
     # Only i386 can still be running when this matrix starts.
     needs: [plan, checks, llvm, fex]
-    if: needs.plan.outputs.build == 'true' && needs.plan.outputs.reuse != 'true'
+    if: needs.plan.outputs.compile == 'true' && needs.plan.outputs.reuse != 'true'
     runs-on: ${{ inputs.runner || 'xcode-27' }}
     timeout-minutes: 360
     strategy:
@@ -476,7 +482,7 @@ jobs:
 
   app:
     needs: [plan, checks, llvm, fex, i386, runtime]
-    if: needs.plan.outputs.build == 'true' && needs.plan.outputs.reuse != 'true'
+    if: needs.plan.outputs.compile == 'true' && needs.plan.outputs.reuse != 'true'
     runs-on: ${{ inputs.runner || 'xcode-27' }}
     env:
       MADEIRA_PLANNED_SDK: ${{ needs.plan.outputs.sdk }}
@@ -612,7 +618,16 @@ jobs:
           pattern: runtime-*
           path: .runtime-cache
           merge-multiple: true
+      - name: Verify iOS link and assembled runtime resources
+        if: needs.plan.outputs.build != 'true'
+        env:
+          MADEIRA_CHECK_RECLAIM: "1"
+          MADEIRA_VERIFY_ONLY: "1"
+        run: |
+          tools/build-ipa.sh
+          test ! -e dist/Madeira.ipa
       - name: Build IPA
+        if: needs.plan.outputs.build == 'true'
         id: package
         env:
           MADEIRA_CHECK_RECLAIM: "1"
@@ -623,6 +638,7 @@ jobs:
           key: ${{ needs.plan.outputs.ipa }}
           path: dist/Madeira.ipa
       - uses: actions/upload-artifact@v4
+        if: needs.plan.outputs.build == 'true'
         with:
           name: Madeira-ipa
           path: dist/Madeira.ipa

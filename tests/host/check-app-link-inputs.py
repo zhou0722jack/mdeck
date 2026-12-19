@@ -36,7 +36,7 @@ for name in ['PhonePointer.m', 'GestureZones.swift', 'ObeliskLinux.swift', 'Obel
 for name in ['SwiftWCP/wcp_untar.c', 'LinuxRuntimeStore.swift', 'ObeliskLinux.swift', 'ObeliskLinuxDisplay.swift']:
     assert paths.count(name) == 1
 resources = [objects[objects[key]['fileRef']]['path'] for key in objects['A3000003']['files']]
-for name in ('game-config-folders.txt', 'run-status.json'):
+for name in ('game-config-folders.txt', 'run-status.json', 'openal', 'nls', 'gl', 'vulkan', 'arm64ec-windows'):
     assert resources.count(name) == 1
 assert not any('ObeliskCore.framework' in p or 'DXMTNative.framework' in p for p in paths + resources)
 print('PASS unique project IDs, bridge and source membership, resources and optional Linux bundle separation')

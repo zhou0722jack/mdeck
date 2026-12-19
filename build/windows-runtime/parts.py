@@ -4,6 +4,7 @@ The outer `windows` component is retained as the package/import-closure gate.
 """
 import argparse
 import fnmatch
+from functools import lru_cache
 import importlib.util
 import json
 import os
@@ -32,8 +33,14 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+@lru_cache(maxsize=4)
+def _read_spec(path, mtime_ns):
+    return json.loads(path.read_text())['windows']
+
+
 def outer_spec():
-    return json.loads((ROOT / 'tools/build/runtime-components.json').read_text())['windows']
+    path = ROOT / 'tools/build/runtime-components.json'
+    return _read_spec(path, path.stat().st_mtime_ns)
 
 
 def prebuilt():
@@ -42,6 +49,8 @@ def prebuilt():
 
 def owner(path):
     if path.endswith(('/README.md', '/.gitkeep')):
+        return None
+    if path.startswith('nls/extra/') and path not in outer_spec()['required']:
         return None
     if path in prebuilt():
         return None  # versioned fixtures never enter a compiled owner's cache
@@ -60,7 +69,7 @@ def inventory():
     prefix = 'app/Madeira/'
     return {p.removeprefix(prefix) for p in git('ls-files', 'app/Madeira').splitlines()
             if p.startswith(prefix) and owner(p.removeprefix(prefix)) is not None} | {
-            p for p in outer_spec()['required'] if owner(p) is not None}
+            p for p in outer_spec()['required'] if owner(p) is not None} | runtime_module().extra_paths(outer_spec())
 
 
 def input_key(name, sdk, visiting=()):

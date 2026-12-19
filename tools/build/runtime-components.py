@@ -80,7 +80,7 @@ def safe_path(path):
 def check_binary(path, data):
     if not data:
         raise ValueError(f'empty runtime file: {path}')
-    if path.endswith(('.dll', '.exe', '.drv', '.cpl', '.acm', '.ax', '.ocx')):
+    if path.lower().endswith(('.dll', '.exe', '.com', '.drv', '.cpl', '.acm', '.ax', '.ocx')):
         if len(data) < 64 or data[:2] != b'MZ':
             raise ValueError(f'not a PE binary: {path}')
         pe = struct.unpack_from('<I', data, 0x3c)[0]
@@ -90,11 +90,11 @@ def check_binary(path, data):
         expected = {0xa641, 0x8664} if path.startswith('arm64ec-windows/') else {0xaa64}
         if path.startswith(('x86_64-opengl/', 'compat/love/')):
             expected = {0x8664}
-        elif path.startswith('vulkan/'):
+        elif path.startswith(('vulkan/arm64ec-windows/', 'openal/arm64ec-windows/')):
             expected = {0xa641, 0x8664}
-        elif path.startswith('i386-windows/'):
+        elif path.startswith(('i386-windows/', 'openal/i386-windows/')):
             expected = {0x14c}
-        if path.endswith('/dockhost.exe'):
+        if path.lower().endswith(('/dockhost.exe', '/sdl3.dll')):
             expected = {0x8664}
         if machine not in expected:
             raise ValueError(f'wrong PE architecture 0x{machine:x}: {path}')
@@ -178,17 +178,27 @@ def missing_imports(files):
     return missing
 
 
+EXTRA_PREFIX = 'arm64ec-windows/extra-modules/arm64ec-windows/'
+
+
+def extra_paths(spec):
+    return {EXTRA_PREFIX + name for name in spec.get('extra_modules', [])}
+
+
 def validate_manifest(name, manifest, read, sdk):
     if manifest.get('schema') != 1 or manifest.get('key') != input_key(name, sdk):
         raise ValueError(f'{name}: source or SDK does not match')
     files = manifest.get('files', {})
     required = set(CONTRACT[name]['required'])
     if name == 'windows':
+        required |= extra_paths(CONTRACT[name])
         required |= {p.removeprefix('app/Madeira/') for p in git('ls-files', 'app/Madeira').splitlines()
                      if owns(name, p.removeprefix('app/Madeira/'))}
     if not isinstance(files, dict) or not required <= files.keys():
         raise ValueError(f'{name}: required runtime files are missing')
     farms = {'arm64ec-windows': {}, 'aarch64-windows': {}}
+    extra = {}
+    optional_paths = extra_paths(CONTRACT['windows'])
     for path, sha in files.items():
         safe_path(path)
         if not owns(name, path):
@@ -201,9 +211,19 @@ def validate_manifest(name, manifest, read, sdk):
             if digest(read_regular(ROOT / 'app/Madeira', path)) != sha:
                 raise ValueError(f'Windows prebuilt differs from source: {path}')
         folder = str(PurePosixPath(path).parent)
+        if name == 'windows' and path.startswith('arm64ec-windows/extra-modules/'):
+            if path not in optional_paths:
+                raise ValueError('unexpected optional module: ' + path)
+            extra[PurePosixPath(path).name.lower()] = data
         if name == 'windows' and folder in farms:
             farms[folder][PurePosixPath(path).name.lower()] = data
     if name == 'windows':
+        # The default farm must not depend on hidden modules. Check both views.
+        base = farms['arm64ec-windows']
+        if base.keys() & extra.keys():
+            raise ValueError('optional module also installed in the default farm')
+        if extra:
+            farms['arm64ec with extras'] = {**base, **extra}
         for folder, contents in farms.items():
             missing = missing_imports(contents)
             if missing:

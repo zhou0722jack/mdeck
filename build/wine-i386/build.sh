@@ -52,7 +52,7 @@ if [ ! -f "$B/config.status" ]; then
     # drops the module without GStreamer's development files (docs/MEDIA.md).
     (cd "$B" && ../configure --enable-archs=i386 --without-x --without-vulkan \
                              --without-freetype --without-gnutls --disable-tests \
-                             --enable-winegstreamer)
+                             --enable-winegstreamer --enable-kerberos)
 fi
 
 # ------------------------------------------------------------------ targets

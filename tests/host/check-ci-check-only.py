@@ -29,7 +29,21 @@ for name, job in jobs.items():
         assert 'tools/build-ipa.sh' not in job and 'cmake --build' not in job
         continue
     gate = re.search(r'^    if: (.+)$', job, re.M)
-    assert gate and "needs.plan.outputs.build == 'true' &&" in gate[1], name
+    expected = "build" if name == "reuse" else "compile"
+    assert gate and f"needs.plan.outputs.{expected} == 'true' &&" in gate[1], name
+assert "compile: ${{ github.event_name == 'workflow_dispatch' && (inputs.build_ipa || inputs.verify_components) && 'true' || 'false' }}" in workflow
+assert 'verify_components:' in workflow and 'default: false' in workflow.split('verify_components:', 1)[1].split('rerun_checks:', 1)[0]
+assert """- name: Build IPA
+        if: needs.plan.outputs.build == 'true'
+        id: package""" in jobs['app']
+assert """- uses: actions/upload-artifact@v4
+        if: needs.plan.outputs.build == 'true'
+        with:
+          name: Madeira-ipa""" in jobs['app']
+assert 'MADEIRA_VERIFY_ONLY: "1"' in jobs['app'] and 'test ! -e dist/Madeira.ipa' in jobs['app']
+package = (root / 'tools/build/package-ipa.sh').read_text()
+assert package.index('runtime-components.py" bundle') < package.index('MADEIRA_VERIFY_ONLY') < package.index('exit 0') < package.index('/usr/bin/zip')
+
 for event in ['push', 'pull_request', 'workflow_dispatch']:
     for enabled in [False, True]:
         authorized = event == 'workflow_dispatch' and enabled

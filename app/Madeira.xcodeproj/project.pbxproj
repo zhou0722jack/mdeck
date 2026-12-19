@@ -261,6 +261,7 @@
 		A1000094 /* cacert.pem in Resources */ = {isa = PBXBuildFile; fileRef = A2000094 /* cacert.pem */; };
 		A10000D1 /* d3d12 in Resources */ = {isa = PBXBuildFile; fileRef = A20000D1 /* d3d12 */; };
 		A10000D2 /* licenses in Resources */ = {isa = PBXBuildFile; fileRef = A20000D2 /* licenses */; };
+		E21600010000000000000001 /* openal in Resources */ = {isa = PBXBuildFile; fileRef = E21600010000000000000002 /* openal */; };
 		A10000F1 /* legal in Resources */ = {isa = PBXBuildFile; fileRef = A20000F1 /* legal */; };
 		A1000200 /* LogPattern.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000200 /* LogPattern.swift */; };
 		A1000201 /* LogTail.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000201 /* LogTail.swift */; };
@@ -642,6 +643,7 @@
 		A2000094 /* cacert.pem */ = {isa = PBXFileReference; lastKnownFileType = text; path = cacert.pem; sourceTree = "<group>"; };
 		A20000D1 /* d3d12 */ = {isa = PBXFileReference; lastKnownFileType = folder; path = d3d12; sourceTree = "<group>"; };
 		A20000D2 /* licenses */ = {isa = PBXFileReference; lastKnownFileType = folder; path = licenses; sourceTree = "<group>"; };
+		E21600010000000000000002 /* openal */ = {isa = PBXFileReference; lastKnownFileType = folder; path = openal; sourceTree = "<group>"; };
 		A20000F1 /* legal */ = {isa = PBXFileReference; lastKnownFileType = folder; path = legal; sourceTree = "<group>"; };
 		A2000200 /* LogPattern.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LogPattern.swift; sourceTree = "<group>"; };
 		A2000201 /* LogTail.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LogTail.swift; sourceTree = "<group>"; };
@@ -1033,6 +1035,7 @@
 				A2000707 /* vulkan */,
 				A20000D1 /* d3d12 */,
 				A20000D2 /* licenses */,
+				E21600010000000000000002 /* openal */,
 				A2000081 /* x86_64-vcruntime */,
 				A2000082 /* x86_64-opengl */,
 				A2000040 /* prefix-template.tar.gz */,
@@ -1262,6 +1265,7 @@
 				A1000707 /* vulkan in Resources */,
 				A10000D1 /* d3d12 in Resources */,
 				A10000D2 /* licenses in Resources */,
+				E21600010000000000000001 /* openal in Resources */,
 				A1000081 /* x86_64-vcruntime in Resources */,
 				A1000082 /* x86_64-opengl in Resources */,
 				A1000040 /* prefix-template.tar.gz in Resources */,

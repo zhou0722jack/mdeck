@@ -2,7 +2,7 @@
   "wine": {
     "pins": ["wine"],
     "inputs": ["tools/build/build-wine.sh", "tools/build/setup-llvm-mingw.sh", "build/windows-runtime/targets.py", "build/windows-runtime/apply-patches.sh", "build/windows-runtime/patches/**", "build/wine-pe/**", "build/windows-runtime/parts/wine.sh"],
-    "outputs": ["arm64ec-windows/*", "aarch64-windows/*", "vulkan/arm64ec-windows/winevulkan.dll", "vulkan/arm64ec-windows/vulkan-1.dll"],
+    "outputs": ["arm64ec-windows/*", "aarch64-windows/*", "vulkan/arm64ec-windows/winevulkan.dll", "vulkan/arm64ec-windows/vulkan-1.dll", "vulkan/aarch64-windows/*", "nls/extra/c_*.nls"],
     "support": ["wine/build-arm64ec/tools/winebuild/winebuild", "wine/build-arm64ec/libs/winecrt0/arm64ec-windows/libwinecrt0.a", "wine/build-arm64ec/dlls/ntdll/arm64ec-windows/libntdll.a", "wine/build-arm64ec/dlls/dbghelp/arm64ec-windows/libdbghelp.a", "wine/build-macos/tools/winebuild/winebuild", "wine/build-macos/libs/winecrt0/aarch64-windows/libwinecrt0.a", "wine/build-macos/dlls/ntdll/aarch64-windows/libntdll.a", "wine/build-macos/dlls/dbghelp/aarch64-windows/libdbghelp.a"],
     "dependencies": [],
     "recipe": "build/windows-runtime/parts/wine.sh"
@@ -49,8 +49,8 @@
   },
   "helpers": {
     "pins": [],
-    "inputs": ["tools/build/setup-llvm-mingw.sh", "build/faultrep/**", "build/wineios-drv/**", "build/tftrace/*.c", "build/windows-runtime/parts/helpers.sh"],
-    "outputs": ["arm64ec-windows/faultrep.dll", "arm64ec-windows/wineios.drv", "aarch64-windows/wineios.drv", "arm64ec-windows/tftrace-x64.dll"],
+    "inputs": ["tools/build/setup-llvm-mingw.sh", "build/faultrep/**", "build/wineios-drv/**", "build/tftrace/*.c", "build/sdl3/build.sh", "build/openal-soft/**", "build/winemetalgl-ios/**", "build/windows-runtime/parts/helpers.sh"],
+    "outputs": ["arm64ec-windows/faultrep.dll", "arm64ec-windows/wineios.drv", "aarch64-windows/wineios.drv", "arm64ec-windows/tftrace-x64.dll", "arm64ec-windows/SDL3.dll", "arm64ec-windows/sdl3-notices.txt", "openal/*", "gl/libwinemetalgl.*", "licenses/OpenAL-Soft-*", "licenses/WineMetalGL-*"],
     "support": [],
     "dependencies": [],
     "recipe": "build/windows-runtime/parts/helpers.sh"

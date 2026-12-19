@@ -60,8 +60,10 @@ def macho(platform=2, filetype=6, dependency=None):
 def fixture(path):
     if path.endswith('.dylib'):
         return macho()
-    if path.endswith(('.dll', '.exe', '.drv')):
-        machine = 0xaa64 if path.startswith('aarch64-windows/') else 0x8664
+    if path.endswith(('.dll', '.exe', '.com', '.drv')):
+        machine = 0xaa64 if path.startswith(('aarch64-windows/', 'vulkan/aarch64-windows/')) else 0x8664
+        if path.startswith('openal/i386-windows/'):
+            machine = 0x14c
         return pe(machine)
     return b'notice or version\n'
 
@@ -79,7 +81,7 @@ class RuntimeTests(unittest.TestCase):
         self.git('config', 'user.name', 'Runtime fixture')
         self.git('config', 'user.email', 'runtime@example.invalid')
         for name, entry in runtime.CONTRACT.items():
-            for path in entry['required'] + entry.get('prebuilt', []):
+            for path in entry['required'] + entry.get('prebuilt', []) + sorted(runtime.extra_paths(entry)):
                 self.write('app/Madeira/' + path, fixture(path))
         self.write('tools/build/runtime-components.py', b'coordinator')
         self.write('tools/check-wine-media-dlls.py', (ROOT / 'tools/check-wine-media-dlls.py').read_bytes())
@@ -196,7 +198,9 @@ class RuntimeTests(unittest.TestCase):
         targets.ROOT = self.root
         self.write('tools/build/runtime-components.json',
                    (ROOT / 'tools/build/runtime-components.json').read_bytes())
-        for name in ['ntdll', 'kernelbase', 'explorerframe', 'wow64', 'wow64win']:
+        required = {Path(p).stem for p in runtime.CONTRACT['windows']['required']
+                    if p.startswith('arm64ec-windows/') and p.endswith('.dll')}
+        for name in sorted(required | {'ntdll', 'kernelbase', 'explorerframe', 'wow64', 'wow64win', 'dbgcore'}):
             self.write(f'wine/dlls/{name}/Makefile.in', f'MODULE = {name}.dll\n'.encode())
         (self.root / 'app/Madeira/arm64ec-windows/explorerframe.dll').unlink()
         self.assertIn(('dlls/explorerframe/arm64ec-windows/explorerframe.dll',
@@ -269,6 +273,40 @@ class RuntimeTests(unittest.TestCase):
                 runtime.check_binary('gl/libOSMesa.dylib', macho(platform))
         with self.assertRaises(ValueError):
             runtime.check_binary('gl/libOSMesa.dylib', macho()[:40])
+
+    def test_optional_farm_stays_separate_and_complete(self):
+        paths = runtime.extra_paths(runtime.CONTRACT['windows'])
+        self.assertEqual(len(paths), 279)
+        self.assertEqual(sum(p.endswith('.exe') for p in paths), 76)
+        self.assertIn(runtime.EXTRA_PREFIX + 'msiexec.exe', paths)
+        self.assertEqual(sum(p.startswith('nls/extra/') for p in runtime.CONTRACT['windows']['required']), 25)
+        manifest = self.snapshots()['windows']
+        bundle = self.root / 'app/Madeira'
+        def verify():
+            runtime.validate_manifest('windows', manifest, lambda p: runtime.read_regular(bundle, p), self.sdk)
+        path = runtime.EXTRA_PREFIX + 'msiexec.exe'
+        original = manifest['files'].pop(path)
+        with self.assertRaisesRegex(ValueError, 'required runtime'):
+            verify()
+        manifest['files'][path] = original
+        p = 'arm64ec-windows/example.dll'
+        payload = pe(0x8664, ['activeds.dll'])
+        self.write('app/Madeira/' + p, payload)
+        manifest['files'][p] = runtime.digest(payload)
+        with self.assertRaisesRegex(ValueError, 'missing imported DLLs'):
+            verify()
+        del manifest['files'][p]
+        payload = pe(0x8664, ['absent.dll'])
+        self.write('app/Madeira/' + path, payload)
+        manifest['files'][path] = runtime.digest(payload)
+        with self.assertRaisesRegex(ValueError, 'arm64ec with extras'):
+            verify()
+        for p, machine in [('vulkan/aarch64-windows/winevulkan.dll', 0x8664),
+                           ('openal/i386-windows/OpenAL32.dll', 0x8664),
+                           ('arm64ec-windows/chcp.com', 0x14c),
+                           ('arm64ec-windows/SDL3.dll', 0xaa64)]:
+            with self.assertRaisesRegex(ValueError, 'architecture'):
+                runtime.check_binary(p, pe(machine))
 
     def test_partial_fex_configure_is_retried(self):
         for arch, target, dll in [('arm64ec', 'arm64ecfex', 'libarm64ecfex.dll'),

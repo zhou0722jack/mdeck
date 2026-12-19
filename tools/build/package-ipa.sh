@@ -52,6 +52,19 @@ cp "$ROOT/app/Madeira/windows-runtime-parts.json" "$APP/windows-runtime-parts.js
 python3 "$ROOT/tools/build/vcruntime.py" "$APP/x86_64-vcruntime"
 python3 "$ROOT/tools/build/runtime-components.py" bundle "$APP"
 
+# CI can verify the linked product and embedded files without creating or signing an IPA.
+if [[ "${MADEIRA_VERIFY_ONLY:-0}" == 1 ]]; then
+  test -s "$APP/Madeira"
+  test -s "$APP/i386-windows/ntdll.dll"
+  test -s "$APP/fonts-zh/NotoSansSC-Regular.otf"
+  test -z "${MADEIRA_OBELISK_PAYLOAD:-}"
+  for item in Frameworks/ObeliskCore.framework Frameworks/DXMTNative.framework obelisk-guestfiles; do
+    test ! -e "$APP/$item"
+  done
+  echo "Verified linked iOS app and universal runtime resources (no IPA requested)"
+  exit 0
+fi
+
 # Preserve Madeira's requested JIT/debug entitlements in the IPA. SideStore will
 # replace this ad-hoc signature with the user's development signature while
 # retaining the supported entitlements.
