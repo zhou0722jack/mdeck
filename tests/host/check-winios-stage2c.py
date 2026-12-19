@@ -32,6 +32,17 @@ def section(src, start, end):
     return src[i:src.index(end, i)]
 
 
+def test_framegen_ios_sdk():
+    if not shutil.which("xcrun"):
+        return
+    # @available guards the OS at runtime, but older SDKs must also parse the file.
+    sdk = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True).strip()
+    subprocess.run(["xcrun", "--sdk", "iphoneos", "clang", "-target", "arm64-apple-ios18.0",
+                    "-isysroot", sdk, "-fobjc-arc", "-fblocks", "-fmodules", "-fsyntax-only",
+                    str(WINIOS / "MadeiraFrameGen.m")], check=True)
+    print("PASS: MadeiraFrameGen.m compiles against the iPhoneOS SDK")
+
+
 def test_winios_cursor(tmp):
     harness = tmp / "test_cursor.c"
     harness.write_text(r'''
@@ -378,6 +389,7 @@ def test_static_contracts():
 
 
 if __name__ == "__main__":
+    test_framegen_ios_sdk()
     with tempfile.TemporaryDirectory(prefix="madeira-stage2c-") as td:
         tmp = Path(td)
         test_winios_cursor(tmp)

@@ -445,7 +445,9 @@ static dispatch_queue_t vtInitQueue(void) {
 static BOOL vtDimensionsSupported(NSUInteger w, NSUInteger h, NSInteger *outMaxDim, NSInteger *outMaxPix) {
     NSInteger maxDim = 1920;
     NSInteger maxPix = 2073600;
-#if !TARGET_OS_SIMULATOR
+    // SDK 26 lacks the limit queries even inside a runtime availability check.
+#if !TARGET_OS_SIMULATOR && ((TARGET_OS_IOS && __IPHONE_OS_VERSION_MAX_ALLOWED >= 270000) || \
+                             (TARGET_OS_OSX && __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000))
     if (@available(iOS 27.0, macOS 27.0, *)) {
         NSInteger d = [VTLowLatencyFrameInterpolationConfiguration maximumDimensionForSpatialScaleFactor:1];
         NSInteger p = [VTLowLatencyFrameInterpolationConfiguration maximumPixelCountForSpatialScaleFactor:1];
