@@ -82,6 +82,12 @@ struct GameRecommendation: Equatable {
     var launchMode: String? = nil
     /// Game details › Launch › Start Windows services first (LibraryEntry.startServices).
     var startServices: Bool? = nil
+    /// Game details › Launch › Arguments (LibraryEntry.arguments, which Dock passes on: ContentView startDock). nil keeps the entry's own.
+    var programArguments: String? = nil
+    /// (grounded-direct-start) Game details › Steam › Start with "The game", with this program (relative to
+    /// the install folder). A Steam game's launcher stub can stop at a runtime check Wine cannot meet while the
+    /// game's own program runs. Off: env.MADEIRA_REC_STEAM_DIRECT = 0 in madeira.cfg.
+    var steamDirectProgram: String? = nil
 
     /// Lines only a device with less than 12 GB of RAM gets, after `config`
     /// (GameRecommendations.smallRAMDevice). nil: every device gets the same list.
@@ -110,9 +116,10 @@ struct GameRecommendation: Equatable {
             let label = [1: "60", 3: "30", 4: "40", 0: L("display maximum"), 2: L("Uncapped")][fpsMode] ?? "\(fpsMode)"
             parts.append(LF("FPS limit %@", String(describing: (label))))
         }
-        if let resolution { parts.append(resolution == Self.screen720 ? L("this screen's shape at 720 lines") : resolution) }
-        if launchMode == "desktop" { parts.append(L("starts in the Wine desktop")) }
-        if startServices == true { parts.append(L("Windows services first")) }
+        if let resolution { parts.append(resolution == Self.screen720 ? "this screen's shape at 720 lines" : resolution) }
+        if launchMode == "desktop" { parts.append("starts in the Wine desktop") }
+        if startServices == true { parts.append("Windows services first") }
+        if let steamDirectProgram { parts.append("starts \(steamDirectProgram.split(separator: "/").last.map(String.init) ?? steamDirectProgram) directly") }
         return parts.joined(separator: ", ")
     }
 }
@@ -197,7 +204,6 @@ enum GameRecommendations {
         env.DXMT_WSI_MODE_TABLE = 1
         env.DXMT_SMALL_RINGS = Launcher.exe;SocialClubHelper.exe
         env.MADEIRA_EXECREQ_LEAVE = 1
-        env.MADEIRA_LOCK_ORPHAN = stamped
         env.MADEIRA_PIN_GRAPHICS_DLLS = 1
         env.MADEIRA_PRELOAD_DLLS = xinput1_4.dll
         env.MADEIRA_POOL_HEAD_RESERVE_MB = 128
@@ -266,7 +272,6 @@ enum GameRecommendations {
         env.DXMT_WSI_MODE_TABLE = 1
         env.DXMT_SMALL_RINGS = Launcher.exe;SocialClubHelper.exe
         env.MADEIRA_EXECREQ_LEAVE = 1
-        env.MADEIRA_LOCK_ORPHAN = stamped
         env.MADEIRA_PIN_GRAPHICS_DLLS = 1
         env.MADEIRA_PRELOAD_DLLS = xinput1_4.dll
         env.MADEIRA_POOL_HEAD_RESERVE_MB = 128
@@ -345,7 +350,6 @@ enum GameRecommendations {
         env.MADEIRA_DOCK_KEEP_ALIVE = Launcher.exe;GTA5_Enhanced.exe
         env.MADEIRA_EXECREQ_LEAVE = 1
         env.MADEIRA_KMT_ADAPTER = 1
-        env.MADEIRA_LOCK_ORPHAN = stamped
         env.MADEIRA_PIN_GRAPHICS_DLLS = 1
         env.MADEIRA_POOL_HEAD_RESERVE_MB = 128
         env.MADEIRA_POOL_LOW_IMAGES = 1
@@ -410,7 +414,6 @@ enum GameRecommendations {
         env.MADEIRA_DOCK_KEEP_ALIVE = Launcher.exe;GTA5.exe
         env.MADEIRA_EXECREQ_LEAVE = 1
         env.MADEIRA_KMT_ADAPTER = 1
-        env.MADEIRA_LOCK_ORPHAN = stamped
         env.MADEIRA_POOL_HEAD_RESERVE_MB = 128
         env.MADEIRA_POOL_LOW_IMAGES = 1
         env.MADEIRA_POOL_RECYCLE_IMAGES = 1
@@ -442,8 +445,13 @@ enum GameRecommendations {
     /// Madeira Dock reads when Steam starts the game (the service manager and
     /// the programs that keep that session alive), the same switches and the
     /// same 3 GB RAM swap under 12 GB of RAM. Not device-tested here.
+    /// Version 2 (2026-11-26, owner's iPhone log on 0.2.101, Epic copy): it starts in the Wine desktop, as the Enhanced
+    /// copy's version 10 does. In the default session the launcher installer's services.exe was refused (proc-gate ml2280,
+    /// "start this game in the Wine desktop"), the installer exited 1 after 0.34 s and the game showed "Unable to install
+    /// prerequisites". Off switch: Game details > Launch > Start. An already-installed entry keeps its start mode: set
+    /// Start to "Wine desktop" by hand (or Reset to Recommended). Also env.MADEIRA_ROCKSTAR_PIPE_TIMEOUT = 1.
     static let gta5LegacyOther = GameRecommendation(
-        id: "gta5l-other", title: "GTA V Legacy (outside Steam)", version: 1,
+        id: "gta5l-other", title: "GTA V Legacy (outside Steam)", version: 2,
         config: """
         # Madeira's recommended settings for GTA V Legacy (outside Steam).
         # Reset to Recommended, at the bottom of the game's settings, brings them back.
@@ -454,7 +462,6 @@ enum GameRecommendations {
         env.MADEIRA_CHILD_ARGS = PlayGTAV.exe -nobattleye
         env.MADEIRA_EXECREQ_LEAVE = 1
         env.MADEIRA_KMT_ADAPTER = 1
-        env.MADEIRA_LOCK_ORPHAN = stamped
         env.MADEIRA_POOL_HEAD_RESERVE_MB = 128
         env.MADEIRA_POOL_LOW_IMAGES = 1
         env.MADEIRA_POOL_RECYCLE_IMAGES = 1
@@ -464,6 +471,7 @@ enum GameRecommendations {
         env.MADEIRA_WOW_MIN_FREE_GB = 2
         env.MADEIRA_X64_GRAPHICS_ENTRY = 1
         env.MADEIRA_X64_IMAGE_NOCOPY = 1
+        env.MADEIRA_ROCKSTAR_PIPE_TIMEOUT = 1
         env.MADEIRA_EC_HOOK_TRACE = 0
         env.DXMT_WSI_MONITOR_IDENTITY = 1
         env.DXMT_WSI_MODE_TABLE = 1
@@ -478,7 +486,7 @@ enum GameRecommendations {
         env.MADEIRA_JIT_DUMP = 0
         """,
         avx: false, nvidia: true, wineVCRT: false, fastSync: true, semaphoreFastPath: true, fpsMode: 4,
-        display: "fit", smallRAMConfig: smallRAMSwapLines)
+        resolution: "1280x720", display: "fit", launchMode: "desktop", smallRAMConfig: smallRAMSwapLines)
 
     /// Grand Theft Auto IV from Steam (App ID 12210, the Complete Edition): a
     /// 32-bit game behind the same publisher launcher as GTA V (PlayGTAIV.exe
@@ -506,8 +514,11 @@ enum GameRecommendations {
     /// publisher launcher's process but not in its service, the launcher cannot
     /// connect to the service (the community GTA V and RDR2 logs). The Social Club
     /// browser's address-space layout (MADEIRA_SC_PA_POOLS = 2) was already here.
+    /// Version 4 (2026-11-26, from the Sikarugir #258 and gta4-macos / highball-db #1400 reports, not device-tested):
+    /// ServicesPipeTimeout = 60000 for the launcher's service (env.MADEIRA_ROCKSTAR_PIPE_TIMEOUT). Off switch: set the line
+    /// to 0 (deleting it only stops new writes; a value already written stays in the Dock prefix's system.reg).
     static let gta4Steam = GameRecommendation(
-        id: "gta4-steam", title: "Grand Theft Auto IV (Steam)", version: 3,
+        id: "gta4-steam", title: "Grand Theft Auto IV (Steam)", version: 4,
         config: """
         # Madeira's recommended settings for Grand Theft Auto IV (Steam).
         # Reset to Recommended, at the bottom of the game's settings, brings them back.
@@ -523,7 +534,6 @@ enum GameRecommendations {
         env.MADEIRA_DOCK_GAME_SCM = 1
         env.MADEIRA_DOCK_KEEP_ALIVE = Launcher.exe;GTAIV.exe
         env.MADEIRA_EXECREQ_LEAVE = 1
-        env.MADEIRA_LOCK_ORPHAN = stamped
         env.MADEIRA_POOL_HEAD_RESERVE_MB = 128
         env.MADEIRA_POOL_LOW_IMAGES = 1
         env.MADEIRA_POOL_RECYCLE_IMAGES = 1
@@ -532,6 +542,7 @@ enum GameRecommendations {
         env.MADEIRA_TOUCH_MOUSE = 1
         env.MADEIRA_WOW_MIN_FREE_GB = 2
         env.MADEIRA_X64_IMAGE_NOCOPY = 1
+        env.MADEIRA_ROCKSTAR_PIPE_TIMEOUT = 1
         env.MADEIRA_EC_HOOK_TRACE = 0
         env.DXMT_SMALL_RINGS = Launcher.exe;SocialClubHelper.exe
         # The defaults this list was tested with (upstream's differ).
@@ -561,8 +572,13 @@ enum GameRecommendations {
     /// the session is the game's (ARM64EC), where that aarch64 program cannot run. In the
     /// desktop sechost starts it on demand, as for the launcher's own list (no services
     /// batch: it would write the Epic sign-in arguments to disk).
+    /// Version 11 (the old build line's device-tested Epic config, "v7", 2026-11-01..04): the Rockstar launcher's
+    /// Social Club browser (SocialClubHelper.exe) crashes in Wine's DXCore.dll on its GPU thread, which ended in
+    /// "Failed to initialize. Error code: 17"; turning dxcore off makes Chromium fall back to DXGI. The launcher
+    /// installer's 32-bit VC++ setup (Redistributables\VCRed\vc_redist.x86.exe) crashed the session, so it is not
+    /// started, and the Social Club and launcher processes get small argument rings, as in the launcher's own list.
     static let gta5EnhancedOther = GameRecommendation(
-        id: "gta5e-other", title: "GTA V Enhanced (outside Steam)", version: 10,
+        id: "gta5e-other", title: "GTA V Enhanced (outside Steam)", version: 12,
         config: """
         # Madeira's recommended settings for GTA V Enhanced outside Steam (Rockstar Games Launcher or another store).
         # Reset to Recommended, at the bottom of the game's settings, brings them back.
@@ -585,21 +601,22 @@ enum GameRecommendations {
         env.MADEIRA_CHILD_ARGS = PlayGTAV.exe -nobattleye
         env.MADEIRA_EXECREQ_LEAVE = 1
         env.MADEIRA_KMT_ADAPTER = 1
-        env.MADEIRA_LOCK_ORPHAN = stamped
         env.MADEIRA_PIN_GRAPHICS_DLLS = 1
         env.MADEIRA_POOL_HEAD_RESERVE_MB = 128
         env.MADEIRA_POOL_LOW_IMAGES = 1
         env.MADEIRA_POOL_RECYCLE_IMAGES = 1
         env.MADEIRA_SC_PA_POOLS = 2
-        env.MADEIRA_SPAWN_BLOCK = RockstarErrorHandler;.be\\vc_redist
+        env.MADEIRA_SPAWN_BLOCK = RockstarErrorHandler;VCRed\\vc_redist;.be\\vc_redist
         env.MADEIRA_TOUCH_MOUSE = 1
         env.MADEIRA_WOW_MIN_FREE_GB = 2
         env.MADEIRA_X64_GRAPHICS_ENTRY = 1
         env.MADEIRA_X64_IMAGE_NOCOPY = 1
-        env.WINEDLLOVERRIDES = video64=
+        env.MADEIRA_ROCKSTAR_PIPE_TIMEOUT = 1
+        env.WINEDLLOVERRIDES = dxcore=;video64=
         env.MADEIRA_DEVICE_STATS = 1
         env.MADEIRA_PAD_MODE = hid
         env.MADEIRA_METAL_HUD_MAIN = 1
+        env.DXMT_SMALL_RINGS = Launcher.exe;SocialClubHelper.exe
         env.SteamDeck = 1
         env.MADEIRA_EC_HOOK_TRACE = 0
         # The defaults this list was tested with (upstream's differ).
@@ -780,7 +797,6 @@ enum GameRecommendations {
         env.DXMT_WSI_MODE_TABLE = 1
         env.MADEIRA_INPUT_FOREGROUND = 1
         env.MADEIRA_WGI_HOST_PADS = 1
-        env.MADEIRA_LOCK_ORPHAN = stamped
         env.MADEIRA_SRV_FGETPATH = 1
         env.WINEDEBUG = fixme-input
         # The defaults this list was tested with (upstream's differ).
@@ -826,7 +842,6 @@ enum GameRecommendations {
         # Reset to Recommended, at the bottom of the game's settings, brings them back.
         pool-split = 1
         env.MADEIRA_X64_IMAGE_NOCOPY = 1
-        env.MADEIRA_LOCK_ORPHAN = stamped
         env.MADEIRA_PAD_EARLY_SLOT = 1
         env.MADEIRA_CONTROLS_XBOX_DEFAULT = 1
         env.MADEIRA_EC_HOOK_TRACE = 0
@@ -947,7 +962,6 @@ enum GameRecommendations {
         env.MADEIRA_SWAP_RESERVE_MAX_MB = 9216
         env.MADEIRA_INPUT_FOREGROUND = 1
         env.MADEIRA_WGI_HOST_PADS = 1
-        env.MADEIRA_LOCK_ORPHAN = stamped
         env.MADEIRA_SRV_FGETPATH = 1
         env.MADEIRA_EC_HOOK_TRACE = 0
         env.MADEIRA_FREE_DELAY_MS = 0
@@ -1004,7 +1018,6 @@ enum GameRecommendations {
         env.MADEIRA_SWAP_RESERVE_MAX_MB = 9216
         env.MADEIRA_INPUT_FOREGROUND = 1
         env.MADEIRA_WGI_HOST_PADS = 1
-        env.MADEIRA_LOCK_ORPHAN = stamped
         env.MADEIRA_SRV_FGETPATH = 1
         env.MADEIRA_EC_HOOK_TRACE = 0
         env.MADEIRA_FREE_DELAY_MS = 0
@@ -1088,6 +1101,82 @@ enum GameRecommendations {
         """,
         avx: true, nvidia: false, wineVCRT: false, display: "fit")
 
+    /// Unity's menu needs gradual underflow for Mathf.Approximately. On hosts
+    /// with AFP, opt in so FEX can keep x86 FTZ and DAZ independent.
+    /// The 64-bit media parser supplies ARGB32 frames. Keep video samples
+    /// CPU-backed so Unity does not expect a D3D11 decoder transform.
+    static let aviciiInvector = GameRecommendation(
+        id: "avicii-invector", title: "AVICII Invector", version: 1,
+        config: """
+        # Madeira's recommended settings for AVICII Invector.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        env.FEX_HOSTFEATURES = enableafp
+        env.MADEIRA_WG_64BIT = 1
+        env.MADEIRA_WG_VIDEO_FORMAT = argb32
+        env.MADEIRA_D3D11_NO_VIDEO_DEVICE = 1
+        """)
+
+    /// The Planet Crafter (GOG, also Steam 1284190): Unity 6 Mono 64-bit. Its loading video needs the
+    /// 64-bit media parser (WG_64BIT), reporting ARGB32 frames so no colour-converter transform is needed
+    /// (the farm has none for 64-bit: msvproc is i386 only), and no D3D11 video device. Without these a new
+    /// world stayed on "Loading" (0xc00d36bb, then 0xc00d5212); with them it opened in 24 s (0.2.180 iPad,
+    /// Nov 27 2026). Off for this game: env.MADEIRA_WG_64BIT = 0.
+    static let planetCrafter = GameRecommendation(
+        id: "planet-crafter", title: "The Planet Crafter", version: 1,
+        config: """
+        # Madeira's recommended settings for The Planet Crafter.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        env.MADEIRA_WG_64BIT = 1
+        env.MADEIRA_WG_VIDEO_FORMAT = argb32
+        env.MADEIRA_D3D11_NO_VIDEO_DEVICE = 1
+        """)
+
+    /// Hollow Knight: Silksong (Steam 1030300): Unity 64-bit, same video wall as The Planet Crafter. Without the
+    /// 64-bit media parser its New Game screen stayed black 3+ min (0xc00d36bb "WindowsVideoMedia error", 0.2.183
+    /// iPad, Nov 30 2026); with these lines the opening scene drew at 60 FPS in about 60 s (one run, Dec 1 2026).
+    /// Off for this game: env.MADEIRA_WG_64BIT = 0.
+    static let hollowKnightSilksong = GameRecommendation(
+        id: "hollow-knight-silksong", title: "Hollow Knight: Silksong", version: 1,
+        config: """
+        # Madeira's recommended settings for Hollow Knight: Silksong.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        env.MADEIRA_WG_64BIT = 1
+        env.MADEIRA_WG_VIDEO_FORMAT = argb32
+        env.MADEIRA_D3D11_NO_VIDEO_DEVICE = 1
+        """)
+
+    /// Rocket League (Epic "Sugar"): what players reported working on the Wine Linux engine and
+    /// Wine (sen and MrBouza, Discord #general, 2026-12-02..04): start in the Wine desktop with
+    /// Windows services first. Wine's C++ runtime is not forced: sen turned it on only after a
+    /// JIT error. Off: env.MADEIRA_REC_ROCKET_LEAGUE = 0 in madeira.cfg (or Start: Normal in the game's settings).
+    static let rocketLeague = GameRecommendation(
+        id: "rocket-league", title: "Rocket League", version: 1,
+        config: """
+        # Madeira's recommended settings for Rocket League (player-reported, unproven by us).
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        """,
+        launchMode: "desktop", startServices: true)
+
+    /// Off: env.MADEIRA_REC_ROCKET_LEAGUE = 0 in madeira.cfg (read like env.MADEIRA_REC_STEAM_DIRECT, GameRecommendationsApply).
+    static var rocketLeagueEnabled: Bool { SteamSignIn.flag("MADEIRA_REC_ROCKET_LEAGUE", default: true) }
+
+    /// (halo-steam-compat-appid) Halo: The Master Chief Collection (Steam App ID 976730). The standard line plus
+    /// STEAM_COMPAT_APP_ID, the variable Proton sets and Wine's Valve picks read: with it, msi's Halo HACK (pp-valve-wine-picks
+    /// 0001) reports an older Windows version to MCC's redistributable installers. Nothing else in our Wine reads it. Only
+    /// does anything with that msi patch in the build. NOT device-tested. Off: delete the line.
+    static let haloMCC = GameRecommendation(
+        id: "halo-mcc", title: "Halo: The Master Chief Collection", version: 1,
+        config: """
+        # Madeira's recommended settings for Halo: The Master Chief Collection.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        env.STEAM_COMPAT_APP_ID = 976730
+        """)
+
     /// Every other game, and the Desktop (owner's decisions, 2026-10-12): most games
     /// the owner tried outside these lists closed at start until the [ec-hook]
     /// reporter was off. It reads code a game's protection rewrites at run time
@@ -1106,6 +1195,85 @@ enum GameRecommendations {
         env.MADEIRA_EC_HOOK_TRACE = 0
         """)
 
+    // MARK: Engine presets (engine-auto-presets)
+
+    /// [engine-presets] An engine a game's own folder shows (by files only; nothing is run). Used for a game
+    /// with no list of its own and nothing written for it yet (GameRecommendationsApply.enginePreset), never
+    /// for a game that has a list, a config or a mark already.
+    enum Engine: String, CaseIterable {
+        case unity, mono, dotnet, jvm
+
+        /// Files beside the program (or in the game's folder) that show the engine, first match wins by case order.
+        var markers: [String] {
+            switch self {
+            case .unity: return ["UnityPlayer.dll"]
+            case .mono: return ["mono-2.0-bdwgc.dll", "mono-2.0-sgen.dll"]
+            case .dotnet: return ["coreclr.dll", "hostfxr.dll"]
+            case .jvm: return ["jvm.dll", "jre\\bin\\server\\jvm.dll", "runtime\\bin\\server\\jvm.dll", "jre\\bin\\client\\jvm.dll"]
+            }
+        }
+
+        /// The off switch: `env.MADEIRA_ENGINE_PRESET_<ENGINE> = 0` in madeira.cfg (and `MADEIRA_ENGINE_PRESETS = 0` for all).
+        var switchName: String { "MADEIRA_ENGINE_PRESET_" + rawValue.uppercased() }
+
+        /// The lines after the standard list's. None yet: no engine has a line proven for it (a Unity video line,
+        /// MADEIRA_WG_64BIT, is an open idea in INDEX, not a result). The preset is then the standard text with the
+        /// engine in the mark and the log; a proven line is added here, and the version bumped, when a game earns one.
+        var extraLines: [String] { [] }
+
+        var title: String {
+            switch self {
+            case .unity: return "Unity games without a list of their own"
+            case .mono: return "Mono games without a list of their own"
+            case .dotnet: return ".NET games without a list of their own"
+            case .jvm: return "Java games without a list of their own"
+            }
+        }
+    }
+
+    /// The preset for an engine: the standard line, then the engine's own.
+    static func enginePreset(_ engine: Engine) -> GameRecommendation {
+        let name = engine == .dotnet ? ".NET" : engine.rawValue.capitalized
+        // The standard list's own lines (so a newer standard list reaches presets: its version is the preset's).
+        let body = standard.config.split(separator: "\n").map(String.init).filter { !$0.hasPrefix("#") }
+        let lines = ["# Madeira's settings for a \(name) game without a list of its own.",
+                     "# Reset to Recommended, at the bottom of the game's settings, brings them back."] + body + engine.extraLines
+        return GameRecommendation(id: "engine-" + engine.rawValue, title: engine.title, version: standard.version,
+                                  config: lines.joined(separator: "\n"))
+    }
+
+    /// The engine a game's folder shows, nil for none. `windowsPath`: a program (its folder is looked at) or a
+    /// Steam game's install folder. Installers, redistributables and Unity's crash handler show nothing.
+    static func engine(windowsPath: String, fileExists: (String) -> Bool) -> Engine? {
+        let path = windowsPath.replacingOccurrences(of: "/", with: "\\").trimmingSuffix("\\")
+        guard let cut = path.lastIndex(of: "\\") else { return nil }
+        let last = path[path.index(after: cut)...].lowercased()
+        let isFile = last.hasSuffix(".exe") || last.hasSuffix(".bat")
+        if isFile, ["unitycrashhandler", "unins", "setup", "vc_redist", "dxsetup", "dotnet", "windowsdesktop"].contains(where: last.hasPrefix) {
+            return nil
+        }
+        let folder = isFile ? String(path[..<cut]) : path
+        guard !folder.isEmpty else { return nil }
+        return Engine.allCases.first { e in e.markers.contains { fileExists(folder + "\\" + $0) } }
+    }
+
+    /// [melonloader] A game modded with MelonLoader 0.7 (recognised by its version.dll proxy and
+    /// MelonLoader folder beside the program), when the game has no list of its own. A Test 8 Get Help
+    /// report (PvZ Fusion, PlantsVsZombiesRH.exe, iPhone12,1): ~4 s in, version.dll asks for an unhinted
+    /// ~256 GB reservation, which cannot fit the map (c0000017), and the game stops with c0000602 every run.
+    /// After the player turned on oversize-reserve (Get Help's line), the same reservation was served
+    /// ("real 0x7400000000+16384 MB") and the c0000602 was gone in both later runs. So: the standard list
+    /// plus that one line. To switch it off, delete the line (or turn off Game details > Large memory
+    /// reservations). NOT device-tested by Cameron; checked in the player's logs only.
+    static let melonLoader = GameRecommendation(
+        id: "melonloader", title: "games modded with MelonLoader", version: 1,
+        config: """
+        # Madeira's recommended settings for a game modded with MelonLoader.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        oversize-reserve = 1
+        """)
+
     /// The Rockstar Games Launcher outside Steam (Launcher.exe in its own folder;
     /// a tester's copy of a game bought there, 2026-10-28). Through Madeira Dock the
     /// game's own list carries the launcher chain's lines and the Dock starts the
@@ -1119,7 +1287,7 @@ enum GameRecommendations {
     /// chain's lines from the games' lists (Social Club layout 2, the pool lines,
     /// pure-x64 images uncopied, the crash handler and the vc_redist re-run refused).
     static let rockstarLauncher = GameRecommendation(
-        id: "rockstar-launcher", title: "Rockstar Games Launcher", version: 1,
+        id: "rockstar-launcher", title: "Rockstar Games Launcher", version: 2,
         config: """
         # Madeira's recommended settings for the Rockstar Games Launcher outside Steam.
         # Reset to Recommended, at the bottom of the game's settings, brings them back.
@@ -1130,8 +1298,8 @@ enum GameRecommendations {
         env.FEX_VECTORTSOENABLED = 0
         env.MADEIRA_SC_PA_POOLS = 2
         env.MADEIRA_X64_IMAGE_NOCOPY = 1
+        env.MADEIRA_ROCKSTAR_PIPE_TIMEOUT = 1
         env.MADEIRA_EXECREQ_LEAVE = 1
-        env.MADEIRA_LOCK_ORPHAN = stamped
         env.MADEIRA_POOL_HEAD_RESERVE_MB = 128
         env.MADEIRA_POOL_LOW_IMAGES = 1
         env.MADEIRA_POOL_RECYCLE_IMAGES = 1
@@ -1154,9 +1322,81 @@ enum GameRecommendations {
     /// needs the service manager, and runs the embedded vc_redist, which the
     /// launcher's list refuses; so the two Launch switches and the standard line only.
     static let rockstarLauncherSetup = GameRecommendation(
-        id: "rockstar-launcher-setup", title: "Rockstar Games Launcher installer", version: 1,
+        id: "rockstar-launcher-setup", title: "Rockstar Games Launcher installer", version: 2,
         config: """
         # Madeira's recommended settings for the Rockstar Games Launcher installer.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        env.MADEIRA_ROCKSTAR_PIPE_TIMEOUT = 1
+        # The defaults this list was tested with (upstream's differ).
+        env.MADEIRA_FREE_DELAY_MS = 2000
+        env.MADEIRA_CTX_CPU_AREA = 2
+        env.MADEIRA_WAIT_CHILDREN = 1
+        env.MADEIRA_JIT_DUMP = 0
+        """,
+        launchMode: "desktop", startServices: true)
+
+    /// [battle-net] Blizzard's Battle.net app (Battle.net Launcher.exe, which starts
+    /// Battle.net.exe), our list version 4 from the old builds (63 and 67, 2026-11-01):
+    /// home page at 60 FPS, and it starts StarCraft. Battle.net.exe is a 32-bit
+    /// Chromium, so none of the 64-bit Chromium lines (no Social Club pool layout, no
+    /// pool-low): spare window slots instead (WOW placeholders, 2 GB margin), the swap
+    /// file, small DXMT rings for its three programs, and Windows services first for
+    /// its Agent. Its web pages get one renderer, in-process GPU and V8 interpreted
+    /// (--jitless gave a blank page); YouTube is blocked (its videos on the store
+    /// page ran out of memory) and videos don't play by themselves. locationapi off:
+    /// the app hung waiting for it under Wine (Lutris's line). Switch it all off by
+    /// removing the lines in the app's own settings (Reset to Recommended brings them back).
+    /// Version 5 (BattleNet Test 9, iPad, 2026-11-15): web fonts off (--disable-remote-fonts).
+    /// The home page and the sign-in page drew their images but none of their text (grey
+    /// boxes, buttons without labels) and stayed that way; without downloaded fonts the
+    /// pages use the installed ones and drew completely, and StarCraft started from Play.
+    /// Version 8 (Nightly 0.2.29 build 89): the list is exactly the config Cameron tested on the iPad (games/battlenet/try10-alert-recheck.txt).
+    /// v6 had dropped MADEIRA_X64_IMAGE_NOCOPY, every MADEIRA_POOL_* line, pool-low, MADEIRA_SPAWN_BLOCK and MADEIRA_ALERT_RECHECK_MS and changed
+    /// the child arguments, so Reset to Recommended broke Battle.net. MADEIRA_SHARED_SECTION_EXEC is not in this list (Overwatch 2 is not proven).
+    /// v9 (bnettest20): v8 plus env.MADEIRA_SHARED_SECTION_EXEC = 1, which is exactly the config Cameron tested for Overwatch 2
+    /// (games/battlenet/try11-ow2.txt). Overwatch_loader.dll maps one 1 MB section twice (an execute view and a write view); without
+    /// the switch the execute view is replaced by a JIT-pool copy, so the code written through the other view never reaches it.
+    /// env.MADEIRA_SHARED_SECTION_EXEC = 0 turns it off. Not in the Nightly list until an Overwatch 2 device run is clean.
+    static let battleNet = GameRecommendation(
+        id: "battle-net", title: "Battle.net", version: 9,
+        config: """
+        # Madeira's recommended settings for Battle.net.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        swap-mb = 4096
+        swap-min-mb = 1
+        pool-split = 1
+        pool-low = 1
+        env.MADEIRA_SWAP_COVERAGE = broad
+        env.MADEIRA_TOUCH_MOUSE = 1
+        env.MADEIRA_WOW_MIN_FREE_GB = 2
+        env.MADEIRA_WOW_PLACEHOLDERS = 1
+        env.MADEIRA_X64_IMAGE_NOCOPY = 1
+        env.MADEIRA_POOL_BIG_MAX = 1
+        env.MADEIRA_POOL_CODE_KEEP_BIG = 0
+        env.MADEIRA_POOL_HEAD_RESERVE_MB = 256
+        env.MADEIRA_POOL_LOW_IMAGES = 1
+        env.MADEIRA_POOL_RECYCLE_IMAGES = 1
+        env.MADEIRA_SPAWN_BLOCK = ClientSdkFirewallHelper
+        env.DXMT_SMALL_RINGS = Battle.net Launcher.exe;Battle.net.exe;Agent.exe
+        env.WINEDLLOVERRIDES = locationapi=d
+        env.MADEIRA_ALERT_RECHECK_MS = 500
+        env.MADEIRA_SHARED_SECTION_EXEC = 1
+        env.MADEIRA_CHILD_ARGS = Battle.net.exe --enable-logging=stderr --v=0 --use-angle=d3d11 --in-process-gpu --renderer-process-limit=2 --disable-gpu-process-for-dx12-info-collection --js-flags="--no-opt --no-sparkplug" --disable-site-isolation-trials --autoplay-policy=user-gesture-required --host-resolver-rules="MAP youtube.com ~NOTFOUND, MAP *.youtube.com ~NOTFOUND, MAP youtube-nocookie.com ~NOTFOUND, MAP *.youtube-nocookie.com ~NOTFOUND, MAP *.googlevideo.com ~NOTFOUND, MAP *.ytimg.com ~NOTFOUND" --log-severity=info --disable-remote-fonts --disable-quic --disable-gpu-rasterization
+        env.MADEIRA_FREE_DELAY_MS = 2000
+        env.MADEIRA_CTX_CPU_AREA = 2
+        env.MADEIRA_WAIT_CHILDREN = 1
+        env.MADEIRA_JIT_DUMP = 0
+        """,
+        fastSync: true, display: "fit", launchMode: "desktop", startServices: true)
+
+    /// [battle-net] Battle.net's installer (Battle.net-Setup.exe): it installs the Agent
+    /// and its service, so the Wine desktop with Windows services first, and the
+    /// standard line.
+    static let battleNetSetup = GameRecommendation(
+        id: "battle-net-setup", title: "Battle.net installer", version: 1,
+        config: """
+        # Madeira's recommended settings for the Battle.net installer.
         # Reset to Recommended, at the bottom of the game's settings, brings them back.
         env.MADEIRA_EC_HOOK_TRACE = 0
         # The defaults this list was tested with (upstream's differ).
@@ -1202,7 +1442,7 @@ enum GameRecommendations {
     /// Version 7: the Steam runtime editor uses the user's 48 MB head reserve
     /// and inherits the app's memory/swap defaults instead of overriding them.
     static let steamBigPicture = GameRecommendation(
-        id: "steam-big-picture", title: "Steam Big Picture", version: 7,
+        id: "steam-big-picture", title: "Steam Big Picture", version: 8,
         config: """
         # Madeira's recommended settings for Steam Big Picture.
         # Reset to Recommended, at the bottom of the game's settings, brings them back.
@@ -1216,6 +1456,9 @@ enum GameRecommendations {
         env.MADEIRA_LOCK_ORPHAN = stamped
         env.MADEIRA_GDI_SHARED_SECTION = 1
         env.MADEIRA_STEAM_ALLOW_CRASHPAD = 1
+        env.MADEIRA_SC_PA_POOLS = 2
+        env.MADEIRA_CEF_PA_EXES = steamwebhelper.exe
+        env.MADEIRA_WOW_PLACEHOLDER_KEEP = 1
         env.MADEIRA_CEF_VERBOSE = 0
         env.MADEIRA_SRW_HANG_KILL_S = 40
         env.MADEIRA_TOUCH_MOUSE = 1
@@ -1236,8 +1479,9 @@ enum GameRecommendations {
 
     static let all = [rdr2Steam, rdr2Other, gta5EnhancedSteam, gta5EnhancedOther, gta5LegacySteam, gta5LegacyOther, gta4Steam,
                       ghostOfTsushima, godOfWar, horizonZeroDawn, horizonForbiddenWest, ratchetClankRiftApart, crysisRemastered,
-                      crysis2Remastered, crysis3Remastered, rockstarLauncher, rockstarLauncherSetup, steamBigPicture,
-                      darkSoulsRemastered, darkSoulsIII, falloutNewVegas, fallout3, blackOps1, blackOps2, borderlands2, standard]
+                      crysis2Remastered, crysis3Remastered, rockstarLauncher, rockstarLauncherSetup, battleNet, battleNetSetup,
+                      steamBigPicture, rocketLeague,
+                      darkSoulsRemastered, darkSoulsIII, falloutNewVegas, fallout3, blackOps1, blackOps2, borderlands2, standard, melonLoader]
         + steamTitles.map(\.list)
 
     // MARK: Recognising a game
@@ -1312,6 +1556,11 @@ enum GameRecommendations {
         // A program, wherever it was installed: only the game's own programs, so a
         // redistributable inside a game's folder gets nothing.
         let inSteam = steamAppID != nil || steamFolder != nil
+        // The full game shares its launcher name with the demo.
+        if steamAppID == 3259780 || steamFolder == "final fantasy resonance",
+           last == "ffrs.exe" || last == "ffrs-win64-shipping.exe" {
+            return finalFantasyResonance
+        }
         switch last {
         case "playgtav.exe", "gta5_enhanced.exe":
             // GTA V Enhanced (the legacy edition has PlayGTAV.exe too, beside GTA5.exe):
@@ -1331,6 +1580,8 @@ enum GameRecommendations {
             return inSteam ? gta4Steam : nil
         case "rdr2.exe", "playrdr2.exe":
             return inSteam ? rdr2Steam : rdr2Other
+        case "rocketleague.exe", "rocketleague_eac.exe":
+            return rocketLeagueEnabled ? rocketLeague : nil
         case "ghostoftsushima.exe":
             return ghostOfTsushima
         case "gow.exe":
@@ -1366,8 +1617,29 @@ enum GameRecommendations {
             return rockstarLauncher
         case "rockstar-games-launcher.exe":
             return rockstarLauncherSetup
+        case "battle.net launcher.exe", "battle.net.exe":
+            // [battle-net] Blizzard's Battle.net app, wherever it was installed.
+            return battleNet
+        case "battle.net-setup.exe":
+            return battleNetSetup
+        case "redprelauncher.exe":
+            // (cyberpunk-oversize-2gb) Cyberpunk 2077 started through its launcher (the GOG library entries in
+            // the reports): only when the game's program is under it; The Witcher 3 ships a REDprelauncher.exe too.
+            let folder = path.lastIndex(of: "\\").map { String(path[..<$0]) } ?? ""
+            return fileExists(folder + "\\bin\\x64\\Cyberpunk2077.exe") ? cyberpunk2077 : nil
         default:
-            return steamTitles.first { $0.programs.contains(last) || (inSteam && $0.steamPrograms.contains(last)) }?.list
+            if let list = steamTitles.first(where: { $0.programs.contains(last) || (inSteam && $0.steamPrograms.contains(last)) })?.list {
+                return list
+            }
+            // [melonloader] A game modded with MelonLoader 0.7 (its version.dll proxy beside the
+            // program, and a MelonLoader folder), when no list of its own matched; not Unity's
+            // crash handler beside it.
+            let folder = path.lastIndex(of: "\\").map { String(path[..<$0]) } ?? ""
+            if !folder.isEmpty, !last.hasPrefix("unitycrashhandler"),
+               fileExists(folder + "\\version.dll"), fileExists(folder + "\\MelonLoader") {
+                return melonLoader
+            }
+            return nil
         }
     }
 
@@ -1399,6 +1671,14 @@ extension GameRecommendations {
     }
 
     static let steamTitles: [SteamTitle] = [
+        SteamTitle(appIDs: [976730], folders: ["halo the master chief collection"],
+                   programs: ["mcclauncher.exe", "mcc-win64-shipping.exe"], steamPrograms: [], list: haloMCC),
+        SteamTitle(appIDs: [1030300], folders: ["hollow knight silksong"],
+                   programs: ["hollow knight silksong.exe"], steamPrograms: [], list: hollowKnightSilksong),
+        SteamTitle(appIDs: [1284190], folders: ["the planet crafter"],
+                   programs: ["planet crafter.exe"], steamPrograms: [], list: planetCrafter),
+        SteamTitle(appIDs: [986800], folders: ["avicii - invector"],
+                   programs: ["avicii invector.exe"], steamPrograms: [], list: aviciiInvector),
         SteamTitle(appIDs: [2537590], folders: ["msfs2024"],
                    programs: ["flightsimulator2024.exe"], steamPrograms: [], list: msfs2024),
         SteamTitle(appIDs: [730], folders: ["counter-strike global offensive"],
@@ -1419,14 +1699,52 @@ extension GameRecommendations {
                    programs: ["swgr-win64-shipping.exe"], steamPrograms: [], list: starWarsGalacticRacer),
         SteamTitle(appIDs: [], folders: ["minecraft dungeons ii"],
                    programs: [], steamPrograms: [], list: minecraftDungeons2),
+        SteamTitle(appIDs: [1672970], folders: ["minecraft dungeons"],
+                   programs: ["dungeons-win64-shipping.exe"], steamPrograms: [], list: minecraftDungeons),
+        SteamTitle(appIDs: [590830], folders: ["sbox"],
+                   programs: ["sbox.exe"], steamPrograms: [], list: sbox),
+        SteamTitle(appIDs: [71340], folders: ["sonic generations"],
+                   programs: ["sonicgenerations.exe"], steamPrograms: [], list: sonicGenerations),
+        SteamTitle(appIDs: [1222140], folders: ["detroit become human"],
+                   programs: ["detroitbecomehuman.exe"], steamPrograms: [], list: detroitBecomeHuman),
+        SteamTitle(appIDs: [1145350], folders: ["hades ii"],
+                   programs: ["hades2.exe"], steamPrograms: ["f10.exe"], list: hadesII),
+        SteamTitle(appIDs: [110800], folders: ["l.a.noire", "l.a. noire"],
+                   programs: ["lanoire.exe", "playlan.exe"], steamPrograms: [], list: laNoire),
         SteamTitle(appIDs: [2524850], folders: ["denshattack"],
                    programs: ["denshattack_proto.exe"], steamPrograms: [], list: denshattack),
+        SteamTitle(appIDs: [400], folders: ["portal"],
+                   programs: [], steamPrograms: [], list: portal),
+        SteamTitle(appIDs: [650700], folders: ["yume nikki"],
+                   programs: [], steamPrograms: [], list: yumeNikki),
+        SteamTitle(appIDs: [8190], folders: ["just cause 2"],
+                   programs: ["justcause2.exe"], steamPrograms: [], list: justCause2),
+        SteamTitle(appIDs: [460920], folders: ["steep"],
+                   programs: ["steep.exe"], steamPrograms: [], list: steep),
+        SteamTitle(appIDs: [242760], folders: ["the forest"],
+                   programs: ["theforest.exe"], steamPrograms: [], list: theForest),
+        SteamTitle(appIDs: [1569580], folders: ["blue prince"],
+                   programs: ["blue prince.exe"], steamPrograms: [], list: bluePrince),
+        SteamTitle(appIDs: [2679460], folders: ["metaphor refantazio", "metaphor: refantazio"],
+                   programs: ["metaphor.exe"], steamPrograms: [], list: metaphorReFantazio),
+        SteamTitle(appIDs: [3259780], folders: ["final fantasy resonance"],
+                   programs: [], steamPrograms: [], list: finalFantasyResonance),
         SteamTitle(appIDs: [4474710], folders: ["final fantasy resonance demo"],
                    programs: ["ffrs.exe"], steamPrograms: [], list: finalFantasyResonanceDemo),
         SteamTitle(appIDs: [1371980], folders: ["norestforthewicked"],
                    programs: ["norestforthewicked.exe"], steamPrograms: [], list: noRestForTheWicked),
         SteamTitle(appIDs: [641990], folders: ["the escapists 2"],
                    programs: ["theescapists2.exe"], steamPrograms: [], list: escapists2),
+        SteamTitle(appIDs: [105600], folders: ["terraria"],
+                   programs: ["terraria.exe"], steamPrograms: [], list: terraria),
+        SteamTitle(appIDs: [294100], folders: ["rimworld"],
+                   programs: [], steamPrograms: ["rimworldwin64.exe"], list: rimWorld),
+        SteamTitle(appIDs: [686060], folders: ["mewgenics"],
+                   programs: ["mewgenics.exe"], steamPrograms: [], list: mewgenics),
+        SteamTitle(appIDs: [], folders: ["resident evil 5"],
+                   programs: ["re5dx9.exe"], steamPrograms: [], list: residentEvil5),
+        SteamTitle(appIDs: [], folders: ["euro truck simulator 2"],
+                   programs: ["eurotrucks2.exe"], steamPrograms: [], list: eurotruckSimulator2),
         SteamTitle(appIDs: [4000], folders: ["garrysmod"],
                    programs: ["gmod.exe"], steamPrograms: [], list: garrysMod),
         SteamTitle(appIDs: [2161700], folders: ["p3r"],
@@ -1435,6 +1753,14 @@ extension GameRecommendations {
                    programs: ["quaver.exe"], steamPrograms: [], list: quaver),
         SteamTitle(appIDs: [239140], folders: ["dying light"],
                    programs: ["dyinglightgame.exe"], steamPrograms: [], list: dyingLight),
+        SteamTitle(appIDs: [534380], folders: ["dying light 2"],
+                   programs: ["dyinglightgame_x64_rwdi.exe"], steamPrograms: [], list: dyingLight2),
+        SteamTitle(appIDs: [2670630], folders: ["supermarket simulator"],
+                   programs: ["supermarket simulator.exe"], steamPrograms: [], list: supermarketSimulator),
+        SteamTitle(appIDs: [1086940], folders: ["baldurs gate 3"],
+                   programs: ["larilauncher.exe", "bg3.exe", "bg3_dx11.exe"], steamPrograms: [], list: baldursGate3),
+        SteamTitle(appIDs: [548430], folders: ["deep rock galactic"],
+                   programs: ["fsd.exe", "fsd-win64-shipping.exe"], steamPrograms: [], list: deepRockGalactic),
         SteamTitle(appIDs: [284160], folders: ["beamng.drive"],
                    programs: ["beamng.drive.exe"], steamPrograms: [], list: beamngDrive),
         SteamTitle(appIDs: [3470630], folders: ["monster_hunter_stories_3_twisted_reflection_trial"],
@@ -1463,12 +1789,19 @@ extension GameRecommendations {
                    programs: [], steamPrograms: ["raidou tmotsa.exe"], list: raidouRemastered),
         SteamTitle(appIDs: [1235140], folders: ["yakuza like a dragon"],
                    programs: [], steamPrograms: ["yakuzalikeadragon.exe"], list: yakuzaLikeADragon),
+        // (raw-abs-delta) BmLauncher.exe is not listed here: Arkham City's list has it, and the app ID or folder matches first.
+        SteamTitle(appIDs: [35140], folders: ["batman arkham asylum goty", "batman arkham asylum"],
+                   programs: [], steamPrograms: ["shippingpc-bmgame.exe"], list: batmanArkhamAsylum),
         SteamTitle(appIDs: [200260, 57400], folders: ["batman arkham city goty", "batman arkham city"],
                    programs: [], steamPrograms: ["batmanac.exe", "bmlauncher.exe"], list: batmanArkhamCityGoty),
         SteamTitle(appIDs: [3375780], folders: ["trails in the sky 1st chapter"],
                    programs: [], steamPrograms: ["sora_1st.exe"], list: trailsInTheSky1stChapter),
         SteamTitle(appIDs: [1962700], folders: ["subnautica2"],
                    programs: [], steamPrograms: ["subnautica2-win64-shipping.exe"], list: subnautica2),
+        SteamTitle(appIDs: [962130], folders: ["grounded"],
+                   programs: [], steamPrograms: ["maine-win64-shipping.exe"], list: grounded),
+        SteamTitle(appIDs: [526870], folders: ["satisfactory"],
+                   programs: [], steamPrograms: [], list: satisfactorySteam),
         SteamTitle(appIDs: [2668510], folders: ["red dead redemption"],
                    programs: [], steamPrograms: ["playrdr.exe"], list: rdr1Steam),
         SteamTitle(appIDs: [3764200], folders: ["resident evil requiem biohazard requiem"],
@@ -1479,8 +1812,11 @@ extension GameRecommendations {
                    programs: [], steamPrograms: ["lis-win64-shipping.exe"], list: lifeIsStrangeRemastered),
         SteamTitle(appIDs: [532210], folders: ["life is strange 2"],
                    programs: [], steamPrograms: ["lis2-win64-shipping.exe"], list: lifeIsStrange2),
+        // (zomboid-any-store) Matched by program wherever it is installed: a copy outside Steam
+        // (C:\Project Zomboid\ProjectZomboid64.exe, 0.2.29 report) got no list, so Java's ZGC asked
+        // for 48 GB of address space and stopped ("Failed to reserve 3G address space for Java heap").
         SteamTitle(appIDs: [108600], folders: ["projectzomboid"],
-                   programs: [], steamPrograms: ["projectzomboid64.exe"], list: projectZomboid),
+                   programs: ["projectzomboid64.exe"], steamPrograms: [], list: projectZomboid),
         SteamTitle(appIDs: [1329500], folders: ["spiderheck"],
                    programs: [], steamPrograms: ["spiderheckapp.exe"], list: spiderheck),
         SteamTitle(appIDs: [1557740], folders: ["rounds"],
@@ -1499,12 +1835,81 @@ extension GameRecommendations {
                    programs: ["sekiro.exe"], steamPrograms: [], list: sekiroShadowsDieTwice),
         SteamTitle(appIDs: [413150], folders: ["stardew valley"],
                    programs: ["stardew valley.exe"], steamPrograms: [], list: stardewValley),
+        SteamTitle(appIDs: [2753000], folders: ["goals"],
+                   programs: ["goals.exe"], steamPrograms: [], list: goals),
+        SteamTitle(appIDs: [2868840], folders: ["slay the spire 2"],
+                   programs: ["slaythespire2.exe"], steamPrograms: [], list: slayTheSpire2),
         SteamTitle(appIDs: [2400160], folders: ["glyphica"],
                    programs: ["neosphere.exe"], steamPrograms: [], list: glyphicaTypingSurvival),
+        SteamTitle(appIDs: [4530370], folders: ["football manager 27"],
+                   programs: ["fm.exe"], steamPrograms: [], list: footballManager27),
         SteamTitle(appIDs: [3483510], folders: ["the adventures of elliot the millennium tales"],
                    programs: ["elliot-win64-shipping.exe"], steamPrograms: [], list: theAdventuresOfElliot),
-
+        SteamTitle(appIDs: [], folders: [],
+                   programs: ["innerspace.exe"], steamPrograms: [], list: innerSpace),
+        SteamTitle(appIDs: [], folders: [],
+                   programs: ["emuera.exe"], steamPrograms: [], list: dotnetLargeHeap),
+        // (cyberpunk-oversize-2gb) By program too, for copies outside Steam; its launcher is matched in `match`.
+        SteamTitle(appIDs: [1091500], folders: ["cyberpunk 2077"],
+                   programs: ["cyberpunk2077.exe"], steamPrograms: [], list: cyberpunk2077),
+        SteamTitle(appIDs: [3195440], folders: ["welcome to elderfield - full game", "welcome to elderfield"],
+                   programs: [], steamPrograms: [], list: welcomeToElderfield),
     ]
+
+    /// [cyberpunk-oversize-2gb] Cyberpunk 2077 (Steam App ID 1091500, Cyberpunk2077.exe; also the GOG copy). Our own list,
+    /// from Get Help reports of Nov 16 (0.2.23, iPad15,3). The game asks for an unhinted 64 GB reservation at start. With
+    /// no line it is refused and the game reads a null pointer (0x28 at Cyberpunk2077.exe+0x1976CB6). With oversize-reserve
+    /// alone the real part is 8 GB, a later 4 GB reservation finds no room and REDengine stops itself (0x80000003). With a
+    /// 2 GB real part: "[oversize] ml1298 unhinted reserve of 65536 MB: real 0x7040000000+2048 MB" and "granted=35840 MB
+    /// ok=8 fail=1", and the game went on loading (report 7849845274-ecd40b58). That run drew no frame: what stops the game
+    /// after the memory step is NOT known, so this list is one step, not a working game. The standard line plus the two
+    /// lines that run had; no other game gets them (Bodycam, BIGFOOT, GTA V and .NET games ask for such a reservation,
+    /// are refused, and carry on with a smaller one). To switch it off, delete the two lines. NOT device-tested.
+    /// (cyberpunk-pool-arena) Version 2, Nov 28 2026, iPad16,8 sweep retests of 0.2.180. pool-split + MADEIRA_X64_IMAGE_NOCOPY
+    /// (what jit-pool-auto writes) crashes the launcher (redprelauncher.exe in PocoFoundation.dll, status 0xc0000005,
+    /// 2.21 s); without them the JIT pool runs out ("[jit-pool] EXHAUSTED"). The fork arabdogwater/Madeira (6307d9f28, GPL-3.0)
+    /// uses pool-low and its image switches instead; with those the pool did not run out and the game's 4 GB reserve then failed
+    /// ("Out of Memory! Failed to allocate 4294967296 bytes", int3); a 4 GB emulator arena (arena-mb = 4096, grow on) freed the
+    /// room: no OOM, no EXHAUSTED, the game reached its title/consent screen at 60 FPS (run 5c). MADEIRA_JIT_POOL_AUTO = 0 keeps
+    /// jit-pool-auto from adding NOCOPY later. Not past the consent screen; not a verified playable game. Off: delete the lines.
+    static let cyberpunk2077 = GameRecommendation(
+        id: "cyberpunk-2077", title: "Cyberpunk 2077", version: 2,
+        config: """
+        # Madeira's recommended settings for Cyberpunk 2077.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        oversize-reserve = 1
+        oversize-reserve-mb = 2048
+        pool-split = 1
+        pool-low = 1
+        pool-page-fit = 1
+        env.MADEIRA_POOL_LOW_IMAGES = 1
+        env.MADEIRA_POOL_RECYCLE_IMAGES = 1
+        arena-mb = 4096
+        env.MADEIRA_FEX_ARENA_GROW = 1
+        env.MADEIRA_JIT_POOL_AUTO = 0
+        """)
+
+    /// (drg-dx11) Deep Rock Galactic (Steam App ID 548430, Unreal Engine 4; FSD-Win64-Shipping.exe). iPad 0.2.180, Nov 28 2026:
+    /// Madeira Dock + launch option -dx11 + these lines reached gameplay at 60 FPS and input moved the view (black-screen thread
+    /// log "FSD-Win64-Shipping.exe\" FSD -nohmd -dx11"). Without -dx11 the game runs D3D12 on madeira-d3d12 and stays black
+    /// (0.2.101), and -dx12 on KosmicKrisp fails with VK_ERROR_INVALID_SHADER_NV. Whether the Launch arguments field is what
+    /// carried -dx11 in that run is unproven (the run used Steam's launch option). NOT device-tested as a list. Off: delete the lines.
+    static let deepRockGalactic = GameRecommendation(
+        id: "deep-rock-galactic", title: "Deep Rock Galactic", version: 1,
+        config: """
+        # Madeira's recommended settings for Deep Rock Galactic.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        pool-split = 1
+        env.MADEIRA_X64_IMAGE_NOCOPY = 1
+        # The defaults this list was tested with (upstream's differ).
+        env.MADEIRA_FREE_DELAY_MS = 2000
+        env.MADEIRA_CTX_CPU_AREA = 2
+        env.MADEIRA_WAIT_CHILDREN = 1
+        env.MADEIRA_JIT_DUMP = 0
+        """,
+        programArguments: "-dx11")
 
     /// Microsoft Flight Simulator 2024 (Steam App ID 2537590). Ported on 2026-10-26 from thebcd69's (BCD) tested list
     /// for it (its version 6); not device-tested here.
@@ -1526,14 +1931,17 @@ extension GameRecommendations {
         avx: true, nvidia: true, wineVCRT: false, display: "fit")
 
     /// Counter-Strike 2 (Steam App ID 730). Ported on 2026-10-26 from the tested list for it in thebcd69's BCD (its version
-    /// 2); not device-tested here.
+    /// 2); not device-tested here. Version 2: mouse-look keeps turning at the screen edge on an iPad whose pointer
+    /// iPadOS does not lock. CS2 turns SDL's relative mode on in a match but leaves its Windows arrow up, so the app
+    /// followed the pointer's position, which stops at the edge (MADEIRA_POINTER_RAW_LOOK, HardwareInput.swift).
     static let counterStrike2 = GameRecommendation(
-        id: "counter-strike-2", title: "Counter-Strike 2", version: 1,
+        id: "counter-strike-2", title: "Counter-Strike 2", version: 3,
         config: """
         # Madeira's recommended settings for Counter-Strike 2.
         # Reset to Recommended, at the bottom of the game's settings, brings them back.
         env.MADEIRA_EC_HOOK_TRACE = 0
         pool-split = 1
+        env.MADEIRA_POINTER_RAW_LOOK = 1
         # The defaults this list was tested with (upstream's differ).
         env.MADEIRA_FREE_DELAY_MS = 2000
         env.MADEIRA_CTX_CPU_AREA = 2
@@ -1546,17 +1954,64 @@ extension GameRecommendations {
     /// A 32-bit Unity game on its own old mono.dll: Mono's XCHG code patches at unaligned addresses faulted through
     /// the JIT pool's alias, so its code memory stays plain read/write (MADEIRA_WOW_RWX_PLAIN).
     static let escapists2 = GameRecommendation(
-        id: "the-escapists-2", title: "The Escapists 2", version: 1,
+        id: "the-escapists-2", title: "The Escapists 2", version: 2,
         config: """
         # Madeira's recommended settings for The Escapists 2.
         # Reset to Recommended, at the bottom of the game's settings, brings them back.
         env.MADEIRA_EC_HOOK_TRACE = 0
         env.MADEIRA_WOW_RWX_PLAIN = 1
+        env.MADEIRA_SMC_HOT_PAGE = 0
         # The defaults this list was tested with (upstream's differ).
         env.MADEIRA_FREE_DELAY_MS = 2000
         env.MADEIRA_CTX_CPU_AREA = 2
         env.MADEIRA_WAIT_CHILDREN = 1
         env.MADEIRA_JIT_DUMP = 0
+        """,
+        avx: false, nvidia: false, wineVCRT: false, display: "fit")
+
+    /// Terraria (Steam App ID 105600). Device-tested on an iPad Air M4 (2026-11-30, 0.2.183): on 32-bit Wine Mono the world drew
+    /// then froze (a guest spin loop, "[mono-site] ml1280 plain guest RWX: SMC detection disabled after the backpatcher was found").
+    /// MADEIRA_WOW_RWX_PLAIN = 0 keeps stores going through the pool alias: 2 of 2 runs clean, walking, 5+ minutes.
+    static let terraria = GameRecommendation(
+        id: "terraria", title: "Terraria", version: 1,
+        config: """
+        # Madeira's recommended settings for Terraria.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        env.MADEIRA_WOW_RWX_PLAIN = 0
+        """,
+        avx: false, nvidia: false, wineVCRT: false, display: "fit")
+
+    /// Mewgenics (Steam App ID 686060, UNVERIFIED; exe name unverified). PLAYER-REPORTED, NOT TESTED BY US: Discord player
+    /// "madeline 2" (Mewgenics thread, 2026-12-02) posted a Memory & sync screenshot and said this is how they got it
+    /// running on the nightly. Screenshot: JIT pool Default (896 MB), Video memory 6 GB, Swap tier 4 GB, Swap coverage
+    /// "1 MB+ and overflow", Donor pool 4 GB, 32-bit programs "Donor RAM, then the swap file", Sync engine Fastsync
+    /// (default), Eco off. Keys from Library.swift memory section: vram-mb, swap-mb, env.MADEIRA_SWAP_COVERAGE=wide,
+    /// donor-pool-mb, swap-wow64=1. Older black-square texture fix (env.MESA_EXTENSION_OVERRIDE, Nov 9) NOT included.
+    /// Off switch: delete the lines (or Reset to Recommended after removing this list).
+    static let mewgenics = GameRecommendation(
+        id: "mewgenics", title: "Mewgenics", version: 1,
+        config: """
+        # Madeira's recommended settings for Mewgenics.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        vram-mb = 6144
+        swap-mb = 4096
+        env.MADEIRA_SWAP_COVERAGE = wide
+        donor-pool-mb = 4096
+        swap-wow64 = 1
+        """,
+        avx: false, nvidia: false, wineVCRT: false, display: "fit")
+
+    /// RimWorld (Steam App ID 294100). env.MADEIRA_ARIAL_FONT = 1: without Arial the 183 run threw ~94,000 C0000005 reads
+    /// and sat on a black screen; with it the menu draws readable text and a new colony loads at 60 FPS (iPad, 183,
+    /// 2026-12-01). Loading an old 1.4 autosave still crashes (cause unproven).
+    static let rimWorld = GameRecommendation(
+        id: "rimworld", title: "RimWorld", version: 1,
+        config: """
+        # Madeira's recommended settings for RimWorld.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        env.MADEIRA_ARIAL_FONT = 1
         """,
         avx: false, nvidia: false, wineVCRT: false, display: "fit")
 
@@ -1748,6 +2203,183 @@ extension GameRecommendations {
         env.MADEIRA_JIT_DUMP = 0
         """)
 
+    /// Welcome to Elderfield (Steam 3195440, NW.js: Game.exe beside nw.dll). Our own list, from Get Help reports of
+    /// Nov 21 (0.2.72, iPad19,1, sentry GET-HELP-LOGS-1NS) and Nov 25 (0.2.100, GET-HELP-LOGS-2GZ). On the first launch the
+    /// one-time vcredist installers used the JIT pool, then the 319 MB nw.dll could not get a pool copy
+    /// ("[jit-pool] EXHAUSTED want=0x13378000 ... Failed to load NW DLL ... Not enough memory", exit 7). With
+    /// env.MADEIRA_X64_IMAGE_NOCOPY = 1 and pool-split = 1 (the lines Madeira's automatic fix adds AFTER that failure)
+    /// nw.dll mapped without a pool copy on 0.2.72. This list puts them in from the first launch. It does NOT fix the
+    /// later Chromium sandbox stop (sandbox.cc:71); that is the separate env.MADEIRA_TOKEN_SECATTR test. Not device-tested.
+    static let welcomeToElderfield = GameRecommendation(
+        id: "welcome-to-elderfield", title: "Welcome to Elderfield", version: 1,
+        config: """
+        # Madeira's recommended settings for Welcome to Elderfield.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        env.MADEIRA_X64_IMAGE_NOCOPY = 1
+        pool-split = 1
+        """)
+
+    /// Sonic Generations (Steam App ID 71340). Its start-up Configuration tool and the game itself look for a
+    /// controller only once, when they start (Discord report by SeeTheBridges, iPhone 17 Pro, 0.2.23, 2026-11-15/16:
+    /// the tool's Input Type list held only "Keyboard"; the log's dinput enumeration found "slot0=empty" about 13 s
+    /// before touch slot 0 connected, and the touch controller connects only once the landscape overlay shows).
+    /// Player 1 is published from the first frame (MADEIRA_PAD_EARLY_SLOT, as Dark Souls: Remastered).
+    /// NOT device-tested; checked in the player's logs only.
+    static let sonicGenerations = GameRecommendation(
+        id: "sonic-generations", title: "Sonic Generations", version: 1,
+        config: """
+        # Madeira's recommended settings for Sonic Generations.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        env.MADEIRA_PAD_EARLY_SLOT = 1
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        """)
+
+
+    /// Detroit: Become Human (Steam 1222140) renders only through Vulkan, and Madeira keeps Vulkan off unless the game's
+    /// config asks for it: tsun's log (Test 18) shows "[winios-vk] Vulkan is off for this session", then the game's own
+    /// "Unable to find a suitable graphics card with Vulkan 1.1 support" and exit 0xFFFFFFFF (Sentry 7850385210 be90c32c,
+    /// bbdc4a0a; 7850383115 16a025e4). Off switch: put `vulkan = off` in the game's config. Not device-tested.
+    static let detroitBecomeHuman = GameRecommendation(
+        id: "detroit-become-human", title: "Detroit: Become Human", version: 1,
+        config: """
+        # Madeira's recommended settings for Detroit: Become Human.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        vulkan = moltenvk
+        """,
+        avx: false, nvidia: false, wineVCRT: false, display: "fit")
+
+
+    /// Hades II (Steam 1145350; Release/Hades2.exe is 64-bit, Release/F10.exe is a 32-bit .NET program Steam starts).
+    /// Sentry Nov 16 (0.2.26, iPhone19,4, iOS 27.2, thermal serious): "[wow-window] refused: map too small (5582 MB free VA; a
+    /// window needs 4096 MB plus MADEIRA_WOW_MIN_FREE_GB=8 left over)", then F10.exe "BOOT FAILED at stage
+    /// 'guest-window-reserve'" (0xc0000017). 5582 MB is 1486 MB above the window, so a 1 GB margin passes the rule (the
+    /// MIN_FREE_GB = 2 other lists use would still refuse). Whether F10.exe then runs is not known. Not device-tested.
+    /// Version 2 (build 213, hades-ii-x64-graphics-entry): MADEIRA_X64_GRAPHICS_ENTRY = 1 hands Present, Present1,
+    /// ResizeBuffers and ResizeBuffers1 out as x64 fast-forward entries that Hell2Modding's hooks can patch (player
+    /// report 0.2.212: "Failed to create hook" for P1, RB, RB1). Off: take the line out of Hades II's config. Not device-tested.
+    static let hadesII = GameRecommendation(
+        id: "hades-ii", title: "Hades II", version: 2,
+        config: """
+        # Madeira's recommended settings for Hades II.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        env.MADEIRA_WOW_MIN_FREE_GB = 1
+        env.MADEIRA_X64_GRAPHICS_ENTRY = 1
+        # The defaults this list was tested with (upstream's differ).
+        env.MADEIRA_FREE_DELAY_MS = 2000
+        env.MADEIRA_CTX_CPU_AREA = 2
+        env.MADEIRA_WAIT_CHILDREN = 1
+        env.MADEIRA_JIT_DUMP = 0
+        """,
+        avx: false, nvidia: false, wineVCRT: false, display: "fit")
+
+    /// Minecraft Dungeons (Steam 1672970, Dungeons-Win64-Shipping.exe). mcd-ntdll-guards (build 213): the startup and
+    /// sign-in guards are ONLY on in this game's own config (env.MADEIRA_MCD_FIXES = 1); everywhere else they do nothing.
+    /// Port of PR #677 by zeolsas; not device-tested by us. Off: env.MADEIRA_MCD_FIXES = 0.
+    static let minecraftDungeons = GameRecommendation(
+        id: "minecraft-dungeons", title: "Minecraft Dungeons", version: 1,
+        config: """
+        # Madeira's recommended settings for Minecraft Dungeons.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        env.MADEIRA_MCD_FIXES = 1
+        """)
+
+    /// s&box (Steam 590830). Its one-time install runs dotnet-runtime-win-x64.exe, whose 64-bit Windows Installer package
+    /// needs a 64-bit msiexec.exe: on 0.2.212 "failed to start system32\msiexec.exe: c0000135" and the installer waited
+    /// 601 s (player log, Dec 16 2026). msiexec64-bundle (build 213): MADEIRA_MSIEXEC64 = 1 shows the bundle's ARM64EC
+    /// msiexec.exe in system32, MADEIRA_MSI_CA_WAIT_PROC = 1 turns an endless wait for its helper into a failure. Not device-tested.
+    /// Off: take both lines out.
+    static let sbox = GameRecommendation(
+        id: "sbox", title: "s&box", version: 1,
+        config: """
+        # Madeira's recommended settings for s&box.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        env.MADEIRA_MSIEXEC64 = 1
+        env.MADEIRA_MSI_CA_WAIT_PROC = 1
+        """)
+
+    /// L.A. Noire (Steam 110800, 32-bit LANoire.exe started by PlayLAN.exe, Rockstar Games Launcher + Social Club).
+    /// Sentry Nov 16 (0.2.26, iPhone17,1): the launcher's x64 SocialClubHelper.exe fails to load libcef.dll (252 MB image,
+    /// "[jit-pool] EXHAUSTED", then 0xC0000135) and starts again about every 5 s. With the auto-added pool-split + NOCOPY lines the
+    /// next run loads libcef but Chromium's 32 GB PartitionAlloc pool is refused ("[brp-contain]", 5 large reservations
+    /// failed, SC_INIT_ERR_WEBSITE_FAILED_LOAD). So the Rockstar lines GTA IV's tested list uses (Social Club layout 2,
+    /// pool placement, helper block, Dock service manager), without its swap lines. Not device-tested.
+    static let laNoire = GameRecommendation(
+        id: "la-noire", title: "L.A. Noire", version: 1,
+        config: """
+        # Madeira's recommended settings for L.A. Noire.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        pool-low = 1
+        pool-page-fit = 1
+        pool-split = 1
+        env.MADEIRA_DOCK_GAME_SCM = 1
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        env.MADEIRA_EXECREQ_LEAVE = 1
+        env.MADEIRA_POOL_HEAD_RESERVE_MB = 128
+        env.MADEIRA_POOL_LOW_IMAGES = 1
+        env.MADEIRA_POOL_RECYCLE_IMAGES = 1
+        env.MADEIRA_SC_PA_POOLS = 2
+        env.MADEIRA_SPAWN_BLOCK = RockstarErrorHandler;.be\\vc_redist
+        env.MADEIRA_WOW_MIN_FREE_GB = 2
+        env.MADEIRA_X64_IMAGE_NOCOPY = 1
+        env.DXMT_SMALL_RINGS = Launcher.exe;SocialClubHelper.exe
+        # The defaults this list was tested with (upstream's differ).
+        env.MADEIRA_FREE_DELAY_MS = 2000
+        env.MADEIRA_CTX_CPU_AREA = 2
+        env.MADEIRA_WAIT_CHILDREN = 1
+        env.MADEIRA_JIT_DUMP = 0
+        """,
+        avx: false, nvidia: false, wineVCRT: false, display: "fit")
+
+
+    /// Yume Nikki (Steam 650700; RPG Maker 2003 runtime, a 32-bit program).
+    /// Sentry Nov 27 (Nightly 0.2.180, GET-HELP-LOGS-38A, 2 events, one player): "32-bit guest window refused: map too small",
+    /// Dock code 45 about 30 s in. Same rule as Portal and Hades II: a short (454 GB) address map has about 5.6-5.9 GB of free
+    /// space, a 4 GB window plus the default 8 GB left over (MADEIRA_WOW_MIN_FREE_GB) can never fit. The free-MB number of this
+    /// report is not in the Sentry event, so the margin is assumed to match Portal's (5893 MB) and Hades II's (5582 MB). A 1 GB
+    /// margin passes those. Not proven that the game then runs (the JIT pool's RW alias may sit in the only 4 GB slot). On a
+    /// 512 GB map the line does nothing (a 0.2.95 iPad16,3 run, GET-HELP-LOGS-2M0, showed the game window at 11 s). Not device-tested.
+    static let yumeNikki = GameRecommendation(
+        id: "yume-nikki", title: "Yume Nikki", version: 1,
+        config: """
+        # Madeira's recommended settings for Yume Nikki.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        env.MADEIRA_WOW_MIN_FREE_GB = 1
+        # The defaults this list was tested with (upstream's differ).
+        env.MADEIRA_FREE_DELAY_MS = 2000
+        env.MADEIRA_CTX_CPU_AREA = 2
+        env.MADEIRA_WAIT_CHILDREN = 1
+        env.MADEIRA_JIT_DUMP = 0
+        """,
+        avx: false, nvidia: false, wineVCRT: false, display: "fit")
+
+    /// Portal (Steam 400; hl2.exe is a 32-bit program).
+    /// Sentry Nov 16-17 (0.2.26, iPhone14,5, iOS 27.0.1; GET-HELP-LOGS-119 and -13J): when the map ended at 0x7180000000 (454 GB),
+    /// "[wow-window] refused: map too small (5893 MB free VA; a window needs 4096 MB plus MADEIRA_WOW_MIN_FREE_GB=8 left over)",
+    /// then "BOOT FAILED at stage 'guest-window-reserve'" (0xc0000017) and Dock code 45. 5893 MB is 1797 MB above the window,
+    /// so a 1 GB margin passes the rule (the MIN_FREE_GB = 2 other lists use would still refuse). The log also shows the JIT
+    /// pool's RW alias at 0x7000000000, the only slot a short map offers, so the window may still not fit: not proven that
+    /// Portal then runs. On a 512 GB map (report 13K) the line does nothing. Not device-tested.
+    static let portal = GameRecommendation(
+        id: "portal", title: "Portal", version: 1,
+        config: """
+        # Madeira's recommended settings for Portal.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        env.MADEIRA_WOW_MIN_FREE_GB = 1
+        # The defaults this list was tested with (upstream's differ).
+        env.MADEIRA_FREE_DELAY_MS = 2000
+        env.MADEIRA_CTX_CPU_AREA = 2
+        env.MADEIRA_WAIT_CHILDREN = 1
+        env.MADEIRA_JIT_DUMP = 0
+        """,
+        avx: false, nvidia: false, wineVCRT: false, display: "fit")
+
     /// Denshattack! (Steam App ID 2524850). Ported on 2026-10-26 from the tested list for it in thebcd69's BCD (its version
     /// 1); not device-tested here.
     static let denshattack = GameRecommendation(
@@ -1764,6 +2396,189 @@ extension GameRecommendations {
         env.MADEIRA_JIT_DUMP = 0
         """,
         avx: false, nvidia: false, wineVCRT: false, display: "fit")
+
+    /// The full game's captured runs exhaust the image pool loading AVRT for XAudio2.
+    /// Keep code buffers in the existing lower region; inferred from logs, not device-tested.
+    /// Baldur's Gate 3 (Steam): LariLauncher.exe runs CefSharp/libcef.dll inside its own process; its 32 GB
+    /// PartitionAlloc reserve was refused ("[jumbo] kernel-pick reserve failed ... top window is full"), then
+    /// CefSharp.Core.Runtime failed to load and .NET threw e0434352 (Sentry GET-HELP-LOGS-KX/KY). So the launcher
+    /// gets Social Club's CEF address space, the same switch BeamNG.drive uses. Not device-tested.
+    /// v2 (Nov 23 2026, 0.2.96 iPhone log): LariLauncher.exe is a .NET 6 apphost; the prefix has only .NET 10.0.9
+    /// (Settings > Runtimes), so hostfxr refused it ("Framework: 'Microsoft.NETCore.App', version '6.0.0' (x64)",
+    /// "The following frameworks were found: 10.0.9", exit 0x80008096). DOTNET_ROLL_FORWARD = LatestMajor lets the
+    /// apphost run it on 10.0.9 (Microsoft "Select the .NET version to use"). Not device-tested.
+    /// The same version adds the CoreCLR lines GOALS and Slay the Spire 2 use: with roll-forward alone the 0.2.97 iPad
+    /// sweep (LariLauncher log 2026-11-24_01-00-08) stopped on "CLR: Assert failure ... m_pRegionToGenTableImmediate",
+    /// NtTerminateProcess exit_code=0xc0000602, the signature GOALS v2 fixed. Not device-tested on BG3.
+    /// v3 (0.2.99; v2 shipped in 0.2.98 with the three DOTNET_ lines, so the bump re-applies the new lines):
+    /// adds MADEIRA_X64_IMAGE_NOCOPY (the GTA IV/V lists' switch): with the three DOTNET_ lines the
+    /// iPad retest (LariLauncher log 2026-11-24) stopped on "[jit-pool] EXHAUSTED ... want=0xc884000 ... FAILING the
+    /// load", libcef.dll "no JIT-pool copy for executable section .text", [dll-missing] native\libcef.dll c0000017,
+    /// then CefSharp's load failure and e0434352 (0x8007007E). libcef.dll is pure x64, so it needs no pool copy.
+    /// Not device-tested on BG3. (iPad run 2, 09:16: Madeira's own [jit-pool-auto] had added it, and libcef.dll loaded.)
+    /// The same version adds MADEIRA_SC_PA_POOLS = 2, which BeamNG's list pairs with MADEIRA_CEF_PA_EXES: without it
+    /// libcef's PartitionAlloc reserves failed ("[jumbo#3..7] ... st=0xc0000018/0xc0000017", "kernel-pick reserve
+    /// failed ... top window is full"), Chromium stopped on its BackupRefPtr int3 ("[brp-contain] ... needs
+    /// env.MADEIRA_SC_PA_POOLS = 2 and env.MADEIRA_CEF_PA_EXES = <its exe>"), the libcef load failed, and
+    /// CefSharp.Core.Runtime.dll's import of it gave "libcef.dll status=c0000135" -> FileNotFoundException. Not device-tested.
+    /// GCRegionRange is hex (0x80000000 = 2 GB), not GOALS' 400000000 (16 GB): with layout 2 holding the 64 GB band the
+    /// iPad run 3 launcher died at 0.7 s on "GC: Reserving 17179869184 bytes (16 GiB) for the regions range failed",
+    /// "Failed to create CoreCLR, HRESULT: 0x8007000E". A launcher's managed heap fits 2 GB. Not device-tested.
+    /// v4 (0.2.102, bg3-dock-bg3dx11): Madeira Dock starts bin/bg3_dx11.exe instead of Larian's launcher
+    /// (DockStartProgram.recommended), which skips LariLauncher and CefSharp. The launcher's lines (CEF layout 2,
+    /// MADEIRA_CEF_PA_EXES, the DOTNET_ lines) are gone: the Dock copies bg3_dx11.exe under the launcher's name,
+    /// so they would give the game the CEF layout (iPad 0.2.101: "[sc-cef] layout 2 is not free"). iPad 0.2.101
+    /// without them: main menu, no [sc-cef] lines, 243 s, 29 fps median. A player on the launcher path keeps the old
+    /// lines already in their config (only missing lines are merged in). Off switch for the Dock part: Game details
+    /// > Steam > "Steam's choice".
+    static let baldursGate3 = GameRecommendation(
+        id: "baldurs-gate-3", title: "Baldur's Gate 3", version: 4,
+        config: """
+        # Madeira's recommended settings for Baldur's Gate 3.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        env.MADEIRA_X64_IMAGE_NOCOPY = 1
+        """)
+
+    /// Dying Light 2 (Steam): DyingLightGame_x64_rwdi.exe stopped ~40 s in with c000001d (illegal instruction)
+    /// while the library had AVX off ([bcd] ... avx=0, Sentry GET-HELP-LOGS-KN/KP). The standard line with the
+    /// game's AVX switch on (Game details). Not device-tested.
+    static let dyingLight2 = GameRecommendation(
+        id: "dying-light-2", title: "Dying Light 2", version: 1,
+        config: """
+        # Madeira's recommended settings for Dying Light 2.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        """,
+        avx: true)
+
+    /// Supermarket Simulator (Steam 2670630, Unity): hundreds of block-compressed textures that an A15/A16 iPad
+    /// cannot sample are decoded to RGBA (4-8x the size); on a 6 GB iPad a save load went from 1.5 to 4.1 GB in
+    /// 21 s and iOS closed the app. env.MADEIRA_MIP_CLAMP_AUTO = 1 drops the top detail level of large textures
+    /// once the app is within 1.5 GB of its limit. Idea and numbers from Porthole's docs/GAME_FIXES.md
+    /// (tylerkaska112/Porthole, GPL-3.0-or-later; credit and notice in REVIEW.md). Off switch: delete the line
+    /// (or Reset to Recommended after removing it). Program name from the game's folder, not from our logs. Not device-tested.
+    static let supermarketSimulator = GameRecommendation(
+        id: "supermarket-simulator", title: "Supermarket Simulator", version: 1,
+        config: """
+        # Madeira's recommended settings for Supermarket Simulator.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        env.MADEIRA_MIP_CLAMP_AUTO = 1
+        """)
+
+    /// Metaphor: ReFantazio (Steam): the exe stopped at its first instructions with "Unhandled illegal
+    /// instruction at 0x14000129B" while the library had AVX off ([bcd] ... avx=0, Sentry ER). The standard
+    /// line with the game's AVX switch on (Game details). Not device-tested; App ID 2679460 not checked here.
+    static let metaphorReFantazio = GameRecommendation(
+        id: "metaphor-refantazio", title: "Metaphor: ReFantazio", version: 2,
+        config: """
+        # Madeira's recommended settings for Metaphor: ReFantazio.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        env.MADEIRA_X64_IMAGE_NOCOPY = 1
+        pool-split = 1
+        exe-window-mb = 336
+        """,
+        avx: true)
+
+    /// Just Cause 2 (Steam 8190): Steam's CEG step for the game's exe ended with
+    /// code 55 on the default settings (three Get Help reports, Madeira Nightly 0.2.23,
+    /// iPhone16,1) and passed with the input-desktop keep switch off (two reports; the
+    /// game then ran 52 s and 203 s). Only this game's list turns it off: Counter-Strike 2
+    /// needs it on. The cause is not proven: no log shows the switch acting
+    /// (notes/jc2-ceg-55-2026-11-16.md).
+    static let justCause2 = GameRecommendation(
+        id: "just-cause-2", title: "Just Cause 2", version: 1,
+        config: """
+        # Madeira's recommended settings for Just Cause 2.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        env.MADEIRA_KEEP_INPUT_DESKTOP = 0
+        """)
+
+    /// Steep (Ubisoft; Epic and Steam 460920): the session ended about 1 s after start because the
+    /// program it starts is a stub that hands off to Ubisoft Connect and exits at once (a community fork's
+    /// report from the Epic library; idea only). env.MADEIRA_WAIT_CHILDREN = 1 is our existing rule for that
+    /// (WineProcessBridge.m: a stub's live child keeps the session). Whether Ubisoft Connect then signs in
+    /// and starts the game here is unknown. Program name steep.exe not checked against one of our logs.
+    /// Not device-tested.
+    static let steep = GameRecommendation(
+        id: "steep", title: "Steep", version: 1,
+        config: """
+        # Madeira's recommended settings for Steep.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        env.MADEIRA_WAIT_CHILDREN = 1
+        """)
+
+    /// Resident Evil 5 (re5dx9.exe; Steam folder "Resident Evil 5"). Sweep 0.2.101, 2026-11-25 (thread "Fix Resident Evil 5 launch
+    /// crash"): it crashed at launch; with env.MADEIRA_SMC_HOT_PAGE = 0 in its own config the game ran and played its intro video
+    /// (the same line that fixed The Escapists 2). Cause of the original crash unproven. Costs a slow start: the window appeared
+    /// at +189.96 s (a fault loop on 4 pages, 0x72055d0000 264 times), a separate open problem (not fixed by this list).
+    /// Not re-tested on 0.2.180. Off switch: delete the line (or Reset to Recommended after removing this entry).
+    static let residentEvil5 = GameRecommendation(
+        id: "resident-evil-5", title: "Resident Evil 5", version: 1,
+        config: """
+        # Madeira's recommended settings for Resident Evil 5.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        env.MADEIRA_SMC_HOT_PAGE = 0
+        """)
+
+    /// Euro Truck Simulator 2 (eurotrucks2.exe; Steam folder "Euro Truck Simulator 2"). Sentry/Get Help log on 0.2.26 (iPad17,1),
+    /// thread "Fix Euro Truck Simulator 2 JIT pool", 2026-11-17: the first launch ran out of JIT memory ("[jit-pool] EXHAUSTED
+    /// (image ... want=0x430000)" six times, peak 414 of 446 MB); Madeira then wrote pool-split = 1 and env.MADEIRA_X64_IMAGE_NOCOPY = 1
+    /// into the game's config itself and the relaunch ran (pool 444 MB, peak 206 MB, exit code 0 after 2 minutes). This list
+    /// gives the first launch those two lines. Not re-tested on 0.2.180 (pool-split is automatic there, so that line may be
+    /// redundant). Off switch: delete the two lines (or Reset to Recommended after removing this entry).
+    static let eurotruckSimulator2 = GameRecommendation(
+        id: "euro-truck-simulator-2", title: "Euro Truck Simulator 2", version: 1,
+        config: """
+        # Madeira's recommended settings for Euro Truck Simulator 2.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        pool-split = 1
+        env.MADEIRA_X64_IMAGE_NOCOPY = 1
+        """)
+
+    /// The Forest (Steam 242760, Unity): its ~400 short-lived threads each load and unload avrt.dll, and
+    /// every load takes JIT pool space that comes back only when the game exits (~146 MB over a run), so the
+    /// pool runs out (a community fork's report; idea only). avrt.dll is optional for Unity (it only asks
+    /// for the "Games"/"Audio" thread class), so the list turns it off for this game: Wine then fails the
+    /// load and nothing is mapped. The other leak named there (OVRPlugin.dll tried six times) is not handled
+    /// here. Not device-tested.
+    static let theForest = GameRecommendation(
+        id: "the-forest", title: "The Forest", version: 1,
+        config: """
+        # Madeira's recommended settings for The Forest.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        env.WINEDLLOVERRIDES = avrt=
+        """)
+
+    /// Blue Prince (Steam 1569580, Unity IL2CPP): "Unhandled illegal instruction" 0xC000001D ~97 s in, the
+    /// bytes at the fault are a VEX (AVX) instruction, log avx=0 (Sentry, Test 18). The game's AVX switch on.
+    /// Not device-tested.
+    static let bluePrince = GameRecommendation(
+        id: "blue-prince", title: "Blue Prince", version: 1,
+        config: """
+        # Madeira's recommended settings for Blue Prince.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        """,
+        avx: true)
+
+    static let finalFantasyResonance = GameRecommendation(
+        id: "final-fantasy-resonance", title: "FINAL FANTASY RESONANCE", version: 1,
+        config: """
+        # Madeira's recommended settings for FINAL FANTASY RESONANCE.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        env.MADEIRA_X64_IMAGE_NOCOPY = 1
+        pool-split = 1
+        pool-low = 1
+        """)
 
     /// FINAL FANTASY RESONANCE DEMO (Steam App ID 4474710). Ported on 2026-10-26 from thebcd69's (BCD) tested list for
     /// it (its version 2); not device-tested here.
@@ -1839,15 +2654,28 @@ extension GameRecommendations {
         """,
         avx: false, nvidia: false, wineVCRT: false, display: "fit")
 
-    /// BeamNG.drive (Steam App ID 284160). Ported on 2026-10-26 from the tested list for it in thebcd69's BCD (its version
-    /// 2); not device-tested here. Left out: MADEIRA_X64_MACHINE (read by a Wine/tools patch that is not merged).
+    /// BeamNG.drive (Steam App ID 284160). Version 2 device-tested on an iPad (2026-11-03): in game, DirectX 11,
+    /// "emulated x86 mode" in BeamNG's launcher (native ARM64 mode lacks an aarch64 d3dcompiler_47.dll; Vulkan has
+    /// no driver here). Bin64\BeamNG.drive.x64.exe hosts CEF 150 (Chromium) in its own process:
+    /// MADEIRA_CEF_PA_EXES gives it Social Club's layout-2 PartitionAlloc/V8 room (MADEIRA_SC_PA_POOLS = 2), and
+    /// MADEIRA_CEF_CMDLINE lets CEF read the --single-process switch MADEIRA_CHILD_ARGS adds, since the
+    /// 512 GB address space holds one Chromium, not its gpu/utility/renderer children. Version 1 was ported on
+    /// 2026-10-26 from a community list and stopped in chrome_elf.dll. Version 3 (2026-11-30) adds -gfx dx11: on
+    /// 0.2.182 the launcher once started the game with -gfx vk, which aborts (no fillModeNonSolid). Not device-tested.
     static let beamngDrive = GameRecommendation(
-        id: "beamng-drive", title: "BeamNG.drive", version: 1,
+        id: "beamng-drive", title: "BeamNG.drive", version: 3,
         config: """
         # Madeira's recommended settings for BeamNG.drive.
         # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        pool-low = 1
+        env.MADEIRA_POOL_LOW_IMAGES = 1
+        env.MADEIRA_POOL_RECYCLE_IMAGES = 1
         env.MADEIRA_EC_HOOK_TRACE = 0
         env.MADEIRA_X64_IMAGE_NOCOPY = 1
+        env.MADEIRA_SC_PA_POOLS = 2
+        env.MADEIRA_CEF_PA_EXES = BeamNG.drive.x64.exe
+        env.MADEIRA_CHILD_ARGS = BeamNG.drive.x64.exe -gfx dx11 --single-process --js-flags=--jitless --disable-features=PartitionAllocBackupRefPtr
+        env.MADEIRA_CEF_CMDLINE = 1
         # The defaults this list was tested with (upstream's differ).
         env.MADEIRA_FREE_DELAY_MS = 2000
         env.MADEIRA_CTX_CPU_AREA = 2
@@ -2108,6 +2936,17 @@ extension GameRecommendations {
         """,
         olderNvidia: true)
 
+    /// Batman: Arkham Asylum (GOTY, Steam App ID 35140). Added 2026-12-01 for raw-abs-delta (build 185): its title
+    /// screen keeps its own cursor from raw mouse input, so a touch tap on CLICK TO START missed (183 iPad log).
+    /// Not device-tested with this line yet.
+    static let batmanArkhamAsylum = GameRecommendation(
+        id: "batman-arkham-asylum", title: "Batman: Arkham Asylum", version: 1,
+        config: """
+        # Madeira's recommended settings for Batman: Arkham Asylum.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        env.MADEIRA_RAW_ABS_DELTA = 1
+        """)
+
     /// Trails in the Sky 1st Chapter (Steam App ID 3375780). Ported on 2026-10-26 from thebcd69's (BCD) tested list for
     /// it (its version 1); not device-tested here.
     static let trailsInTheSky1stChapter = GameRecommendation(
@@ -2127,18 +2966,94 @@ extension GameRecommendations {
     /// Subnautica 2 (Steam App ID 1962700). Ported on 2026-10-26 from the tested list for it in thebcd69's BCD (its version
     /// 1); not device-tested here.
     static let subnautica2 = GameRecommendation(
-        id: "subnautica-2", title: "Subnautica 2", version: 1,
+        id: "subnautica-2", title: "Subnautica 2", version: 3,
         config: """
         # Madeira's recommended settings for Subnautica 2.
         # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        pool = 896
+        pool-split = 1
+        vram-mb = 1024
+        swap-mb = 8192
+        swap-mode = 2
+        swap-images = 1
+        env.MADEIRA_SWAP_MIN_KB = 64
         env.MADEIRA_EC_HOOK_TRACE = 0
         env.MADEIRA_X64_IMAGE_NOCOPY = 1
+        env.MADEIRA_UE_INI_SEED = Subnautica2: RHI.TransientAllocator.MinimumHeapSize=256,r.RDG.TransientAllocator=0,r.Nanite.MaxCandidateClusters=4194304,r.Nanite.MaxVisibleClusters=1048576,r.Streaming.PoolSize=600,r.Streaming.LimitPoolSizeToVRAM=1,r.Streaming.MaxTempMemoryAllowed=32,r.Lumen.DiffuseIndirect.Allow=0,r.Lumen.Reflections.Allow=0,r.Shadow.Virtual.Enable=0,r.Nanite.MaxPixelsPerEdge=4,r.ViewDistanceScale=0.5,r.MaxAnisotropy=0,r.SkeletalMeshLODBias=2,r.StaticMeshLODDistanceScale=2,foliage.DensityScale=0.3,grass.DensityScale=0.3,sg.ResolutionQuality=70,sg.ViewDistanceQuality=0,sg.AntiAliasingQuality=0,sg.ShadowQuality=0,sg.GlobalIlluminationQuality=0,sg.ReflectionQuality=0,sg.PostProcessQuality=0,sg.TextureQuality=0,sg.EffectsQuality=0,sg.FoliageQuality=0,sg.ShadingQuality=0
         # The defaults this list was tested with (upstream's differ).
         env.MADEIRA_FREE_DELAY_MS = 2000
         env.MADEIRA_CTX_CPU_AREA = 2
         env.MADEIRA_WAIT_CHILDREN = 1
         env.MADEIRA_JIT_DUMP = 0
-        """)
+        """,
+        // Unreal's "Transient allocator failed" FATAL (RHICoreTransientResourceAllocator) comes whenever Engine.ini is
+        // missing at start. -dpcvars did nothing (shipping build: 0.2.180 log has the argument but no Set CVar line);
+        // the cvars now go into Engine.ini through env.MADEIRA_UE_INI_SEED, which Madeira rewrites before every
+        // start because the game deletes the file while it runs (0 turns that off). Proof the file works: 0.2.101 iPad runs
+        // with Engine.ini present ("Set CVar [[RHI.TransientAllocator.MinimumHeapSize:256]]", 499 s, no FATAL).
+        programArguments: "")
+
+    /// Grounded (Steam App ID 962130, Unreal Engine 4; Maine-Win64-Shipping.exe). From the owner's device-tested
+    /// game config of the old build line (it got Grounded in game with the controller working, 2026-10-31/11-01):
+    /// the JIT pool and uncopied images make room for the 95 MB 64-bit libcef.dll; the swap file backs the game's
+    /// memory down to Unreal's 64 KB reservations, so iOS's 8 GB limit does not kill it while a world loads; the
+    /// game is told it has 1 GB of video memory so Unreal's texture pool starts smaller; and the game sees an
+    /// NVIDIA card. Not device-tested on this build line: the old line's Grounded fixes that are not in this tree
+    /// (narration through sapi.dll, a split-pool crash, the FEX free/code-lock freeze) may still stop it.
+    static let grounded = GameRecommendation(
+        id: "grounded", title: "Grounded", version: 2,
+        config: """
+        # Madeira's recommended settings for Grounded.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        pool = 896
+        pool-split = 1
+        swap-mb = 8192
+        swap-mode = 2
+        swap-images = 1
+        vram-mb = 1024
+        env.MADEIRA_X64_IMAGE_NOCOPY = 1
+        env.MADEIRA_SWAP_COVERAGE = broad
+        env.MADEIRA_SWAP_MIN_KB = 64
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        # The defaults this list was tested with (upstream's differ).
+        env.MADEIRA_FREE_DELAY_MS = 2000
+        env.MADEIRA_CTX_CPU_AREA = 2
+        env.MADEIRA_WAIT_CHILDREN = 1
+        env.MADEIRA_JIT_DUMP = 0
+        """,
+        nvidia: true, steamDirectProgram: "Maine/Binaries/Win64/Maine-Win64-Shipping.exe")
+
+    /// Satisfactory from Steam (App ID 526870, Unreal Engine 5, Direct3D 12). The owner's device-tested list for the
+    /// Epic copy (Wave 5, 2026-11-06: past the logo and in game, ~29 FPS on Low): the split JIT pool and uncopied
+    /// images make room for its ~300 module DLLs (the pool ran out without them), the ec-hook reporter is off, and
+    /// rp-carry/rp-discard skip the render-pass loads and stores it never uses. It was tested without the community
+    /// build's defaults, so none are added. A device with less than 10 GB of RAM also gets `satisfactorySmallRAMLines`:
+    /// a Test 8 report (Get Help, 2026-11-10, a 6 GB iPad, iOS's limit 4096 MB) reached the game window, then the
+    /// footprint climbed to 4053 MB and iOS ended Madeira. NOT device-tested from Steam or on a small device.
+    static let satisfactorySteam = GameRecommendation(
+        id: "satisfactory-steam", title: "Satisfactory (Steam)", version: 1,
+        config: """
+        # Madeira's recommended settings for Satisfactory (Steam).
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        pool-split = 1
+        env.MADEIRA_X64_IMAGE_NOCOPY = 1
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        rp-carry = 1
+        rp-discard = 1
+        """,
+        smallRAMConfig: satisfactorySmallRAMLines)
+
+    /// Satisfactory on a device with less than 10 GB of RAM: the swap file (broad coverage, down to Unreal's 64 KB
+    /// reservations) takes the game's data and its pure-x64 images out of the memory iOS counts, and the game is
+    /// told it has 768 MB of video memory (the automatic budget was 1024 MB on the 6 GB iPad and trimmed itself
+    /// to 768 MB before the end), so Unreal's texture pool starts smaller. The lines Grounded's tested list uses.
+    static let satisfactorySmallRAMLines = """
+        swap-mb = 8192
+        swap-mode = 2
+        swap-images = 1
+        vram-mb = 768
+        env.MADEIRA_SWAP_MIN_KB = 64
+        """
 
     /// Red Dead Redemption (Steam) (Steam App ID 2668510). Ported on 2026-10-26 from thebcd69's (BCD) tested list for
     /// it (its version 1); not device-tested here.
@@ -2160,13 +3075,19 @@ extension GameRecommendations {
 
     /// Resident Evil Requiem (Steam App ID 3764200). Ported on 2026-10-26 from the tested list for it in thebcd69's BCD (its
     /// version 2); not device-tested here.
+    /// requiem-pool-low-margin (version 3): with the 576MB window the pool shrinks to 272MB and the game process cannot load steamclient64.dll
+    /// ("Unable to initialize SteamAPI"; [jit-pool] EXHAUSTED on MSWSOCK.dll, c0000017). pool-low-margin = 64 gave 352MB and the client loaded (iPhone, 0.2.182, 2026-11-30).
+    /// Pool sizing (requiem-pool-low): re9.exe needs 575MB, so 576 (592 wasted 16MB of address space). The 1152MB pool
+    /// cannot fit beside it, so region C takes the free run below the window for FEX's code buffers (pool-low = 0 turns it off).
     static let residentEvilRequiem = GameRecommendation(
-        id: "resident-evil-requiem", title: "Resident Evil Requiem", version: 1,
+        id: "resident-evil-requiem", title: "Resident Evil Requiem", version: 3,
         config: """
         # Madeira's recommended settings for Resident Evil Requiem.
         # Reset to Recommended, at the bottom of the game's settings, brings them back.
         env.MADEIRA_EC_HOOK_TRACE = 0
-        exe-window-mb = 592
+        exe-window-mb = 576
+        pool-low = 1
+        pool-low-margin = 64
         env.MADEIRA_X64_IMAGE_NOCOPY = 1
         d3d12-pso-cached-blob = 1
         # The defaults this list was tested with (upstream's differ).
@@ -2229,12 +3150,13 @@ extension GameRecommendations {
     /// Project Zomboid (Steam App ID 108600). Ported on 2026-10-26 from the tested list for it in thebcd69's BCD (its
     /// version 1); not device-tested here.
     static let projectZomboid = GameRecommendation(
-        id: "project-zomboid", title: "Project Zomboid", version: 1,
+        id: "project-zomboid", title: "Project Zomboid", version: 3,
         config: """
         # Madeira's recommended settings for Project Zomboid.
         # Reset to Recommended, at the bottom of the game's settings, brings them back.
         env.MADEIRA_EC_HOOK_TRACE = 0
-        env._JAVA_OPTIONS = -XX:-UseZGC
+        env._JAVA_OPTIONS = -XX:-UseZGC -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -XX:CICompilerCount=1 -XX:-BackgroundCompilation
+        env.MADEIRA_X64_RWX_PLAIN = 1
         # The defaults this list was tested with (upstream's differ).
         env.MADEIRA_FREE_DELAY_MS = 2000
         env.MADEIRA_CTX_CPU_AREA = 2
@@ -2387,6 +3309,86 @@ extension GameRecommendations {
         env.MADEIRA_JIT_DUMP = 0
         """)
 
+    /// Slay the Spire 2 (Steam App ID 2868840). Our own list, device-tested 2026-11-07 (Test Wave 3/4, presents=2101):
+    /// SlayTheSpire2.exe is 855 MB, so a big pool split in two and no pool copy of x64 images, or the pool runs out
+    /// (code 45); .NET's GC reserves 256 GB of address space by default, which fails on iOS (Sentry GET-HELP-LOGS-56),
+    /// so a 16 GB region range; W^X off for .NET's JIT.
+    static let slayTheSpire2 = GameRecommendation(
+        id: "slay-the-spire-2", title: "Slay the Spire 2", version: 2,
+        config: """
+        # Madeira's recommended settings for Slay the Spire 2.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        pool = 896
+        pool-split = 1
+        env.MADEIRA_X64_IMAGE_NOCOPY = 1
+        env.DOTNET_GCRegionRange = 400000000
+        env.DOTNET_EnableWriteXorExecute = 0
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        env.MADEIRA_X64_RWX_PLAIN = 1
+        # The defaults this list was tested with (upstream's differ).
+        env.MADEIRA_FREE_DELAY_MS = 2000
+        env.MADEIRA_CTX_CPU_AREA = 2
+        env.MADEIRA_WAIT_CHILDREN = 1
+        env.MADEIRA_JIT_DUMP = 0
+        """)
+
+    /// GOALS (Steam App ID 2753000, GOALS.exe, a .NET game). Sentry GET-HELP-LOGS-14T (Nightly 0.2.29, iPhone14,8): CoreCLR asks for
+    /// its default 256 GB GC region ("[jumbo#1] ... size=0x3fe3754000 (261687 MB) ... st=0xc0000017"), then "GC heap
+    /// initialization failed with error 0x8007000E". The same line got Slay the Spire 2 past this. Not device-tested on GOALS.
+    /// v2: env.DOTNET_EnableWriteXorExecute = 0 too (a tester log on Mods Test 1: "CLR: Assert failure ... m_pRegionToGenTableImmediate", 0xC0000602 four seconds in; the run with the line worked; same line as Slay the Spire 2).
+    /// Off switch: delete the DOTNET_GCRegionRange and DOTNET_EnableWriteXorExecute lines (or Reset to Recommended after removing this list).
+    static let goals = GameRecommendation(
+        id: "goals", title: "GOALS", version: 2,
+        config: """
+        # Madeira's recommended settings for GOALS.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        env.DOTNET_GCRegionRange = 400000000
+        env.DOTNET_EnableWriteXorExecute = 0
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        # The defaults this list was tested with (upstream's differ).
+        env.MADEIRA_FREE_DELAY_MS = 2000
+        env.MADEIRA_CTX_CPU_AREA = 2
+        env.MADEIRA_WAIT_CHILDREN = 1
+        env.MADEIRA_JIT_DUMP = 0
+        """)
+
+    /// A .NET 7+ program that is not on Steam (matched by program name, like InnerSpace). Sentry Nov 17 (Nightly 0.2.29,
+    /// iPhone19,4): CoreCLR asks for its default 256 GB GC region ("[jumbo#1] ... size=0x3fdd258000 (261586 MB) ... st=0xc0000017"),
+    /// then "GC heap initialization failed with error 0x8007000E"; 6 of 8 runs. Same line as GOALS and Slay the Spire 2. Not device-tested here.
+    /// v2: env.DOTNET_EnableWriteXorExecute = 0 too (the same CLR assert 0xC0000602 as in the GOALS note).
+    /// Off switch: delete the DOTNET_GCRegionRange and DOTNET_EnableWriteXorExecute lines.
+    static let dotnetLargeHeap = GameRecommendation(
+        id: "dotnet-large-heap", title: ".NET program", version: 2,
+        config: """
+        # Madeira's recommended settings for this .NET program.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        env.DOTNET_GCRegionRange = 400000000
+        env.DOTNET_EnableWriteXorExecute = 0
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        # The defaults this list was tested with (upstream's differ).
+        env.MADEIRA_FREE_DELAY_MS = 2000
+        env.MADEIRA_CTX_CPU_AREA = 2
+        env.MADEIRA_WAIT_CHILDREN = 1
+        env.MADEIRA_JIT_DUMP = 0
+        """)
+
+    /// Football Manager 27 (Steam App ID 4530370, Unity, 64-bit). fm27-mitigation-policy, 2026-11-22: Sentry
+    /// GET-HELP-LOGS-1PT (0.2.72, iPad16,8) died with c0000005 in ntdll 65 s in, right after the game asked
+    /// GetProcessMitigationPolicy 13 times ("fixme:process:GetProcessMitigationPolicy ... stub"); Wine answers TRUE without
+    /// filling the answer. BCD's notes for this game describe the same stop after 13 calls (ideas only, no code taken);
+    /// env.MADEIRA_ZERO_MITIGATION_POLICY = 1 (wine/dlls/kernelbase/process.c, already in this tree) zeroes the answer.
+    /// env.MADEIRA_X64_IMAGE_NOCOPY = 1 keeps the 400 MB game_plugin.dll out of the JIT pool (the log shows the auto rule
+    /// already did that). Not device-tested. Off switch: delete the lines (or Reset to Recommended after removing this entry).
+    static let footballManager27 = GameRecommendation(
+        id: "football-manager-27", title: "Football Manager 27", version: 1,
+        config: """
+        # Madeira's recommended settings for Football Manager 27.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        env.MADEIRA_ZERO_MITIGATION_POLICY = 1
+        env.MADEIRA_X64_IMAGE_NOCOPY = 1
+        """)
+
     /// Glyphica: Typing Survival (Steam App ID 2400160). Ported on 2026-10-26 from the tested list for it in thebcd69's BCD
     /// (its version 1); not device-tested here.
     static let glyphicaTypingSurvival = GameRecommendation(
@@ -2418,6 +3420,32 @@ extension GameRecommendations {
         pool-split = 1
         pool-low = 1
         pool-low-margin = 32
+        # The defaults this list was tested with (upstream's differ).
+        env.MADEIRA_FREE_DELAY_MS = 2000
+        env.MADEIRA_CTX_CPU_AREA = 2
+        env.MADEIRA_WAIT_CHILDREN = 1
+        env.MADEIRA_JIT_DUMP = 0
+        """)
+
+    /// InnerSpace (Epic Games Store, by its program InnerSpace.exe). A Discord report (Wave 13, iPhone 18,2): it stops
+    /// after 5 s with exit code 0x80000003. The log's last lines are a Qt WebEngine (Chromium) thread named
+    /// Chrome_InProcGpuThread asking for a WGL pbuffer ("pbuffers are not supported", opengl_ios.c), then an int3 in
+    /// Qt5WebEngineCore.dll; memory is not the cause (79 of 896 MB of the JIT pool used). Qt WebEngine reads extra
+    /// Chromium switches from QTWEBENGINE_CHROMIUM_FLAGS (a name Wine's env_ios.c passes on; QT_* names it drops), so
+    /// this list turns Chromium's GPU path off and lets it draw in software. NOT device-tested: the other lines are
+    /// the ones the reporter already ran with. To switch the new line off, delete it from the game's settings.
+    static let innerSpace = GameRecommendation(
+        id: "innerspace", title: "InnerSpace", version: 1,
+        config: """
+        # Madeira's recommended settings for InnerSpace.
+        # Reset to Recommended, at the bottom of the game's settings, brings them back.
+        env.MADEIRA_EC_HOOK_TRACE = 0
+        env.MADEIRA_SC_PA_POOLS = 2
+        env.MADEIRA_X64_IMAGE_NOCOPY = 1
+        pool-low = 1
+        pool-page-fit = 1
+        pool-split = 1
+        env.QTWEBENGINE_CHROMIUM_FLAGS = --disable-gpu
         # The defaults this list was tested with (upstream's differ).
         env.MADEIRA_FREE_DELAY_MS = 2000
         env.MADEIRA_CTX_CPU_AREA = 2

@@ -228,6 +228,8 @@ enum JITShortcutFile {
     /// a run that ends between them (Madeira closed or crashed) is put back at the next
     /// launch. Main thread.
     private static let pendingKey = "madeiraJITShortcutPendingDone"
+    var cellularOffOnPurpose: Bool { pending?.hasPrefix("done cellular") == true }
+
     private var pending: String? {
         get { UserDefaults.standard.string(forKey: Self.pendingKey) }
         set { UserDefaults.standard.set(newValue, forKey: Self.pendingKey) }

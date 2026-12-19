@@ -9,6 +9,9 @@
 import Foundation
 import zlib
 import CommonCrypto
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// Progress for one application install, across all of its depots.
 struct SteamDownloadProgress: Equatable, Sendable {
@@ -71,6 +74,9 @@ final class DepotDownloader {
     private let maxConcurrentChunks = 8
     private let attemptsPerChunk = 5
     private let hostPoolSize = 6
+    /// Whether a content server leaves the chunk rotation only after repeated
+    /// failures (ContentHostHealth). Set by the owner from its switch.
+    var rotatesContentServers = true
 
     private nonisolated static let http: URLSession = {
         let config = URLSessionConfiguration.ephemeral
@@ -186,7 +192,7 @@ final class DepotDownloader {
         report(state)
         let prepStarted = Date()
         manifestStats = ManifestStats()
-        let health = ContentHostHealth()
+        let health = ContentHostHealth(rotates: rotatesContentServers)
 
         func planDepot(_ depot: SteamAppInfo.DepotInfo, owner: UInt32, gid: UInt64, key: Data,
                        branch: String?, exclusion: String?, target: URL) async throws -> DepotPlan {
@@ -420,6 +426,9 @@ final class DepotDownloader {
         let resumedBytes = state.doneBytes
         log.beginChunks()
         var lastReport = Date.distantPast
+        // One [steam-depot] speed line every 10 s, with whether Madeira was in
+        // the background, so a log shows a background slowdown.
+        var speedMark = (time: Date(), bytes: state.doneBytes)
         for (index, plan) in plans.enumerated() {
             let journal = JournalWriter(url: prepared.journals[index])
             let work = work[index]
@@ -453,6 +462,12 @@ final class DepotDownloader {
                             state.pcDropped = !peer.usable
                         }
                         report(state)
+                    }
+                    if now.timeIntervalSince(speedMark.time) >= 10 {
+                        let window = now.timeIntervalSince(speedMark.time)
+                        let kbPerS = Int(Double(state.doneBytes &- speedMark.bytes) / window / 1024)
+                        speedMark = (now, state.doneBytes)
+                        SteamLog.event("[steam-depot] speed app=\(app.appID) kb-per-s=\(kbPerS) background=\(Self.inBackground ? 1 : 0) done-mb=\(state.doneBytes >> 20)")
                     }
                     enqueue()
                 }
@@ -1093,7 +1108,7 @@ final class DepotDownloader {
             func enqueue() {
                 guard next < checks.count else { return }
                 let check = checks[next]; next += 1
-                group.addTask { (check, try Self.checkFile(check.path, chunks: check.chunks)) }
+                group.addTask(priority: .userInitiated) { (check, try Self.checkFile(check.path, chunks: check.chunks)) }
             }
             for _ in 0..<min(width, checks.count) { enqueue() }
             for try await (check, results) in group {
@@ -1120,6 +1135,15 @@ final class DepotDownloader {
         SteamLog.event("[steam-depot] check files=\(checks.count) read-mb=\(total >> 20) mb-per-s=\(Int(Double(total >> 20) / seconds)) readers=\(width) kept-bytes=\(state.reusedBytes) to-fetch-chunks=\(bad.reduce(0) { $0 + $1.count })")
         state.phase = .downloading
         report(state)
+    }
+
+    /// Whether Madeira is in the background (for the speed line).
+    private static var inBackground: Bool {
+        #if canImport(UIKit)
+        return UIApplication.shared.applicationState == .background
+        #else
+        return false
+        #endif
     }
 
     /// A previous build may have stopped before publication. Reuse only
@@ -1539,6 +1563,12 @@ final class DepotDownloader {
 
     private nonisolated static func download(_ urlString: String, direct: Bool = false) async throws -> (Data, CDNEndpoint) {
         guard let url = URL(string: urlString) else { throw SteamError.chunkDownloadFailed("Invalid content URL.") }
+        if !direct, url.scheme == "https", url.path.contains("/chunk/"), DualNetworkDownload.enabled {
+            do {
+                let data = try await DualNetworkDownload.fetch(url)
+                return (data, CDNEndpoint(origin: "dual", host: CDNEndpoint.safeHost(url.host), scheme: "https", transport: "dual", remote: "hidden"))
+            } catch { try Task.checkCancellation() }
+        }
         let metrics = CDNRequestMetrics()
         if direct {
             guard url.scheme == "https" else { throw RegionalRouteError.invalidURL }
@@ -3065,19 +3095,42 @@ final class DepotDownloader {
 }
 
 /// Per-install content-server health. Chunks start on different servers
-/// (spreading load) and servers that keep failing move to the back of every
-/// chunk's rotation, instead of each chunk rediscovering a bad server.
+/// (spreading load); a server that keeps failing moves to the back of every
+/// chunk's rotation, instead of each chunk rediscovering a bad server. A server
+/// with only an occasional failure stays in the rotation: moving it back after
+/// one failure would send every first attempt to the servers with none, and
+/// since only a server that is tried can recover, the install would end up
+/// on one server.
 final class ContentHostHealth: @unchecked Sendable {
+    /// Failures after which a server is demoted: it goes behind every server
+    /// that has fewer, and the log says so.
+    static let demoteAfter = 3
+
     private let lock = NSLock()
     private var failures: [String: Int] = [:]
     private var reported = 0
+    private let rotates: Bool
+
+    /// `rotates: false` orders by failure count first, as before: one failure
+    /// sends a server behind every server with none.
+    init(rotates: Bool = true) {
+        self.rotates = rotates
+    }
 
     func order(_ hosts: [String], seed: Int) -> [String] {
         guard !hosts.isEmpty else { return hosts }
         let rotated = (0..<hosts.count).map { hosts[($0 + seed) % hosts.count] }
         lock.lock(); let counts = failures; lock.unlock()
+        let demoteAfter = Self.demoteAfter
+        // Sort key: servers below the demotion point keep the seed rotation;
+        // demoted ones follow, fewest failures first, then in rotation order.
+        func key(_ entry: (offset: Int, element: String)) -> (Int, Int, Int) {
+            let count = counts[entry.element] ?? 0
+            if !rotates { return (count, entry.offset, 0) }
+            return count >= demoteAfter ? (1, count, entry.offset) : (0, 0, entry.offset)
+        }
         return rotated.enumerated()
-            .sorted { ((counts[$0.element] ?? 0), $0.offset) < ((counts[$1.element] ?? 0), $1.offset) }
+            .sorted { key($0) < key($1) }
             .map(\.element)
     }
 
@@ -3093,7 +3146,7 @@ final class ContentHostHealth: @unchecked Sendable {
     func recordFailure(_ host: String, reason: String) {
         lock.lock()
         failures[host, default: 0] += 1
-        let report = failures[host] == 3 && reported < 8
+        let report = failures[host] == Self.demoteAfter && reported < 8
         if report { reported += 1 }
         lock.unlock()
         if report {
@@ -3194,7 +3247,7 @@ extension DepotDownloader {
                 forgetAuthorization()
                 return try await mainlandPlan(directory, account: account, app: appID, depot: appID, gid: manifestGID,
                     key: key, branch: nil, allowHTTP: region.mainlandAllowHTTP,
-                    allowHTTPToken: region.mainlandAllowHTTP, target: folder, log: log, health: ContentHostHealth(),
+                    allowHTTPToken: region.mainlandAllowHTTP, target: folder, log: log, health: ContentHostHealth(rotates: rotatesContentServers),
                     verified: verified)
             }
             guard !hosts.isEmpty else { throw SteamError.chunkDownloadFailed("No content servers are available.") }
@@ -3206,13 +3259,13 @@ extension DepotDownloader {
             let pool = Array(hosts.prefix(hostPoolSize))
             let auth = await cdnAuthFragments(log: log, depotID: appID, appID: appID, hosts: pool)
             return DepotPlan(depotID: appID, manifestGID: manifestGID, key: key, manifest: manifest, hosts: pool, auth: auth,
-                             declaredSize: manifest.totalUncompressedSize, health: ContentHostHealth(), installURL: folder)
+                             declaredSize: manifest.totalUncompressedSize, health: ContentHostHealth(rotates: rotatesContentServers), installURL: folder)
         }
         let local: DepotPlan
         if let (manifest, _) = await trustedManifest(depot: appID, gid: manifestGID, key: key) {
             local = DepotPlan(depotID: appID, manifestGID: manifestGID, key: key, manifest: manifest,
                               hosts: [], auth: [:], strict: region.strict, deferredOwner: appID,
-                              declaredSize: manifest.totalUncompressedSize, health: ContentHostHealth(), installURL: folder)
+                              declaredSize: manifest.totalUncompressedSize, health: ContentHostHealth(rotates: rotatesContentServers), installURL: folder)
         } else { local = try await onlinePlan(nil) }
         try checkSession(account)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

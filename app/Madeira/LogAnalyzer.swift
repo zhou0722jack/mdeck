@@ -2405,7 +2405,7 @@ private struct LogAnalyzerView: View {
                 Label(copied ? L("Copied checkup report") : L("Copy checkup report"),
                       systemImage: copied ? "checkmark" : "doc.on.doc")
             }
-            ShareLink(item: report.exportText) {
+            ShareLink(item: PrivacyScrub.text(report.exportText)) {
                 Label("Share checkup report", systemImage: "square.and.arrow.up")
             }
         }

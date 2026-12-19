@@ -56,7 +56,7 @@ require(library.count('$0.eaOfferID == nil') >= 2,
         'Other games: no EA game (it is listed in the EA app section)')
 require('case .eaSignIn: EASignInView()' in library and 'eaSignIn' in library[library.index('enum SettingsSheet'):],
         'Settings: the EA sign-in sheet')
-require('EASettingsSection(open: { settingsSheet = $0 })' in library, 'Settings: the EA app section')
+require('case .ea: EASettingsSection(open: { sheet = $0 })' in (root / "app/Madeira/SettingsPages.swift").read_text(), 'Settings: the EA app section')
 require('EAGamesSection(search: search' in library, 'Library: the EA app section')
 require('EAEntrySection(entry: $entry)' in library, 'Game details: the EA app section')
 require('if !EALibrary.shared.signedIn {' in library, 'Play: an EA game needs the sign-in')

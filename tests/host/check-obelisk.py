@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the production tar reader, installation transaction and optional private IPA."""
+import hashlib
+import zipfile
 import io
 import json
 import os
@@ -79,6 +81,23 @@ print("PASS: Linux policy, pin, streaming tar, missing files, link containment, 
     assert subprocess.run(tool + ["--ipa", tmp / "bad"], capture_output=True).returncode
     if "MADEIRA_TEST_IPA" in os.environ:
         subprocess.run(tool + ["--ipa", os.environ["MADEIRA_TEST_IPA"]], check=True)
+        with zipfile.ZipFile(os.environ["MADEIRA_TEST_IPA"]) as ipa:
+            base = "Payload/Madeira.app/"
+            for name in ("game-config-folders.txt", "run-status.json"):
+                assert ipa.read(base + name) == (app / name).read_bytes(), name
+            manifest = json.loads(ipa.read(base + "runtime-build.json"))
+            counts = {}
+            for component, record in manifest["components"].items():
+                counts[component] = len(record["files"])
+                for name, expected in record["files"].items():
+                    digest = hashlib.sha256()
+                    with ipa.open(base + name) as stream:
+                        while block := stream.read(256 * 1024):
+                            digest.update(block)
+                    assert digest.hexdigest() == expected, name
+            assert counts == {"dock": 2, "kosmickrisp": 3, "mesa-d3d12": 6, "moltenvk": 6,
+                              "vulkan-pe": 10, "windows": 880, "zink": 3}
+            print("PASS: historical run status, game folders and 910 IPA component hashes")
         guest = tmp / "payload/obelisk-guestfiles"
         for name in ("runtime-id.txt", "wine/bin/wine"):
             file = guest / name

@@ -237,6 +237,7 @@ struct LibraryEntry: Codable, Identifiable {
     /// installation metadata always remain attached to the original game.
     mutating func inheritRuntimeSettings(from source: LibraryEntry) {
         resolution = source.resolution; display = source.display; fpsMode = source.fpsMode
+        graphicsPreset = source.graphicsPreset
         metalFXUpscale = source.metalFXUpscale; upscaleBackend = source.upscaleBackend
         fsrSharpness = source.fsrSharpness; frameGeneration = source.frameGeneration
         frameGenerationMode = source.frameGenerationMode; vrrMode = source.vrrMode
@@ -493,6 +494,7 @@ struct LibraryEntry: Codable, Identifiable {
     /// MetalFX / FSR / custom spatial upscaling factor (1.0 = 1× filter-only for
     /// bilinear/nearest; 1.5 or 2.0 = spatial upscale; nil = off). Values >= 1.1
     /// are passed on as this game's `metalfx-upscale` line.
+    var graphicsPreset: String?
     var metalFXUpscale: Double?
     /// Scaling / upscaling backend when `metalFXUpscale` is active:
     /// nil/"metalfx", "fsr1", "metalfx+rcas", "bilinear", "nearest", "area",
@@ -1001,10 +1003,13 @@ struct LibraryEntry: Codable, Identifiable {
             if let sem = semaphoreFastPath { setenv("MADEIRA_FASTSYNC_SEM", sem ? "1" : "0", 1) }
             else { unsetenv("MADEIRA_FASTSYNC_SEM") }
         }
+        GraphicsPresets.atLaunch(entry: self)
         madeira_set_vsync_locked(effectiveFPSMode)
         // This game's own lines; a launch without any unsets the previous game's.
         do {
+            TestDefaults.applyForGame(exe: relativePath, steamAppID: steamAppID)
             let pairs = try MadeiraConfig.applyGame(gameConfigText)
+            TestDefaults.logFixesForGame(pairs)
             if !pairs.isEmpty {
                 LogStore.shared.log("[game-cfg] " + pairs.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " "))
             }
@@ -1075,7 +1080,7 @@ extension LibraryEntry {
         "controllerBinds", "padMouseVertical", "padAssist", "cpuCount", "anisotropyLimit", "steamStart",
         "steamProgram", "steamProgramArguments", "steamProgramFolder", "steamProgramSource", "epicAntiCheatOff",
         "fastSync", "semaphoreFastPath", "frameGeneration", "frameGenerationMode", "vrrMode", "autoCompanionEco",
-        "processQoSRules", "metalFXUpscale", "upscaleBackend", "fsrSharpness", "largeReservations"
+        "processQoSRules", "graphicsPreset", "metalFXUpscale", "upscaleBackend", "fsrSharpness", "largeReservations"
     ]
     private static let transientFields: Set<String> = ["settingsBase", "steamSettingsPath", "steamClientAppID", "avx", "reportNVIDIA", "config"]
     static func metadata(_ row: [String: Any]) -> [String: Any] {
@@ -1345,6 +1350,10 @@ final class LibraryModel: ObservableObject {
     /// Close Madeira is offered if the session is still up `forceCloseAfter` seconds later.
     @Published var dockGameEnded = false
     private var dockGameEndedAt: Date?
+    private var dockShownFrames: UInt64 = 0
+    private var dockShownMovedAt = Date.distantPast
+    private var dockGraceLogged = false
+    private var dockEndedWhileStarting = false
     private var quitRequestedAt: Date?
     @Published var launching = false
     @Published var overlayFields = OverlayStyle.defaultFields
@@ -1620,6 +1629,34 @@ final class LibraryModel: ObservableObject {
     func removeItch(gameID: Int) {
         guard entries.contains(where: { $0.itchGameID == gameID }) else { return }
         persist(entries.filter { $0.itchGameID != gameID })
+    }
+    /// A Game Jolt download finished (GameJoltLibrary): the game gets a library entry (it is
+    /// listed under Other games), found again by its program. A new entry gets the game's cover.
+    @MainActor
+    func upsertGameJolt(title: String, programPath: String, installBytes: Int64, cover: URL?) async {
+        guard !readOnly else { return }
+        var entry = entries.first { $0.relativePath == programPath } ?? LibraryEntry(title: title, relativePath: programPath, bits: 0)
+        entry.folderBytes = installBytes
+        let program = Self.drive.appendingPathComponent(programPath)
+        if let inspected = await Task.detached(priority: .utility, operation: { try? LibraryModel.inspect(program) }).value {
+            entry.bits = inspected.bits
+            entry.graphicsAPI = inspected.graphicsAPI ?? entry.graphicsAPI
+        }
+        if entry.coverFile == nil, let cover, let jpeg = await Self.storeCover(cover) {
+            let dir = Self.documents.appendingPathComponent("madeira-art", isDirectory: true)
+            let name = entry.id.uuidString + ".jpg"
+            if (try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)) != nil,
+               (try? jpeg.write(to: dir.appendingPathComponent(name), options: .atomic)) != nil {
+                entry.coverFile = name
+            }
+        }
+        entry.metadataChecked = nil
+        save(entry)
+    }
+    /// A Game Jolt game was uninstalled: its entry goes with its files.
+    func removeGameJolt(programPath: String) {
+        guard entries.contains(where: { $0.relativePath == programPath }) else { return }
+        persist(entries.filter { $0.relativePath != programPath })
     }
     /// An EA download finished (EALibrary): the game gets its library entry, or an
     /// existing one follows the new build's program and keeps its title, artwork and
@@ -2039,8 +2076,12 @@ final class LibraryModel: ObservableObject {
         JITPoolMeter.reset(); smallPoolNoted = false
         quitRequested = false
  quitRequestedAt = nil; forceCloseOffered = false; dockGameEnded = false; dockGameEndedAt = nil
+        dockGraceLogged = false; dockEndedWhileStarting = false
+        dockShownFrames = madeira_shown_frame_count(); dockShownMovedAt = .distantPast
         LibraryController.shared.configure(enabled: enabled, ownsInput: false)
         Self.sessionsThisRun += 1
+        LogTrail.began(entry, dock: dock != nil)
+        if !entry.runsOnWineLinux { SessionSummary.shared.begin(title: entry.title) }
         launchPresent = madeira_frame_count(); launchStarted = Date(); launchSlow = false; launchLogs = entry.liveLogs
         launchSurface = winios_surface_present_count()
         MetalBackedView.presentCountAtLaunch = launchPresent; laidOutAfterFirstPresent = false
@@ -2195,7 +2236,25 @@ final class LibraryModel: ObservableObject {
             sessionMessage = L("The game did not close. Open the menu to force-close Madeira.")
             fputs("[frontend] still running \(Int(Self.forceCloseAfter)) s after the close request; force close offered\n", stderr)
         }
-        if current != nil, dockGameEndedAt == nil, !launching, DockStartScreen.shared.active,
+        // [dock-game-alive-grace] A launcher game (Cyberpunk 2077's redprelauncher.exe) can leave Steam's game list
+        // before its real exe registers; the host then reports result 0 while the game still runs and draws.
+        // Keep the session while the game window presented a frame in the last 10 s. Off: env.MADEIRA_DOCK_GAME_ALIVE_GRACE = 0.
+        let shown = madeira_shown_frame_count()
+        if shown != dockShownFrames { dockShownFrames = shown; dockShownMovedAt = Date() }
+        // v2: both logged failures (184, Dec 2 11:24 and 16:03) had "host-ended result=0 starting=1" and "0 s with frames":
+        // the game window showed but had not presented yet. If the host ended while the game was still starting,
+        // wait 120 s from the window showing / the last frame instead of 10 s. A game that really exits ends the
+        // session through the wineserver check above.
+        if launching, !dockEndedWhileStarting, current != nil, DockStartScreen.shared.active,
+           MainActor.assumeIsolated({ MadeiraDock.pollReport().result }) == 0 { dockEndedWhileStarting = true }
+        let graceSeconds: TimeInterval = dockEndedWhileStarting ? 120 : 10
+        let gameStillDrawing = !quitRequested && MadeiraConfig.flag("MADEIRA_DOCK_GAME_ALIVE_GRACE") && Date().timeIntervalSince(dockShownMovedAt) < graceSeconds
+        if gameStillDrawing, current != nil, dockGameEndedAt == nil, !launching, DockStartScreen.shared.active,
+           MainActor.assumeIsolated({ MadeiraDock.pollReport().result }) == 0, !dockGraceLogged {
+            dockGraceLogged = true
+            fputs("[dock-game-alive-grace] the host reported result 0 (while starting: \(dockEndedWhileStarting)) but the game window is up; keeping the session for up to \(Int(graceSeconds)) s without a frame (off: env.MADEIRA_DOCK_GAME_ALIVE_GRACE = 0)\n", stderr)
+        }
+        if !gameStillDrawing, current != nil, dockGameEndedAt == nil, !launching, DockStartScreen.shared.active,
            MainActor.assumeIsolated({ MadeiraDock.pollReport().result }) == 0 {
             dockGameEndedAt = Date()
             sessionMessage = L("The game has closed. Returning to the library…")
@@ -2217,6 +2276,7 @@ final class LibraryModel: ObservableObject {
     /// `offerJIT`: the launch failed because no debugger is attached, so the alert
     /// offers Enable JIT instead of only reporting.
     func launchFailed(_ reason: String? = nil, offerJIT: Bool = false) {
+        LogTrail.end(reason ?? "start failed", requested: false)
         guard current != nil && !sawProcess else { return }
         finish()
         if offerJIT, let reason { jitNotice = reason }
@@ -2241,6 +2301,7 @@ final class LibraryModel: ObservableObject {
     /// screen up (and unresponsive) while the game was already presenting.
     func showGameView(reason: String = "button") {
         if launching && !launchDismissLogged {
+            dockShownMovedAt = Date()
             launchDismissLogged = true
             fputs("[launch-view] dismissed reason=\(reason) logs=\(launchLogs ? 1 : 0)\n", stderr)
         }
@@ -2375,6 +2436,8 @@ final class LibraryModel: ObservableObject {
         restartNotice = ObeliskLinuxSession.shared.status
     }
     private func finish() {
+        SessionSummary.shared.end()
+        LogTrail.end("session ended", requested: quitRequested)
         HardwareInput.shared.cs2Session(false)
         winios_cs2_diag_end(0, 0)
         madeira_config_end()
@@ -2409,6 +2472,8 @@ final class LibraryModel: ObservableObject {
         madeira_proc_qos_reset_session()
         wine_steam_launcher_session_clear()
         quitRequestedAt = nil; forceCloseOffered = false; dockGameEnded = false; dockGameEndedAt = nil
+        dockGraceLogged = false; dockEndedWhileStarting = false
+        dockShownFrames = madeira_shown_frame_count(); dockShownMovedAt = .distantPast
         displayMode = .fit
         LogStore.shared.setDisplayActive(true)
         launching = false; launchLogs = false; LibraryKeyboard.hide()
@@ -3691,7 +3756,7 @@ struct LibraryGroupedGames<LocalCell: View>: View {
         if SteamGamesSection.shown {
             let enabled = SteamOwnedLibrary.enabled
             let downloading = Set(steam.downloads.keys)
-            for item in SteamGamesRules.items(installed: steamGames.games, owned: enabled ? steam.owned : [], search: query) {
+            for item in SteamGamesRules.items(installed: steamGames.games, owned: enabled ? steam.listed : [], search: query) {
                 let installed = item.installed != nil || downloading.contains(item.id)
                 guard installed || (enabled && steam.signedIn) else { continue }
                 let recorded = steamEntries[item.id]
@@ -4011,6 +4076,7 @@ struct LibraryView: View {
                 case .gogSignIn: GOGSignInView()
                 case .epicSignIn: EpicSignInView()
                 case .eaSignIn: EASignInView()
+                case .storageDelete: StorageConfirmSheet()
                 case .dock: MadeiraDockView(start: startDock)
                 }
             }
@@ -4042,6 +4108,8 @@ struct LibraryView: View {
         .modifier(SigningRefreshOffer())
         // A setup opened from Files, a chat or a madeira://setup link (GameSetupShare.swift).
         .modifier(GameSetupInboxPresenter())
+        .modifier(SharedConfigsNotice())
+        .modifier(RecommendedMergeNotice())
         .sheet(isPresented: $deckComponentSetup) { DeckComponentSetupView() }
         .onAppear {
             // An ended desktop session's surface never stays over the library.
@@ -5253,7 +5321,7 @@ private extension LibraryView {
                 Section("Diagnostics") {
                     LogAnalyzerLink()
                     AddressSpaceScanLink()
-                    ShareLink(item: LogStore.shared.logURL) { Label("Share log", systemImage: "square.and.arrow.up") }
+                    PrivateLogShare()
                         .foregroundStyle(palette.text)
                     ClaudeHelpButton(entry: nil)
                 }
@@ -5386,7 +5454,7 @@ private struct DeckSteamMosaicBackdrop: View {
             result.append(.steam(appID))
         }
         for game in steamGames.games where game.installed { appendSteam(game.id) }
-        for owned in steam.owned { appendSteam(owned.id) }
+        for owned in steam.listed { appendSteam(owned.id) }
         for game in steamGames.games { appendSteam(game.id) }
         for entry in library.entries {
             guard entry.desktop != true, entry.bigPicture != true,
@@ -5720,7 +5788,7 @@ private struct DeckSteamKPIStrip: View {
     }
 
     var body: some View {
-        let totalGames = max(steam.owned.count, games.games.count)
+        let totalGames = max(steam.listed.count, games.games.count)
         let installedCount = games.games.filter(\.installed).count
         let compact = sizeClass == .compact
         let rawStrip = HStack(spacing: 0) {
@@ -6022,14 +6090,14 @@ private struct DeckSteamRecentCard: View {
     @State private var recentItems: [SteamGamesRules.Item] = []
 
     private func recomputeRecent() {
-        let items = SteamGamesRules.items(installed: games.games, owned: steam.signedIn ? steam.owned : [], search: "")
+        let items = SteamGamesRules.items(installed: games.games, owned: steam.signedIn ? steam.listed : [], search: "")
         var records: [Int: SteamGamesRules.Recorded] = [:]
         for (idx, entry) in library.entries.enumerated() {
             if let id = entry.steamAppID {
                 records[id] = .init(lastPlayed: entry.lastPlayed, bytes: entry.folderBytes, position: idx)
             }
         }
-        for owned in steam.owned {
+        for owned in steam.listed {
             var r = records[owned.id] ?? .init(lastPlayed: nil, bytes: nil, position: Int.max)
             if r.bytes == nil { r.bytes = owned.installBytes.map { Int64(clamping: $0) } }
             if let pt = steam.playtime[owned.id], pt.lastPlayed > 0 {
@@ -6253,6 +6321,9 @@ struct ExecutableBrowser: View {
         List {
             Group {
                 if let error { Text(error).foregroundStyle(.red) }
+                if BattleNet.enabled, folder.standardizedFileURL == LibraryModel.drive.standardizedFileURL {
+                    BattleNetAddRow(select: select)
+                }
                 ForEach(files, id: \.path) { file in
                     if file.hasDirectoryPath {
                         NavigationLink { ExecutableBrowser(folder: file, select: select) } label: { Label(file.lastPathComponent, systemImage: "folder") }
@@ -6550,6 +6621,18 @@ struct LibraryDetail: View {
                     Text(saved.label).tag(entry.resolution)
                 }
             }
+            if let preset = GraphicsPresets.preset(forSteamAppID: entry.steamAppID) {
+                Picker("Graphics", selection: Binding(get: { entry.graphicsPreset ?? "own" }, set: { v in
+                    entry.graphicsPreset = v == "own" ? nil : v
+                    GraphicsPresets.apply(GraphicsPresets.Tier(rawValue: v), preset: preset, entry: &entry)
+                })) {
+                    Text("Game's own").tag("own")
+                    ForEach(GraphicsPresets.Tier.allCases, id: \.rawValue) { Text($0.label).tag($0.rawValue) }
+                }
+                if let t = entry.graphicsPreset.flatMap(GraphicsPresets.Tier.init(rawValue:)), let line = preset.blurb[t] {
+                    Text(line).font(.caption).foregroundStyle(.secondary)
+                }
+            }
             Picker("Aspect & scaling", selection: Binding(get: { entry.displayMode.rawValue }, set: { entry.display = $0 })) {
                 ForEach(DisplayMode.allCases, id: \.rawValue) { Text($0.label).tag($0.rawValue) }
             }
@@ -6749,6 +6832,17 @@ struct LibraryDetail: View {
                 }
             }
         }
+        if !isSteamGlobal, entry.desktop != true {
+            if !iniGameFolder.isEmpty, !iniGameFolder.split(separator: "/").contains("..") {
+                NavigationLink("Mods") { ModsPage(game: modGame) }
+                    .disabled(LibraryModel.shared.current != nil)
+            }
+            let history = RunStatusStore.status(entry)
+            if let result = history.result {
+                LabeledContent("Historical test", value: history.tier.word + " · " + result.build)
+                if history.retest { Text(RunStatusStore.retestReason(history)).font(.caption) }
+            }
+        }
         if !isSteamGlobal, entry.showsEngineChoice {
             Section("Engine") {
                 Picker("Engine", selection: Binding(get: { entry.engine ?? "ios" }, set: { entry.engine = $0 })) {
@@ -6768,6 +6862,7 @@ struct LibraryDetail: View {
                     .font(.body.monospaced()).lineLimit(1...4)
                     .autocorrectionDisabled().textInputAutocapitalization(.never).smartPunctuationOff()
                 LaunchFlagChips(arguments: $entry.arguments)
+                if BattleNet.enabled, BattleNet.isBattleNet(entry) { BattleNetGameChips(arguments: $entry.arguments) }
                 // What the next start runs (ml1163: in the Wine desktop, a batch file or
                 // the services batch, what starts the program).
                 Text(entry.commandPreview)
@@ -6928,6 +7023,19 @@ struct LibraryDetail: View {
     }
 
     /// The game's folder under drive_c, where Settings files looks for .ini files.
+    private var modGame: ModGame {
+        let folder = iniGameFolder
+        let launch = entry.launchRelativePath
+        let program = !folder.isEmpty && launch.hasPrefix(folder + "/") ? String(launch.dropFirst(folder.count + 1)) : nil
+        let gameFolder = folder.isEmpty ? LibraryModel.drive : LibraryModel.drive.appendingPathComponent(folder, isDirectory: true)
+        let windowsPath = entry.windowsPath
+        return ModGame(id: entry.id.uuidString, gameFolder: gameFolder, drive: LibraryModel.drive, program: program,
+                       bethesda: BethesdaGame.detect(steamAppID: entry.steamAppID, program: program.map { ($0 as NSString).lastPathComponent },
+                                                     gameFolder: gameFolder),
+                       readConfig: { GameProfile(windowsPath: windowsPath).text },
+                       writeConfig: { GameProfile(windowsPath: windowsPath).text = $0 })
+    }
+
     private var iniGameFolder: String {
         var isDirectory: ObjCBool = false
         let exists = FileManager.default.fileExists(atPath: LibraryModel.drive.appendingPathComponent(entry.relativePath).path, isDirectory: &isDirectory)
@@ -7453,6 +7561,8 @@ struct SteamSearchView: View {
 /// takes each change at once) and as a sheet from Game details. Rows the player
 /// has not changed show the layout's or the template's action and are not stored.
 struct ControllerBindsPage: View {
+    @State private var importingLayout = false
+    @State private var importNote: String?
     @Binding var binds: [String: ControlAction]?
     /// Vertical speed of the right-stick mouse, 1 = as horizontal; nil = 1.
     @Binding var mouseVertical: Double?
@@ -7486,12 +7596,37 @@ struct ControllerBindsPage: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
+        if SteamLayoutImport.on {
+            Section {
+                Button("Import Steam layout…") { importingLayout = true }
+                if let importNote { Text(importNote).font(.caption).foregroundStyle(.secondary) }
+                Text("Choose a Steam Input layout file (.vdf). Keys, mouse buttons, the D-pad and a WASD or arrow-key stick are taken over; gyro, touch pads and action layers are skipped. This replaces the bindings above; inputs the layout leaves out keep the defaults.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            .fileImporter(isPresented: $importingLayout, allowedContentTypes: [.item]) { result in
+                importNote = importLayout(result)
+            }
+        }
         Section {
             Button("Reset all to defaults", role: .destructive) { reset() }
                 .disabled(!changed)
             Text("Defaults: left stick WASD, right stick mouse, RT and LT click, D-pad arrows, A Space, B Ctrl, X E, Y R, LB Q, RB F, L3 Shift, R3 C, Start Esc, Select Tab. A touch control's own controller binding (control editor) applies when a row is at its default.")
                 .font(.caption).foregroundStyle(.secondary)
         }
+    }
+
+    /// steam-layout-import: reads the chosen file and replaces the binds table; the line it returns is shown under the button.
+    private func importLayout(_ result: Result<URL, Error>) -> String {
+        guard let url = try? result.get() else { return "No file chosen." }
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        guard let data = try? Data(contentsOf: url), data.count < 2_000_000 else { return "That file could not be read." }
+        guard let layout = SteamLayoutImport.convert(String(decoding: data, as: UTF8.self)) else {
+            return "That is not a Steam Input layout (no controller_mappings block or no preset with bindings)."
+        }
+        if layout.binds.isEmpty { return SteamLayoutImport.summary(layout) + " Nothing changed." }
+        binds = layout.binds
+        return SteamLayoutImport.summary(layout)
     }
 
     /// Anything to reset: a bound row or a vertical speed other than 1.
@@ -7571,6 +7706,9 @@ struct ControllerBindsPage: View {
         case .none:            return L(input == "RS" ? "Mouse" : "Nothing")
         case .mouseLeft:       return L("Left click")
         case .mouseRight:      return L("Right click")
+        case .mouseMiddle:     return "鼠标中键"
+        case .scrollUp:        return "向上滚动"
+        case .scrollDown:      return "向下滚动"
         case .joystickWASD:    return "WASD"
         case .joystickArrows:  return L("Arrow keys")
         case .keyboardToggle:  return L("Show keyboard")
@@ -7785,7 +7923,7 @@ struct MadeiraCredit: View {
 /// MADEIRA_RUNTIME_SETTINGS=0 hides this section.
 /// A sheet opened from Settings; LibraryView presents it from the Form itself.
 enum SettingsSheet: String, Identifiable {
-    case allSettings, steamSignIn, gogSignIn, epicSignIn, eaSignIn, dock
+    case allSettings, steamSignIn, gogSignIn, epicSignIn, eaSignIn, dock, storageDelete
     var id: String { rawValue }
 }
 
@@ -8058,7 +8196,10 @@ struct GraphicsSettings: View {
     static let keys: Set<String> = ["d3d9", "d3d11", "d3d12", "vulkan"]
     static let glBackendKey = "gl-backend"
     /// The keys All settings and the Settings search leave to this section.
-    static var featuredKeys: Set<String> { shown ? keys : [] }
+    static var featuredKeys: Set<String> { shown ? (glPickerShown ? keys.union([glBackendKey]) : keys) : [] }
+    /// wmgl-complete: the OpenGL picker below, from BOR1NG's (aaf2tbz) camhoc/Madeira PR 8.
+    /// env.MADEIRA_GL_PICKER = 0 hides it, and gl-backend is back in All settings.
+    static let glPickerShown = MadeiraConfig.flag("MADEIRA_GL_PICKER")
     /// Bumped when a Settings sheet closes, so the rows re-read madeira.cfg.
     var refresh = 0
 
@@ -8068,6 +8209,14 @@ struct GraphicsSettings: View {
     static let d3d11Choices: [(String, String)] = [("", L("DXMT (default)")), ("dxvk", L("DXVK on Vulkan (experimental)"))]
     static let d3d12Choices: [(String, String)] = [("", L("madeira-d3d12 (default)")), ("vkd3d", "vkd3d-proton on Vulkan")]
     static let vulkanChoices: [(String, String)] = [("", L("Automatic")), ("moltenvk", "MoltenVK"), ("kosmickrisp", "KosmicKrisp")]
+    /// gl-backend: only the backends this build has are offered, and OpenGL ES always.
+    static var glChoices: [(String, String)] {
+        var choices: [(String, String)] = [("", L("Automatic"))]
+        if hasZink { choices.append(("zink", L("Zink on MoltenVK"))) }
+        if hasWineMetalGL { choices.append(("wmgl", L("WineMetalGL on Metal (experimental)"))) }
+        choices.append(("gles", "OpenGL ES"))
+        return choices
+    }
 
     static func bundled(_ path: String) -> Bool {
         FileManager.default.fileExists(atPath: Bundle.main.bundleURL.appendingPathComponent(path).path)
@@ -8080,6 +8229,8 @@ struct GraphicsSettings: View {
     static let hasDxvk = ["d3d11", "d3d10core", "dxgi"].allSatisfy { bundled("vulkan/arm64ec-windows/dxvk-\($0).dll") }
     /// The Zink OpenGL backend's library; without it the default backend is OpenGL ES, where wined3d finds no context.
     static let hasZink = bundled("gl/libOSMesa.dylib")
+    /// WineMetalGL's library, the other desktop OpenGL backend (gl-backend = wmgl, docs/WINEMETALGL.md).
+    static let hasWineMetalGL = bundled("gl/libwinemetalgl.dylib")
     /// KosmicKrisp takes the first Metal 4 device: iOS 26 with an A14 or newer.
     static let metal4: Bool = {
         #if targetEnvironment(simulator)
@@ -8095,17 +8246,20 @@ struct GraphicsSettings: View {
         let v = (MadeiraConfig.get(key) ?? "").trimmingCharacters(in: .whitespaces).lowercased()
         return key == "d3d9" && v == "emulated" ? "" : v
     }
-    static var anySet: Bool { keys.contains { MadeiraConfig.get($0) != nil } }
+    static var resetKeys: Set<String> { glPickerShown ? keys.union([glBackendKey]) : keys }
+    static var anySet: Bool { resetKeys.contains { MadeiraConfig.get($0) != nil } }
 
     @State private var d3d9 = Self.current("d3d9")
     @State private var d3d11 = Self.current("d3d11")
     @State private var d3d12 = Self.current("d3d12")
     @State private var vulkan = Self.current("vulkan")
+    @State private var gl = Self.current(Self.glBackendKey)
     @State private var anySet = Self.anySet
 
     private func reload() {
         d3d9 = Self.current("d3d9"); d3d11 = Self.current("d3d11"); d3d12 = Self.current("d3d12")
         vulkan = Self.current("vulkan")
+        gl = Self.current(Self.glBackendKey)
         anySet = Self.anySet
     }
 
@@ -8125,6 +8279,7 @@ struct GraphicsSettings: View {
             ForEach(choices, id: \.0) { Text($0.1).tag($0.0) }
             if !choices.contains(where: { $0.0 == value.wrappedValue }) { Text(other(value.wrappedValue)).tag(value.wrappedValue) }
         }
+        // A steps to the next choice (settings-pad-rows); a value not in `choices` steps to the first.
     }
 
     private func note(_ text: String, warning: Bool = false) -> some View {
@@ -8164,15 +8319,28 @@ struct GraphicsSettings: View {
         }
     }
 
+    private var glNote: String {
+        switch gl {
+        case "": return Self.hasZink ? L("OpenGL games use Zink: desktop OpenGL from Mesa, on Vulkan through MoltenVK.")
+                                     : L("This build has no Zink OpenGL backend, so OpenGL games get OpenGL ES.")
+        case "zink": return L("OpenGL games use Zink: desktop OpenGL from Mesa, on Vulkan through MoltenVK.")
+        case "wmgl": return L("Experimental: OpenGL games use WineMetalGL, desktop OpenGL 4.6 on Metal with no Vulkan layer.")
+        case "gles": return L("OpenGL games get Apple's OpenGL ES 3.0; games that need desktop OpenGL do not start.")
+        default: return L("A value Madeira does not know; OpenGL games get OpenGL ES.")
+        }
+    }
+
     var body: some View {
         Section {
             choicePicker(L("Direct3D 9"), key: "d3d9", value: $d3d9, choices: Self.d3d9Choices)
             note(d3d9Note)
             if d3d9 == "wined3d" {
-                let backend = (MadeiraConfig.get(Self.glBackendKey) ?? "").lowercased()
-                if !Self.hasZink || (!backend.isEmpty && backend != "zink") {
-                    note(Self.hasZink ? "madeira.cfg sets gl-backend = \(backend); wined3d needs gl-backend = zink."
-                                      : L("This build has no Zink OpenGL backend (gl/ folder), so wined3d cannot start."), warning: true)
+                let backend = gl
+                let desktopGL = backend == "wmgl" ? Self.hasWineMetalGL : Self.hasZink && (backend.isEmpty || backend == "zink")
+                if !desktopGL {
+                    note(backend == "wmgl" ? "madeira.cfg sets gl-backend = wmgl, but this build has no gl/libwinemetalgl.dylib, so wined3d cannot start."
+                         : Self.hasZink ? "madeira.cfg sets gl-backend = \(backend); wined3d needs gl-backend = zink or wmgl."
+                                        : L("This build has no Zink OpenGL backend (gl/ folder), so wined3d cannot start."), warning: true)
                 }
             }
 
@@ -8181,7 +8349,7 @@ struct GraphicsSettings: View {
             note(d3d11Note)
             if !Self.hasDxvk { note(L("DXVK is not in this build."), warning: d3d11 == "dxvk") }
             if d3d11 == "dxvk" && !d3d12.isEmpty && d3d12 != "vkd3d" {
-                note(LF("Direct3D 12 is set to %@; with DXVK only vkd3d-proton can show Direct3D 12 games.", String(describing: (d3d12))), warning: true)
+                note("Direct3D 12 is set to \(d3d12); with DXVK only vkd3d-proton can show Direct3D 12 games.", warning: true)
             }
 
             choicePicker(L("Direct3D 12"), key: "d3d12", value: $d3d12,
@@ -8199,17 +8367,28 @@ struct GraphicsSettings: View {
                 note(L("This device has no Metal 4 GPU, so KosmicKrisp cannot start on it."), warning: vulkan == "kosmickrisp")
             }
 
+            if Self.glPickerShown {
+                choicePicker("OpenGL", key: Self.glBackendKey, value: $gl, choices: Self.glChoices)
+                note(glNote)
+                if gl == "wmgl" && !Self.hasWineMetalGL {
+                    note(L("WineMetalGL is not in this build (no gl/libwinemetalgl.dylib), so OpenGL games get OpenGL ES."), warning: true)
+                } else if gl == "zink" && !Self.hasZink {
+                    note(L("Zink is not in this build (no gl/libOSMesa.dylib), so OpenGL games get OpenGL ES."), warning: true)
+                }
+            }
+
             Button("Reset to defaults") {
-                MadeiraConfig.setMany(Self.keys.sorted().map { ($0, nil) })
-                LogStore.shared.log("[graphics-settings] reset: d3d9, d3d11, d3d12 and vulkan removed")
+                for key in Self.resetKeys.sorted() { MadeiraConfig.set(key, nil) }
+                LogStore.shared.log(Self.glPickerShown ? "[graphics-settings] reset: d3d9, d3d11, d3d12, vulkan and gl-backend removed"
+                                                       : "[graphics-settings] reset: d3d9, d3d11, d3d12 and vulkan removed")
                 reload()
             }
             .disabled(!anySet)
+
         } header: { Text("Graphics") } footer: {
-            Text("These write d3d9 / d3d11 / d3d12 / vulkan into madeira.cfg; changes apply at the next session start. Per-game overrides go in the game's custom config lines (Advanced › This game's config).")
+            Text(Self.glPickerShown ? "These write d3d9 / d3d11 / d3d12 / vulkan / gl-backend into madeira.cfg; changes apply at the next session start. Per-game overrides go in the game's custom config lines (Advanced › This game's config)." : "These write d3d9 / d3d11 / d3d12 / vulkan into madeira.cfg; changes apply at the next session start. Per-game overrides go in the game's custom config lines (Advanced › This game's config).")
         }
         .onChange(of: refresh) { _, _ in reload() }
-        .onReceive(NotificationCenter.default.publisher(for: SettingsFile.changed)) { _ in reload() }
     }
 }
 
@@ -8431,6 +8610,10 @@ struct LibraryHUD: View {
                         .clipShape(RoundedRectangle(cornerRadius: launchVisible || curtained || reduceMotion ? 0 : 36, style: .continuous))
                         .scaleEffect(launchVisible || curtained || reduceMotion ? 1 : 0.92)
                         .animation(reduceMotion ? nil : .spring(response: 0.46, dampingFraction: 0.86), value: launchVisible)
+                }
+                if !model.startingScreen && !model.menu {
+                    MouseLockToast().frame(maxWidth: .infinity)
+                        .padding(.top, Self.topInset(geo) + (model.sessionMessage.isEmpty ? 12 : 56))
                 }
                 if !model.startingScreen && model.performance { LibraryFloatingItem(isMenu: false, viewport: geo.size, insets: geo.safeAreaInsets) }
                 if model.liveLogs && !model.startingScreen { LibraryLiveLogs().frame(maxWidth: 550, maxHeight: 140).padding(.top, Self.topInset(geo) + 60).padding(.horizontal, 12).allowsHitTesting(false) }
@@ -8806,6 +8989,8 @@ struct LibraryHUD: View {
                 if GamepadInput.enabled {
                     Button("Gyro aim & turbo", systemImage: "gyroscope") { assistPage = true }
                 }
+                MouseLockRow()
+                DockSessionFriends()
                 Button("Keyboard", systemImage: "keyboard") { model.menu = false; LibraryKeyboard.show() }
                 Divider()
                 FPSChoice(mode: Binding(get: { model.fpsMode }, set: { model.setFPS($0) }))
@@ -9222,6 +9407,9 @@ enum PerformanceHUDFormat {
 /// frames (their mean frame time), the 1% high that of the fastest 1%.
 enum FrameTimes {
     static func read(windowMs: UInt32, max: Int = 2048) -> (intervals: [Double], sinceLast: Double) {
+        if ObeliskLinuxSession.shared.isGameSession {
+            return ObeliskLinuxSession.shared.frameTimes(windowMs: windowMs, capacity: max)
+        }
         var buffer = [UInt32](repeating: 0, count: max)
         var since: UInt32 = 0
         let n = Int(madeira_frame_times_us(&buffer, Int32(max), windowMs, &since))

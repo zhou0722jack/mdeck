@@ -492,6 +492,8 @@ struct SteamWorkshopSections: View {
         let onDisk = model.isOnDisk(item, appID: appID)
         let job = model.jobs[item.id]
         SteamWorkshopItemRow(item: item, appID: appID)
+            // A on an item (pad-pages): stop its download, else download or update it, the row's first
+            // action; the rest stay in its menu and swipes, by touch.
             .contextMenu { actions(item, subscribed: subscribed, onDisk: onDisk, job: job) }
             .swipeActions(edge: .trailing) {
                 if subscribed {

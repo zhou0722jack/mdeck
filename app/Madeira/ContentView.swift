@@ -1475,6 +1475,7 @@ final class InputSettings: ObservableObject {
     /// "Right stick controls mouse" (HardwareInput.swift, PadStickMouse). Off by
     /// default: a program that reads the controller already gets the stick.
     @Published var padRightStickMouse = false { didSet { save() } }
+    @Published var commandIsControl = false { didSet { save() } }
 
     /// didSet fires for assignments made in init() because the properties are
     /// already initialised by then; without this the first launch would write
@@ -1496,6 +1497,7 @@ final class InputSettings: ObservableObject {
             sensMouse = j["sensMouse"] as? Double ?? 1.0
             ignoreTouchesWithMouse = j["ignoreTouchesWithMouse"] as? Bool ?? true
             padRightStickMouse = j["padRightStickMouse"] as? Bool ?? false
+            commandIsControl = j["commandIsControl"] as? Bool ?? false
         }
         loading = false
         madeira_set_diag_enabled(diagnostics ? 1 : 0)   // push the restored value down
@@ -1505,7 +1507,7 @@ final class InputSettings: ObservableObject {
         guard !loading else { return }
         let j: [String: Any] = ["relative": relative, "sensAbs": sensAbs, "sensRel": sensRel, "diagnostics": diagnostics,
                                 "sensMouse": sensMouse, "ignoreTouchesWithMouse": ignoreTouchesWithMouse,
-                                "padRightStickMouse": padRightStickMouse,
+                                "padRightStickMouse": padRightStickMouse, "commandIsControl": commandIsControl,
                                 "touchMode": touchMode]
         SettingsFile.shared.edit { doc in
             let raw = MadeiraConfig.parse(doc.text("ui"))["input"] ?? "{}"
@@ -2215,6 +2217,7 @@ struct ContentView: View {
             case .gogSignIn: GOGSignInView()
             case .epicSignIn: EpicSignInView()
             case .eaSignIn: EASignInView()
+            case .storageDelete: StorageConfirmSheet()
             case .dock: MadeiraDockView { startDock($0, compactPool: $1) }
             case .allSettings: AllSettingsView()
             }
@@ -3799,6 +3802,12 @@ struct ContentView: View {
         let inLibrary = library.enabled
         guard jitReadyForLaunch(inLibrary: inLibrary, entry: profile?.id,
                                 then: { startDock(game, compactPool: compactPool, profile: profile) }) else { return }
+        if let problem = SteamOwnedLibrary.shared.useOwner(of: game.id) {
+            logStore.log("[steam-account] Dock start held: could not switch to the game's owner account", level: .error)
+            if inLibrary { library.error = problem }
+            MadeiraDockModel.shared.status = problem
+            return
+        }
         guard cloudClear(game.id, name: game.name, retry: { startDock(game, compactPool: compactPool, profile: profile) }) else { return }
         guard wine_process_is_running() == 0, wineserver_is_running() == 0, !inLibrary || library.current == nil else {
             logStore.log("[madeira-dock] a session already ran in this app run; restart Madeira first", level: .error)
@@ -4222,6 +4231,7 @@ enum ControlAction: Codable, Equatable, Hashable {
     case key(Int32)          // Windows virtual-key code
     case mouseLeft
     case mouseRight
+    case mouseMiddle, scrollUp, scrollDown
     case joystickWASD        // renders as a stick, posts W/A/S/D
     case joystickArrows      // renders as a stick, posts the arrow keys
     case keyboardToggle      // raises the iOS keyboard, as in portrait
@@ -4303,6 +4313,9 @@ enum ControlAction: Codable, Equatable, Hashable {
         case .none:            return "—"
         case .mouseLeft:       return "L"
         case .mouseRight:      return "R"
+        case .mouseMiddle:     return "M"
+        case .scrollUp:        return "Sc▲"
+        case .scrollDown:      return "Sc▼"
         case .keyboardToggle:  return "⌨"
         case .joystickWASD:    return "WASD"
         case .joystickArrows:  return "↕"
@@ -5152,6 +5165,10 @@ struct TouchControlButton: View {
             SessionInput.pointer(0, 0, down ? 0x0002 : 0x0004, 0)   // LEFTDOWN / LEFTUP
         case .mouseRight:
             SessionInput.pointer(0, 0, down ? 0x0008 : 0x0010, 0)   // RIGHTDOWN / RIGHTUP
+        case .mouseMiddle:
+            SessionInput.pointer(0, 0, down ? 0x0020 : 0x0040, 0)
+        case .scrollUp, .scrollDown:
+            if down { SessionInput.pointer(0, 0, 0x0800, control.action == .scrollUp ? 120 : UInt32(bitPattern: -120)) }
         case .keyboardToggle:
             if down { MetalBackedView.toggleKeyboard() }
         case .none, .joystickWASD, .joystickArrows:
@@ -5311,6 +5328,7 @@ struct MappingPanel: View {
             }
             section("Pointer, sticks & special", [
                 ("L click", .mouseLeft), ("R click", .mouseRight),
+                ("中键", .mouseMiddle), ("向上滚动", .scrollUp), ("向下滚动", .scrollDown),
                 ("WASD", .joystickWASD), ("Arrows", .joystickArrows),
                 ("Keyboard", .keyboardToggle), ("None", .none),
             ])

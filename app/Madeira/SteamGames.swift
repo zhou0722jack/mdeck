@@ -485,7 +485,7 @@ struct SteamGamesSection: View {
     /// come first and the Steam section (sign-in, Not installed) follows.
     @MainActor static var hasInstalled: Bool {
         let library = SteamOwnedLibrary.enabled, account = SteamOwnedLibrary.shared
-        let owned = library ? account.owned : []
+        let owned = library ? account.listed : []
         let items = SteamGamesRules.items(installed: SteamGamesModel.shared.games, owned: owned, search: "")
         let groups = SteamGamesRules.groups(items, downloading: Set(account.downloads.keys))
         return !groups.installed.isEmpty || !groups.downloading.isEmpty
@@ -493,7 +493,7 @@ struct SteamGamesSection: View {
 
     @MainActor static var shown: Bool {
         let library = SteamOwnedLibrary.enabled, account = SteamOwnedLibrary.shared
-        let owned = library ? account.owned : []
+        let owned = library ? account.listed : []
         let total = SteamGamesRules.items(installed: SteamGamesModel.shared.games, owned: owned, search: "").count
         return SteamGamesRules.showsSection(dock: true, library: library,
                                             signedIn: library && account.signedIn, count: total)
@@ -536,7 +536,7 @@ struct SteamGamesSection: View {
     }
 
     var body: some View {
-        let owned = libraryEnabled ? steam.owned : []
+        let owned = libraryEnabled ? steam.listed : []
         let signedIn = libraryEnabled && steam.signedIn
         let items = SteamGamesRules.items(installed: model.games, owned: owned, search: search)
         let groups = SteamGamesRules.groups(items, downloading: Set(steam.downloads.keys))
@@ -564,7 +564,7 @@ struct SteamGamesSection: View {
                     }
                     // Saves that differ on the two sides wait for a choice on the game's page.
                     // A line here, not an alert: an alert would close a page that is open.
-                    if signedIn && !steam.refreshing && !installed.isEmpty && steam.owned.isEmpty {
+                    if signedIn && !steam.refreshing && !installed.isEmpty && steam.listed.isEmpty {
                         Button("联网加载 Steam 游戏库") { Task { await steam.refreshLibrary() } }
                     }
                     if SteamOwnedLibrary.cloudEnabled, !steam.cloudUndecided.isEmpty {
@@ -1185,13 +1185,15 @@ struct SteamGameSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var freeSpace: Int64?
     @State private var partial = false
+    @State private var partialKnown = false
+    @State private var askMove: (library: String, oldConnected: Bool)?
     @State private var confirmCancel = false
     @ObservedObject private var drives = ExternalDrives.shared
     /// Where a new download goes (Install on); the setting's choice by default.
     @State private var target: String?
 
     var body: some View {
-        let owned = SteamOwnedLibrary.enabled ? steam.owned : []
+        let owned = SteamOwnedLibrary.enabled ? steam.listed : []
         let item = SteamGamesRules.items(installed: games.games, owned: owned, search: "").first { $0.id == appID }
         NavigationStack {
             Form {
@@ -1207,7 +1209,7 @@ struct SteamGameSheet: View {
                                 if let summary = steam.playtime[appID]?.summary {
                                     Text(summary).font(.subheadline).foregroundStyle(.secondary)
                                 }
-                                primaryAction(item)
+                                primaryAction(item).disabled(steam.retargeting.contains(appID) || !partialKnown)
                             }
                         }.padding(.vertical, 24)
                             .listRowBackground(
@@ -1220,7 +1222,7 @@ struct SteamGameSheet: View {
                         if let download = steam.downloads[appID] {
                             Section("Download") {
                                 SteamDownloadStatus(download: download)
-                                Button("Cancel download", role: .destructive) { confirmCancel = true }
+                                Button("Cancel download", role: .destructive) { confirmCancel = true }.disabled(steam.retargeting.contains(appID))
                                 if case .failed = download.state {
                                     Text("Downloaded parts are kept. Try again to continue where it stopped.")
                                         .font(.caption).foregroundStyle(.secondary)
@@ -1228,12 +1230,14 @@ struct SteamGameSheet: View {
                             }
                         }
                         Section {
-                            let choices = drives.steamTargets
-                            if choices.count > 1, item.owned != nil, !games.games.contains(where: { $0.id == appID }) {
-                                Picker("Install on", selection: Binding(get: { target ?? steam.library(for: appID) }, set: { target = $0 })) {
-                                    ForEach(choices, id: \.library) { Text($0.name).tag($0.library) }
+                            if SteamOwnedLibrary.retargetEnabled { installOnRow(item) } else {
+                                let choices = drives.steamTargets
+                                if choices.count > 1, item.owned != nil, !games.games.contains(where: { $0.id == appID }) {
+                                    Picker("Install on", selection: Binding(get: { target ?? steam.library(for: appID) }, set: { target = $0 })) {
+                                        ForEach(choices, id: \.library) { Text($0.name).tag($0.library) }
+                                    }
+                                    .disabled(steam.downloads[appID] != nil || partial)
                                 }
-                                .disabled(steam.downloads[appID] != nil || partial)
                             }
                             if item.installed == nil { SteamGameLanguagePicker(appID: appID) }
                             if item.installed == nil { SteamBranchPicker(appID: appID) }
@@ -1280,7 +1284,7 @@ struct SteamGameSheet: View {
             .navigationTitle("Steam").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
             .task(id: "\(String(describing: steam.downloads[appID]?.state))\(target ?? "")") {
-                partial = steam.hasPartialDownload(appID)
+                partial = steam.hasPartialDownload(appID); partialKnown = true
                 freeSpace = SteamOwnedLibrary.drive.appendingPathComponent(target ?? steam.library(for: appID)).freeSpace
             }
             .confirmationDialog("Cancel this download? Downloaded files are deleted.", isPresented: $confirmCancel, titleVisibility: .visible) {
@@ -1290,6 +1294,63 @@ struct SteamGameSheet: View {
                 Button("Keep downloading", role: .cancel) {}
             }
         }
+    }
+
+    @ViewBuilder private func installOnRow(_ item: SteamGamesRules.Item) -> some View {
+        let mounted = drives.steamTargets
+        let connected = Set(mounted.compactMap { ExternalDrives.driveName(library: $0.library) })
+        // Settings › External drives picked a drive that is unplugged and this game has no place of its
+        // own: its download fails on that drive (SteamOwnedLibrary.run), so the row shows that drive.
+        let settingMissing = target == nil && steam.chosenLibrary(for: appID) == nil ? ExternalDrives.steamInstallMissing : nil
+        let started = steam.downloads[appID] != nil || partial || steam.chosenLibrary(for: appID) != nil
+        let current = settingMissing.map { "External/\($0)/SteamLibrary/steamapps" }
+            ?? (started ? steam.library(for: appID) : (target ?? steam.library(for: appID)))
+        let missing = settingMissing ?? ExternalDrives.driveName(library: current).flatMap { connected.contains($0) ? nil : $0 }
+        let base: [(name: String, library: String)] = mounted.map { choice in
+            (ExternalDrives.driveName(library: choice.library).map { Self.driveLabel($0) } ?? choice.name, choice.library)
+        }
+        let extra: [(name: String, library: String)] = missing.flatMap { name in
+            base.contains { $0.library == current } ? nil : [(String(format: L("%@, not connected"), Self.driveLabel(name)), current)]
+        } ?? []
+        let choices = base + extra
+        let state = steam.downloads[appID]?.state
+        let busy = state == .active || state == .queued || steam.retargeting.contains(appID) || !partialKnown
+        let oldConnected = ExternalDrives.driveName(library: current).map { connected.contains($0) } ?? true
+        if choices.count > 1, item.owned != nil, !games.games.contains(where: { $0.id == appID }) {
+            let pick = Binding<String>(get: { current }, set: { new in
+                guard new != current else { return }
+                if started { target = nil; askMove = (new, oldConnected) } else { target = new }
+            })
+            Picker("Install on", selection: pick) {
+                ForEach(choices, id: \.library) { Text($0.name).tag($0.library) }
+            }
+            .disabled(busy)
+            .confirmationDialog(L("Download to another place?"),
+                                isPresented: Binding(get: { askMove != nil }, set: { if !$0 { askMove = nil } }),
+                                titleVisibility: .visible, presenting: askMove) { ask in
+                ForEach(mounted.filter { $0.library != current }, id: \.library) { place in
+                    Button(String(format: L("Download to %@"), place.name)) {
+                        steam.retarget(appID, to: place.library, oldConnected: ask.oldConnected)
+                    }
+                }
+                Button(L("Cancel"), role: .cancel) {}
+            } message: { ask in
+                Text(ask.oldConnected ? L("The parts downloaded so far move there, and the download continues.")
+                                      : L("The drive is not connected, so its parts stay on it and the download starts over there."))
+            }
+            if steam.retargeting.contains(appID) {
+                Text("Moving the parts downloaded so far…").font(.caption).foregroundStyle(.secondary)
+            } else if started, missing != nil {
+                Text("Pick another place to download there instead. The parts already on the drive can't be moved while it is unplugged, so the download starts over there.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+    /// A drive by name: "steam" reads as "Steam drive".
+    static func driveLabel(_ name: String) -> String {
+        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        let capital = trimmed.prefix(1).uppercased() + trimmed.dropFirst()
+        return capital.lowercased().hasSuffix("drive") ? capital : capital + " " + L("drive")
     }
 
     static let downloadNote = L("Games download directly from Steam with your account, to this iPhone or to the drive picked under Install on. You can leave Madeira while it downloads: on iOS 26 and later iOS shows the download's progress and keeps it going; on earlier versions it pauses after a short while and continues when you return. A download pauses while a game is running and continues afterwards.")

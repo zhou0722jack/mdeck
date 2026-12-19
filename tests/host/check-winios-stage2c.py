@@ -241,7 +241,13 @@ print("swift stage2c pure ok")
     check("if lookSession { return lookEpoch == 0 }" in swift_src, "CS2 lookSession keeps lookEpoch as single cursor/route truth")
     check("if let lookMove { winios_look_move(epoch, lookMove.dx, lookMove.dy, 1) }\n        else if r == .relative { postMotion(dx, -dy) }" in swift_src,
           "GCMouse motion sends through exactly one path (no double-delta)")
-    for banned in ("SessionInput.", "DesktopKeys.", "phoneScenes", "ObeliskLinux", "WCPStore"):
+    check("SessionInput.pointer(" in swift_src and "else { winios_pointer(" in (APP / "SessionInput.swift").read_text(),
+          "HardwareInput redirects session input with native fallback")
+    check("DesktopKeys.postedKey(" in swift_src and "static func postedKey" in (APP / "DesktopKeys.swift").read_text(),
+          "Command uses the desktop mapping for key-down and key-up")
+    check("UIApplication.shared.phoneScenes" in swift_src and "var phoneScenes:" in (APP / "MadeiraApp.swift").read_text(),
+          "Hardware input uses device scenes only")
+    for banned in ("ObeliskLinux", "WCPStore"):
         check(banned not in swift_src, f"HardwareInput.swift does not reference unported Stage 3/4 symbol {banned}")
 
 
@@ -363,7 +369,11 @@ def test_static_contracts():
                  "madeira_overlay_mfc_sysx64", "madeira_overlay_openal", "MADEIRA_AUDIO_MIX",
                  "MADEIRA_CFG_LOSSY_ENV", "MADEIRA_FLIGHT_GPU", "MADEIRA_VDCFG_PATH"):
         check(feat in wpb_m, f"WineProcessBridge.m includes Stage 2 backend feature {feat}")
-    for banned in ("WCPStore", "madeira_wcp_stack", "ObeliskLinux"):
+    check("enum WCPStore" in (APP / "WCPStore.swift").read_text() and "WCPStore" not in wpb_h,
+          "WCP importer exists and is independent of the native bridge header")
+    check(wpb_m.count("madeira_wcp_stack(") == 3 and "madeira_wcp_stack" not in wpb_h,
+          "D3D11 and D3D12 use the private WCP stack resolver")
+    for banned in ("ObeliskLinux",):
         check(banned not in wpb_m and banned not in wpb_h, f"WineProcessBridge does not pull in Stage 3/4 symbol {banned}")
 
 

@@ -1371,7 +1371,7 @@ struct DeckSteamPreparationView: View {
                                 clearLaunchAlerts(); launch.retry()
                             }.buttonStyle(DeckButtonStyle(primary: true))
                         }
-                        ShareLink(item: LogStore.shared.logURL) { Label("Share log", systemImage: "square.and.arrow.up") }
+                        PrivateLogShare()
                             .buttonStyle(DeckButtonStyle())
                         if library.current != nil {
                             Button("Show game view") { launch.showSession(request: actionRequest) }
@@ -1398,7 +1398,7 @@ struct DeckSteamPreparationView: View {
                         if launch.slow {
                             Button("Show game view") { launch.showSession(request: actionRequest) }.buttonStyle(DeckButtonStyle())
                         }
-                        ShareLink(item: LogStore.shared.logURL) { Label("Share log", systemImage: "square.and.arrow.up") }
+                        PrivateLogShare()
                             .buttonStyle(DeckButtonStyle())
                         Button("Cancel") {
                             if library.current != nil {

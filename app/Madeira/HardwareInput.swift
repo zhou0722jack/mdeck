@@ -847,7 +847,7 @@ final class HardwareInput: ObservableObject {
     static let lockRetryEnabled = lockEnabled && flag("MADEIRA_LOCK_RETRY", defaultOn: true)
     /// MADEIRA_WHEEL_FLUSH=0: a scroll step smaller than one notch is not rounded up to a notch.
     static let wheelFlushEnabled = flag("MADEIRA_WHEEL_FLUSH", defaultOn: true)
-    /// MADEIRA_LOCK_BUTTON=0: no "Mouse lock" row in the Session panel and no "Mouse unlocked" pop-up.
+    /// MADEIRA_LOCK_BUTTON=0: no L("Mouse lock") row in the Session panel and no "Mouse unlocked" pop-up.
     static let lockButtonEnabled = lockEnabled && flag("MADEIRA_LOCK_BUTTON", defaultOn: true)
     /// MADEIRA_POINTER_LOCK_NOTICE=0: no notice when iPadOS refuses the pointer lock (see `LockRefusedNotice`).
     static let lockNoticeEnabled = lockEnabled && flag("MADEIRA_POINTER_LOCK_NOTICE", defaultOn: true)
@@ -1474,7 +1474,7 @@ final class HardwareInput: ObservableObject {
             // Post the modifier BEFORE the other key, even though Windows VK
             // sort order places e.g. A before LWIN.
             let wanted = keysPosted.down.union(deferredCommands.intersection(keys.wanted(focused: keyboardFocused)))
-            for command in keysPosted.update(wanted).down { SessionInput.key(command, 1) }
+            for command in keysPosted.update(wanted).down { SessionInput.key(postedKey(command), 1) }
             deferredCommands.removeAll()
         }
         if pressed, keyboardFocused, Self.pointerLockAvailable,
@@ -1490,9 +1490,15 @@ final class HardwareInput: ObservableObject {
 
     private func syncKeys() {
         let edges = keysPosted.update(keys.wanted(focused: keyboardFocused).subtracting(deferredCommands))
-        for vk in edges.up { SessionInput.key(vk, 0) }
-        for vk in edges.down { SessionInput.key(vk, 1) }
+        for vk in edges.up { SessionInput.key(postedKey(vk), 0) }
+        for vk in edges.down { SessionInput.key(postedKey(vk), 1) }
         if lookSession && edges.down.contains(0x1b) { refreshFocus("CS2 Esc") }
+    }
+
+    /// Command as Control on the Wine desktop, when the setting says so (DesktopKeys). The same mapping
+    /// posts a key's press and its release, so a held Command is never left down as Windows' key.
+    private func postedKey(_ vk: Int32) -> Int32 {
+        DesktopKeys.postedKey(vk, commandIsControl: InputSettings.shared.commandIsControl && LibraryModel.shared.activeEntry?.desktop == true)
     }
 
     /// Read only in response to an explicit paste gesture, never on a timer.
@@ -2391,7 +2397,7 @@ final class HardwareInput: ObservableObject {
 
     // MARK: - pointer lock
 
-    /// "Lock again": the lock we want already stands in `pointerLocked`; iPadOS dropped it.
+    /// L("Lock again"): the lock we want already stands in `pointerLocked`; iPadOS dropped it.
     func relockMouse() {
         guard mouseConnected, pointerLocked else { return }
         if baseFocused { PointerLock.relockNow() } else { relockPending = true }
@@ -2708,9 +2714,8 @@ enum PointerLock {
 
 extension LockRefusedNotice {
     /// Shown on the game (LibraryHUD) and in the developer layout's pointer row.
-    /// Stage 4 UI migration will wrap this in L(...) once Localizable.xcstrings adds the key.
     static var text: String {
-        "Mouse leaving the game? In iPad Settings > Multitasking & Gestures, choose Full Screen Apps."
+        L("Mouse leaving the game? In iPad Settings > Multitasking & Gestures, choose Full Screen Apps.")
     }
 }
 
@@ -2733,7 +2738,7 @@ private enum LegacyPointerLock {
     }
 
     private static func keyWindow() -> UIWindow? {
-        UIApplication.shared.connectedScenes
+        UIApplication.shared.phoneScenes
             .compactMap { $0 as? UIWindowScene }
             .flatMap { $0.windows }
             .first { $0.isKeyWindow }
@@ -3161,6 +3166,9 @@ struct HardwareInputSettings: View {
                         if HardwareInput.pointerLockAvailable { lockButton }
                     }
                 }
+                if open {
+                    Toggle("Command works as Control", isOn: $input.commandIsControl)
+                }
                 if open && pad.controllerConnected {
                     Toggle(isOn: $input.padRightStickMouse) {
                         Label("Right stick controls mouse", systemImage: "gamecontroller")
@@ -3233,16 +3241,16 @@ struct MouseLockRow: View {
     var body: some View {
         if HardwareInput.lockButtonEnabled && HardwareInput.pointerLockAvailable && hw.mouseConnected && hw.mousePath == .gcmouse && hw.pointerLocked {
             HStack {
-                Text("Mouse lock")
+                Text(L("Mouse lock"))
                 if hw.lockDropped {
-                    Text("Lost").font(.caption).foregroundColor(.red)
+                    Text(L("Lost")).font(.caption).foregroundColor(.red)
                         .padding(.horizontal, 8).padding(.vertical, 2)
                         .background(Color.red.opacity(0.15), in: Capsule())
                 } else if hw.pointerLocked {
                     Text(L("On")).font(.caption).foregroundColor(.secondary)
                 }
                 Spacer()
-                Button("Lock again") {
+                Button(L("Lock again")) {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     HardwareInput.shared.relockMouse()
                 }
@@ -3262,7 +3270,7 @@ struct MouseLockToast: View {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 HardwareInput.shared.relockMouse()
             } label: {
-                Label("Mouse unlocked · Tap to lock", systemImage: "computermouse")
+                Label(L("Mouse unlocked · Tap to lock"), systemImage: "computermouse")
                     .font(.callout)
                     .padding(.horizontal, 16).padding(.vertical, 10)
                     .background(.regularMaterial, in: Capsule())

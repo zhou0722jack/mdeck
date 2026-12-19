@@ -356,13 +356,17 @@ struct EpicInstalledGame: Codable, Sendable {
 
     /// Deletes the game's files and its library entry (its per-game settings).
     func uninstall(_ app: String) {
-        guard let record = installed[app] else { return }
+        _ = beginUninstall(app)
+    }
+
+    func beginUninstall(_ app: String) -> Task<Bool, Never>? {
+        guard let record = installed[app] else { return nil }
         guard !inSession, !storageBusy, GameMover.shared.moving == nil, !EpicCloud.shared.isBusy else {
             error = L("Wait for downloads and cloud operations to finish.")
-            return
+            return nil
         }
         removing = true
-        Task {
+        return Task {
             defer { removing = false; pump() }
             do {
                 guard record.folder.hasPrefix(Self.installRoot + "/") || record.folder.hasPrefix("Games/") ||
@@ -380,9 +384,11 @@ struct EpicInstalledGame: Codable, Sendable {
                 catch { installed[app] = record; throw error }
                 LibraryModel.shared.removeEpic(appName: app)
                 EpicLog.event("[epic-download] uninstalled id=\(app)")
+                return true
             } catch {
                 self.error = error.localizedDescription
                 LogStore.shared.log("[epic-download] uninstall failed: \(error.localizedDescription)", level: .error)
+                return false
             }
         }
     }

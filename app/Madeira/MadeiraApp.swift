@@ -74,6 +74,10 @@ struct MadeiraApp: App {
             return
         }
         madeira_config_ready()
+        KillList.apply()
+        TestDefaults.apply()
+        TestDefaults.logFixes()
+        ObeliskLinuxSession.removeGameArguments()
         // Request attachment immediately, alongside startup initialization and
         // the movie. Do not wait for a scene, component downloads or a Play tap.
         AppEntryJIT.shared.requestAtAppEntry()
@@ -111,7 +115,13 @@ struct MadeiraApp: App {
                 .background(InteractionFrameRateInstaller())   // touch frame-rate request (New library grid)
                 .modifier(ClaimGamepadEvents())
                 .onAppear {
+                    let device = UIDevice.current
+                    LogRuns.device = "\(device.model) \(device.systemName) \(device.systemVersion)"
                     ExternalDrives.shared.mountAll()
+                    SharedConfigs.refresh()
+                    RemoteRecs.refresh()
+                    RemoteRunStatus.refresh()
+                    KillList.refresh()
                     GamepadInput.shared.start()
                     HardwareInput.shared.start()
                     JITNetworkShortcut.shared.restoreLeftover()   // also starts its network path monitor
@@ -138,5 +148,13 @@ struct MadeiraApp: App {
                 }
             }
         }
+    }
+}
+
+extension UIApplication {
+    /// The phone's own scenes: an external-display scene is not a place for
+    /// the controls, banners or overlays that look for "the" scene.
+    var phoneScenes: [UIScene] {
+        connectedScenes.filter { $0.session.role != .windowExternalDisplayNonInteractive }
     }
 }

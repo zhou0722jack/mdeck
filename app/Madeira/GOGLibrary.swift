@@ -393,13 +393,17 @@ struct GOGInstalledGame: Codable, Sendable {
 
     /// Deletes the game's files and its library entry (its per-game settings).
     func uninstall(_ id: String) {
-        guard let record = installed[id] else { return }
+        _ = beginUninstall(id)
+    }
+
+    func beginUninstall(_ id: String) -> Task<Bool, Never>? {
+        guard let record = installed[id] else { return nil }
         guard !inSession, !storageBusy, GameMover.shared.moving == nil else {
             error = L("Wait for downloads and cloud operations to finish.")
-            return
+            return nil
         }
         removing = true
-        Task {
+        return Task {
             defer { removing = false; pump() }
             do {
                 guard record.folder.hasPrefix(Self.installRoot + "/") || record.folder.hasPrefix("Games/") ||
@@ -417,9 +421,11 @@ struct GOGInstalledGame: Codable, Sendable {
                 catch { installed[id] = record; throw error }
                 LibraryModel.shared.removeGOG(productID: id)
                 GOGLog.event("[gog-download] uninstalled id=\(id)")
+                return true
             } catch {
                 self.error = error.localizedDescription
                 LogStore.shared.log("[gog-download] uninstall failed: \(error.localizedDescription)", level: .error)
+                return false
             }
         }
     }

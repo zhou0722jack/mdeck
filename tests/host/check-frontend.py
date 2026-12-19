@@ -76,6 +76,11 @@ def block(text, header):
 
 swift = r'''
 import Foundation
+enum ObeliskLinuxSession { static let gameUnavailable: String? = nil; static let bundled = true }
+enum TestDefaults {
+    static func applyForGame(exe: String, steamAppID: Int?) {}
+    static func logFixesForGame(_ pairs: [String: String]) {}
+}
 func L(_ text: String) -> String { text }   // Library.swift's lookup; English here
 func LF(_ text: String, _ args: CVarArg...) -> String { String(format: text, arguments: args) }
 #if canImport(CoreGraphics)
@@ -94,6 +99,7 @@ final class PassthroughSubject<Output, Failure: Error> {
     func sink(receiveValue: @escaping (Output) -> Void) -> AnyCancellable { receivers.append(receiveValue); return AnyCancellable() }
 }
 #endif
+enum GraphicsPresets { static func atLaunch(entry: LibraryEntry) {} }
 enum MadeiraConfig {
     static var values: [String: String] = [:]   // stands in for madeira.cfg
     static var flags: [String: Bool] = [:]
@@ -706,7 +712,7 @@ check('Picker("Aspect & scaling"' in detail and 'entry.display = $0' in detail, 
 # starts, its launch arguments, a Home Screen link, its executable. A block gated off
 # for the Desktop must be one of those and hold no other control.
 form_body = detail[:detail.index('.navigationTitle(isSteamGlobal ?')]
-desktop_out = ('Section("Library details")', 'Picker("Start"', 'TextField("Launch arguments"',
+desktop_out = ('NavigationLink("Mods")', 'Section("Library details")', 'Picker("Start"', 'TextField("Launch arguments"',
                'Text("Home Screen")', 'Section("Executable")')
 desktop_controls = {'Picker("Start"', 'Toggle("Start Windows services first"'}
 hidden = []

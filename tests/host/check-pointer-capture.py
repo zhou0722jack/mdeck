@@ -33,6 +33,7 @@ enum InputSettings {
 enum MetalBackedView { static var cursor = CGPoint(x: 50, y: 50) }
 var pointerPackets: [UInt32] = []
 var cursorMoves = 0
+enum SessionInput { static let pointer = winios_pointer }
 func winios_pointer(_ x: Int32, _ y: Int32, _ flags: UInt32, _ data: UInt32) {
     pointerPackets.append(flags)
 }

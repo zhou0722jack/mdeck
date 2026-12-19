@@ -18,12 +18,18 @@ struct ConfigOption: Identifiable {
     let note: String
     let choices: [Choice]
     let sources: [String]
+    /// (test-defaults) the value this switch starts at in an internal test build (MadeiraTestBuild = 1); "" = none.
+    /// TestDefaults.swift. A config line always wins.
+    let testDefault: String
+    /// (test-defaults, job L change) for a trace: the games it starts ON for in a test build ("exe:re9.exe steam:311210");
+    /// "" = global.
+    let testGames: String
     var id: String { key }
     var displayTitle: String { title.isEmpty ? key : title }
 
     init(key: String, title: String, kind: Kind, defaultValue: String, category: String, note: String,
-         choices: [(String, String)], sources: [String]) {
-        self.key = key; self.title = title; self.kind = kind; self.defaultValue = defaultValue
+         choices: [(String, String)], sources: [String], testDefault: String = "", testGames: String = "") {
+        self.key = key; self.title = title; self.kind = kind; self.defaultValue = defaultValue; self.testDefault = testDefault; self.testGames = testGames
         self.category = category; self.note = note; self.sources = sources
         self.choices = choices.map { Choice(value: $0.0, label: $0.1) }
     }

@@ -138,6 +138,10 @@ struct SettingsPageView: View {
     @ConfigStorage(TouchControlStyle.key) private var controlStyle = "glass"
     @State private var developerUI = !FrontendChoice.preferNew
     @State private var restartNotice = false
+    @State private var steamStatus = SteamOnlineStatus.current
+    @State private var freeApp = ""
+    @State private var addingFreeApp = false
+    @State private var freeResult = ""
 
     var body: some View {
         Form { content.listRowBackground(DeckAppearance.shared.palette().surface) }
@@ -156,6 +160,7 @@ struct SettingsPageView: View {
                 case .gogSignIn: GOGSignInView()
                 case .epicSignIn: EpicSignInView()
                 case .eaSignIn: EASignInView()
+                case .storageDelete: StorageConfirmSheet()
                 case .dock: MadeiraDockView(start: startDock)
                 }
             }
@@ -165,7 +170,27 @@ struct SettingsPageView: View {
         switch page {
         case .steam:
             if SteamOwnedLibrary.enabled {
-                Section("下载") { SteamCDNSettingsRows() }
+                Section("下载") {
+                    SteamCDNSettingsRows()
+                    if BatchUninstall.enabled { NavigationLink("批量卸载 Steam 游戏") { SteamBatchRemoval() } }
+                }
+                Section("Steam 账户") {
+                    Picker("Dock 在线状态", selection: $steamStatus) {
+                        ForEach(SteamOnlineStatus.allCases) { Text($0.title).tag($0) }
+                    }.onChange(of: steamStatus) { _, value in SteamOnlineStatus.current = value }
+                    Button("管理 Steam 账户") { sheet = .steamSignIn }
+                    TextField("免费游戏的 Steam 应用 ID 或商店链接", text: $freeApp)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    Button("添加免费游戏") {
+                        addingFreeApp = true
+                        let id = freeApp
+                        Task {
+                            freeResult = await SteamOwnedLibrary.shared.addFreeGame(id)
+                            addingFreeApp = false
+                        }
+                    }.disabled(addingFreeApp || SteamOwnedLibrary.freeGameAppID(freeApp) == nil)
+                    if !freeResult.isEmpty { Text(freeResult) }
+                }
             }
             Section {
                 NavigationLink("Steam game settings") {
@@ -177,6 +202,7 @@ struct SettingsPageView: View {
         case .epic: EpicSettingsSection(open: { sheet = $0 })
         case .ea: EASettingsSection(open: { sheet = $0 })
         case .runtimes:
+            if GameJoltLibrary.enabled { GameJoltSettingsSection() }
             WineMonoSettingsSection()
             ObeliskLinuxSettingsSection()
             if VCRedistModel.enabled { VCRedistSettingsSection() }
@@ -188,7 +214,18 @@ struct SettingsPageView: View {
         case .jit: JITSettingsSection(inlineNavigation: true)
         case .signing: SigningSettingsSection()
         case .saves: SavesSection()
-        case .drives: ExternalDrivesSection()
+        case .drives:
+            ExternalDrivesSection()
+            BatchMoveSection().batchMoveDialogs()
+            BulkGameActionsSection()
+            if StorageUsage.enabled {
+                Section {
+                    NavigationLink("管理存储空间") {
+                        Form { StorageSection(open: { sheet = $0 }) }.modifier(DeckFormSkin())
+                            .navigationTitle("管理存储空间")
+                    }
+                }
+            }
         case .appearance: appearance
         case .advanced:
             Section {

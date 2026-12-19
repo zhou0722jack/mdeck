@@ -161,7 +161,7 @@ enum LibraryGridStore: String, CaseIterable {
 
     static var shown: Bool {
         let library = SteamOwnedLibrary.enabled, account = SteamOwnedLibrary.shared
-        let owned = library ? account.owned : []
+        let owned = library ? account.listed : []
         let total = items(installed: SteamGamesModel.shared.games, owned: owned, search: "").count
         return SteamGamesRules.showsSection(dock: true, library: library,
                                             signedIn: library && account.signedIn, count: total)
@@ -169,7 +169,7 @@ enum LibraryGridStore: String, CaseIterable {
 
     static var hasInstalled: Bool {
         let library = SteamOwnedLibrary.enabled, account = SteamOwnedLibrary.shared
-        let owned = library ? account.owned : []
+        let owned = library ? account.listed : []
         let all = items(installed: SteamGamesModel.shared.games, owned: owned, search: "")
         let groups = SteamGamesRules.groups(all, downloading: Set(account.downloads.keys))
         return !groups.installed.isEmpty || !groups.downloading.isEmpty
@@ -276,7 +276,7 @@ struct LibraryGridPageModel: Equatable {
         guard LibraryGridSteamItems.shown else { return }
         let account = SteamOwnedLibrary.shared, model = SteamGamesModel.shared
         let libraryEnabled = SteamOwnedLibrary.enabled
-        let owned = libraryEnabled ? account.owned : []
+        let owned = libraryEnabled ? account.listed : []
         let signedIn = libraryEnabled && account.signedIn
         let items = LibraryGridSteamItems.items(installed: model.games, owned: owned, search: inputs.search)
         let groups = SteamGamesRules.groups(items, downloading: Set(account.downloads.keys))
@@ -345,7 +345,7 @@ struct LibraryGridPageModel: Equatable {
         if LibraryGridSteamItems.shown {
             let enabled = SteamOwnedLibrary.enabled
             let downloading = Set(account.downloads.keys)
-            for item in LibraryGridSteamItems.items(installed: SteamGamesModel.shared.games, owned: enabled ? account.owned : [], search: query) {
+            for item in LibraryGridSteamItems.items(installed: SteamGamesModel.shared.games, owned: enabled ? account.listed : [], search: query) {
                 let installed = item.installed != nil || downloading.contains(item.id)
                 guard installed || (enabled && account.signedIn) else { continue }
                 let recorded = steamEntries[item.id]

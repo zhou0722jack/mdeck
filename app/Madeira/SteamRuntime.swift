@@ -28,6 +28,11 @@ enum SteamRuntimeFiles {
                 sha256: "1369615c795b60de822876b4dc4042186cf58d0dc8f63ea1371167f667e16925")
     ]
     static let clientSHA256 = "71b391fe9f3e2006cbc81a5c75eef3eb4186012deabfdb2c8b7e8d4850ecf640"
+    /// (keep-nov-client) Client builds Dock supports and Madeira keeps from self-updating
+    /// (steam-pin-client, steam-pin-cfg; no reseed offered): the January build Madeira installs,
+    /// and the Nov 13 2026 build (Dock adapter 202611, madeira-dock/docs/CLIENT_LAYOUTS.md).
+    static let keptClientSHA256: Set<String> = [clientSHA256,
+        "669fa08e259277fbf5a1dfe15ce88afe734e89151194304b44d92f418dcc985b"]
     static let relativeRoot = "Program Files (x86)/Steam"
     static let windowsRoot = "C:\\Program Files (x86)\\Steam"
 
@@ -151,6 +156,40 @@ enum SteamRuntimeFiles {
         try need(cursor == end)
     }
 
+    /// (steam-pin-client) Whether the file at `path` is exactly one of the kept client builds (keep-nov-client).
+    static func isPinnedClient(atPath path: String) -> Bool {
+        #if canImport(CryptoKit)
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe) else { return false }
+        return keptClientSHA256.contains(SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined())
+        #else
+        return false
+        #endif
+    }
+
+    /// (steam-pin-cfg) Valve's bootstrapper reads steam.cfg in the Steam folder on EVERY start of
+    /// steam.exe, however it was started (generated bat, Desktop, Start menu). While steamclient64.dll
+    /// is exactly the pinned build, `BootStrapperInhibitAll=Enable` stops it moving the client to a
+    /// newer build Dock refuses (code 30). Only a steam.cfg Madeira wrote itself is ever removed.
+    static let pinCfgText = "BootStrapperInhibitAll=Enable\nBootStrapperForceSelfUpdate=False\n"
+    static func syncPinCfg(prefix: String, enabled: Bool, log: (String) -> Void) {
+        let fm = FileManager.default
+        for dir in ["\(prefix)/drive_c/Program Files (x86)/Steam", "\(prefix)/drive_c/Program Files/Steam"] {
+            let cfg = "\(dir)/steam.cfg"
+            let mine = (try? String(contentsOfFile: cfg, encoding: .utf8)) == pinCfgText
+            guard fm.fileExists(atPath: "\(dir)/steamclient64.dll") else { continue }
+            if enabled && isPinnedClient(atPath: "\(dir)/steamclient64.dll") {
+                if !fm.fileExists(atPath: cfg) {
+                    do { try pinCfgText.write(toFile: cfg, atomically: true, encoding: .utf8)
+                         log("[steam-pin-cfg] wrote steam.cfg: the pinned Steam client is kept, whichever way steam.exe is started") }
+                    catch { log("[steam-pin-cfg] could not write steam.cfg: \(error.localizedDescription)") }
+                }
+            } else if mine {
+                try? fm.removeItem(atPath: cfg)
+                log("[steam-pin-cfg] removed Madeira's steam.cfg (switch off, or the client is not the pinned build)")
+            }
+        }
+    }
+
     /// The registry value or file that stopped the last setup, for the log.
     nonisolated(unsafe) static var lastConflict: String?
 
@@ -226,8 +265,65 @@ actor SteamRuntimeInstaller {
     static let shared = SteamRuntimeInstaller()
     private var busy = false
 
+    // (dock-client-reseed) Opt-in repair for a prefix whose Steam client is not the pinned build
+    // (Dock refuses it: code 30, "does not support this Steam client build"). The client's own
+    // files move to a ".madeira-client-bak-<time>" folder beside steamapps (nothing is deleted;
+    // steamapps, userdata, config and ssfn* files stay where they are), then prepare() downloads
+    // and verifies the pinned build as for a fresh prefix. Never runs by itself: the player taps
+    // a button that only shows with env.MADEIRA_DOCK_CLIENT_RESEED = 1.
+    /// Everything else in the Steam folder is the client and moves; these stay.
+    static func reseedKeeps(_ name: String) -> Bool {
+        let n = name.lowercased()
+        return ["steamapps", "userdata", "config", "logs", "dumps"].contains(n) || n.hasPrefix("ssfn")
+            || n.hasPrefix(".madeira-client-bak-") || n.hasPrefix(".dock-")
+    }
+    func reseed(prefix: URL, progress: @Sendable (String) async -> Void) async throws {
+        guard !busy, !reseeding, wine_process_is_running() == 0, wineserver_is_running() == 0 else {
+            throw SteamRuntimeFiles.Failure.activeSession
+        }
+        reseeding = true; defer { reseeding = false }
+        let fm = FileManager.default
+        let root = prefix.appendingPathComponent("drive_c").appendingPathComponent(SteamRuntimeFiles.relativeRoot)
+        guard root.standardizedFileURL.path == root.resolvingSymlinksInPath().standardizedFileURL.path,
+              fm.fileExists(atPath: root.appendingPathComponent("steamclient64.dll").path),
+              !SteamRuntimeFiles.isPinnedClient(atPath: root.appendingPathComponent("steamclient64.dll").path) else {
+            SteamRuntimeFiles.lastConflict = "no client to replace"
+            throw SteamRuntimeFiles.Failure.conflict
+        }
+        let backup = root.appendingPathComponent(".madeira-client-bak-\(Int(Date().timeIntervalSince1970))")
+        await progress("Setting the old Steam client aside…")
+        try fm.createDirectory(at: backup, withIntermediateDirectories: true)
+        var moved: [String] = []
+        do {
+            for name in try fm.contentsOfDirectory(atPath: root.path) where !Self.reseedKeeps(name) {
+                try fm.moveItem(at: root.appendingPathComponent(name), to: backup.appendingPathComponent(name))
+                moved.append(name)
+            }
+            try await prepareFiles(prefix: prefix, progress: progress)
+        } catch {
+            // Restore the old client: anything prepare() already wrote under a moved name is
+            // removed first. The backup folder is deleted only when every item is back.
+            var allBack = true
+            for name in moved {
+                let target = root.appendingPathComponent(name), saved = backup.appendingPathComponent(name)
+                if fm.fileExists(atPath: target.path) { try? fm.removeItem(at: target) }
+                do { try fm.moveItem(at: saved, to: target) } catch { allBack = false }
+            }
+            if allBack { try? fm.removeItem(at: backup) }
+            else { SteamLog.event("[dock-client-reseed] some old files could not be put back; they stay in \(backup.lastPathComponent)") }
+            throw error
+        }
+    }
+
     // Runs before any Wine session in this app run; no Wine/JIT run.
+    private var reseeding = false
+    /// (dock-client-reseed) A reseed holds the installer: a second prepare() cannot interleave at its awaits.
     func prepare(prefix: URL, progress: @Sendable (String) async -> Void) async throws {
+        guard !reseeding else { throw SteamRuntimeFiles.Failure.activeSession }
+        try await prepareFiles(prefix: prefix, progress: progress)
+    }
+
+    private func prepareFiles(prefix: URL, progress: @Sendable (String) async -> Void) async throws {
         guard !busy, wine_process_is_running() == 0, wineserver_is_running() == 0 else {
             throw SteamRuntimeFiles.Failure.activeSession
         }

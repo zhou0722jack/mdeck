@@ -68,20 +68,21 @@ enum ClaudeHelp {
         if let entry {
             let name = safeName(entry.title) + " - game cfg and settings.txt"
             let file = folder.appendingPathComponent(name)
-            if (try? gameText(entry).write(to: file, atomically: true, encoding: .utf8)) != nil { out.append(file) }
+            if (try? PrivacyScrub.text(gameText(entry)).write(to: file, atomically: true, encoding: .utf8)) != nil { out.append(file) }
         }
         // Chats take .txt files more readily than .cfg ones.
         let cfgCopy = folder.appendingPathComponent("madeira.cfg.txt")
         let text = SettingsFile.shared.text("global")
-        if (try? ("# Documents/madeira.cfg (global settings)\n" + text).write(to: cfgCopy, atomically: true, encoding: .utf8)) != nil {
+        if (try? ("# Documents/madeira.cfg (global settings)\n" + PrivacyScrub.text(text)).write(to: cfgCopy, atomically: true, encoding: .utf8)) != nil {
             out.append(cfgCopy)
         }
-        // The logs are shared where they are: they can be tens of MB.
+        // Always share a scrubbed snapshot. A failed export must never fall back to the raw log.
         // The last log with a game in it, then this run's log (a session may be
         // running or just ended). madeira-log.prev.txt is often a run with no game.
         for log in [LogSummary.fileName, LogSummary.gameLogName, "madeira-log.txt"] {
             let url = docs.appendingPathComponent(log)
-            if fm.fileExists(atPath: url.path) { out.append(url) }
+            let copy = folder.appendingPathComponent(log)
+            if fm.isReadableFile(atPath: url.path), (try? PrivacyScrub.copy(from: url, to: copy)) != nil { out.append(copy) }
         }
         LogStore.shared.log("[claude-help] share: \(out.map(\.lastPathComponent).joined(separator: ", "))")
         return out

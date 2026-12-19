@@ -190,7 +190,9 @@ final class EAMeter: @unchecked Sendable {
     }
 
     func set(_ change: (inout EADownloadProgress) -> Void) {
-        lock.lock(); change(&progress); let copy = progress; lock.unlock()
+        // A new phase resets doneBytes: the speed samples of the old one (a verification
+        // up to tens of GB) made `doneBytes - first.1` underflow and trap in add (29 Nov 2026).
+        lock.lock(); change(&progress); samples.removeAll(); let copy = progress; lock.unlock()
         publish(copy)
     }
 
@@ -376,6 +378,8 @@ final class EADownloader: @unchecked Sendable {
     }
 
     /// Whether the file on disk has the entry's size and CRC-32.
+    /// Each read is drained in its own autorelease pool: the
+    /// reads are autoreleased and a repair checks the whole game without suspending.
     static func matches(_ url: URL, _ entry: EAZipEntry, progress: (Int) -> Void = { _ in }) throws -> Bool {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
         defer { try? handle.close() }

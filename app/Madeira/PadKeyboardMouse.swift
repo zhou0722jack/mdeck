@@ -204,6 +204,10 @@ final class PadKeyboardMouse {
             SessionInput.pointer(0, 0, down ? 0x0002 : 0x0004, 0)   // LEFTDOWN / LEFTUP
         case .mouseRight:
             SessionInput.pointer(0, 0, down ? 0x0008 : 0x0010, 0)   // RIGHTDOWN / RIGHTUP
+        case .mouseMiddle:
+            SessionInput.pointer(0, 0, down ? 0x0020 : 0x0040, 0)
+        case .scrollUp, .scrollDown:
+            if down { SessionInput.pointer(0, 0, 0x0800, action == .scrollUp ? 120 : UInt32(bitPattern: -120)) }
         case .keyboardToggle:
             if down { DispatchQueue.main.async { MetalBackedView.toggleKeyboard() } }
         case .none, .joystickWASD, .joystickArrows, .pad:

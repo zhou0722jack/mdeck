@@ -360,10 +360,24 @@ enum SaveBackup {
             let parts = e.name.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
             guard parts.count >= 3, parts[0].lowercased() == "users",
                   !parts.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else { continue }
-            guard !e.name.contains("\0"), destinations.insert(e.name.lowercased()).inserted else {
+            guard !e.name.contains("\0"), !e.name.contains("\\"), destinations.insert(e.name.lowercased()).inserted else {
                 throw LibraryError.message(LF("Broken zip entry %@.", e.name))
             }
-            let dst = parts.reduce(drive) { $0.appendingPathComponent($1) }
+            var dst = drive
+            for (index, component) in parts.enumerated() {
+                dst.appendPathComponent(component)
+                // Do not traverse a Wine symlink, including a dangling link. Check
+                // every destination before committing any of the staged saves.
+                var info = stat()
+                if lstat(dst.path, &info) == 0 {
+                    let expected = index == parts.count - 1 ? S_IFREG : S_IFDIR
+                    guard info.st_mode & S_IFMT == expected else {
+                        throw LibraryError.message(LF("Broken zip entry %@.", e.name))
+                    }
+                } else if errno != ENOENT {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+            }
             total += UInt64(e.size)
             guard total <= maxTotal else { throw LibraryError.message(L("The zip is too large.")) }
             let file = staging.appendingPathComponent(String(pending.count))

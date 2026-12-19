@@ -665,13 +665,17 @@ final class ItchTransfer: NSObject, URLSessionDownloadDelegate, @unchecked Senda
 
     /// Deletes the game's files and its library entry (its per-game settings).
     func uninstall(_ id: Int) {
-        guard let record = installed[id] else { return }
+        _ = beginUninstall(id)
+    }
+
+    func beginUninstall(_ id: Int) -> Task<Bool, Never>? {
+        guard let record = installed[id] else { return nil }
         guard !inSession, !storageBusy, GameMover.shared.moving == nil else {
             error = L("Wait for downloads and cloud operations to finish.")
-            return
+            return nil
         }
         removing = true
-        Task {
+        return Task {
             defer { removing = false; pump() }
             do {
                 let folder = try StoreFiles.url(record.folder)
@@ -687,9 +691,11 @@ final class ItchTransfer: NSObject, URLSessionDownloadDelegate, @unchecked Senda
                 catch { installed[id] = record; throw error }
                 LibraryModel.shared.removeItch(gameID: id)
                 ItchLog.event("[itch-download] uninstalled id=\(id)")
+                return true
             } catch {
                 self.error = error.localizedDescription
                 LogStore.shared.log("[itch-download] uninstall failed: \(error.localizedDescription)", level: .error)
+                return false
             }
         }
     }

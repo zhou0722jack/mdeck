@@ -178,7 +178,7 @@ final class GestureZoneView: UIView {
     private func release(_ f: Finger) {
         if zone.kind == .stick {
             if zone.stick.isPad { GamepadInput.shared.touch(owner: f.owner, control: zone.id, value: nil) }
-            if let q = zone.stick.stickKeys { for vk in PadKeyboardMouse.sectorKeys(f.stickDir, q) { winios_post_key(vk, 0) } }
+            if let q = zone.stick.stickKeys { for vk in PadKeyboardMouse.sectorKeys(f.stickDir, q) { SessionInput.key(vk, 0) } }
         }
     }
 
@@ -194,8 +194,8 @@ final class GestureZoneView: UIView {
             let next = PadKeyboardMouse.sector(min(1, x), min(1, y))
             guard next != f.stickDir else { return }
             let old = Set(PadKeyboardMouse.sectorKeys(f.stickDir, q)), new = Set(PadKeyboardMouse.sectorKeys(next, q))
-            for vk in old.subtracting(new) { winios_post_key(vk, 0) }
-            for vk in new.subtracting(old) { winios_post_key(vk, 1) }
+            for vk in old.subtracting(new) { SessionInput.key(vk, 0) }
+            for vk in new.subtracting(old) { SessionInput.key(vk, 1) }
             f.stickDir = next
         }
     }
@@ -248,14 +248,19 @@ final class GestureZoneView: UIView {
                 GamepadInput.shared.touch(owner: owner, control: control, value: nil)
             }
         case .key(let vk):
-            winios_post_key(vk, 1)
-            DispatchQueue.main.asyncAfter(deadline: .now() + hold) { winios_post_key(vk, 0) }
+            SessionInput.key(vk, 1)
+            DispatchQueue.main.asyncAfter(deadline: .now() + hold) { SessionInput.key(vk, 0) }
         case .mouseLeft:
-            winios_pointer(0, 0, 0x0002, 0)
-            DispatchQueue.main.asyncAfter(deadline: .now() + hold) { winios_pointer(0, 0, 0x0004, 0) }
+            SessionInput.pointer(0, 0, 0x0002, 0)
+            DispatchQueue.main.asyncAfter(deadline: .now() + hold) { SessionInput.pointer(0, 0, 0x0004, 0) }
         case .mouseRight:
-            winios_pointer(0, 0, 0x0008, 0)
-            DispatchQueue.main.asyncAfter(deadline: .now() + hold) { winios_pointer(0, 0, 0x0010, 0) }
+            SessionInput.pointer(0, 0, 0x0008, 0)
+            DispatchQueue.main.asyncAfter(deadline: .now() + hold) { SessionInput.pointer(0, 0, 0x0010, 0) }
+        case .mouseMiddle:
+            SessionInput.pointer(0, 0, 0x0020, 0)
+            DispatchQueue.main.asyncAfter(deadline: .now() + hold) { SessionInput.pointer(0, 0, 0x0040, 0) }
+        case .scrollUp, .scrollDown:
+            SessionInput.pointer(0, 0, 0x0800, action == .scrollUp ? 120 : UInt32(bitPattern: -120))
         case .keyboardToggle:
             MetalBackedView.toggleKeyboard()
         case .none, .joystickWASD, .joystickArrows:

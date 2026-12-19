@@ -128,7 +128,8 @@ struct EAInstalledGame: Codable, Sendable {
         NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.endGrace(); self?.resumeFromBackground() }
         }
-        if signedIn, owned.isEmpty { Task { await refreshLibrary(interactive: false) } }
+        // Local test build: also refreshes a cache from before the Steam flag (EAOwnedGame.steam).
+        if signedIn, owned.isEmpty || (MadeiraConfig.flag("MADEIRA_EA_STEAM_LINKED", fallback: true) && !owned.contains(where: { $0.steam == true })) { Task { await refreshLibrary(interactive: false) } }
     }
 
     private func loadCache(account: String) {
@@ -330,13 +331,17 @@ struct EAInstalledGame: Codable, Sendable {
 
     /// Deletes the game's files and records; its library entry goes with them.
     func uninstall(_ id: String) {
-        guard let record = installed[id] else { return }
+        _ = beginUninstall(id)
+    }
+
+    func beginUninstall(_ id: String) -> Task<Bool, Never>? {
+        guard let record = installed[id] else { return nil }
         guard !inSession, !storageBusy, GameMover.shared.moving == nil else {
             error = L("Wait for downloads and cloud operations to finish.")
-            return
+            return nil
         }
         removing = true
-        Task {
+        return Task {
             defer { removing = false; pump() }
             do {
                 guard record.folder.hasPrefix(Self.installRoot + "/") || record.folder.hasPrefix("Games/") ||
@@ -354,9 +359,11 @@ struct EAInstalledGame: Codable, Sendable {
                 catch { installed[id] = record; throw error }
                 LibraryModel.shared.removeEA(offerID: id)
                 EALog.event("[ea-download] uninstalled id=\(id)")
+                return true
             } catch {
                 self.error = error.localizedDescription
                 LogStore.shared.log("[ea-download] uninstall failed: \(error.localizedDescription)", level: .error)
+                return false
             }
         }
     }
@@ -535,8 +542,13 @@ struct EAInstalledGame: Codable, Sendable {
             handle(error, context: "launch token id=\(id)", report: false)
         }
         let launchID = UUID().uuidString.lowercased()
+        // Local test build: a game bought on Steam names Steam as its source (the EA app's
+        // values for it are not verified; EASteamProxyIpcPort stays 0, there is no Steam proxy).
+        // Tried on NFS Heat (29 Nov): no change, so EA stays the default; MADEIRA_EA_STEAM_SOURCE=1 turns it on.
+        let source = game(id)?.steam == true && MadeiraConfig.flag("MADEIRA_EA_STEAM_SOURCE", fallback: false) ? "STEAM" : "EA"
+        EALog.event("[ea-launch] id=\(id) entitlement-source=\(source)")
         let environment: [String: String] = [
-            "EAAuthCode": "unavailable", "EAEgsProxyIpcPort": "0", "EAEntitlementSource": "EA", "EAExternalSource": "EA", "EAFreeTrialGame": "false",
+            "EAAuthCode": "unavailable", "EAEgsProxyIpcPort": "0", "EAEntitlementSource": source, "EAExternalSource": source, "EAFreeTrialGame": "false",
             "EAGameLocale": "en_US", "EAGenericAuthToken": session.accessToken, "EALaunchCode": "unavailable", "EALaunchOwner": "EA",
             "EALaunchEAID": session.displayName, "EALaunchEnv": "production", "EALaunchOfflineMode": "false", "EALsxPort": String(EAService.port),
             "EARtPLaunchCode": String(EALSXCrypto.launchCode()), "EASecureLaunchTokenTemp": session.userID, "EASteamProxyIpcPort": "0",

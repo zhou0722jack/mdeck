@@ -4,7 +4,7 @@
 # Madeira Converter Exception: see LICENSE-EXCEPTION.md
 """Game details > Settings files (app/Madeira/GameIniFiles.swift).
 
-A game's own .ini files, added per game ("Add .ini file") from its folder and
+A game's own .ini files, added per game ("Add settings file") from its folder and
 Documents/My Games, edited section by section in the app. Saving rewrites only the
 changed values: line endings, encoding, comments and order stay. A file the game
 rewrote since it was saved here is noted when it opens.
@@ -42,8 +42,8 @@ check('case .iniFiles: return L("Settings files")' in library and
       'case .iniFiles: GameIniFilesSection(windowsPath: entry.windowsPath, gameFolder: iniGameFolder)' in library,
       'Game details has a Settings files page')
 check('[.library, .iniFiles, .advanced]' in library, 'for every game but the Desktop')
-check('Label("Add .ini file", systemImage: "plus")' in source and '.sheet(' not in source,
-      'the page offers "Add .ini file", pushed rather than a sheet that closed by itself')
+check('Label("Add settings file", systemImage: "plus")' in source and '.sheet(' not in source,
+      'the page offers "Add settings file", pushed rather than a sheet that closed by itself')
 check(sum('GameIniFiles.swift' in line for line in project.splitlines()) == 4,
       'GameIniFiles.swift is in the Xcode project (file, build file, group, sources)')
 save = source[source.index('    private func save() {'):]
@@ -54,7 +54,7 @@ check('GameIniFiles.setSavedFingerprint(' in save and 'GameIniFiles.savedFingerp
 foundation = source[:source.index('// MARK: Views')]
 check('LibraryModel' not in foundation and 'LogStore' not in foundation, 'the model part is Foundation only')
 
-check('Image(systemName: "info.circle")' in source and 'IniSettingHelp.describe(key: setting.key)' in source,
+check('Image(systemName: "info.circle")' in source and 'IniSettingHelp.info(key: setting.key, section: setting.section, value: setting.value)' in source,
       'each setting has a blue info button with its description')
 
 main_swift = r'''
@@ -91,7 +91,7 @@ GameIniFiles.add("x/B.ini", for: "C:\\Game", defaults: defaults)
 GameIniFiles.remove("x/A.ini", for: "C:\\Game", defaults: defaults)
 print("list=" + GameIniFiles.files("C:\\GAME", defaults: defaults).joined(separator: ","))
 print("help=" + [IniSettingHelp.describe(key: "uGridsToLoad") != nil, IniSettingHelp.describe(key: "iSize W")?.hasPrefix("The game's width") == true,
-                  IniSettingHelp.describe(key: "bSomethingNew") == "A switch: 1 is on, 0 is off.", IniSettingHelp.describe(key: "whatever") == nil]
+                  IniSettingHelp.info(key: "bSomethingNew").text.hasSuffix("Its value is a switch: 1 is on, 0 is off."), IniSettingHelp.describe(key: "whatever") == nil]
                   .map { "\($0)" }.joined(separator: ","))
 let drive = URL(fileURLWithPath: CommandLine.arguments[1])
 print("found=" + GameIniFiles.candidates(drive: drive, gameFolder: "Games/NV").sorted().joined(separator: ","))
@@ -105,7 +105,7 @@ if not compiler:
 else:
     with tempfile.TemporaryDirectory(prefix='madeira-ini-') as directory:
         temporary = Path(directory)
-        model = foundation.replace('import SwiftUI\n', '')
+        model = foundation.replace('import SwiftUI\n', '').replace('import UniformTypeIdentifiers\n', '')
         (temporary / 'GameIniFiles.swift').write_text(model)
         (temporary / 'main.swift').write_text(main_swift)
         (temporary / 'MadeiraConfig.swift').write_text((app / 'MadeiraConfig.swift').read_text().replace(
@@ -113,7 +113,7 @@ else:
             'URL(fileURLWithPath: CommandLine.arguments[1]).deletingLastPathComponent()'))
         binary = temporary / 'ini'
         subprocess.run([compiler, '-swift-version', '5', str(temporary / 'GameIniFiles.swift'), str(temporary / 'main.swift'),
-                        str(app / 'Localization.swift'), str(temporary / 'MadeiraConfig.swift'), '-o', str(binary)], check=True)
+                        str(app / 'Localization.swift'), str(app / 'IniSettingHelp.swift'), str(temporary / 'MadeiraConfig.swift'), '-o', str(binary)], check=True)
         drive = temporary / 'drive_c'
         (drive / 'users/steamuser/Documents/My Games/FalloutNV').mkdir(parents=True)
         (drive / 'users/steamuser/Documents/My Games/FalloutNV/Fallout.ini').write_text('a=1\n')
