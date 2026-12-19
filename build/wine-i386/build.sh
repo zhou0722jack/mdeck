@@ -98,14 +98,45 @@ echo "== ${#TARGETS[@]} i386 modules (skipped by policy: ${#SKIP[@]} names) =="
 
 # -------------------------------------------------------------------- build
 cd "$B"
+# Keep the full compiler log for diagnostics and publish aggregate progress
+# even while building prerequisites or retrying a missing target.
+progress_pid=
+stop_i386_progress() {
+    if [[ -n "$progress_pid" ]]; then
+        kill "$progress_pid" 2>/dev/null || true
+        wait "$progress_pid" 2>/dev/null || true
+        progress_pid=
+    fi
+}
+if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+    : > "$LOG"
+    python3 -u - "$LOG" "${TARGETS[@]}" <<'PROGRESS' &
+import os, sys, time
+log, *targets = sys.argv[1:]
+start = time.monotonic()
+lines = 0
+with open(log, 'rb') as stream:
+    while True:
+        while block := stream.read(65536):
+            lines += block.count(b'\n')
+        built = sum(os.path.isfile(path) for path in targets)
+        print(f"[i386] {built}/{len(targets)} target files present, {lines} build log lines, "
+              f"{time.monotonic() - start:.0f}s elapsed")
+        time.sleep(30)
+PROGRESS
+    progress_pid=$!
+    trap stop_i386_progress EXIT
+fi
 set +e
 make -k -j"$JOBS" "${TARGETS[@]}" > "$LOG" 2>&1
 set -e
 FAILED=()
 for t in "${TARGETS[@]}"; do
     [ -f "$t" ] && continue
+    echo "== Retrying i386 target $t =="
     if ! make -j1 "$t" >> "$LOG" 2>&1 || [ ! -f "$t" ]; then FAILED+=("$t"); fi
 done
+stop_i386_progress
 if [ ${#FAILED[@]} -gt 0 ]; then
     printf 'FAIL %s\n' "${FAILED[@]}"
     echo "== ${#FAILED[@]} modules failed; nothing installed (log: $LOG) =="
