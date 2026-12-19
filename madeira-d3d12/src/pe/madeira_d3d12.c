@@ -853,6 +853,10 @@ static size_t mad_eb_size(int kind, const struct wmtcmd_base *c, const void **pa
     case WMTRenderCommandDXMTTessellationMeshDrawIndexed: return sizeof(struct wmtcmd_render_dxmt_tessellation_mesh_draw_indexed);
     case WMTRenderCommandDXMTTessellationMeshDrawIndirect: return sizeof(struct wmtcmd_render_dxmt_tessellation_mesh_draw_indirect);
     case WMTRenderCommandDXMTTessellationMeshDrawIndexedIndirect: return sizeof(struct wmtcmd_render_dxmt_tessellation_mesh_draw_indexed_indirect);
+    case WMTRenderCommandDispatchThreadsPerTile: return sizeof(struct wmtcmd_render_dispatch_threads_per_tile);
+    case WMTRenderCommandExecuteCommandsInBuffer: return sizeof(struct wmtcmd_render_executecommands);
+    case WMTRenderCommandSetStencilRef: return sizeof(struct wmtcmd_render_setstencilref);
+    case WMTRenderCommandSetDepthStencilState: return sizeof(struct wmtcmd_render_setdepthstencilstate);
     default: return 0;
     }
     if (kind == MAD_EB_COMPUTE) switch (c->type) {
@@ -869,6 +873,8 @@ static size_t mad_eb_size(int kind, const struct wmtcmd_base *c, const void **pa
     }
     case WMTComputeCommandSetTexture: return sizeof(struct wmtcmd_compute_settexture);
     case WMTComputeCommandWaitForFence: case WMTComputeCommandUpdateFence: return sizeof(struct wmtcmd_compute_fence_op);
+    case WMTComputeCommandMemoryBarrier: return sizeof(struct wmtcmd_compute_memory_barrier);
+    case WMTComputeCommandExecuteCommandsInBuffer: return sizeof(struct wmtcmd_compute_executecommands);
     default: return 0;
     }
     switch (c->type) {
@@ -881,6 +887,11 @@ static size_t mad_eb_size(int kind, const struct wmtcmd_base *c, const void **pa
     case WMTBlitCommandWaitForFence: case WMTBlitCommandUpdateFence: return sizeof(struct wmtcmd_blit_fence_op);
     case WMTBlitCommandFillBuffer: return sizeof(struct wmtcmd_blit_fillbuffer);
     case WMTBlitCommandOptimizeContentsForGPUAccess: return sizeof(struct wmtcmd_blit_optimize_contents);
+    case WMTBlitCommandResolveCounters: return sizeof(struct wmtcmd_blit_resolvecounters);
+    case WMTBlitCommandCopyFromBufferToTextureWithBlitOption: return sizeof(struct wmtcmd_blit_copy_from_buffer_to_texture_withblitoption);
+    case WMTBlitCommandCopyFromTextureToBufferWithBlitOption: return sizeof(struct wmtcmd_blit_copy_from_texture_to_buffer_withblitoption);
+    case WMTBlitCommandResetCommandsInBuffer: return sizeof(struct wmtcmd_blit_resetcommands);
+    case WMTBlitCommandCopyTexture: return sizeof(struct wmtcmd_blit_copy_texture);
     default: return 0;
     }
 }
