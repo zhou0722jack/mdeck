@@ -143,7 +143,7 @@ diff --git a/FEXCore/Source/Utils/GuestCodeRead.cpp b/FEXCore/Source/Utils/Guest
 new file mode 100644
 --- /dev/null
 +++ b/FEXCore/Source/Utils/GuestCodeRead.cpp
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,77 @@
 +// SPDX-License-Identifier: MIT
 +//
 +// MADEIRA fex-code-read-safe (rev fex-code-read-safe-1): port of MetalSharp FEX patch 0150 (Avery Felts / metalsharp,
@@ -161,8 +161,14 @@ new file mode 100644
 +#endif
 +extern "C" {
 +// Positions inside Read, not functions.
++#ifdef __APPLE__
++// Bind to the literal inline assembly labels without the Mach-O C symbol prefix.
++extern const char FEXGuestCodeReadBegin[] __asm__("FEXGuestCodeReadBegin") __attribute__((visibility("hidden")));
++extern const char FEXGuestCodeReadFault[] __asm__("FEXGuestCodeReadFault") __attribute__((visibility("hidden")));
++#else
 +extern const char FEXGuestCodeReadBegin[] __attribute__((visibility("hidden")));
 +extern const char FEXGuestCodeReadFault[] __attribute__((visibility("hidden")));
++#endif
 +}
 +
 +// No stack use and x30 untouched throughout, so that HandleFault only has to move the PC.

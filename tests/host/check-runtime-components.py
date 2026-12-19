@@ -4,6 +4,7 @@ import importlib.util
 from itertools import product
 import json
 import os
+import plistlib
 from unittest.mock import patch
 from pathlib import Path
 import shutil
@@ -45,9 +46,15 @@ def pe(machine, imports=(), delayed=()):
     return bytes(data)
 
 
-def macho(platform=2):
-    return struct.pack('<8I6I', 0xfeedfacf, 0x100000c, 0, 6, 1, 24, 0, 0,
-                       0x32, 24, platform, 0, 0, 0)
+def macho(platform=2, filetype=6, dependency=None):
+    commands = struct.pack('<6I', 0x32, 24, platform, 0, 0, 0)
+    if dependency:
+        name = dependency.encode() + b'\0'
+        length = (24 + len(name) + 7) // 8 * 8
+        command = struct.pack('<6I', 0xc, length, 24, 0, 0, 0) + name
+        commands += command.ljust(length, b'\0')
+    return struct.pack('<8I', 0xfeedfacf, 0x100000c, 0, filetype, 2 if dependency else 1,
+                       len(commands), 0, 0) + commands
 
 
 def fixture(path):
@@ -110,8 +117,8 @@ class RuntimeTests(unittest.TestCase):
     def ipa(self):
         bundle = self.root / 'app/Madeira'
         runtime.bundle_manifest(bundle, self.sdk)
-        for path in ['Madeira', 'Madeira.debug.dylib', 'prefix-template.tar.gz',
-                     'i386-windows/ntdll.dll']:
+        self.write('app/Madeira/Madeira', macho(filetype=2))
+        for path in ['prefix-template.tar.gz', 'i386-windows/ntdll.dll']:
             self.write('app/Madeira/' + path, b'app fixture')
         dll = bytearray(pe(0x8664))
         struct.pack_into('<II', dll, 88 + 112 + 32, len(dll), 16)
@@ -334,12 +341,7 @@ exit 86
                                   ('@rpath/libmissing.dylib', False),
                                   ('/usr/lib/libSystem.B.dylib', True),
                                   ('@rpath/libMoltenVK.dylib', True)]:
-            name = dependency.encode() + b'\0'
-            length = (24 + len(name) + 7) // 8 * 8
-            command = struct.pack('<6I', 0xc, length, 24, 0, 0, 0) + name
-            data = bytearray(macho())
-            struct.pack_into('<II', data, 16, 2, 24 + length)
-            data += command.ljust(length, b'\0')
+            data = macho(dependency=dependency)
             if valid:
                 runtime.check_binary('gl/libOSMesa.dylib', bytes(data))
             else:
@@ -369,6 +371,52 @@ exit 86
         path.symlink_to(outside)
         with self.assertRaises(ValueError):
             runtime.stage('dock', self.sdk)
+
+    def test_executable_and_debug_library_must_agree(self):
+        mono = macho(filetype=2)
+        split = macho(filetype=2, dependency='@rpath/Madeira.debug.dylib')
+        prefix = 'Payload/Madeira.app/'
+        for name, main, lib, valid in [
+            ('monolithic', mono, None, True), ('split', split, macho(), True),
+            ('missing', split, None, False), ('stale', mono, macho(), False),
+            ('empty', split, b'', False), ('wrong type', macho(), None, False),
+            ('simulator', macho(platform=7, filetype=2), None, False),
+            ('invalid', b'bad', None, False),
+        ]:
+            with self.subTest(name=name), zipfile.ZipFile(self.root / 'app.ipa', 'w') as archive:
+                archive.writestr(prefix + 'Madeira', main)
+                if lib is not None:
+                    archive.writestr(prefix + 'Madeira.debug.dylib', lib)
+                if valid:
+                    runtime.validate_app_executable(archive, prefix)
+                else:
+                    with self.assertRaises(ValueError):
+                        runtime.validate_app_executable(archive, prefix)
+
+    @unittest.skipUnless(shutil.which('xcrun'), 'requires Apple command-line tools')
+    def test_signed_device_executable(self):
+        # Exercise the production signature and Mach-O checks on an iOS binary
+        # before the complete app and runtime libraries are built.
+        app = self.root / 'Madeira.app'
+        app.mkdir()
+        binary = app / 'Madeira'
+        (app / 'Info.plist').write_bytes(plistlib.dumps({
+            'CFBundleExecutable': 'Madeira',
+            'CFBundlePackageType': 'APPL', 'CFBundleIdentifier': 'com.mdeck.preflight',
+            'CFBundleVersion': '1', 'MinimumOSVersion': '18.0',
+        }))
+        sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
+        subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang', '-target', 'arm64-apple-ios18.0',
+                        '-isysroot', sdk, '-x', 'c', '-', '-o', str(binary)],
+                       input=b'int main(void) { return 0; }\n', check=True)
+        subprocess.run(['codesign', '--force', '--sign', '-', '--entitlements',
+                        str(ROOT / 'app/Madeira/Madeira.entitlements'), str(app)], check=True)
+        subprocess.run(['codesign', '--verify', '--strict', str(app)], check=True)
+        entitlements = subprocess.check_output(['codesign', '-d', '--entitlements', ':-', str(app)])
+        self.assertTrue(plistlib.loads(entitlements)['com.apple.security.cs.allow-jit'])
+        with zipfile.ZipFile(self.root / 'probe.zip', 'w') as archive:
+            archive.write(binary, 'Madeira')
+            runtime.validate_app_executable(archive, '')
 
     def test_optional_payload_isolation(self):
         # Identical source tree, SDK and component manifests. Only the

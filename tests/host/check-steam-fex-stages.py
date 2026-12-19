@@ -216,6 +216,26 @@ with tempfile.TemporaryDirectory(prefix='mdeck-steam-stages-') as tmp:
     assert f'all {len(all_patches)} patches verified' in r_idem.stdout
     subprocess.run(['bash', str(patch_copy / 'check-fex-patches-applied.sh'), str(work)], check=True)
 
+    # Archiving an object succeeds even if its C references and assembly labels
+    # have different names. Link the patched translation unit for the actual device.
+    if shutil.which('xcrun'):
+        guest = fex_work / 'FEXCore/Source/Utils/GuestCodeRead.cpp'
+        probe = work / 'guest-read.cpp'
+        probe.write_text('''#include <FEXCore/Utils/GuestCodeRead.h>
+int main() {
+    char value = 0;
+    uint64_t pc = 0;
+    return !FEXCore::GuestCodeRead::Read(&value, "x", 1) || value != 'x' ||
+           FEXCore::GuestCodeRead::HandleFault(&pc);
+}
+''')
+        sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
+        subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang++', '-target', 'arm64-apple-ios18.0',
+                        '-isysroot', sdk, '-std=c++20', '-O2', '-DARCHITECTURE_arm64',
+                        '-I', str(fex_work / 'FEXCore/include'), '-I', str(fex_repo / 'FEXCore/include'),
+                        str(guest), str(probe), '-o', str(work / 'guest-read')], check=True)
+        print('PASS: FEX guest read and fault labels link for arm64 iOS')
+
     # Compile and execute the real C11 ABI stress test under ASan+UBSan.
     src = work / 'probe.c'
     src.write_text(program)

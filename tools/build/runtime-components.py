@@ -106,40 +106,61 @@ def check_binary(path, data):
             if eager:
                 raise ValueError(f'{path}: CRT startup dependency must stay delayed: {sorted(eager)}')
     elif path.endswith('.dylib'):
-        if len(data) < 32 or struct.unpack_from('<II', data) != (0xfeedfacf, 0x100000c):
-            raise ValueError(f'not an arm64 Mach-O dylib: {path}')
-        ncmds, size = struct.unpack_from('<II', data, 16)
-        if struct.unpack_from('<I', data, 12)[0] != 6:
-            raise ValueError(f'not a Mach-O dynamic library: {path}')
-        if size > len(data) - 32:
-            raise ValueError(f'invalid Mach-O commands: {path}')
-        offset, ios = 32, False
-        for _ in range(ncmds):
-            if offset + 8 > 32 + size:
-                raise ValueError(f'truncated Mach-O command: {path}')
-            cmd, length = struct.unpack_from('<II', data, offset)
-            if length < 8 or offset + length > 32 + size:
-                raise ValueError(f'invalid Mach-O command: {path}')
-            if cmd in (0xc, 0x80000018, 0x8000001f, 0x80000023):
-                if length < 24:
-                    raise ValueError(f'truncated dylib dependency: {path}')
-                start = struct.unpack_from('<I', data, offset + 8)[0]
-                end = data.find(b'\0', offset + start, offset + length)
-                if start < 24 or start >= length or end < 0:
-                    raise ValueError(f'invalid dylib dependency: {path}')
-                dependency = data[offset + start:end].decode('utf-8')
-                bundled = {PurePosixPath(p).name for spec in CONTRACT.values() for p in spec['required']}
-                if not dependency.startswith(('/usr/lib/', '/System/Library/')) and not (
-                    dependency.startswith(('@rpath/', '@loader_path/')) and PurePosixPath(dependency).name in bundled
-                ):
-                    raise ValueError(f'unbundled dylib dependency {dependency}: {path}')
-            if cmd == 0x32 and length >= 24:
-                ios = struct.unpack_from('<I', data, offset + 8)[0] == 2
-            elif cmd == 0x25:  # LC_VERSION_MIN_IPHONEOS, used by older recipes
-                ios = True
-            offset += length
-        if not ios:
-            raise ValueError(f'not built for an iOS device: {path}')
+        for dependency in macho_dependencies(path, data, 6):  # MH_DYLIB
+            bundled = {PurePosixPath(p).name for spec in CONTRACT.values() for p in spec['required']}
+            if not dependency.startswith(('/usr/lib/', '/System/Library/')) and not (
+                dependency.startswith(('@rpath/', '@loader_path/')) and PurePosixPath(dependency).name in bundled
+            ):
+                raise ValueError(f'unbundled dylib dependency {dependency}: {path}')
+
+
+def macho_dependencies(path, data, filetype):
+    if len(data) < 32 or struct.unpack_from('<II', data) != (0xfeedfacf, 0x100000c):
+        raise ValueError(f'not an arm64 Mach-O image: {path}')
+    ncmds, size = struct.unpack_from('<II', data, 16)
+    if struct.unpack_from('<I', data, 12)[0] != filetype:
+        raise ValueError(f'unexpected Mach-O file type: {path}')
+    if size > len(data) - 32:
+        raise ValueError(f'invalid Mach-O commands: {path}')
+    offset, ios = 32, False
+    dependencies = []
+    for _ in range(ncmds):
+        if offset + 8 > 32 + size:
+            raise ValueError(f'truncated Mach-O command: {path}')
+        cmd, length = struct.unpack_from('<II', data, offset)
+        if length < 8 or offset + length > 32 + size:
+            raise ValueError(f'invalid Mach-O command: {path}')
+        if cmd in (0xc, 0x80000018, 0x8000001f, 0x80000023):
+            if length < 24:
+                raise ValueError(f'truncated dylib dependency: {path}')
+            start = struct.unpack_from('<I', data, offset + 8)[0]
+            end = data.find(b'\0', offset + start, offset + length)
+            if start < 24 or start >= length or end < 0:
+                raise ValueError(f'invalid dylib dependency: {path}')
+            dependency = data[offset + start:end].decode('utf-8')
+            dependencies.append(dependency)
+        if cmd == 0x32 and length >= 24:
+            ios = struct.unpack_from('<I', data, offset + 8)[0] == 2
+        elif cmd == 0x25:  # LC_VERSION_MIN_IPHONEOS, used by older recipes
+            ios = True
+        offset += length
+    if offset != 32 + size:
+        raise ValueError(f'inconsistent Mach-O command size: {path}')
+    if not ios:
+        raise ValueError(f'not built for an iOS device: {path}')
+    return dependencies
+
+
+def validate_app_executable(archive, prefix):
+    # ENABLE_DEBUG_DYLIB=NO links directly into Madeira. With a split Debug
+    # build, the launcher must have its matching library in the app bundle.
+    deps = macho_dependencies('Madeira', archive.read(prefix + 'Madeira'), 2)  # MH_EXECUTE
+    debug = 'Madeira.debug.dylib'
+    linked = any(PurePosixPath(dep).name == debug for dep in deps)
+    if linked != (prefix + debug in archive.namelist()):
+        raise ValueError('Madeira.debug.dylib does not match the executable load commands')
+    if linked:
+        macho_dependencies(debug, archive.read(prefix + debug), 6)
 
 
 def missing_imports(files):
@@ -309,8 +330,8 @@ def validate_ipa(ipa, sdk):
             raise ValueError('IPA is missing runtime components')
         for name in CONTRACT:
             validate_manifest(name, manifest['components'][name], lambda p: archive.read(prefix + p), sdk)
-        for path in ['Madeira', 'Madeira.debug.dylib', 'prefix-template.tar.gz',
-                     'i386-windows/ntdll.dll']:
+        validate_app_executable(archive, prefix)
+        for path in ['prefix-template.tar.gz', 'i386-windows/ntdll.dll']:
             if not archive.read(prefix + path):
                 raise ValueError(f'empty app resource: {path}')
         vcruntime = load_vcruntime()
