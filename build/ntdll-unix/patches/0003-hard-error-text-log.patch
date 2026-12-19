@@ -1,18 +1,14 @@
 diff --git a/dlls/ntdll/unix/system.c b/dlls/ntdll/unix/system.c
-index 282ef396..f8dedce3 100644
+index 786c5d7beda..be3cf7d3ba6 100644
 --- a/dlls/ntdll/unix/system.c
 +++ b/dlls/ntdll/unix/system.c
-@@ -4744,11 +4744,75 @@ NTSTATUS WINAPI NtDisplayString( UNICODE_STRING *string )
- /******************************************************************************
-  *              NtRaiseHardError  (NTDLL.@)
-  */
-+/* madeira: Wine has no UI for a hard error, so a program's fatal message box
-+ * (MessageBox with MB_SERVICE_NOTIFICATION reaches here as
-+ * STATUS_SERVICE_NOTIFICATION) used to vanish without its text. Log every
-+ * UNICODE_STRING parameter (params_mask bit set) as UTF-8 under
-+ * [hard-error]; for STATUS_SERVICE_NOTIFICATION parameter 0 is the text,
-+ * 1 the caption, 2 the MB_* type. Pointers come from the caller, so each is
-+ * checked before it is read. */
+@@ -5133,12 +5133,75 @@ static void hard_error_log( NTSTATUS status, ULONG count, ULONG params_mask, voi
+     }
+ }
+ 
++/* madeira (mdeck): keep single-line UTF-8 [hard-error] records alongside Wine
++ * 11.22's [hard-error-log] output so the in-app LogAnalyzer parser continues to
++ * extract message/module pairs deterministically. */
 +static void madeira_hard_error_string( const void *param, char *out, size_t outlen )
 +{
 +    const UNICODE_STRING *us = param;
@@ -60,19 +56,24 @@ index 282ef396..f8dedce3 100644
 +    ULONG i;
 +
      FIXME( "%#08x %u %#x %p %u %p: stub\n", status, count, params_mask, params, option, response );
-+    if (params && count && count <= 32 && virtual_check_buffer_for_read( params, count * sizeof(*params) ))
+-    if (hard_error_log_on()) hard_error_log( status, count, params_mask, params, option );
++    if (hard_error_log_on())
 +    {
-+        for (i = 0; i < count; i++)
++        hard_error_log( status, count, params_mask, params, option );
++        if (params && count && count <= 32 && virtual_check_buffer_for_read( params, count * sizeof(*params) ))
 +        {
-+            if (params_mask & (1u << i))
++            for (i = 0; i < count; i++)
 +            {
-+                char text[3072];
-+                madeira_hard_error_string( params[i], text, sizeof(text) );
-+                fprintf( stderr, "[hard-error] status=%#08x param%u=\"%s\"\n", (unsigned int)status, (unsigned int)i, text );
++                if (params_mask & (1u << i))
++                {
++                    char text[3072];
++                    madeira_hard_error_string( params[i], text, sizeof(text) );
++                    fprintf( stderr, "[hard-error] status=%#08x param%u=\"%s\"\n", (unsigned int)status, (unsigned int)i, text );
++                }
++                else
++                    fprintf( stderr, "[hard-error] status=%#08x param%u=%#llx\n", (unsigned int)status, (unsigned int)i,
++                             (unsigned long long)(ULONG_PTR)params[i] );
 +            }
-+            else
-+                fprintf( stderr, "[hard-error] status=%#08x param%u=%#llx\n", (unsigned int)status, (unsigned int)i,
-+                         (unsigned long long)(ULONG_PTR)params[i] );
 +        }
 +    }
      return STATUS_NOT_IMPLEMENTED;

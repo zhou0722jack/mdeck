@@ -50,7 +50,7 @@
   "helpers": {
     "pins": [],
     "inputs": ["tools/build/setup-llvm-mingw.sh", "build/faultrep/**", "build/wineios-drv/**", "build/tftrace/*.c", "build/windows-runtime/parts/helpers.sh"],
-    "outputs": ["arm64ec-windows/faultrep.dll", "arm64ec-windows/wineios.drv", "arm64ec-windows/tftrace-x64.dll"],
+    "outputs": ["arm64ec-windows/faultrep.dll", "arm64ec-windows/wineios.drv", "aarch64-windows/wineios.drv", "arm64ec-windows/tftrace-x64.dll"],
     "support": [],
     "dependencies": [],
     "recipe": "build/windows-runtime/parts/helpers.sh"

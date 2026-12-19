@@ -1,12 +1,17 @@
 diff --git a/dlls/ntdll/sync.c b/dlls/ntdll/sync.c
-index b6e0c060..4eab7632 100644
+index 4a7a1e50b97..67dd3d91762 100644
 --- a/dlls/ntdll/sync.c
 +++ b/dlls/ntdll/sync.c
-@@ -896,2 +896,2 @@
+@@ -888,7 +888,7 @@ static struct ios_srw_ring_ent ios_srw_ring[512];
+ static LONG ios_srw_ring_idx;
+ static const char * const ios_srw_mode_name[4] = { "acqX", "relX", "acqS", "relS" };
+ 
 -/* env.MADEIRA_SYNC_LEAN = 1 (off by default) drops the diagnostic bookkeeping on
 +/* env.MADEIRA_SYNC_DIAGNOSTICS = 1 (off by default) enables the diagnostic bookkeeping on
   * the SRW lock and WaitOnAddress hot paths: the SRW history ring above (one
-@@ -901,20 +901,24 @@ static const char * const ios_srw_mode_name[4] = { "acqX", "relX", "acqS", "relS
+  * interlocked increment of a single process-wide counter per acquire/release)
+  * and the [xp-api] WaitOnAddress/wake1/wakeAll counters. A game releasing SRW
+@@ -896,20 +896,24 @@ static const char * const ios_srw_mode_name[4] = { "acqX", "relX", "acqS", "relS
   * second on a few shared cache lines. Costs: [srw] park dumps lose their holder
   * history and [xp-api] shows WaitOnAddress/wake1/wakeAll as 0. Locking itself is
   * unchanged. Read once by the loader, before application threads run. */
@@ -35,7 +40,7 @@ index b6e0c060..4eab7632 100644
  }
  
  static void ios_srw_note( const void *lock, unsigned int mode )
-@@ -957,6 +961,12 @@ void WINAPI RtlAcquireSRWLockExclusive( RTL_SRWLOCK *lock )
+@@ -952,6 +956,12 @@ void WINAPI RtlAcquireSRWLockExclusive( RTL_SRWLOCK *lock )
  {
      union { RTL_SRWLOCK *rtl; struct srw_lock *s; LONG *l; } u = { lock };
  
@@ -48,7 +53,7 @@ index b6e0c060..4eab7632 100644
      InterlockedExchangeAdd16( &u.s->exclusive_waiters, 2 );
  
      for (;;)
-@@ -1081,7 +1091,7 @@ void WINAPI RtlReleaseSRWLockShared( RTL_SRWLOCK *lock )
+@@ -1076,7 +1086,7 @@ void WINAPI RtlReleaseSRWLockShared( RTL_SRWLOCK *lock )
      } while (InterlockedCompareExchange( u.l, new.l, old.l ) != old.l);
  
      ios_srw_note( lock, 3 );
@@ -57,7 +62,7 @@ index b6e0c060..4eab7632 100644
          RtlWakeAddressSingle( &u.s->owners );
  }
  
-@@ -1287,7 +1297,19 @@ struct futex_queue
+@@ -1282,7 +1292,19 @@ struct futex_queue
  {
      struct list queue;
      LONG lock;
@@ -78,7 +83,9 @@ index b6e0c060..4eab7632 100644
  
  static struct futex_queue futex_queues[256];
  
-@@ -1307,11 +1318,16 @@ static struct futex_queue *ios_get_futex_table(void)
+@@ -1300,15 +1322,20 @@ static const char ios_futex_shared_pe_marker[] __attribute__((used)) = "ios-fute
+ 
+ static struct futex_queue *ios_get_futex_table(void)
  {
 -    void *ptr = NULL;
 +#ifdef _WIN64
@@ -98,7 +105,9 @@ index b6e0c060..4eab7632 100644
 +    return futex_queues;
 +#endif
  }
-@@ -1395,11 +1422,14 @@ NTSTATUS WINAPI RtlWaitOnAddress( const void *addr, const void *cmp, SIZE_T size
+ 
+ /* iOS-Madeira ml407 (task #60): the chrome_ipc pump parks in RtlWaitOnAddress
+@@ -1598,11 +1625,14 @@ NTSTATUS WINAPI RtlWaitOnAddress( const void *addr, const void *cmp, SIZE_T size
      entry.tid = GetCurrentThreadId();
  
      spin_lock( &queue->lock );
@@ -113,7 +122,7 @@ index b6e0c060..4eab7632 100644
          spin_unlock( &queue->lock );
          return STATUS_SUCCESS;
      }
-@@ -1443,7 +1473,10 @@ NTSTATUS WINAPI RtlWaitOnAddress( const void *addr, const void *cmp, SIZE_T size
+@@ -1672,7 +1702,10 @@ NTSTATUS WINAPI RtlWaitOnAddress( const void *addr, const void *cmp, SIZE_T size
      {
          spin_lock( &queue->lock );
          if (entry.addr)
@@ -124,7 +133,7 @@ index b6e0c060..4eab7632 100644
          spin_unlock( &queue->lock );
      }
  
-@@ -1469,6 +1502,9 @@ void WINAPI RtlWakeAddressAll( const void *addr )
+@@ -1699,6 +1732,9 @@ void WINAPI RtlWakeAddressAll( const void *addr )
  
      if (!addr) return;
  
@@ -134,15 +143,15 @@ index b6e0c060..4eab7632 100644
      spin_lock( &queue->lock );
  
      if (!queue->queue.next)
-@@ -1480,6 +1516,7 @@ void WINAPI RtlWakeAddressAll( const void *addr )
-         {
-             entry->addr = NULL;
+@@ -1711,6 +1747,7 @@ void WINAPI RtlWakeAddressAll( const void *addr )
+             tid = entry->tid;
              list_remove( &entry->entry );
+             WritePointerRelease( (void * volatile *)&entry->addr, NULL );
 +            InterlockedDecrement( &queue->waiters );
              if (count == ARRAY_SIZE(tids))
              {
                  NtAlertMultipleThreadByThreadId( tids, count, NULL, NULL );
-@@ -1512,6 +1549,9 @@ void WINAPI RtlWakeAddressSingle( const void *addr )
+@@ -1743,6 +1780,9 @@ void WINAPI RtlWakeAddressSingle( const void *addr )
  
      if (!addr) return;
  
@@ -152,10 +161,11 @@ index b6e0c060..4eab7632 100644
      spin_lock( &queue->lock );
  
      if (!queue->queue.next)
-@@ -1530,5 +1567,6 @@ void WINAPI RtlWakeAddressSingle( const void *addr )
+@@ -1761,6 +1801,7 @@ void WINAPI RtlWakeAddressSingle( const void *addr )
               * calls must wake at least two waiters if they exist. */
-             entry->addr = NULL;
              list_remove( &entry->entry );
+             WritePointerRelease( (void * volatile *)&entry->addr, NULL );
 +            InterlockedDecrement( &queue->waiters );
              break;
          }
+     }

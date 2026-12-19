@@ -1,8 +1,8 @@
 diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
-index cdee6ebb..e87c6b87 100644
+index 7aca0b76b97..8656edcd884 100644
 --- a/dlls/ntdll/unix/sync.c
 +++ b/dlls/ntdll/unix/sync.c
-@@ -4793,7 +4793,14 @@ struct ios_shared_futex_queue
+@@ -4847,7 +4847,14 @@ struct ios_shared_futex_queue
  {
      void *next, *prev;
      LONG lock;
@@ -18,7 +18,7 @@ index cdee6ebb..e87c6b87 100644
  static struct ios_shared_futex_queue ios_shared_futex_queues[256];
  static const char ios_futex_shared_marker[] __attribute__((used)) = "ios-futex-shared rev=ml441";
  void *ios_get_shared_futex_queues(void)
-@@ -4815,7 +4822,7 @@ void *ios_get_shared_futex_queues(void)
+@@ -4869,7 +4876,7 @@ void *ios_get_shared_futex_queues(void)
   * writers wait on &Futex, readers on &Futex+2. */
  static void ios_shared_futex_wake( const void *addr, int all )
  {
@@ -28,10 +28,11 @@ index cdee6ebb..e87c6b87 100644
      void *head, *cur;
      unsigned int tids[64];
 diff --git a/dlls/ntdll/unix/system.c b/dlls/ntdll/unix/system.c
-index 8d3d78a1..c26f46bc 100644
+index 786c5d7beda..b2b1a7dd635 100644
 --- a/dlls/ntdll/unix/system.c
 +++ b/dlls/ntdll/unix/system.c
-@@ -3298,13 +3298,16 @@ NTSTATUS WINAPI NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class,
+@@ -3515,15 +3515,18 @@ NTSTATUS WINAPI NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class,
+ 
      TRACE( "(0x%08x,%p,0x%08x,%p)\n", class, info, size, ret_size );
  
 +    struct ios_shared_futex_table { void *queues; ULONG stride, count; };
@@ -51,3 +52,4 @@ index 8d3d78a1..c26f46bc 100644
 +        if (ret_size) *ret_size = sizeof(struct ios_shared_futex_table);
          return STATUS_SUCCESS;
      }
+ 

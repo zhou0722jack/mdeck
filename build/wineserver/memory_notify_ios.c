@@ -88,7 +88,11 @@ static struct event *ws_open_kernel_event(const char *ascii)
     name.str = buf;
     name.len = i * sizeof(WCHAR);
 
-    obj = open_named_object(NULL, NULL, &name, 0);
+    {
+        struct object_params params = { 0 };
+        params.name = name;
+        obj = open_named_object(&params);
+    }
     if (!obj) return NULL;
     if (!ios_obj_is_event(obj)) {
         release_object(obj);

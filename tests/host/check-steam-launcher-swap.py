@@ -396,6 +396,36 @@ static void ios_donor_give( uint64_t off, size_t len ) {
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#ifndef __APPLE__
+#include <stdarg.h>
+struct fpunchhole {
+    unsigned int fp_flags;
+    unsigned int reserved;
+    off_t fp_offset;
+    off_t fp_length;
+};
+#define F_PUNCHHOLE 99991
+#ifndef MS_KILLPAGES
+#define MS_KILLPAGES MS_INVALIDATE
+#endif
+static int test_fcntl_wrap(int fd, int cmd, ...) {
+    va_list ap;
+    va_start(ap, cmd);
+    if (cmd == F_PUNCHHOLE) {
+        struct fpunchhole *ph = va_arg(ap, struct fpunchhole *);
+        va_end(ap);
+        return fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, ph->fp_offset, ph->fp_length);
+    }
+    int arg = va_arg(ap, int);
+    va_end(ap);
+    return fcntl(fd, cmd, arg);
+}
+#define fcntl test_fcntl_wrap
+static inline int test_pthread_setname_np(const char *name) {
+    return pthread_setname_np(pthread_self(), name);
+}
+#define pthread_setname_np(name) test_pthread_setname_np(name)
+#endif
 #include "build/madeira_mem_policy.h"
 
 #pragma GCC diagnostic push
@@ -947,9 +977,13 @@ int main(int argc, char **argv) {
         cfg_dir = td_path / "docs"
         cfg_dir.mkdir()
         src_c.write_text(prelude + patched_core + harness)
+        # On Linux x86_64, ASan's low-shadow gap occupies 0x7000000000..0x7c00000000,
+        # colliding with the 64-bit guest VA band exercised by Group B. Keep full
+        # ASan+UBSan on Darwin/arm64 and UBSan on Linux x86_64.
+        san_flag = "-fsanitize=address,undefined" if sys.platform == "darwin" else "-fsanitize=undefined"
         run_cmd([
             "clang", "-std=gnu11", "-g", "-O1", "-Wall", "-Wno-unused-function",
-            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            san_flag, "-fno-omit-frame-pointer",
             "-DMADEIRA_MEM_POLICY_HOST_TEST=1",
             f"-I{ROOT}",
             str(ROOT / "build/ntdll-unix/memory_policy_ios.c"),

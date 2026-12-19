@@ -135,7 +135,7 @@ with tempfile.TemporaryDirectory(prefix='cs2-offline-') as td:
 
 # Compile the mapper against Wine's real PE definitions and Madeira's cfg reader.
 mapper = vm[vm.index('static NTSTATUS map_image_into_view('):vm.index(' *             get_mapping_info')]
-assert mapper.index('ios_sc_render_handler_patch(') < mapper.rindex('ios_ignore_volatile_metadata(') < mapper.index('if (ios_x64_image_nocopy_enabled()')
+assert mapper.index('ios_sc_render_handler_patch(') < mapper.rindex('ios_ignore_volatile_metadata(') < mapper.index('if ((ios_x64_image_nocopy_enabled()')
 assert mapper.index('ios_ignore_volatile_metadata(') < mapper.index('/* no relocations are performed on non page-aligned binaries */')
 assert 'OPERAND IS FULL WIDTH -> the LOAD lost the high half' not in sig
 policy = vm[vm.index('enum ios_vmeta_mode {'):vm.index('/*****', vm.index('static void ios_ignore_volatile_metadata('))]

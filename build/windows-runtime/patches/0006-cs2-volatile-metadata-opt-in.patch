@@ -1,0 +1,33 @@
+Madeira: require explicit MADEIRA_CS2_VOLATILE_STRIP=1 so virtual_ios.c targeted vmeta strip owns the default
+
+diff --git a/dlls/ntdll/signal_arm64ec.c b/dlls/ntdll/signal_arm64ec.c
+index e73550589e8..42e293748e8 100644
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -3037,8 +3037,10 @@ static BOOL process_strips_volatile_metadata(void)
+ 
+     if (strips == -1)
+     {
+-        /* iOS-Madeira: on by default for ...\game\bin\win64\cs2.exe only (Cameron, Dec 2 2026: CS2 does not run on
+-         * 184); env MADEIRA_CS2_VOLATILE_STRIP = 0 (CS2's own config) turns it off. */
++        /* Madeira (mdeck): defer by default to virtual_ios.c's targeted two-module
++         * ignore-volatile-metadata policy (tier0.dll + rendersystemdx11.dll) so
++         * both layers do not simultaneously strip every CS2 x64 module. Explicit
++         * MADEIRA_CS2_VOLATILE_STRIP=1 still opts into Wine-side whole-process strip. */
+         const UNICODE_STRING *path = &NtCurrentTeb()->Peb->ProcessParameters->ImagePathName;
+         SIZE_T len = path->Length / sizeof(WCHAR), suffix = ARRAY_SIZE(cs2W) - 1;
+         UNICODE_STRING nm, val;
+@@ -3046,10 +3048,10 @@ static BOOL process_strips_volatile_metadata(void)
+ 
+         RtlInitUnicodeString( &nm, L"MADEIRA_CS2_VOLATILE_STRIP" );
+         val.Buffer = buf; val.Length = 0; val.MaximumLength = sizeof(buf);
+-        strips = !(!RtlQueryEnvironmentVariable_U( NULL, &nm, &val ) && val.Length == sizeof(WCHAR) && buf[0] == '0') &&
++        strips = (!RtlQueryEnvironmentVariable_U( NULL, &nm, &val ) && val.Length == sizeof(WCHAR) && buf[0] == '1') &&
+                  path->Buffer && len >= suffix && !wcsnicmp( path->Buffer + len - suffix, cs2W, suffix );
+-        if (strips) ERR( "[cs2-vmeta] cs2.exe: x64 modules lose their volatile metadata (FEX orders every access); "
+-                         "env.MADEIRA_CS2_VOLATILE_STRIP = 0 turns this off\n" );
++        if (strips) ERR( "[cs2-vmeta] cs2.exe: MADEIRA_CS2_VOLATILE_STRIP=1 enabled; all x64 modules lose their "
++                         "volatile metadata (overrides targeted strip)\n" );
+     }
+     return strips;
+ }

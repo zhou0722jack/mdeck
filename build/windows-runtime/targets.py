@@ -34,7 +34,8 @@ def targets(arch, names=None):
         dxmt = DXMT if arch == 'arm64ec' else {'d3d11.dll', 'dxgi.dll', 'winemetal.dll'}
         if name in dxmt | CUSTOM or (arch == 'arm64ec' and name in {'d3d12.dll', 'd3d12core.dll'}):
             continue
-        source = 'd3d9.dll' if name == 'd3d9-wined3d.dll' else name
+        # farm files installed under another name than their Wine module's (build-modules.sh)
+        source = {'d3d9-wined3d.dll': 'd3d9.dll', 'dbgcore-optin.dll': 'dbgcore.dll'}.get(name, name)
         if source not in modules:
             if dest.suffix.lower() in {'.exe', '.tlb'} or name.startswith('.'):
                 continue  # versioned test programs and type libraries
