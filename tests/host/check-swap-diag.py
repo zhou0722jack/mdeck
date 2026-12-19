@@ -10,7 +10,7 @@ The lines added to find where it stops must only log. This test checks:
     thread is bracketed, Present marks its steps, GetFullscreenState and
     GetFrameStatistics name their first calls; the methods still do what they
     did (fullscreen is only recorded, ResizeTarget is a no-op, GetFullscreenState
-    names no output); the rate rule (first 32, then every 100th) and the queue
+    returns a retained output in fullscreen by default); the rate rule (first 32, then every 100th) and the queue
     drain and Present throttle are cut out and run against pthread-backed
     critical sections: 2 s slices end exactly when the worker is done, a
     slice that times out names the worker's job and Present step, and the
@@ -71,7 +71,7 @@ target = function(d3d12, 'static HRESULT STDMETHODCALLTYPE swap_ResizeTarget(')
 resize = function(d3d12, 'static HRESULT mad_swap_resize(')
 rb = function(d3d12, 'static HRESULT STDMETHODCALLTYPE swap_ResizeBuffers(')
 rb1 = function(d3d12, 'static HRESULT STDMETHODCALLTYPE swap_ResizeBuffers1(')
-output = function(d3d12, 'static HRESULT STDMETHODCALLTYPE swap_GetContainingOutput(')
+output = function(d3d12, 'static HRESULT STDMETHODCALLTYPE swap_GetContainingOutput(IDXGISwapChain4 *T, IDXGIOutput **out) {')
 create = function(d3d12, 'static HRESULT mad_swapchain_create(')
 release = function(d3d12, 'static ULONG STDMETHODCALLTYPE swap_Release(')
 layer = function(d3d12, 'static void mad_swap_apply_layer(')
@@ -85,8 +85,8 @@ check('SetFullscreenState logs entry and exit and still only records the state',
       '[swap-diag] #%ld SetFullscreenState -> S_OK' in setfs and
       [m.strip() for m in re.findall(r'\bs->[\w.]+\s*=[^=]', setfs)] == ['s->fs.Windowed ='] and
       's->fs.Windowed = !fs;' in setfs and setfs.count('return ') == 1 and 'return S_OK;' in setfs)
-check('GetFullscreenState still names no output, and says so in its line',
-      'if (target) *target = NULL;' in getfs and 'mad_swd_getfs(s, !s->fs.Windowed, target != NULL);' in getfs and
+check('GetFullscreenState records NULL only when no output was obtained',
+      'if (target) *target = NULL;' in getfs and 'mad_swd_getfs(s, !s->fs.Windowed, target != NULL && *target == NULL);' in getfs and
       'output NULL although fullscreen' in d3d12)
 check('ResizeTarget logs and stays a no-op that answers S_OK',
       '[swap-diag] #%ld ResizeTarget(' in target and re.findall(r'return [^;]+;', target) == ['return S_OK;'] and
@@ -295,7 +295,65 @@ TSAN = [['-fsanitize=thread'], ['-fsanitize=address,undefined'], []]
 ASAN = [['-fsanitize=address,undefined'], []]
 
 
+fullscreen = r"""
+#include <assert.h>
+#include <string.h>
+#include <stdint.h>
+typedef int LONG, HRESULT, BOOL, IDXGIOutput, IDXGIAdapter1;
+typedef uint64_t UINT64;
+typedef unsigned DWORD;
+typedef struct mad_swapchain { struct { BOOL Windowed; } fs; IDXGIOutput *fs_output; void *factory; } IDXGISwapChain4;
+#define STDMETHODCALLTYPE
+#define SUCCEEDED(hr) ((hr)>=0)
+#define S_OK 0
+#define E_POINTER -2
+#define DXGI_ERROR_UNSUPPORTED -3
+#define mad_swd_log(...) ((void)0)
+#define mad_swd_take(n,s) 0
+#define mad_tick() 0
+static int output, queries, missing, adapter, disabled;
+static volatile LONG g_er069_out;
+static void mad_swd_getfs(struct mad_swapchain *s, int answer, int none) { missing=none; }
+static int IDXGIFactory1_EnumAdapters1(void *f, int i, IDXGIAdapter1 **a) { ++queries; *a=&adapter; ++adapter; return 0; }
+static int IDXGIAdapter1_EnumOutputs(IDXGIAdapter1 *a, int i, IDXGIOutput **o) { *o=&output; ++output; return 0; }
+#define IDXGIAdapter1_Release(a) --*(a)
+#define IDXGIOutput_Release(o) --*(o)
+#define IDXGIOutput_AddRef(o) ++*(o)
+static DWORD GetEnvironmentVariableA(const char *name, char *v, unsigned n) {
+    assert(!strcmp(name, "MADEIRA_D3D12_FS_OUTPUT")); *v=disabled?'0':'1'; return 1;
+}
+#define InterlockedExchange(p,x) __atomic_exchange_n(p,x,__ATOMIC_SEQ_CST)
+static void *InterlockedCompareExchangePointer(void **p, void *v, void *expected) {
+    __atomic_compare_exchange_n(p, &expected, v, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    return expected;
+}
+""" + function(d3d12, 'static int mad_swap_env_on(') + output + getfs + r"""
+int main(void) {
+    IDXGISwapChain4 s={0}; BOOL fs=0; IDXGIOutput *o=&output;
+    assert(swap_GetContainingOutput(&s,NULL)==E_POINTER);
+    assert(swap_GetContainingOutput(&s,&o)==DXGI_ERROR_UNSUPPORTED && !o);
+    assert(!swap_GetFullscreenState(&s,&fs,&o) && fs && !o && missing);
+    s.factory=&s; s.fs.Windowed=1;
+    assert(!swap_GetFullscreenState(&s,&fs,&o) && !fs && !o && !queries);
+    s.fs.Windowed=0; g_er069_out=0; disabled=1;
+    assert(!swap_GetFullscreenState(&s,&fs,&o) && fs && !o && !queries && missing);
+    disabled=0;
+    assert(!swap_GetFullscreenState(&s,NULL,&o) && !o && !queries); /* per-process switch */
+    g_er069_out=0;
+    for (int n=0;n<3;++n) {
+        assert(!swap_GetFullscreenState(&s,&fs,&o) && fs && o==&output && !missing);
+        assert(output==2 && queries==1 && !adapter);
+        IDXGIOutput_Release(o);
+    }
+    assert(!swap_GetFullscreenState(&s,NULL,NULL) && !missing);
+    IDXGIOutput_Release(s.fs_output);
+    assert(!output);
+}
+"""
+
 if compiler:
+    check('fullscreen output cached and retained, absent in windowed, missing-factory and disabled cases',
+          build_and_run('fullscreen', fullscreen, ASAN)[0])
     # The stall line reads the worker's fields without the lock by design (a log
     # line), so this one runs under ASan/UBSan rather than ThreadSanitizer.
     ok, out = build_and_run('drain', d3d12_harness, ASAN)
@@ -323,7 +381,7 @@ check('the three new driver hooks are installed only when Winios.m provides both
                                  'winios_user_driver.pActivateWindow = winios_drv_activate_window;')))
 destroy = function(winios, 'void winios_pDestroyWindow(HWND hwnd) {')
 reset = function(winios, 'void winios_session_reset(void) {')
-show = function(winios, 'UINT winios_pShowWindow(HWND hwnd, INT cmd, RECT *rect, UINT swp) {')
+show = function(winios, 'UINT winios_pShowWindow(HWND hwnd, INT cmd, __unused RECT *rect, UINT swp) {')
 check('Winios.m forgets a destroyed window, empties the table per session, logs shows on the window budget',
       'winios_forget_swapchain_hwnd(hwnd)' in destroy and 'winios_swapchain_hwnds_reset();' in reset and
       'winios_swapchain_take(slot, WINIOS_SWAP_SHOW, &seq)' in show and show.rstrip().endswith('return ~0u;\n}'))
@@ -458,7 +516,7 @@ if compiler:
 
 # ------------------------------------------------------------- [main-stall]
 heartbeat = winios[winios.index('extern void ios_dump_all_thread_stacks(void);'):
-                   winios.index('static void *winios_freeze_watch(void *arg) {')]
+                   winios.index('static void winios_game_stall_check(')]
 watch = function(winios, 'static void *winios_freeze_watch(void *arg) {')
 check('the freeze watcher drives the heartbeat once per loop, after measuring its own sleep',
       watch.count('winios_main_heartbeat(now, slept, t0);') == 1 and

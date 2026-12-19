@@ -85,7 +85,7 @@ check("the call is iOS-only and declared next to it",
                 smt, re.S) is not None)
 check("only start_main_thread (the session's first process) publishes",
       loader.count("ios_hw_registry_publish();") == 1 and server.count("ios_hw_registry_publish();") == 0)
-init_proc = server.index("size_t server_init_process(void)")
+init_proc = server.index("void server_init_process( struct thread_data *data )")
 wine_ios_blocks = server[:init_proc]
 check("and inside the WINE_IOS block that ends before server_init_process",
       wine_ios_blocks.rindex("#ifdef WINE_IOS") < server.index("void ios_hw_registry_publish(void)")
@@ -111,10 +111,12 @@ check("Session Manager\\Environment is touched only with MADEIRA_HW_REGISTRY=2 (
       and pub.count("ios_hw_env_value(") == 1 and "ios_hw_env_value(" in env_block
       and pub.count("hwreg_environment(") == 1 and "hwreg_environment(" in env_block)
 hk = func(server, "static HANDLE ios_hw_key( const char *base, const char *subpath )")
-check("ios_hw_key creates each missing level REG_OPTION_VOLATILE (inside the test region)",
-      "NtCreateKey( &key, KEY_ALL_ACCESS, &attr, 0, NULL, REG_OPTION_VOLATILE, NULL )" in hk and hk in region)
+hkl = func(server, "static HANDLE ios_hw_key_levels( const char *base, const char *subpath, int parents_kept )\n{")
+check("ios_hw_key creates each missing level REG_OPTION_VOLATILE (inside the test region; vcrt-parents: through ios_hw_key_levels with parents_kept 0)",
+      "return ios_hw_key_levels( base, subpath, 0 );" in hk and hk in region and hkl in region
+      and "(parents_kept && *end) ? 0 : REG_OPTION_VOLATILE" in hkl)
 check("one [hw-registry] line per session (or the off line)",
-      pub.count("wine_log_write(") == 3 and pub.count('"[hw-registry] ') == 3)
+      pub.count("wine_log_write(") == 4 and pub.count('"[hw-registry] ') == 3 and pub.count('"[cpu-identity] ') == 1)
 check("the CNTFRQ_EL0 read stays outside the test region (the harness supplies its own)",
       "CNTFRQ_EL0" not in region and "static uint64_t ios_hw_cntfrq(void)" in server)
 
@@ -231,12 +233,12 @@ int main( void )
               and "(CTX->HostFeatures.SupportsCRC << 20) |         // SSE4.2" in cpp
               and "(SupportsAVX() << 27) |                         // OSXSAVE" in cpp
               and "(SupportsAVX() << 28) |                         // AVX" in cpp
-              and "(SupportsAVX2() << 5) |                  // AVX2 support" in cpp
-              and "if (CTX->HostFeatures.SupportsAVX) {\n    XCR0 |= XCR0_AVX;" in cpp)
+              and re.search(r"\(SupportsAVX2\(\) << 5\) \|\s+// AVX2 support", cpp) is not None
+              and "if (CTX->HostFeatures.SupportsAVX()) {\n    XCR0 |= XCR0_AVX;" in cpp)
         check("FEX: MADEIRA_FEX_AVX starting with '1', or exactly '2', sets SupportsAVX, ARM64EC module only (what server_ios.c mirrors)",
               'getenv("MADEIRA_FEX_AVX")' in ios
               and "Avx && (Avx[0] == '1' || (Avx[0] == '2' && Avx[1] == '\\0')) && HostType != FEXCore::HostFeatures::HostTypeEnum::Wow64" in ios
-              and "HostFeatures.SupportsAVX = true;" in ios)
+              and "HostFeatures.ProcessFeatures.SupportsAVX = true;" in ios)
         check("FEX: level/revision formulas and AMD64 for the ARM64EC module",
               "CpuInfo.ProcessorLevel = ((FamilyIdentifier >> 8) & 0xf) + ((FamilyIdentifier >> 20) & 0xff);" in cf
               and "CpuInfo.ProcessorRevision = (FamilyIdentifier & 0xf0000) >> 4;" in cf
@@ -603,6 +605,9 @@ static inline void init_unicode_string( UNICODE_STRING *str, const WCHAR *data )
 
 static PEB fake_peb;
 PEB *peb = &fake_peb;
+static unsigned long pending;
+static unsigned long madeira_reported_cpu_count(void) { return pending; }
+static unsigned identity_logs;
 int ios_main_image_i386;   /* ios_wow.h: the app publishes it for a 32-bit main image */
 
 struct value { char name[64]; ULONG type; ULONG size; unsigned char data[600]; };
@@ -772,6 +777,7 @@ static void wine_log_write( const char *fmt, ... )
 {
     va_list args;
     va_start( args, fmt );
+    if (!strncmp(fmt, "[cpu-identity]", 14)) { identity_logs++; va_end(args); return; }
     vsnprintf( last_log, sizeof(last_log), fmt, args );
     va_end( args );
     log_lines++;
@@ -836,6 +842,12 @@ static void reset( unsigned int cpus )
     set_env( env_node, "PROCESSOR_LEVEL", "6" );
     set_env( env_node, "PROCESSOR_REVISION", "2c00" );
     sets = 0;
+    pending = 0;
+    identity_logs = 0;
+    unsetenv("MADEIRA_CPU_IDENTITY");
+    unsetenv("MADEIRA_FEX_CPU_COUNT");
+    setenv("MADEIRA_CPU_IDENTITY_BRAND", "0", 1);
+    setenv("MADEIRA_CPU_X64_IDENTITY", "0", 1);
     fake_peb.NumberOfProcessors = cpus;
     fake_cntfrq = 24000000;
     table_kind = 1;
@@ -856,7 +868,22 @@ int main( void )
     unsigned int i, first_creates;
     struct node *n;
 
-    /* default: six processors, the Apple table */
+    /* Current defaults. Before a PEB count exists the pending count is used.
+     * The count switch and explicit PEB count have separate precedences. */
+    reset( 0 ); pending = 4;
+    unsetenv("MADEIRA_CPU_IDENTITY_BRAND"); unsetenv("MADEIRA_CPU_X64_IDENTITY");
+    ios_hw_registry_publish();
+    assert(identity_logs==1 && log_lines==1 && !open_handles);
+    assert(find(SYS "\\CentralProcessor\\3") && !find(SYS "\\CentralProcessor\\4"));
+    assert(strstr(vals(SYS "\\CentralProcessor\\0"), "Intel(R) Core(TM) i3-N305"));
+    assert(strstr(vals(SYS "\\CentralProcessor\\0"), "Family 6 Model 190 Stepping 0"));
+    reset( 2 ); pending = 4;
+    ios_hw_registry_publish();
+    assert(find(SYS "\\CentralProcessor\\1") && !find(SYS "\\CentralProcessor\\2"));
+    reset( 6 ); setenv("MADEIRA_FEX_CPU_COUNT","0",1);
+    ios_hw_registry_publish();
+    assert(find(SYS "\\CentralProcessor\\0") && !find(SYS "\\CentralProcessor\\1"));
+    /* Legacy identity with six processors. Keep the original exact values. */
     reset( 6 );
     ios_hw_registry_publish();
     assert( !open_handles );
@@ -886,7 +913,7 @@ int main( void )
                                "+ 6 FloatingPointProcessor \"Intel64 Family 6 Model 166 Stepping 1\" GenuineIntel "
                                "\"Unknown ARM CPU\" ~MHz 1536 FeatureSet 0x2379ffff; BIOS \"Apple Inc.\" \"iPhone18,2\" "
                                "(SMBIOS, 0 Wine default(s))" ) );
-    printf( "default: %u keys, %u values, line: %s\n", creates, sets, last_log );
+    printf( "legacy identity: %u keys, %u values, line: %s\n", creates, sets, last_log );
     first_creates = creates;
 
     /* the next session in the same wineserver: same keys, nothing new */

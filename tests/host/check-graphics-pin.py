@@ -67,6 +67,11 @@ static int same_name(const WCHAR *a, const WCHAR *b)
     }
     return *a == *b;
 }
+/* Wine 11.22 inlines these accessors in winbase.h. Route the loader
+ * fragment and assertions to the isolated TEB/heap fixture. */
+#define GetLastError test_GetLastError
+#define SetLastError test_SetLastError
+#define GetProcessHeap test_GetProcessHeap
 DWORD WINAPI GetLastError(void) { return last_error; }
 void WINAPI SetLastError(DWORD error) { last_error = error; }
 HANDLE WINAPI GetProcessHeap(void) { return peb.ProcessHeap; }

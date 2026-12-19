@@ -29,9 +29,10 @@ void *madeira_vulkan_layer_acquire(void *hwnd) {
     retain_count++;return layer;
 }
 void madeira_vulkan_layer_release(void *p) { assert(p==layer);released++; }
-void *client_surface_create(UINT size,const struct client_surface_funcs *funcs,HWND hwnd) {
+void *client_surface_create(const struct client_surface_funcs *funcs,HWND hwnd,int format,BOOL raw) {
+    assert(hwnd==(HWND)0x42 && format==7 && raw==TRUE && funcs->size>=sizeof(struct client_surface));
     if(allocation_fails)return NULL;
-    struct client_surface *s=calloc(1,size);s->funcs=funcs;s->hwnd=hwnd;return s;
+    struct client_surface *s=calloc(1,funcs->size);s->funcs=funcs;s->hwnd=hwnd;return s;
 }
 void client_surface_release(struct client_surface *s) { s->funcs->destroy(s);free(s); }
 static VkResult VKAPI_CALL metal(VkInstance i,const VkMetalSurfaceCreateInfoEXT *c,const VkAllocationCallbacks *a,VkSurfaceKHR *out) {
@@ -62,16 +63,30 @@ int main(void) {
  struct vulkan_instance instance={0};instance.host.instance=(VkInstance)0x11;
  instance.p_vkCreateMetalSurfaceEXT=metal;instance.p_vkDestroySurfaceKHR=destroy;
  instance.p_vkGetPhysicalDeviceSurfaceSupportKHR=support;
- struct client_surface *client=(void *)1;VkSurfaceKHR s=(VkSurfaceKHR)1;
- missing_layer=1;assert(f->p_vulkan_surface_create((HWND)0x42,&instance,&s,&client)==VK_ERROR_SURFACE_LOST_KHR && !client && !s);
- client=(void *)1;s=(VkSurfaceKHR)1;
- missing_layer=0;allocation_fails=1;assert(f->p_vulkan_surface_create((HWND)0x42,&instance,&s,&client)==VK_ERROR_OUT_OF_HOST_MEMORY && !client && !s);
- allocation_fails=0;surface_result=VK_ERROR_NATIVE_WINDOW_IN_USE_KHR;
- client=(void *)1;s=(VkSurfaceKHR)1;
- assert(f->p_vulkan_surface_create((HWND)0x42,&instance,&s,&client)==VK_ERROR_NATIVE_WINDOW_IN_USE_KHR && !client && !s);
- assert(retain_count==released);
+ /* Wine 11.22 owns the client separately. Failed Vulkan creates leave
+    its retained layer intact for a retry until Wine releases the client. */
+ VkSurfaceKHR s=(VkSurfaceKHR)1;
+ allocation_fails=1;
+ assert(!madeira_ios_client_surface_create((HWND)0x42,7,TRUE));
+ assert(!retain_count && !released);
+ allocation_fails=0;
+ assert(f->p_vulkan_surface_create(NULL,&instance,&s)==VK_ERROR_SURFACE_LOST_KHR && !s);
+ struct client_surface foreign={0};
+ assert(f->p_vulkan_surface_create(&foreign,&instance,&s)==VK_ERROR_SURFACE_LOST_KHR && !s);
+ struct client_surface *client=madeira_ios_client_surface_create((HWND)0x42,7,TRUE);
+ assert(client && !retain_count);
+ missing_layer=1;s=(VkSurfaceKHR)1;
+ assert(f->p_vulkan_surface_create(client,&instance,&s)==VK_ERROR_SURFACE_LOST_KHR && !s);
+ missing_layer=0;surface_result=VK_ERROR_NATIVE_WINDOW_IN_USE_KHR;
+ assert(f->p_vulkan_surface_create(client,&instance,&s)==VK_ERROR_NATIVE_WINDOW_IN_USE_KHR && !s);
+ assert(retain_count==1 && !released);
+ client_surface_release(client);assert(retain_count==released);
+ client=madeira_ios_client_surface_create((HWND)0x42,7,TRUE);
+ assert(f->p_vulkan_surface_create(client,&instance,&s)==VK_ERROR_NATIVE_WINDOW_IN_USE_KHR && !s);
+ assert(retain_count==2 && released==1);
  surface_result=VK_SUCCESS;
- assert(f->p_vulkan_surface_create((HWND)0x42,&instance,&s,&client)==VK_SUCCESS && s==(VkSurfaceKHR)0x99 && client);
+ assert(f->p_vulkan_surface_create(client,&instance,&s)==VK_SUCCESS && s==(VkSurfaceKHR)0x99);
+ assert(retain_count==2);
  assert(retain_count==released+1);client->funcs->detach(client);client->funcs->detach(client);
  client->funcs->update(client);client->funcs->present(client,NULL);
  assert(retain_count==released+1);
@@ -81,11 +96,11 @@ int main(void) {
  host_support=VK_TRUE;assert(f->p_get_physical_device_presentation_support(&physical,3));
  support_result=VK_ERROR_SURFACE_LOST_KHR;assert(!f->p_get_physical_device_presentation_support(&physical,3));
  assert(destroyed==3 && retain_count==released);
- instance.p_vkCreateMetalSurfaceEXT=NULL;client=(void *)1;s=(VkSurfaceKHR)1;
- assert(f->p_vulkan_surface_create((HWND)0x42,&instance,&s,&client)==VK_ERROR_EXTENSION_NOT_PRESENT && !client && !s);
+ instance.p_vkCreateMetalSurfaceEXT=NULL;s=(VkSurfaceKHR)1;
+ assert(f->p_vulkan_surface_create(NULL,&instance,&s)==VK_ERROR_EXTENSION_NOT_PRESENT && !s);
  instance.p_vkCreateMetalSurfaceEXT=metal;instance.host.instance=VK_NULL_HANDLE;
- client=(void *)1;s=(VkSurfaceKHR)1;
- assert(f->p_vulkan_surface_create((HWND)0x42,&instance,&s,&client)==VK_ERROR_EXTENSION_NOT_PRESENT && !client && !s);
+ s=(VkSurfaceKHR)1;
+ assert(f->p_vulkan_surface_create(NULL,&instance,&s)==VK_ERROR_EXTENSION_NOT_PRESENT && !s);
  instance.p_vkCreateMetalSurfaceEXT=NULL;
  assert(!f->p_get_physical_device_presentation_support(&physical,3));
  puts("PASS: real surface adapter maps Metal extensions, propagates failures, balances retains and queries native presentation support (not GPU proof)");

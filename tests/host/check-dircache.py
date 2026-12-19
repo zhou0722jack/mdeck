@@ -67,12 +67,13 @@ def follows(call, within=200):
     return bool(spots) and all("dircache_changed();" in fd[s:s + within] for s in spots)
 check("server reports delete on close", follows("else unlink( fd->unix_name );", 60))
 check("server reports the read-only link replacement", follows("if (unlink( name ) == -1) goto keep;", 60))
-check("server reports mkdir", follows("if (mkdir( name, *mode ) == -1)", 300))
+check("server reports mkdir", follows("if (mkdir( name, *mode ) != -1)\n            {\n                dircache_changed();", 120))
 check("server reports renames and links",
       follows("if (rename( fd->unix_name, reparse_name ))", 200)
       and follows("if (rename( fd->unix_name, base_name ) < 0)", 160)
       and follows("if (link( fd->unix_name, name ))", 160)
-      and follows("    if (rename( fd->unix_name, name ))\n", 200))
+      and re.search(r'if \(rename\( fd->unix_name, name \)\)\s*\{[^{}]*goto failed;\s*\}\s*'
+                    r'(?:if \(acf_log_wanted[^\n]*\n\s*)*dircache_changed\(\);', fd) is not None)
 
 cat = (root / "app/Madeira/ConfigCatalog.generated.swift").read_text()
 check("catalog lists MADEIRA_DIRCACHE and MADEIRA_DIRCACHE_TTL_MS",
@@ -91,6 +92,10 @@ harness = r'''
 #include <dirent.h>
 #include <limits.h>
 #include <sys/stat.h>
+#ifdef __linux__
+#define st_mtimespec st_mtim
+#define st_ctimespec st_ctim
+#endif
 typedef uint16_t WCHAR; typedef int BOOL; typedef uint64_t ULONGLONG;
 #define TRUE 1
 #define FALSE 0
