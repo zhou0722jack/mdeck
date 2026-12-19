@@ -11,6 +11,7 @@ import tempfile
 root = Path(__file__).resolve().parents[2]
 server = (root / 'build/wineserver/build.sh').read_text()
 fresh_base = '# Full builds must not reuse objects from a different Wine protocol revision.' in server
+stamp_base = 'BASE_STAMP_FILE=' in server
 before_flags = server.split('mkdir -p "$OBJ_DIR"', 1)[1].split('CC_FLAGS=(', 1)[0]
 selection = before_flags + server[server.index('PATCHED_FILES=('):server.index('echo "=== Building kill wrapper')]
 
@@ -18,6 +19,12 @@ with tempfile.TemporaryDirectory(prefix='madeira-bootstrap-') as t:
     fixture = Path(t)
     wine = fixture / 'wine/server'
     wine.mkdir(parents=True)
+    (fixture / 'wine/VERSION').write_text('Wine version 11.22\n')
+    (fixture / 'wine/include/wine').mkdir(parents=True)
+    (fixture / 'wine/include/wine/server_protocol.h').write_text('/* proto v1 */\n')
+    (fixture / 'config_ios.h').write_text('/* config */\n')
+    (wine / 'atom.c').write_text('/* atom */\n')
+    (wine / 'protocol.h').write_text('/* header */\n')
     makefile = wine / 'Makefile.in'
     makefile.write_text('SOURCES = \\\n    atom.c \\\n    new_server_source.c \\\n    object.c \\\n    thread.c\n')
     obj, app, trace = fixture / 'obj', fixture / 'app.a', fixture / 'compiled'
@@ -43,15 +50,21 @@ ar() { touch "$2"; }
     else:
         assert not trace.exists()
         print('PASS: an existing base does not recompile unchanged sources')
+    if stamp_base:
+        (fixture / 'wine/include/wine/server_protocol.h').write_text('/* proto v2 */\n')
+        assert run().returncode == 0
+        assert trace.read_text().splitlines() == ['atom', 'new_server_source']
+        trace.unlink()
+        print('PASS: protocol header change invalidates base stamp and recompiles the base')
     (obj / 'libwineserver.a').unlink()
     assert run('request').returncode != 0 and not trace.exists()
     print('PASS: a partial first build refuses an incomplete base')
     app.write_bytes(b'previous base')
     assert run().returncode == 0
-    if fresh_base:
+    if fresh_base or stamp_base:
         assert trace.read_text().splitlines() == ['atom', 'new_server_source']
         assert app.read_bytes() == b'previous base'
-        print('PASS: protocol-sensitive builds preserve the old app archive and compile a fresh base')
+        print('PASS: protocol-sensitive/stamped builds preserve the old app archive and compile a fresh base')
     else:
         assert (obj / 'libwineserver.a').read_bytes() == app.read_bytes()
         print('PASS: the existing app archive remains a valid incremental source')

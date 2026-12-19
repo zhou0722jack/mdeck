@@ -6,7 +6,7 @@ D3D10, D3D9 32/64-bit, and OpenGL EAGL/Zink/wined3d).
    compiles them with Apple's iOS Metal compiler under -Wall -Wextra -Werror.
 2. Compiles app/Madeira/Winios/MadeiraFSR1.m and app/Madeira/Winios/WiniosGL.m
    against the iOS SDK (arm64, ARC).
-3. Verifies build/dxmt-patches/0002-fsr1-upscaler-hooks.patch applies cleanly to
+3. Verifies build/dxmt-patches/0020-fsr1-upscaler-hooks.patch applies cleanly to
    the clean dxmt submodule, and app/Madeira/libdxmt_combined.a exports all 7
    madeira_fsr_* weak hooks via winemetal_unix.o.
 4. Verifies Xcode project registration, WiniosGL / ContentView / Library /
@@ -75,7 +75,7 @@ def main() -> int:
     fsr_m_path = ROOT / "app/Madeira/Winios/MadeiraFSR1.m"
     fsr_h_path = ROOT / "app/Madeira/Winios/MadeiraFSR1.h"
     gl_m_path = ROOT / "app/Madeira/Winios/WiniosGL.m"
-    patch_path = ROOT / "build/dxmt-patches/0002-fsr1-upscaler-hooks.patch"
+    patch_path = ROOT / "build/dxmt-patches/0020-fsr1-upscaler-hooks.patch"
     pbx_path = ROOT / "app/Madeira.xcodeproj/project.pbxproj"
     lib_swift_path = ROOT / "app/Madeira/Library.swift"
     content_swift_path = ROOT / "app/Madeira/ContentView.swift"
@@ -465,7 +465,7 @@ def main() -> int:
         capture_output=True,
         text=True,
     )
-    check(r_patch.returncode == 0, "0002-fsr1-upscaler-hooks.patch applies cleanly on clean dxmt submodule")
+    check(r_patch.returncode == 0, "0020-fsr1-upscaler-hooks.patch applies cleanly on clean dxmt submodule")
 
     r_dxmt_clean = subprocess.run(
         ["git", "-C", str(ROOT / "dxmt"), "status", "--porcelain"],

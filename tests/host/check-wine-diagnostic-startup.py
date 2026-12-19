@@ -24,7 +24,10 @@ def function(source, name):
 start = function(server, 'int wineserver_start(')
 assert start.index('madeira_configure_wine_debug();') < start.index('madeira_seed_prefix_if_needed(prefix_path)') < start.index('pthread_create(')
 assert 'madeira_configure_wine_debug();' in function(bridge, 'static void *wine_process_thread(')
-assert 'setenv("WINEDEBUG"' not in bridge
+winedebug_sets = [line.strip() for line in bridge.splitlines() if 'setenv("WINEDEBUG"' in line]
+assert len(winedebug_sets) <= 1 and all('setenv("WINEDEBUG", buf, 1);' in l for l in winedebug_sets), winedebug_sets
+if winedebug_sets:
+    assert 'snprintf(buf, sizeof buf, "%s%strace+dxmt"' in bridge
 print('PASS: debug channels are selected before wineserver startup and the guest, using one implementation')
 
 guard = function(signal, 'static BOOL handle_syscall_fault(')
@@ -48,10 +51,11 @@ static struct syscall_frame frame;
 static struct thread_data data;
 static int has_teb, has_frame, inside, frame_reads, inside_reads, data_reads;
 static void *NtCurrentTeb(void) { return has_teb ? (void *)0x100000000ULL : NULL; }
-static struct syscall_frame *get_syscall_frame(void) {
-    assert(has_teb); frame_reads++; return has_frame ? &frame : NULL;
+static struct thread_data *get_thread_data(void) { data_reads++; return has_teb ? &data : NULL; }
+static struct syscall_frame *get_syscall_frame(struct thread_data *d) {
+    assert(has_teb && d == &data); frame_reads++; return has_frame ? &frame : NULL;
 }
-static int is_inside_syscall(uintptr_t sp) { (void)sp; assert(has_teb && has_frame); inside_reads++; return inside; }
+static int is_inside_syscall(struct thread_data *d, uintptr_t sp) { (void)sp; assert(has_teb && has_frame && d == &data); inside_reads++; return inside; }
 static struct thread_data *ntdll_get_thread_data(void) { assert(has_teb); data_reads++; return &data; }
 static unsigned GetCurrentThreadId(void) { return 24; }
 static void __wine_syscall_dispatcher_return(void) {}
@@ -63,13 +67,13 @@ int main(void) {
     ucontext_t context = {.pc=0x1234, .sp=0x5678};
     EXCEPTION_RECORD record = {.ExceptionCode=0xc0000005};
     assert(!handle_syscall_fault(&context,&record));
-    assert(!frame_reads && !inside_reads && !data_reads && context.pc==0x1234);
+    assert(!frame_reads && !inside_reads && context.pc==0x1234);
     has_teb=1;
     assert(!handle_syscall_fault(&context,&record));
-    assert(frame_reads==1 && !inside_reads && !data_reads);
+    assert(frame_reads==1 && !inside_reads);
     has_frame=1;
     assert(!handle_syscall_fault(&context,&record));
-    assert(inside_reads==1 && !data_reads && context.pc==0x1234);
+    assert(inside_reads==1 && context.pc==0x1234);
     inside=1; data.jmp_buf=(void *)0xabcdef00;
     assert(handle_syscall_fault(&context,&record));
     assert(context.regs[0]==0xabcdef00 && context.regs[1]==1 && !data.jmp_buf);

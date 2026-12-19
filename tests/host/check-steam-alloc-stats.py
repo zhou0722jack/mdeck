@@ -215,7 +215,7 @@ int main(void) {
 with tempfile.TemporaryDirectory() as folder:
     d = Path(folder); c = d / 'alloc.c'; exe = d / 'alloc'
     c.write_text(fixture)
-    subprocess.run(['clang','-std=c11','-Wall','-Wextra','-Werror','-Wno-unused-variable',
+    subprocess.run(['clang','-std=c11','-D_POSIX_C_SOURCE=200809L','-Wall','-Wextra','-Werror','-Wno-unused-variable',
                     '-fsanitize=address,undefined','-pthread','-I'+str(header_dir),str(c),'-o',str(exe)],check=True)
     result = subprocess.run([str(exe)],text=True,capture_output=True,check=True,timeout=30)
     print(result.stdout,end='')

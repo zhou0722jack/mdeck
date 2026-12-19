@@ -53,6 +53,7 @@ typedef int BOOL;
 typedef unsigned int UINT, DWORD, ULONG;
 typedef int NTSTATUS;
 typedef struct { int left, top, right, bottom; } RECT;
+struct ratio { UINT num, den; };
 struct window_rects { RECT window, client, visible; };
 struct window_surface { int unused; };
 enum coords_relative { COORDS_SCREEN, COORDS_PARENT };
@@ -77,9 +78,11 @@ static struct { HWND hwnd; int x,y,w,h,visible,cx,cy,cw,ch; } last;
 static struct window_rects queried_rects;
 static BOOL IsRectEmpty(const RECT *r) { return r->left >= r->right || r->top >= r->bottom; }
 static void OffsetRect(RECT *r, int x, int y) { r->left += x; r->right += x; r->top += y; r->bottom += y; }
-static UINT get_win_monitor_dpi(HWND hwnd, UINT *raw_dpi) { (void)hwnd; *raw_dpi = 96; return 96; }
-static BOOL get_window_rects(HWND hwnd, enum coords_relative relative, struct window_rects *rects, UINT dpi) {
-    (void)hwnd; (void)relative; assert(dpi == 96); *rects = queried_rects; return TRUE;
+static struct ratio get_win_monitor_dpi(HWND hwnd, struct ratio *raw_dpi) {
+    (void)hwnd; *raw_dpi = (struct ratio){96, 1}; return (struct ratio){96, 1};
+}
+static BOOL get_window_rects(HWND hwnd, enum coords_relative relative, struct window_rects *rects, struct ratio dpi) {
+    (void)hwnd; (void)relative; assert(dpi.num == 96 && dpi.den == 1); *rects = queried_rects; return TRUE;
 }
 static DWORD get_window_long(HWND w, int index) { assert(index == GWL_STYLE && w < 512); return styles[w]; }
 static HWND get_desktop_window(void) { return DESKTOP; }
@@ -123,6 +126,7 @@ static void capture_visibility(HWND hwnd, int visible) {
 static void (*winios_window_visibility)(HWND,int) = capture_visibility;
 static void (*winios_window_geometry)(HWND,int,int,int,int,int,int,int,int);
 static void __attribute__((unused)) ios_note_fullscreen_show(HWND hwnd, UINT swp_flags, const RECT *v) { (void)hwnd; (void)swp_flags; (void)v; }
+static void __attribute__((unused)) ios_note_offscreen_dialog(HWND hwnd, const RECT *v) { (void)hwnd; (void)v; }
 static void winios_note_dialog_thread(HWND hwnd, const RECT *v) { (void)hwnd; (void)v; dialog_calls++; }
 /* PRODUCTION */
 static struct window_rects rects = {

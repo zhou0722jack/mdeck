@@ -1,13 +1,5 @@
-Madeira: retain invalid CRT parameter call sites behind extended logging
-
-The release CRT intentionally passes NULL metadata to parameter handlers.
-Keep that ABI, errno, handler precedence and fatal exception behavior.
-The madeira_crt trace channel reads the live iOS diagnostics flag on each
-check and never caches it. Only failed checks collect source metadata.
-No stack walk or caller-controlled data is dereferenced.
-
 diff --git a/dlls/msvcrt/errno.c b/dlls/msvcrt/errno.c
-index e011eff4..e43a6587 100644
+index e011eff..e43a658 100644
 --- a/dlls/msvcrt/errno.c
 +++ b/dlls/msvcrt/errno.c
 @@ -473,6 +473,7 @@ void __cdecl _invalid_parameter(const wchar_t *expr, const wchar_t *func,
@@ -35,10 +27,10 @@ index e011eff4..e43a6587 100644
      _exit( STATUS_INVALID_CRUNTIME_PARAMETER );
  }
 diff --git a/dlls/msvcrt/msvcrt.h b/dlls/msvcrt/msvcrt.h
-index 47cf70f1..aed06682 100644
+index 4cdecd5..0964cb6 100644
 --- a/dlls/msvcrt/msvcrt.h
 +++ b/dlls/msvcrt/msvcrt.h
-@@ -357,16 +357,23 @@ struct fpnum {
+@@ -358,16 +358,23 @@ struct fpnum {
  struct fpnum fpnum_parse(wchar_t (*)(void*), void (*)(void*),
          void*, pthreadlocinfo, BOOL);
  int fpnum_double(struct fpnum*, double*);
@@ -73,10 +65,10 @@ index 47cf70f1..aed06682 100644
  
  typedef int (*puts_clbk_a)(void*, int, const char*);
 diff --git a/dlls/ntdll/unix/debug.c b/dlls/ntdll/unix/debug.c
-index ee21f8fc..6b3806d1 100644
+index 11c0720..3fe1326 100644
 --- a/dlls/ntdll/unix/debug.c
 +++ b/dlls/ntdll/unix/debug.c
-@@ -253,6 +253,14 @@ unsigned char __cdecl __wine_dbg_get_channel_flags( struct __wine_debug_channel
+@@ -447,6 +447,14 @@ unsigned char __cdecl __wine_dbg_get_channel_flags( struct __wine_debug_channel
      int min, max, pos, res;
      unsigned char flags;
  

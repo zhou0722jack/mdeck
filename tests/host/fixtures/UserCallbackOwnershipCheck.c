@@ -20,11 +20,17 @@ typedef void *WNDPROC;
 typedef struct { WNDPROC procA,procW; } WINDOWPROC;
 #define NTUSER_NB_PROCS 8
 #define STATUS_DLL_INIT_FAILED ((NTSTATUS)0xc0000142)
+#define STATUS_NOT_IMPLEMENTED ((NTSTATUS)0xc0000002)
 #define STATUS_STACK_OVERFLOW ((NTSTATUS)0xc00000fd)
 #define STATUS_ACCESS_VIOLATION ((NTSTATUS)0xc0000005)
+#define NTUSER_WNDPROC_MESSAGE 0
 #define HandleToULong(h) ((DWORD)(uintptr_t)(h))
 #define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
 #define ARRAYSIZE(a) ARRAY_SIZE(a)
+static int ios_builtin_force;
+static int ios_builtin_per_process_enabled(void) { return 0; }
+static void register_builtin(int id) { (void)id; }
+static void ios_callback_fpcr_init(void) {}
 
 typedef struct {
     void *KernelCallbackTable,*LdrData,*ImageBaseAddress,*ProcessParameters;
@@ -34,17 +40,22 @@ typedef struct {
 typedef struct { PEB *Peb; struct { void *UniqueThread,*UniqueProcess; } ClientId; } TEB;
 static TEB *current;
 static TEB *NtCurrentTeb(void) { return current; }
-struct ntuser_thread_info { DWORD top_window; };
-static struct ntuser_thread_info cached_desktop = { 0x10020 };
+struct user_thread_info { HWND top_window; };
+static struct user_thread_info cached_desktop = { (HWND)(uintptr_t)0x10020 };
 static HWND get_desktop_window(void);
 struct syscall_frame { ULONG64 sp,lr,pc; };
 struct callback_stack_layout { void *args; ULONG len,id; ULONG64 lr,sp,pc; unsigned char args_data[]; };
-static struct { void *kernel_stack; } thread_data;
+struct thread_data { void *kernel_stack; };
+static struct thread_data thread_data;
 static struct { unsigned char reserve[4096]; struct syscall_frame frame; unsigned char stack[8192]; } storage;
 static unsigned frame_lookups,dispatches,wrong_callbacks,registrations;
-static struct syscall_frame *get_syscall_frame(void) { frame_lookups++; return &storage.frame; }
+static struct thread_data *get_thread_data(void) { return &thread_data; }
+static struct syscall_frame *get_syscall_frame(struct thread_data *d) { assert(d==&thread_data); frame_lookups++; return &storage.frame; }
+static void *get_kernel_stack(struct thread_data *d) { assert(d==&thread_data); return d->kernel_stack; }
 #define min_kernel_stack 64
 #define ntdll_get_thread_data() (&thread_data)
+#define dprintf(...) ((void)0)
+static int ios_kcb_table_fix_enabled(void) { return 1; }
 static void *pKiUserCallbackDispatcher = (void *)0x1000;
 static void *private_dispatcher = (void *)0x2000;
 static void *current_dispatcher;
@@ -75,14 +86,14 @@ static void register_builtins(void)
     registrations++;
     /* LoadImage and User32 builtin initialization can query the desktop
      * recursively. This must not wait on the mutex held by the same thread. */
-    assert(get_desktop_window() == UlongToHandle(cached_desktop.top_window));
+    assert(get_desktop_window() == cached_desktop.top_window);
     NTSTATUS status = KeUserModeCallback(15,"abc",3,&result,&count);
     if(!status) assert(result&&count==3&&!memcmp(result,"abc",3));
 }
 
 // PRODUCTION_BUILTINS
 // PRODUCTION_DESKTOP_CACHED
-static HWND old_cached_desktop(void) { return UlongToHandle(cached_desktop.top_window); }
+static HWND old_cached_desktop(void) { return cached_desktop.top_window; }
 /* Build 26 registration order, retained as a negative control without
  * requiring historical Git objects in CI's shallow source checkout. */
 static void old_register_builtin_classes(void)

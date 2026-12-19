@@ -22,7 +22,7 @@ with tempfile.TemporaryDirectory(prefix='mdeck-fex-lock-') as temporary:
     tree = work / 'source'
     tree.mkdir()
     run('git', 'init', '-q', tree)
-    names = set(re.findall(r'^--- a/(.+)$', ''.join(p.read_text() for p in PATCHES), re.M))
+    names = set(re.findall(r'^--- a/([^\t\r\n]+)', ''.join(p.read_text() for p in PATCHES), re.M))
     for name in names:
         path = tree / name
         path.parent.mkdir(parents=True, exist_ok=True)

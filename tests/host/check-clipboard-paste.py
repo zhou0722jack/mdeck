@@ -87,7 +87,7 @@ static int NtUserGetKeyState(int vk) { return caps; }
 static int NtUserGetKeyboardLayout(int unused) { return 0; }
 static unsigned int NtUserMapVirtualKeyEx(int vk, int mode, int layout) { return vk + 1; }
 static void ios_foreground_if_none(const char *reason) {}
-static int send_hardware_message(void *window, int flags, const INPUT *input, int unused) {
+static int server_send_hardware_message(void *window, int flags, const INPUT *input, int unused) {
     assert(n < 8192); sent[n++] = *input; return 0;
 }
 '''+text_driver+queue+r'''

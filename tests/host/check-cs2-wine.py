@@ -55,6 +55,7 @@ def fn(src, name):
 c = r'''
 #include <assert.h>
 #include <limits.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -119,6 +120,11 @@ static struct process game={PID}, steam={900};
 static struct thread ui={&game,&mainQ},reader={&game,&rawQ},*current=&ui;
 static struct list rawinput_processes=LIST_INIT(rawinput_processes);
 static struct thread *get_window_thread(unsigned h){return h==GAME?&ui:h==TARGET?&reader:NULL;}
+static user_handle_t ios_tap_route_fallback(struct desktop *d, user_handle_t hit, user_handle_t addr, int x, int y) {
+    (void)d; (void)addr; (void)x; (void)y; return hit;
+}
+#define set_window_rect_visible(w, r) ((void)0)
+#define update_pointer_from_msg(t, m) ((void)0)
 static int winios_drv_look_front(unsigned h,unsigned p){return h==gui.active && p==PID;}
 static void lookCursor(int mode){}
 ''' + cut(w,'static pthread_mutex_t lookLock','static _Atomic(uintptr_t) g_restore_foreground') + '''
@@ -137,21 +143,29 @@ static void free_message(struct message *m){free(m->data);free(m);}
 #define WINE_MOUSE_HANDLE 1
 #define get_first_global_hook(...) NULL
 static void (*winios_direct_cursor_reader)(unsigned);
-''' + fn(q,'static void rawmouse_init(') + cut(q,'struct rawinput_message\n{','/* Madeira mouse-reader:') + \
+static const void *request_data;
+static size_t request_bytes;
+#define get_req_data() request_data
+#define get_req_data_size() request_bytes
+#define wine_server_add_data(r,p,n) (request_data=(p),request_bytes=(n))
+''' + fn(q,'static bool rawmouse_init(') + cut(q,'struct rawinput_message\n{','/* Madeira mouse-reader:') + \
     cut(q,'static void look_report_reader(', '/* Capture is confined') + \
     cut(q,'static void queue_look_motion(', 'static int queue_keyboard_message(') + \
     cut(q,'static int check_hw_message_filter(', '/* increment (or decrement') + \
     fn(q,'DECL_HANDLER(get_rawinput_buffer)') + r'''
-static int send_hardware_message(HWND hwnd,UINT flags,const INPUT *input,LPARAM ignored){
+static int server_send_hardware_message(HWND hwnd,UINT flags,const INPUT *input,LPARAM lparam){
     struct send_hardware_message_request request={0},*req=&request;
     struct desktop *desktop=&desk;
     unsigned origin=IMO_HARDWARE;
     struct msg_queue *sender=NULL;
+    bool rawinput=!!(flags & SEND_HWMSG_RAWINPUT);
     int wait=0;
+    request_data=NULL; request_bytes=0;
     assert(!hwnd && input->type==INPUT_MOUSE);
     req->flags=flags;
+    req->input.type=input->type;
     switch(input->type){
-''' + cut(m[m.index('NTSTATUS send_hardware_message('):],'        case INPUT_MOUSE:', '        case INPUT_KEYBOARD:') + '''
+''' + cut(m[m.index('NTSTATUS server_send_hardware_message('):],'        case INPUT_MOUSE:', '        case INPUT_KEYBOARD:') + '''
     }
     switch(req->input.type){
 ''' + cut(q[q.index('DECL_HANDLER(send_hardware_message)'):],'    case INPUT_MOUSE:', '    case INPUT_KEYBOARD:') + r'''
@@ -217,10 +231,6 @@ static struct {BOOL (*pGetCursorPos)(POINT *);} *user_driver;
     fn(m,'static BOOL process_look_message(') + r'''
 /* Use the actual Wine registration and server handlers, including removal
  * from a separate SDL reader thread. Only the IPC transport is local. */
-static const void *request_data;
-static size_t request_bytes;
-#define get_req_data() request_data
-#define get_req_data_size() request_bytes
 #define get_visible_winstation() ((struct winstation*)1)
 #define get_input_desktop(w) (&desk)
 #define get_hardware_input_desktop(w) (&desk)
@@ -239,7 +249,6 @@ static pthread_mutex_t rawinput_mutex=PTHREAD_MUTEX_INITIALIZER;
 #define rawinput_update_device_list(...) ((void)0)
 #define SERVER_START_REQ(name) {struct name##_request req_storage={0},*req=&req_storage;
 #define SERVER_END_REQ }
-#define wine_server_add_data(r,p,n) (request_data=(p),request_bytes=(n))
 #define wine_server_call_err(req) (update_rawinput_devices(req,NULL),0)
 ''' + fn(raw,'static void register_rawinput_device(') + \
     fn(raw,'BOOL WINAPI NtUserRegisterRawInputDevices(').replace('NtUserRegisterRawInputDevices','wine_RegisterRawInputDevices') + \

@@ -44,6 +44,9 @@ def extract_fn(src: str, signature: str) -> str:
 def test_vk_bc(tmp: Path) -> None:
     fex = find_submodule('FEX')
     vk_inc = fex / 'External/Vulkan-Headers/include'
+    if not (vk_inc / 'vulkan/vulkan.h').is_file():
+        subprocess.run(['git', '-C', str(fex), 'submodule', 'update', '--init', '--depth', '1',
+                        'External/Vulkan-Headers'], check=True)
     assert (vk_inc / 'vulkan/vulkan.h').is_file()
 
     harness = r'''

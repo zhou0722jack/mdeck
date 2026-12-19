@@ -45,6 +45,7 @@ final class HardwareInput {
     static var pointerLockAvailable = true
     static var desktopMode = false
     static var hiddenCursorAbsolute = false   // MADEIRA_POINTER_HIDDEN_ABSOLUTE, off by default
+    static var lockOnStart = false            // MADEIRA_POINTER_LOCK_ON_START, off by default
     static let moveFlag: UInt32 = 1
     static let absoluteFlag: UInt32 = 0x8000
     static func desktopSize() -> (w: Int, h: Int) { (1024, 768) }
@@ -53,9 +54,11 @@ final class HardwareInput {
     var mousePath = MousePath.gcmouse
     var motionLock = MotionLock()
     var lastGCDeltaAt = Clock.now
+    var gcDeltaSeen = true
     var lastReportAt = 0.0
     var cursorHiddenSince = 0.0
     var cursorState: (reports: UInt32, shown: UInt32) = (0, 1)
+    var readsMotion = false
     var pointerOver = true
     var baseFocused = true
     var pointerLocked = false
@@ -78,6 +81,7 @@ func reset(relative: Bool = false, desktop: Bool = false) -> HardwareInput {
     HardwareInput.directCursorEnabled = true
     HardwareInput.pointerLockAvailable = true
     HardwareInput.desktopMode = desktop
+    HardwareInput.lockOnStart = false
     HardwareInput.shared = HardwareInput()
     pointerPackets = []
     cursorMoves = 0
@@ -174,6 +178,19 @@ for relative in [false, true] {
     h.followDesktopCursor(2, -3, sync: true)
     assert(pointerPackets.count == (relative ? 0 : 1))
 }
+
+// MouseReader: non-lookSession program reading raw motion locks without hiding cursor.
+let mr = reset()
+mr.cursorState = (1, 1)
+mr.readsMotion = true
+mr.lastReportAt = Clock.now
+assert(!mr.cursorShownForRoute)
+mr.updateAutoLock()
+assert(mr.pointerLocked && mr.lockedByUs)
+mr.readsMotion = false
+assert(mr.cursorShownForRoute)
+mr.updateAutoLock()
+assert(!mr.pointerLocked)
 
 // The rollback preserves the old route and desktop cursor updates.
 let legacy = reset(relative: true, desktop: true)

@@ -13,20 +13,26 @@ clang = os.environ.get("CLANG") or shutil.which("clang")
 assert clang, "clang is required for the PE layout and concurrency fixtures"
 
 
-def added_hunk(patch, marker, next_marker):
-    start = patch.index(marker)
-    end = patch.index(next_marker, start)
-    body = patch[start:end]
-    return "\n".join(line[1:] for line in body.splitlines()
-                      if line.startswith("+") and not line.startswith("+++"))
+def added_hunk_for(patch, struct_header):
+    lines = patch.splitlines()
+    start = None
+    for idx, line in enumerate(lines):
+        if line.startswith("@@") and struct_header in line:
+            start = idx + 1
+            break
+    assert start is not None, f"missing hunk for {struct_header}"
+    added = []
+    for line in lines[start:]:
+        if line.startswith(("@@", "diff --git ")):
+            break
+        if line.startswith("+") and not line.startswith("+++"):
+            added.append(line[1:])
+    body = "\n".join(added)
+    return "volatile LONG waiters;\n" + body.split("volatile LONG waiters;", 1)[1]
 
 
-pe_layout = added_hunk(pe_patch, "@@ -1287,", "@@ -1307,")
-pe_layout = pe_layout[pe_layout.index("volatile LONG waiters;"):]
-pe_layout = "volatile LONG waiters;\n" + pe_layout.split("volatile LONG waiters;", 1)[1]
-unix_layout = added_hunk(unix_patch, "@@ -4793,", "@@ -4815,")
-unix_layout = unix_layout[unix_layout.index("volatile LONG waiters;"):]
-unix_layout = "volatile LONG waiters;\n" + unix_layout.split("volatile LONG waiters;", 1)[1]
+pe_layout = added_hunk_for(pe_patch, "struct futex_queue")
+unix_layout = added_hunk_for(unix_patch, "struct ios_shared_futex_queue")
 
 layout_source = f'''
 typedef __SIZE_TYPE__ size_t;

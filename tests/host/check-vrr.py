@@ -12,7 +12,8 @@ Checks:
    DontCare memoryless), 2-MRT, D32S8, HDR Load pre-seeds, 600-texture diagnostic dedup,
    and 1.00x vs 0.85x vs 0.75x net GPU frame-time speedup.
 4. Darwin stderr error recovery after descriptor redirection and VRR logging with the error set.
-5. Patch stack (0001..0010 apply + reverse on clean dxmt archive), clean dxmt submodule,
+5. Patch stack (apply + reverse on clean dxmt archive, including 0023-metal-vrr-hooks
+   and 0024-ios-frame-gpu-span), clean dxmt submodule,
    libdxmt_combined.a weak hook references, Xcode project, bridging header, UI/Benchmark/LogAnalyzer
    wiring, and 6-language Localizable.xcstrings completeness.
 """
@@ -327,8 +328,8 @@ int main(void) {
         archive_bytes = subprocess.check_output(["git", "-C", str(ROOT / "dxmt"), "archive", "HEAD"])
         run("tar", "-xf", "-", "-C", sandbox, input=archive_bytes)
         patches = sorted(PATCH_DIR.glob("*.patch"))
-        assert any(p.name == "0009-metal-vrr-hooks.patch" for p in patches)
-        assert any(p.name == "0010-ios-frame-gpu-span.patch" for p in patches)
+        assert any(p.name == "0023-metal-vrr-hooks.patch" for p in patches)
+        assert any(p.name == "0024-ios-frame-gpu-span.patch" for p in patches)
         for p in patches:
             run("git", "apply", "--check", p, cwd=sandbox)
             run("git", "apply", p, cwd=sandbox)
@@ -378,7 +379,7 @@ int main(void) {
     ):
         assert sym in nm_out, f"missing {sym} in {archive_path}"
 
-    print("PASS: VRR controller, meter, configurable diagnostics, Metal GPU, patch stack 0001–0010, archive hooks, UI and localization")
+    print("PASS: VRR controller, meter, configurable diagnostics, Metal GPU, DXMT patch stack (0023/0024), archive hooks, UI and localization")
     return 0
 
 

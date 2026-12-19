@@ -31,7 +31,7 @@ check('asprintf( &extra, "%s/nls/extra/%s.nls", dir, name )' in extra
       and 'if (access( extra, R_OK )) { free( extra ); return path; }' in extra,
       'the extra table is nls/extra/<name>.nls; when it is missing the original path is returned')
 check('free( path );' in extra and 'return extra;' in extra, 'the original path is freed when the extra one is used')
-check('[nls-extra] %s.nls comes from nls/extra (enabled by %s)' in extra and 'reports++ < 16' in extra,
+check('[nls-extra] %s.nls comes from nls/extra (MADEIRA_NLS_EXTRA=%s)' in extra and 'reports++ < 16' in extra,
       'each use is logged as [nls-extra], 16 lines at most')
 
 path = src[src.index('static char *get_nls_file_path( UINT type, UINT id )'):]

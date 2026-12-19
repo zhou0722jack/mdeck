@@ -93,14 +93,16 @@ if 'IOS_DC_INLINE int ios_dc_prepare(' in native:   # the decommit helpers (neve
     assert 'if (ios_jit_low_overlaps( p, host_page_size )) return 0;' in function(native, 'IOS_DC_INLINE int ios_dc_prepare(')
 assert '!ios_jit_low_contains( (uintptr_t)block_begin )' in function(native, 'void ios_mono_bridge_capture(')
 floor = function(native, 'static inline ULONG_PTR ios_usable_va_floor_get(void)')
-assert 'if (ios_jit_low_size_global && sz)' in floor, 'the furniture floor follows the moved pool alias'
+floor_big = function(native, 'static inline ULONG_PTR ios_usable_va_floor_big(void)')
+assert 'return ios_usable_va_floor_big();' in floor, 'ios_usable_va_floor_get delegates to ios_usable_va_floor_big'
+assert 'if (ios_jit_low_size_global && sz)' in floor_big, 'the furniture floor follows the moved pool alias'
 layout = function(native, 'static int ios_sc_layout(void)')
 assert 'ios_pool_alias_extent( x, a, n, lrx, lsz, &lo, &span );' in layout and 'm = ios_sc_layout_pick( e, lo, span );' in layout
 print('PASS: ntdll takes region C only when its alias proves out, carves code buffers there first (never for WoW64), '
       'frees, reuses, warms and skips it')
 
 # --- the handlers: every pool-PC / pool-store decision also asks about C -----
-assert 'if ((rx && pc >= rx && pc < rx + sz) || ios_jit_low_contains( pc ))\n    {\n        REGn_sig(17, context) = pc;' \
+assert 'if ((rx && ios_jit_rx_in_pool( (uintptr_t)pc )) || ios_jit_low_contains( pc ))\n    {\n        REGn_sig(17, context) = pc;' \
     in signal, 'x18 is restored for interrupted code in C (ios_fixup_x18_for_return)'
 deliver = function(signal, 'static int ios_mach_deliver_guest_exception_inner(')
 assert 'ios_jit_low_contains( (uintptr_t)pc ) ||   /* madeira-bcd pool-low: FEX code in region C */' in deliver, \
@@ -108,7 +110,7 @@ assert 'ios_jit_low_contains( (uintptr_t)pc ) ||   /* madeira-bcd pool-low: FEX 
 assert 'ios_jit_low_contains( (uintptr_t)pc );   /* madeira-bcd pool-low */' in deliver, 'native-thread decline'
 assert 'ios_jit_low_contains( (uintptr_t)frame->pc ))' in signal, 'NtContinue keeps a native resume into C native'
 assert 'int in_low = rx && rw && sz && ios_jit_low_contains( (uintptr_t)fault_addr );' in signal
-assert 'fault_addr >= rx && fault_addr < rx + sz) || in_low;' in signal, 'Mach store emulation into C'
+assert 'ios_jit_rx_in_pool( (uintptr_t)fault_addr )) || in_low;' in signal, 'Mach store emulation into C'
 assert 'fault_addr - ios_jit_low_rx_global <= ios_jit_low_size_global - cas_width' in signal, 'CASAL lock word in C, bounded by C'
 # #461: STP Q (and a store crossing a 16 KB page) writes through ios_alias_write, which resolves
 # every fragment's alias, C included, and refuses one whose last byte is not at the same distance
@@ -118,8 +120,8 @@ assert '|| ios_jit_low_contains( addr )) return 0;' in function(signal, 'static 
     'C is pool code, never a guest-protected page'
 assert 'ios_write_alias( at + length - 1 ) != rw + length - 1) return 0;' in \
     function(signal, 'static int ios_alias_write('), 'STP Q never leaves C'
-assert 'ios_alias_write( effective, values, sizeof(values), &alias_fault, honor_guest_prot )' in signal, \
-    'STP Q goes through the fragment check'
+assert 'ios_alias_write( effective, values, nval, &alias_fault, honor_guest_prot )' in signal, \
+    'STP S/D/Q goes through the fragment check'
 assert 'ios_write_alias( a + len - 1 ) != part_rw[parts] + len - 1' in \
     function(signal, 'int ios_store_split_crossing('), 'a page-crossing store never leaves C either'
 assert signal.count('ios_jit_low_contains( (uintptr_t)fault_pc )') >= 2, 'Mach exec-fault branch and LDAPR backpatch'

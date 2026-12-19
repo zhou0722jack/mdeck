@@ -2708,8 +2708,9 @@ enum PointerLock {
 
 extension LockRefusedNotice {
     /// Shown on the game (LibraryHUD) and in the developer layout's pointer row.
+    /// Stage 4 UI migration will wrap this in L(...) once Localizable.xcstrings adds the key.
     static var text: String {
-        L("Mouse leaving the game? In iPad Settings > Multitasking & Gestures, choose Full Screen Apps.")
+        "Mouse leaving the game? In iPad Settings > Multitasking & Gestures, choose Full Screen Apps."
     }
 }
 
@@ -3232,16 +3233,16 @@ struct MouseLockRow: View {
     var body: some View {
         if HardwareInput.lockButtonEnabled && HardwareInput.pointerLockAvailable && hw.mouseConnected && hw.mousePath == .gcmouse && hw.pointerLocked {
             HStack {
-                Text(L("Mouse lock"))
+                Text("Mouse lock")
                 if hw.lockDropped {
-                    Text(L("Lost")).font(.caption).foregroundColor(.red)
+                    Text("Lost").font(.caption).foregroundColor(.red)
                         .padding(.horizontal, 8).padding(.vertical, 2)
                         .background(Color.red.opacity(0.15), in: Capsule())
                 } else if hw.pointerLocked {
                     Text(L("On")).font(.caption).foregroundColor(.secondary)
                 }
                 Spacer()
-                Button(L("Lock again")) {
+                Button("Lock again") {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     HardwareInput.shared.relockMouse()
                 }
@@ -3261,7 +3262,7 @@ struct MouseLockToast: View {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 HardwareInput.shared.relockMouse()
             } label: {
-                Label(L("Mouse unlocked · Tap to lock"), systemImage: "computermouse")
+                Label("Mouse unlocked · Tap to lock", systemImage: "computermouse")
                     .font(.callout)
                     .padding(.horizontal, 16).padding(.vertical, 10)
                     .background(.regularMaterial, in: Capsule())

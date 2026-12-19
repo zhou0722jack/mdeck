@@ -3,6 +3,7 @@
 from pathlib import Path
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 
@@ -16,7 +17,10 @@ source = subprocess.check_output(['git', '-C', str(ROOT / 'wine'), 'show',
 lines = source.splitlines(keepends=True)
 result, cursor = [], 0
 diff = patch.read_text().splitlines(keepends=True)
-i = 2
+i = 0
+while i < len(diff) and not diff[i].startswith('@@'):
+    i += 1
+assert i < len(diff), 'patch missing hunk header'
 while i < len(diff):
     match = re.match(r'@@ -(\d+)(?:,\d+)? \+\d+(?:,\d+)? @@', diff[i])
     assert match
@@ -40,14 +44,15 @@ def function(text, signature):
     end = text.index('\n}', start) + 2
     return text[start:end]
 
-helper = function(patched, 'static inline TEB *get_teb64(')
-old = function(source, 'static inline TEB *get_teb64(').replace('get_teb64(', 'old_get_teb64(')
+helper = '#define get_teb64( teb32 ) get_teb64_from( (teb32), __func__ )\n' + function(patched, 'static inline TEB *get_teb64_from(')
+old = function(source, 'static inline TEB *get_teb64_from(').replace('get_teb64_from(', 'old_get_teb64_from(')
 wgl = (ROOT / 'wine/dlls/opengl32/unix_wgl.c').read_text()
 attach = function(wgl, 'NTSTATUS thread_attach(')
 wow = function(wgl, 'NTSTATUS wow64_thread_attach(')
 assert '/* 0fdc */' in (ROOT / 'wine/include/winternl.h').read_text()
 
 program = r'''
+#define _GNU_SOURCE
 #include <stdint.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -57,6 +62,9 @@ program = r'''
 #include <sys/wait.h>
 #include <unistd.h>
 #include <stdio.h>
+#ifndef MAP_ANON
+#define MAP_ANON MAP_ANONYMOUS
+#endif
 typedef uint32_t ULONG;
 typedef uintptr_t ULONG_PTR;
 typedef int NTSTATUS;
@@ -65,6 +73,8 @@ typedef int NTSTATUS;
 typedef struct { void *glTable; } TEB;
 typedef struct { unsigned char reserved[0xfdc]; int32_t WowTebOffset; } TEB32;
 _Static_assert(offsetof(TEB32,WowTebOffset)==0xfdc,"offset from the device fault");
+extern unsigned int madeira_gl_wow64_calls __attribute__((weak));
+extern void madeira_gl_count_call( const char *thunk ) __attribute__((weak));
 static uintptr_t window;
 static int null_opengl_funcs;
 static void *ios_wow_host_ptr(ULONG p) { return p ? (void *)(window+p) : NULL; }
@@ -85,23 +95,24 @@ int main(void) {
     assert(get_teb64(0x302000)==(TEB *)((char *)teb32+0x2000));
     teb32->WowTebOffset=-0x2000;
     pid_t child=fork();assert(child>=0);
-    if(!child) { volatile TEB *p=old_get_teb64((ULONG)(uintptr_t)teb32);(void)p;_exit(0); }
+    if(!child) { volatile TEB *p=old_get_teb64_from((ULONG)(uintptr_t)teb32, __func__);(void)p;_exit(0); }
     int status=0;assert(waitpid(child,&status,0)==child && WIFSIGNALED(status));
     puts("PASS: real high-host and embedded guest TEB pointers resolve once; signed offsets and thread_attach work; old code faults");
 #else
     /* Without iOS relocation the helper retains the original zero-extension. */
-    (void)teb64;(void)ios_wow_host_ptr;(void)old_get_teb64;
+    (void)teb64;(void)ios_wow_host_ptr;(void)old_get_teb64_from;
     puts("PASS: non-iOS helper compiles with unchanged ULongToPtr path");
 #endif
     assert(munmap(storage,0x10000)==0);
 }
 '''
+compiler = ['xcrun', 'clang'] if shutil.which('xcrun') else [os.environ.get('CC', 'clang')]
 with tempfile.TemporaryDirectory(prefix='mdeck-wgl-teb-') as tmp:
     file = Path(tmp) / 'check.c'
     file.write_text(program)
-    for flags in [['-DWINE_IOS=1'], []]:
+    for flags in [['-DWINE_IOS=1'], ['-Wno-unused-parameter']]:
         binary = Path(tmp) / 'check'
-        subprocess.run(['xcrun', 'clang', '-O0', '-Wall', '-Wextra', '-Werror', *flags,
+        subprocess.run([*compiler, '-O0', '-Wall', '-Wextra', '-Werror', *flags,
                         str(file), '-o', str(binary)], check=True)
         subprocess.run([str(binary)], check=True)
 print('Host pointer-conversion regression only; no Steam, IPA or physical-device acceptance.')

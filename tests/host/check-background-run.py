@@ -119,8 +119,12 @@ check('_ = madeira_audio_background(1, 0, 0)' in body(run_src, '    private func
 check(sum('Winios/MetalBackgroundGate.m' in line for line in project.splitlines()) == 4, 'MetalBackgroundGate.m is in the app target')
 gate = (app / 'Winios/MetalBackgroundGate.m').read_text()
 commit = body(gate, 'static void mbg_commit(id self, SEL cmd)')
-check('if (![NSThread isMainThread]) mbg_wait();' in commit and commit.index('mbg_wait') < commit.index('(self, cmd)'),
+check('![NSThread isMainThread]' in commit and 'mbg_wait();' in commit and commit.index('mbg_wait') < commit.index('(self, cmd)'),
       'Metal gate: off the main thread a commit waits first, then the original runs')
+check('mbg_skip_render && mbg_inactive_now() && mbg_caller_is_renderbox' in commit
+      and commit.index('mbg_inactive_now') < commit.index('mbg_caller_is_renderbox')
+      and '/RenderBox.framework/' in gate,
+      'Metal gate: RenderBox system UI commits skip the wait only while inactive')
 check('UIApplicationWillResignActiveNotification' in gate and 'UIApplicationDidBecomeActiveNotification' in gate
       and 'while (mbg_inactive) pthread_cond_wait' in gate, 'Metal gate: waits from WillResignActive until DidBecomeActive')
 check('class_addMethod(cls, @selector(commit), (IMP)mbg_commit' in gate and 'method_setImplementation(m, (IMP)mbg_commit)' in gate,
@@ -130,6 +134,9 @@ check('int madeira_metal_gate_install(void);' in bridging and 'MadeiraConfig.get
 
 stubs = r'''
 import Foundation
+
+func L(_ key: String) -> String { key }
+func LF(_ key: String, _ args: CVarArg...) -> String { String(format: key, arguments: args) }
 
 struct UIBackgroundTaskIdentifier: Equatable { let raw: Int; static let invalid = UIBackgroundTaskIdentifier(raw: 0) }
 final class UIApplication {
