@@ -84,7 +84,8 @@
     X(IRShaderReflectionCopyHullInfo) \
     X(IRShaderReflectionReleaseHullInfo) \
     X(IRShaderReflectionCopyDomainInfo) \
-    X(IRShaderReflectionReleaseDomainInfo)
+    X(IRShaderReflectionReleaseDomainInfo) \
+    X(IRCompilerSetDualSourceBlendingConfiguration)
 
 struct IRFns {
     void *handle;
@@ -121,7 +122,23 @@ static void ir_load_once(void) {
     @autoreleasepool {
         NSString *base = [[NSBundle mainBundle] bundlePath];
         NSString *p = [base stringByAppendingPathComponent:@"d3d12/libmetalirconverter.dylib"];
-        g_ir.handle = dlopen([p UTF8String], RTLD_NOW | RTLD_LOCAL);
+        /* msc-4.0.3: env.MADEIRA_MSC_403 = 1 (game's own config) loads Apple's
+         * Metal Shader Converter 4.0.3 (GPTK 4 beta 3 package) shipped beside
+         * the default 4.0.1. Default 0: the 4.0.1 library, as before. Missing
+         * 4.0.3 file falls through to 4.0.1. The DXIL cache key already hashes
+         * the loaded image's LC_UUID (ml1990), so the two never share entries. */
+        {
+            const char *msc = getenv("MADEIRA_MSC_403");
+            if (msc && msc[0] == '1') {
+                NSString *p403 = [base stringByAppendingPathComponent:@"d3d12/libmetalirconverter-4.0.3.dylib"];
+                g_ir.handle = dlopen([p403 UTF8String], RTLD_NOW | RTLD_LOCAL);
+                fprintf(stderr, "[madeira-ir] msc-4.0.3: MADEIRA_MSC_403=1, %s\n",
+                        g_ir.handle ? "loaded libmetalirconverter-4.0.3.dylib" : "4.0.3 not loadable, using default");
+                if (g_ir.handle) p = p403;
+            }
+        }
+        if (!g_ir.handle)
+            g_ir.handle = dlopen([p UTF8String], RTLD_NOW | RTLD_LOCAL);
         if (!g_ir.handle) {
             /* Also try a plain name: a development build may have it on the
              * loader path rather than in the bundle. Named either way. */
@@ -976,7 +993,7 @@ static int mad_airconv_convert_tess(struct madeira_ir_convert_args *a,
         if (object) {
             memset(&ia, 0, sizeof ia);
             ia.type = SM50_SHADER_IA_INPUT_LAYOUT; ia.next = &tess;
-            ia.index_buffer_format = (enum SM50_INDEX_BUFFER_FORAMT)a->tess_index_format;
+            ia.index_buffer_format = static_cast<decltype(ia.index_buffer_format)>(a->tess_index_format);
             ia.slot_mask = slot_mask; ia.num_elements = ia_nel; ia.elements = ia_el;
             rc = SM50CompileTessellationPipelineHull(sh_main, sh_hs, (struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&ia, name, &bits, &err);
         } else {
@@ -1119,7 +1136,7 @@ static int mad_airconv_convert_gs(struct madeira_ir_convert_args *a,
         if (object) {
             memset(&ia, 0, sizeof ia);
             ia.type = SM50_SHADER_IA_INPUT_LAYOUT; ia.next = &common;
-            ia.index_buffer_format = (enum SM50_INDEX_BUFFER_FORAMT)a->tess_index_format;
+            ia.index_buffer_format = static_cast<decltype(ia.index_buffer_format)>(a->tess_index_format);
             ia.slot_mask = slot_mask; ia.num_elements = ia_nel; ia.elements = ia_el;
             geom.next = &ia;
             rc = SM50CompileGeometryPipelineVertex(sh_main, sh_other, (struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&geom, name, &bits, &err);
@@ -1425,9 +1442,9 @@ done:
  * ------------------------------------------------------------------------- */
 static pthread_once_t g_dxc_once = PTHREAD_ONCE_INIT;
 static int g_dxc_disk_on, g_dxc_slot_on;
-static uint64_t g_dxc_cap, g_dxc_target, g_dxc_bytes;
+static uint64_t g_dxc_cap, g_dxc_target;
+static struct mad_dxc_disk_state g_dxc_disk = MAD_DXC_DISK_STATE_INIT;
 static uint32_t g_dxc_hits, g_dxc_misses, g_dxc_store_fail;
-static pthread_mutex_t g_dxc_prune_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static int mad_env_is_zero(const char *name)
 {
@@ -1440,6 +1457,24 @@ static int mad_dxc_dir(char *out, size_t cap)
     const char *docs = getenv("MADEIRA_DOCS_DIR");
     if (!docs || !*docs) return 0;
     return snprintf(out, cap, "%s/shadercache", docs) < (int)cap;
+}
+
+static void *mad_dxc_initial_prune(void *arg)
+{
+    char dir[1200];
+    unsigned nfiles = 0, removed = 0;
+    uint64_t left;
+    if (!mad_dxc_dir(dir, sizeof dir)) return NULL;
+#ifdef __APPLE__
+    pthread_setname_np("MadeiraDxilScan");
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+#endif
+    if (!mad_dxc_counted_prune(&g_dxc_disk, dir, MAD_DXC_EXT, g_dxc_cap, g_dxc_target,
+                               1, &left, &nfiles, &removed)) return NULL;
+    dprintf(2, "[d3d12-dxil-cache] ml1990 enabled: %u entries, %llu KB, bound %llu MB, %u evicted; retry slots %s (scanned off the caller's thread)\n",
+            nfiles, (unsigned long long)(left >> 10), (unsigned long long)(uintptr_t)arg,
+            removed, g_dxc_slot_on ? "on" : "off");
+    return NULL;
 }
 
 static void mad_dxc_init_once(void)
@@ -1468,12 +1503,19 @@ static void mad_dxc_init_once(void)
         return;
     }
     mkdir(dir, 0755);
+    /* madeira-duo (6 Nov 2026): the first scan stats every loose entry (17k on the Duo,
+     * over a second), and this runs inside the first pipeline creation, on the game's
+     * Main thread in PoE2: one 2.3 s hitch. It runs on its own thread now. Until it
+     * finishes the byte count covers only this run's stores, so the bound is checked late,
+     * never early; the store path skips its own prune while this holds the lock. */
     {
-        unsigned nfiles = 0, removed = 0;
-        g_dxc_bytes = mad_dxc_prune(dir, MAD_DXC_EXT, g_dxc_cap, g_dxc_target, &nfiles, &removed);
-        dprintf(2, "[d3d12-dxil-cache] ml1990 enabled: %u entries, %llu KB, bound %llu MB, %u evicted; retry slots %s\n",
-                nfiles, (unsigned long long)(g_dxc_bytes >> 10), cap_mb,
-                removed, g_dxc_slot_on ? "on" : "off");
+        pthread_t scanner;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        if (pthread_create(&scanner, &attr, mad_dxc_initial_prune, (void *)(uintptr_t)cap_mb) != 0)
+            mad_dxc_initial_prune((void *)(uintptr_t)cap_mb);
+        pthread_attr_destroy(&attr);
     }
 }
 
@@ -1526,19 +1568,19 @@ static void mad_dxc_store(uint64_t key, const void *blob, size_t len)
     struct mad_pack *pack = mad_dxc_pack();   /* madeira-bcd: NULL unless d3d12-shader-pack */
     if (pack) { mad_pack_put(pack, key, blob, len); return; }
     if (!mad_sc_path_ext(key, MAD_DXC_EXT, path, sizeof path)) return;
-    if (!mad_dxc_file_store(path, blob, len)) {
-        if (__atomic_add_fetch(&g_dxc_store_fail, 1, __ATOMIC_RELAXED) <= 3)
+    int stored = mad_dxc_counted_store(&g_dxc_disk, path, blob, len, &total);
+    if (stored != MAD_DXC_STORE_OK) {
+        if (stored == MAD_DXC_STORE_FAILED && __atomic_add_fetch(&g_dxc_store_fail, 1, __ATOMIC_RELAXED) <= 3)
             dprintf(2, "[d3d12-dxil-cache] ml1990 could not write an entry (errno %d)\n", errno);
         return;
     }
-    total = __atomic_add_fetch(&g_dxc_bytes, (uint64_t)len, __ATOMIC_RELAXED);
-    if (total > g_dxc_cap && mad_dxc_dir(dir, sizeof dir) && pthread_mutex_trylock(&g_dxc_prune_lock) == 0) {
+    if (total > g_dxc_cap && mad_dxc_dir(dir, sizeof dir)) {
         unsigned nfiles = 0, removed = 0;
-        uint64_t left = mad_dxc_prune(dir, MAD_DXC_EXT, g_dxc_cap, g_dxc_target, &nfiles, &removed);
-        __atomic_store_n(&g_dxc_bytes, left, __ATOMIC_RELAXED);
-        pthread_mutex_unlock(&g_dxc_prune_lock);
-        dprintf(2, "[d3d12-dxil-cache] ml1990 bound reached: %u evicted, %u entries, %llu KB left\n",
-                removed, nfiles, (unsigned long long)(left >> 10));
+        uint64_t left;
+        if (mad_dxc_counted_prune(&g_dxc_disk, dir, MAD_DXC_EXT, g_dxc_cap, g_dxc_target,
+                                  0, &left, &nfiles, &removed))
+            dprintf(2, "[d3d12-dxil-cache] ml1990 bound reached: %u evicted, %u entries, %llu KB left\n",
+                    removed, nfiles, (unsigned long long)(left >> 10));
     }
 }
 
@@ -1581,6 +1623,15 @@ static void mad_dxc_slot_put(uint64_t key, uint64_t check, void *blob, size_t le
     g_dxc_slots[pick].seq = ++g_dxc_slot_seq;
     pthread_mutex_unlock(&g_dxc_slot_lock);
     free(old);
+}
+
+/* d3d12-dxil-dual-source: read once; madeira.cfg dxil-dual-source = 0 goes
+ * back to never telling the converter about dual-source blending. */
+static int mad_dxil_dual_source_enabled(void)
+{
+    static int cached = -1;
+    if (cached < 0) cached = (int)madeira_cfg_int("dxil-dual-source", getenv("MADEIRA_DXIL_DUAL_SOURCE") && atoi(getenv("MADEIRA_DXIL_DUAL_SOURCE")) == 1);   /* d3d12-dxil-dual-source: default OFF (Dec 13); 1 = on, 0 = DXIL pixel shaders are not compiled for dual-source blending (old behaviour) */
+    return cached;
 }
 
 /* ml1149: read once; madeira.cfg ags-rewrite = 0 turns the rewrite off. */
@@ -1728,6 +1779,7 @@ extern "C" int madeira_ir_convert_impl(struct madeira_ir_convert_args *a) {
     int status = MADEIRA_IR_COMPILE_FAILED;
     const char *entry = (const char *)(uintptr_t)a->entry_point;
     IRShaderStage stage = IRShaderStageInvalid;
+    int dxil_ds = 0;   /* d3d12-dxil-dual-source */
     size_t need = 0;
     const char *nm = NULL;
     IRVersionedRootSignatureDescriptor desc;
@@ -1746,6 +1798,14 @@ extern "C" int madeira_ir_convert_impl(struct madeira_ir_convert_args *a) {
 
     /* ml1990: a conversion already done -- by this caller's too-small first
      * call, or by any earlier run -- is handed back without the compiler. */
+    /* d3d12-dxil-dual-source: the SM5 backend has compiled a pixel shader
+     * against its pipeline's dual-source fact since ml1023; this path never
+     * told the converter, so a DXIL pixel shader blended with a Source1 factor
+     * had no index(1) output and Metal refused the pipeline ("Fragment shader
+     * does not write to render target color(0), index(1) that is required for
+     * blending"). Decided before the cache key, which folds it in. */
+    dxil_ds = a->ps_valid && (a->ps_flags & MADEIRA_IR_PS_DUAL_SOURCE_BLEND) &&
+              g_ir.IRCompilerSetDualSourceBlendingConfiguration && mad_dxil_dual_source_enabled();
     pthread_once(&g_dxc_once, mad_dxc_init_once);
     dxc_disk = g_dxc_disk_on;
     dxc_slot = g_dxc_slot_on;
@@ -1757,6 +1817,7 @@ extern "C" int madeira_ir_convert_impl(struct madeira_ir_convert_args *a) {
         env.build_stamp = MAD_SC_BUILD;
         env.ags_rewrite = (uint32_t)mad_ags_enabled();
         env.compat_flags = mad_ir_compat_flags();
+        env.dual_source = (uint32_t)dxil_ds;
         mad_dxc_key(a, &env, &dxc_key, &dxc_check);
         if (dxc_slot) hit = mad_dxc_slot_take(dxc_key, dxc_check, &hit_len);
         if (!hit && dxc_disk) {
@@ -1850,7 +1911,10 @@ extern "C" int madeira_ir_convert_impl(struct madeira_ir_convert_args *a) {
     desc.desc_1_1.pParameters = irp;
     desc.desc_1_1.NumStaticSamplers = a->num_samplers;
     desc.desc_1_1.pStaticSamplers = irs;
-    desc.desc_1_1.Flags = IRRootSignatureFlagNone;
+    /* ml-erE056: only the two SM 6.6 heap-indexing bits (same values in D3D12 and
+     * MSC's ir_root_signature_flags.h); the PE side sends nothing else. */
+    desc.desc_1_1.Flags = (IRRootSignatureFlags)(a->root_flags &
+        (IRRootSignatureFlagCBVSRVUAVHeapDirectlyIndexed | IRRootSignatureFlagSamplerHeapDirectlyIndexed));
 
     rsig = g_ir.IRRootSignatureCreateFromDescriptor(&desc, &err);
     if (!rsig) {
@@ -1903,6 +1967,11 @@ extern "C" int madeira_ir_convert_impl(struct madeira_ir_convert_args *a) {
      * views every such texture as an array to match. The other flags:
      * mad_ir_compat_flags. */
     g_ir.IRCompilerSetCompatibilityFlags(compiler, (IRCompatibilityFlags)mad_ir_compat_flags());
+    if (dxil_ds) {   /* d3d12-dxil-dual-source; the converter resets this after each compilation */
+        static int said;
+        g_ir.IRCompilerSetDualSourceBlendingConfiguration(compiler, IRDualSourceBlendingConfigurationForceEnabled);
+        if (!said) { said = 1; fprintf(stderr, "[madeira-ir] d3d12-dxil-dual-source: DXIL pixel shader compiled for dual-source blending (dxil-dual-source = 0 turns this off)\n"); }
+    }
     a->ret_len2 = 0; a->ret_vs_output_size = 0; a->ret_gs_max_prims = 0; a->ret_gs_payload = 0; a->ret_gs_passthrough = 0;
     /* the tessellation reflection too: a conversion that does not fill it must not hand back the caller's bytes */
     a->ret_hs_patches_per_tg = a->ret_hs_threads_per_patch = a->ret_hs_input_cps = a->ret_hs_output_cps = 0;

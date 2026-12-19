@@ -160,6 +160,7 @@ struct mad_device {
     struct mad_vis_batch **vis_pending; unsigned nvis_pending;
     obj_handle_t retire_q[256]; unsigned retire_head, nretire;
     HANDLE retire_wake, retire_thread;
+    DWORD retire_tid;
     volatile LONG retire_quit;
     int destroyed, pending_at_destroy;
 };
