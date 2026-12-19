@@ -392,7 +392,10 @@ with tempfile.TemporaryDirectory(prefix='mdeck-client-route-') as tmp:
     # Real path/VDF implementation, not a fake success for registration.
     keyvalues=(ROOT/'app/Madeira/SteamKeyValues.swift').read_text()
     dock=(ROOT/'app/Madeira/MadeiraDock.swift').read_text()
-    discovery=block(dock,'struct DockGame:')+'\n'+block(dock,'enum ManifestKeep {')+'\n'
+    # ManifestKeep diagnoses records containing literal braces. Delimit by the
+    # following declaration instead of treating quoted text as Swift syntax.
+    manifest_keep = dock[dock.index('enum ManifestKeep {'):dock.index('enum MadeiraDock {')]
+    discovery = block(dock, 'struct DockGame:') + '\n' + manifest_keep + '\n'
     discovery+='enum SteamSignIn { static func flag(_ key:String, default fallback:Bool)->Bool { fallback } }\n'
     discovery+='enum MadeiraDock {\n'
     discovery+=dock[dock.index('    private static let duplicateLock'):dock.index('    static func steamLibraries(drive:')]
@@ -400,6 +403,8 @@ with tempfile.TemporaryDirectory(prefix='mdeck-client-route-') as tmp:
                    'static func depots(manifest', 'static func games(drive:', 'static func steamLibraries(drive:', 'static func libraryRelative(']:
         discovery+=block(dock,method)+'\n'
     discovery+='}\n'
+    assert 'static func noteDuplicate(' in discovery and 'static func reason(' in discovery
+    assert 'ManifestKeep.good(' in discovery and 'ManifestKeep.bad(' in discovery
     writer=(ROOT/'app/Madeira/SwiftSteam/Install/AppManifestWriter.swift').read_text()
     library=(ROOT/'app/Madeira/Library.swift').read_text()
     launch=r'''
