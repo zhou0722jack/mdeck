@@ -127,7 +127,7 @@ static kern_return_t fake_mach_vm_region( fake_task_t t, mach_vm_address_t *a, m
 
 /* ---- stubs for the reply path */
 static struct { int reply_fd; } thread_data;
-#define ntdll_get_thread_data() (&thread_data)
+#define get_thread_data() (&thread_data)
 static jmp_buf fatal_jmp;
 static int fatal_armed, fatal_errno;
 static void __attribute__((noreturn)) server_protocol_perror( const char *err )
@@ -153,6 +153,11 @@ static uint64_t last_mono_retired;
 void ios_jit_anon_alias_note_write( unsigned long long addr ) { (void)addr; notes++; }
 static void ios_mono_alias_retire( uint64_t guest_rx ) { mono_retired++; last_mono_retired = guest_rx; }
 static int virtual_mutex, use_kernel_writewatch;
+/* The two shared host mappings are contiguous and have no write-watch pages. */
+static size_t ios_jit_hole_off, ios_jit_hole_end, ios_jit_hole2_off, ios_jit_hole2_end;
+static BOOL ios_buffer_write_watched(const void *addr, size_t size) {
+    (void)addr; (void)size; return FALSE;
+}
 static void server_enter_uninterrupted_section( int *m, sigset_t *s ) { (void)m; (void)s; }
 static void server_leave_uninterrupted_section( int *m, sigset_t *s ) { (void)m; (void)s; }
 static NTSTATUS check_write_access( void *addr, size_t size, BOOL *ww ) { (void)addr; (void)size; *ww = FALSE; return 0; }
@@ -164,6 +169,8 @@ code += function(virtual, 'int ios_jit_anon_alias_find_cover(void *user_va, size
 code += function(virtual, 'static void ios_jit_anon_alias_retire_range(')
 code += function(virtual, 'static int ios_range_writable( const void *addr, size_t size )\n{')
 code += span(virtual, '#define IOS_KW_PAGE', 'static ssize_t ios_kw_recvmsg(')
+code += virtual[virtual.index('#define IOS_POOL_IN_HOLE('):].split('\n\n', 1)[0] + '\n'
+code += function(virtual, 'int ios_jit_rx_in_pool( uintptr_t a )')
 code += function(virtual, 'ssize_t virtual_locked_read( int fd, void *addr, size_t size )\n{')
 code += function(virtual, 'ssize_t virtual_locked_pread( int fd, void *addr, size_t size, off_t offset )\n{')
 code += function(virtual, 'ssize_t virtual_locked_recvmsg( int fd, struct msghdr *hdr, int flags )\n{')

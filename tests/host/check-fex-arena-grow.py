@@ -25,7 +25,7 @@ check(re.search(r'getenv\( "MADEIRA_FEX_ARENA_GROW" \);\s*/\* 1:', src) is not N
       and "v = (e && e[0] == '1');" in src,
       'the switch is read once with the note the config catalog takes, and it is opt-in (1 = hold a band; '
       'default: fail the request as before, since a band on the Social Club layout lies in guest-granted address space)')
-grow = src[src.index('static int ios_fex_arena_grow( size_t need )'):src.index('static NTSTATUS map_view(')]
+grow = src[src.index('static int ios_fex_arena_grow( size_t need )'):src.index('static NTSTATUS map_view_ex(')]
 check('IOS_FEX_ARENA_GROW_MAX' in src and re.search(r'#define IOS_FEX_ARENA_GROW_MAX\s+4\b', src) is not None,
       'at most four extra bands')
 check(re.search(r'#define IOS_FEX_ARENA_GROW_FLOOR 0x7000000000ULL', src) is not None and 'cand >= IOS_FEX_ARENA_GROW_FLOOR' in grow,
@@ -54,11 +54,12 @@ check(re.search(r'getenv\( "MADEIRA_WOW_ARENA_HOLD_GB" \);\s*/\* GB at the top',
       and 'hold = (w && w[0] >= \'1\' && w[0] <= \'9\' && gb) ? (ULONG_PTR)gb << 30 : 0;' in src,
       'the tail hold is sized by MADEIRA_WOW_ARENA_HOLD_GB (default 3) and only while a guest window is held')
 
-view = src[src.index('static NTSTATUS map_view('):]
+view = src[src.index('static NTSTATUS map_view_ex('):]
 hook = view.index('ios_fex_arena_grow( view_size )')
 fail = view.index('return STATUS_NO_MEMORY;', hook)
-check(fail - hook < 1200 and 'fex_arena_request_is_own( (void *)limit_low, (void *)limit_high )' in view[hook - 200:hook],
-      "the grow attempt sits right before the STATUS_NO_MEMORY return and only for the emulator's own requests")
+check('if (!ceiling_relaxable && !stack_spill_late)' in view[hook:fail]
+      and 'goto done;' in view[hook:fail] and 'return ' not in view[hook:fail] and 'fex_arena_request_is_own( (void *)limit_low, (void *)limit_high )' in view[hook - 200:hook],
+      "the grow attempt precedes the stack fallback and the STATUS_NO_MEMORY return and only for the emulator's own requests")
 check('map_reserved_area( start, end, host_size, top_down, unix_prot, align_mask )' in view[hook:hook + 400],
       'after growing, the request is placed through the reserved-area path (the new band is one)')
 

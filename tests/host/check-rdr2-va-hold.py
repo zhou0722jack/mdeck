@@ -50,6 +50,7 @@ holds = between('/* Hold slot k natively', 'static void ios_sc2_boot_holds(void)
 harness = r'''
 #define _GNU_SOURCE
 #include <stdio.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>

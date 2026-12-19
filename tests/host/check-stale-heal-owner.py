@@ -48,6 +48,8 @@ code = r'''
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <pthread.h>
+static pthread_mutex_t ios_pool_lock = PTHREAD_MUTEX_INITIALIZER;
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>

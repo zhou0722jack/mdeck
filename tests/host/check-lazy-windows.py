@@ -23,7 +23,8 @@ root = Path(__file__).resolve().parents[2]
 src = (root / "build/ntdll-unix/virtual_ios.c").read_text()
 a = src.index("/* ==== WoW64 guest windows: registry and placement ==== */")
 b = src.index("/* ==== end of WoW64 guest windows ==== */")
-block = src[a:b]
+floor = src.index("static inline ULONG_PTR ios_usable_va_floor_big(void)")
+block = src[floor:src.index("\n}", floor) + 2] + "\n" + src[a:b]
 # the 32-bit image-ceiling policy lives in the same block but needs Wine's image types
 if " *           ios_laa_forced / ios_wow_ceiling_for_charact" in block:
     la = block.index("/***********************************************************************\n *           ios_laa_forced")
@@ -34,7 +35,7 @@ if " *           ios_laa_forced / ios_wow_ceiling_for_charact" in block:
 init = src[src.index("void virtual_init(void)\n{"):]
 init = init[:init.index("\n}\n")]
 assert re.findall(r"ios_wow_\w+\(", init) == ["ios_wow_session_start("], "virtual_init reserves nothing itself"
-mv = src[src.index("static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,"):]
+mv = src[src.index("static NTSTATUS map_view_ex( struct file_view **view_ret, void *base, size_t size,"):]
 mv = mv[:mv.index("\ndone:\n")]
 assert "if ((ios_wow_window_count || ios_wow_placeholder_count) &&\n            !ios_wow_limits_in_window( limit_low, limit_high ))" in mv
 assert "if (top_down && ceiling_relaxable) end = ios_wow_bias_end( start, end );" in mv
@@ -52,6 +53,7 @@ harness = r"""
 #include <stddef.h>
 #include <errno.h>
 #include <pthread.h>
+#include <signal.h>
 #include <time.h>
 #include <sys/mman.h>
 typedef int BOOL;   /* this fork: ios_wow_force_exec_set_current */
@@ -85,6 +87,19 @@ static unsigned long long fake_max;
 static int mmap_calls, task_info_calls;
 static int ios_cage_holdback_live, ios_cage_window_tail_live;
 static const ULONG_PTR host_page_size = 0x4000;
+static int ios_steam_cef_session_active;
+static pthread_mutex_t virtual_mutex = PTHREAD_MUTEX_INITIALIZER;
+static void server_enter_uninterrupted_section(pthread_mutex_t *mutex, sigset_t *set) {
+    (void)set;
+    if (pthread_mutex_lock(mutex)) abort();
+}
+static void server_leave_uninterrupted_section(pthread_mutex_t *mutex, sigset_t *set) {
+    (void)set;
+    if (pthread_mutex_unlock(mutex)) abort();
+}
+static size_t ios_jit_pool_size_global = 896ULL << 20, ios_jit_low_size_global;
+static int ios_sc_layout_mode, ios_sc2_rdr2;
+static void *ios_jit_rw_base_global;
 static ULONG_PTR ios_usable_va_floor = 0x7038000000ULL, ios_furniture_ceiling = 0x73ffff0000ULL;
 static void *user_space_limit = (void *)0x7fffffff0000ULL;
 static void add_region( ULONG_PTR lo, ULONG_PTR hi, int prot ) {
@@ -131,6 +146,10 @@ static int fake_munmap( void *addr, size_t size ) {
 const char *ios_child_image_path( void ) { return NULL; }
 static int reserved_areas;
 static void mmap_add_reserved_area( void *addr, size_t size ) { (void)addr; (void)size; reserved_areas++; }
+static void remove_reserved_area( void *addr, size_t size ) {
+    if (!addr || !size || !reserved_areas) abort();
+    reserved_areas--;
+}
 static void ios_va_describe_range( void *addr, ULONG_PTR len, char *buf, size_t n ) { (void)addr; (void)len; snprintf( buf, n, "-" ); }
 static void *ios_jit_current_peb( void ) { return NULL; }
 """ + block + r"""

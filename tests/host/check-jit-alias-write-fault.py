@@ -5,13 +5,19 @@ A CoreCLR fixup CAS must reach FEX's SMC handler, even while Wine records
 logical RWX. Native STP initializers must still finish without granting W
 on the executable view. A store from FEX's own handler code must complete
 through the alias, not re-enter the handler. Uses real shared RX/RW mappings
-and ASan/UBSan.
+and ASan/UBSan. The default requires ARM64 LSE to run the CASPAL cases.
+--portable tests the shared mappings and cross-compiles the CASPAL routine
+without claiming native execution.
 """
 from pathlib import Path
+import argparse
 import os
 import subprocess
 import tempfile
 
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--portable', action='store_true')
+portable = parser.parse_args().portable
 root = Path(__file__).resolve().parents[2]
 source = (root / 'build/ntdll-unix/signal_arm64_ios.c').read_text()
 
@@ -81,8 +87,17 @@ uintptr_t ios_jit_anon_alias_lookup(uintptr_t addr)
         ? anon_rw + addr - anon_rx : 0;
 }
 '''
+virtual = (root / 'build/ntdll-unix/virtual_ios.c').read_text()
+code += 'static size_t ios_jit_hole_off, ios_jit_hole_end, ios_jit_hole2_off, ios_jit_hole2_end;\n'
+code += virtual[virtual.index('#define IOS_POOL_IN_HOLE('):].split('\n\n', 1)[0] + '\n'
+pool = virtual.index('int ios_jit_rx_in_pool( uintptr_t a )')
+code += virtual[pool:virtual.index('\n}', pool) + 2] + '\n'
 code += function('static uintptr_t ios_write_alias( uintptr_t addr )')
-code += function('static int ios_mach_emulate_casp(uint32_t insn, uintptr_t rw_addr, uint64_t gpr[29])')
+casp = function('static int ios_mach_emulate_casp(uint32_t insn, uintptr_t rw_addr, uint64_t gpr[29])')
+if not portable:
+    code += casp
+else:
+    code += '#define COMPILE_ONLY_CASP 1\n'
 code += function('static int ios_alias_write_is_trapped( uintptr_t addr )')
 code += function('static int ios_alias_write( uintptr_t addr, const void *source, size_t size, uintptr_t *blocked,\n                            int honor_guest_prot )')
 code += function('static int ios_alias_store_pair( uint32_t insn, uintptr_t addr, uint64_t gpr[32], uintptr_t *blocked,\n                                 int honor_guest_prot )')
@@ -251,14 +266,15 @@ int main(void)
     uint32_t pair = stp(1, 1, 2, 29, 30, 31);
     trapped_page = second_rx;
     memset(backing, 0x5a, 3 * 0x4000);
-    assert(ios_store_split_crossing(pair, &state, NULL, 0, 0, 0) == -1);
+    assert(ios_store_split_crossing(pair, &state, NULL, 0, 0, 0, &blocked) == -1);
+    assert(blocked == second_rx);
     assert(backing[0x3fff] == 0x5a && state.__sp == second_rx - 8);
     trapped_page = 0;
-    assert(ios_store_split_crossing(pair, &state, NULL, 0, 0, 0) == 1);
+    assert(ios_store_split_crossing(pair, &state, NULL, 0, 0, 0, &blocked) == 1 && !blocked);
     assert(state.__sp == second_rx + 8);
     assert(*(uint64_t *)(backing + 0x4000 - 8) == 11 && *(uint64_t *)(backing + 0x8000) == 22);
     state.__fp = second_rx - 8; state.__x[0] = 33; state.__x[1] = 44;
-    assert(ios_store_split_crossing(stp(1, 1, 2, 0, 1, 29), &state, NULL, 0, 0, 0) == 1);
+    assert(ios_store_split_crossing(stp(1, 1, 2, 0, 1, 29), &state, NULL, 0, 0, 0, &blocked) == 1 && !blocked);
     assert(state.__fp == second_rx + 8 && state.__lr == 22);
     assert(*(uint64_t *)(backing + 0x4000 - 8) == 33 && *(uint64_t *)(backing + 0x8000) == 44);
     /* Low pool views use the main pool's alias distance, with their own bounds. */
@@ -271,6 +287,7 @@ int main(void)
     assert(!memcmp(backing + 8, data, 16));
     assert(!ios_alias_write(low_start + low_size - 1, data, 2, &blocked, 1));
     low_start = low_size = 0; ios_jit_rx_base_global = ios_jit_rw_base_global = NULL;
+#ifndef COMPILE_ONLY_CASP
     /* RunCASPAL: caspal x6, x7, x2, x3, [x0] (0x4866fc02) on the RW alias. */
     uint64_t g[29] = {0}, cell[2] __attribute__((aligned(16))) = {11, 22};
     g[6] = 11; g[7] = 22; g[2] = 33; g[3] = 44;
@@ -286,13 +303,22 @@ int main(void)
     assert(!ios_mach_emulate_casp(0x4867fc02u, (uintptr_t)cell, g));     /* odd Rs */
     assert(!ios_mach_emulate_casp(0x487cfc02u, (uintptr_t)cell, g));     /* Rs+1 = x29 */
     assert(!ios_mach_emulate_casp(0xc8e9fec8u, (uintptr_t)cell, g));     /* CASAL, not a pair */
+    puts("PASS: native 32-bit and 64-bit CASPAL");
+#endif
     munmap(backing, 3 * 0x4000);
     munmap(rx, n); munmap(rw, n); fclose(f);
-    puts("PASS: alias protection preserved; FEX handler stores complete; CASPAL; STP widths, writeback, bounds and registers");
+    puts("PASS: alias protection preserved; FEX handler stores complete; STP widths, writeback, bounds and registers");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='madeira-alias-write-') as tmp:
     src, exe = Path(tmp)/'check.c', Path(tmp)/'check'
+    if portable:
+        # Use the production assembly and register constraints. Do not substitute
+        # a host atomic for the instruction under test.
+        unit = '#include <stdint.h>\n' + casp.replace('static int ios_mach_emulate_casp', 'int ios_mach_emulate_casp')
+        subprocess.run(['clang', '--target=aarch64-none-elf', '-ffreestanding', '-O1', '-Werror',
+                        '-x', 'c', '-c', '-', '-o', str(Path(tmp) / 'casp.o')], input=unit, text=True, check=True)
+        print('ARM64 CASPAL compiled only. Native execution requires the default check.', flush=True)
     src.write_text(code)
     subprocess.run([os.environ.get('CC','cc'), '-std=gnu11', '-Wall', '-Wextra', '-Werror',
                     '-fsanitize=address,undefined', '-fno-sanitize-recover=all', str(src), '-o', str(exe)], check=True)

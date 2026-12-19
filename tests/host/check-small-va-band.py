@@ -13,7 +13,8 @@ root = Path(__file__).resolve().parents[2]
 src = (root / "build/ntdll-unix/virtual_ios.c").read_text()
 a = src.index("static ULONG_PTR ios_wow_map_end(void)")
 b = src.index("/* One slot below the FEX band's start")
-band = src[a:b]
+floor = src.index("static inline ULONG_PTR ios_usable_va_floor_big(void)")
+band = src[floor:src.index("\n}", floor) + 2] + "\n" + src[a:b]
 harness = r"""
 #include <stdio.h>
 #include <stdlib.h>
@@ -44,7 +45,10 @@ static kern_return_t mach_vm_region( task_t t, mach_vm_address_t *a, mach_vm_siz
     if (!used_hi || *a >= used_hi) return 1;
     if (*a < used_lo) *a = used_lo;
     *s = used_hi - *a; return KERN_SUCCESS; }
-static ULONG_PTR ios_usable_va_floor = 0x7038000000ULL, ios_furniture_ceiling = 0x73ffff0000ULL;
+static size_t ios_jit_pool_size_global = 896ULL << 20, ios_jit_low_size_global;
+static int ios_sc_layout_mode, ios_sc2_rdr2;
+static void *ios_jit_rw_base_global;
+static ULONG_PTR ios_furniture_ceiling = 0x73ffff0000ULL;
 static void *user_space_limit = (void *)0x7fffffff0000ULL;
 unsigned long long ios_layerkit_lo, ios_layerkit_hi;   /* no CoreAnimation range measured */
 #define dprintf(fd, ...) fprintf( stderr, __VA_ARGS__ )
