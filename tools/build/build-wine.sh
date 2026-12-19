@@ -8,12 +8,6 @@ export PATH="$MINGW:$PATH"
 
 [[ -x "$WINE/configure" ]] || { echo "ERROR: wine submodule is missing" >&2; exit 1; }
 bash "$ROOT/build/windows-runtime/apply-patches.sh"
-# Wine 11.22 restricts several legacy modules to i386. The Madeira ARM64EC
-# farm also needs them. Extend just those module rules before makedep runs.
-arch_patch="$ROOT/build/wine-pe/arm64ec-module-archs.patch"
-if ! git -C "$WINE" apply --reverse --check "$arch_patch" 2>/dev/null; then
-  git -C "$WINE" apply "$arch_patch"
-fi
 
 # Native macOS build tree. Madeira's iOS unix-side libraries consume config.h,
 # generated headers, and host build outputs from here. aarch64 is the native

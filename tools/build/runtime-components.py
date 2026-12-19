@@ -176,6 +176,9 @@ def validate_manifest(name, manifest, read, sdk):
         check_binary(path, data)
         if digest(data) != sha:
             raise ValueError(f'{name}: runtime checksum mismatch: {path}')
+        if name == 'windows' and path in CONTRACT[name]['prebuilt']:
+            if digest(read_regular(ROOT / 'app/Madeira', path)) != sha:
+                raise ValueError(f'Windows prebuilt differs from source: {path}')
         folder = str(PurePosixPath(path).parent)
         if name == 'windows' and folder in farms:
             farms[folder][PurePosixPath(path).name.lower()] = data

@@ -101,7 +101,26 @@
       "arm64ec-windows/fpconf-x64.exe",
       "arm64ec-windows/heap-x64.exe",
       "arm64ec-windows/hello-x64.exe",
-      "arm64ec-windows/proc-test-x64.exe"
+      "arm64ec-windows/proc-test-x64.exe",
+      "arm64ec-windows/crtdll.dll",
+      "arm64ec-windows/d3d8.dll",
+      "arm64ec-windows/d3dim.dll",
+      "arm64ec-windows/d3dim700.dll",
+      "arm64ec-windows/dmband.dll",
+      "arm64ec-windows/dmcompos.dll",
+      "arm64ec-windows/dmime.dll",
+      "arm64ec-windows/dmscript.dll",
+      "arm64ec-windows/dmstyle.dll",
+      "arm64ec-windows/dplay.dll",
+      "arm64ec-windows/dplayx.dll",
+      "arm64ec-windows/dpwsockx.dll",
+      "arm64ec-windows/msvcp70.dll",
+      "arm64ec-windows/msvcp71.dll",
+      "arm64ec-windows/msvcr70.dll",
+      "arm64ec-windows/msvcr71.dll",
+      "arm64ec-windows/msvcrt20.dll",
+      "arm64ec-windows/msvcrt40.dll",
+      "arm64ec-windows/olepro32.dll"
     ]
   },
   "moltenvk": {

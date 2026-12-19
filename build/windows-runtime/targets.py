@@ -25,11 +25,20 @@ def targets(arch, names=None):
                 modules[match[1].lower()] = (makefile.parent.name, category, match[1])
     result = []
     farm = ROOT / f'app/Madeira/{arch}-windows'
+    contract = json.loads((ROOT / 'tools/build/runtime-components.json').read_text())['windows']
+    prebuilt = set(contract['prebuilt'])
     if names is None:
-        required = json.loads((ROOT / 'tools/build/runtime-components.json').read_text())['windows']['required']
+        required = contract['required']
         names = {p.name for p in farm.iterdir()} | {
             Path(p).name for p in required if p.startswith(f'{arch}-windows/')}
     for dest in sorted(farm / name for name in names):
+        # Wine 11.22 removed the non-i386 exports from these legacy DLLs.
+        # Keep the versioned compatibility files, never rebuild x86 thiscall
+        # specs as ARM64EC or silently drop an import from the farm.
+        if f'{arch}-windows/{dest.name}' in prebuilt:
+            if not dest.is_file() or dest.is_symlink():
+                raise ValueError(f'Missing versioned Wine input: {dest.name}')
+            continue
         name = dest.name.lower()
         dxmt = DXMT if arch == 'arm64ec' else {'d3d11.dll', 'dxgi.dll', 'winemetal.dll'}
         if name in dxmt | CUSTOM or (arch == 'arm64ec' and name in {'d3d12.dll', 'd3d12core.dll'}):

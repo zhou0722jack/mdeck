@@ -186,11 +186,28 @@ class RuntimeTests(unittest.TestCase):
         (self.root / 'app/Madeira/arm64ec-windows/explorerframe.dll').unlink()
         self.assertIn(('dlls/explorerframe/arm64ec-windows/explorerframe.dll',
                        'explorerframe.dll', 'explorerframe'), targets.targets('arm64ec'))
+        self.write('wine/dlls/crtdll/Makefile.in', b'MODULE = crtdll.dll\nENABLE_ARCHS = i386\n')
+        selected = targets.targets('arm64ec', {'crtdll.dll', 'kernelbase.dll'})
+        self.assertEqual([name for _, name, _ in selected], ['kernelbase.dll'])
+        (self.root / 'app/Madeira/arm64ec-windows/crtdll.dll').unlink()
+        with self.assertRaisesRegex(ValueError, 'Missing versioned'):
+            targets.targets('arm64ec', {'crtdll.dll', 'kernelbase.dll'})
         selected = targets.targets('arm64ec', {'kernelbase.dll'})
         self.assertEqual([name for _, name, _ in selected], ['kernelbase.dll'])
         (self.root / 'wine/dlls/explorerframe/Makefile.in').unlink()
         with self.assertRaises(ValueError):
             targets.targets('arm64ec')
+
+    def test_prebuilt_legacy_dll_cannot_be_replaced_by_cache(self):
+        manifest = self.snapshots()['windows']
+        path = 'arm64ec-windows/crtdll.dll'
+        self.assertIn(path, runtime.CONTRACT['windows']['prebuilt'])
+        cache = runtime.cache_dir('windows') / 'files'
+        changed = pe(0x8664) + b'different'
+        (cache / path).write_bytes(changed)
+        manifest['files'][path] = runtime.digest(changed)
+        with self.assertRaisesRegex(ValueError, 'prebuilt differs from source'):
+            runtime.validate_manifest('windows', manifest, lambda p: (cache / p).read_bytes(), self.sdk)
 
     def test_cache_round_trip_and_dock_ownership(self):
         snapshots = self.snapshots()
