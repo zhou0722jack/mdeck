@@ -31,6 +31,7 @@ harness2 = r"""
 #include <string.h>
 #include <stdarg.h>
 """ + enums + gv + r"""
+static const char *ios_sc_host_name(char *buf, size_t cap) { (void)buf; (void)cap; return "SocialClubHelper.exe"; }
 static const char *ios_sc_kind_what(int kind) { return kind == IOS_SC2_E ? "chrome_elf.dll's PartitionAlloc pools" : "another grant"; }
 static char out[1 << 16];
 static size_t outn;
