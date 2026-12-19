@@ -1206,7 +1206,7 @@ OVERLAY = {
                         "name of the PCI id. Per game: Game details > Graphics card the game sees."},
     "ags-rewrite": {"title": "D3D12 AMD AGS 64-bit atomics rewrite"},
     "env.MADEIRA_EXE": {"title": "Program to start at launch (Windows path or name)"},
-    "env.MADEIRA_ONBOARDING": {"title": "First-run Steam setup"},
+    "env.MADEIRA_ONBOARDING": {"title": "First-run Steam setup", "category": "Steam & Dock", "kind": "bool", "default": "1"},
     "env.MADEIRA_XINPUT": {"title": "Physical controllers (XInput)"},
     "env.MADEIRA_TOUCH_XINPUT": {"title": "Touch controller as XInput player 1"},
     "env.MADEIRA_DINPUT_PAD": {"title": "DirectInput joystick from the host gamepad"},
@@ -2002,8 +2002,12 @@ OVERLAY["env.MADEIRA_UNWIND_SELFLOOP"] = {"category": 'Wine core (ntdll)', "titl
                    "note": '[unwind-selfloop] Off by default (MetalSharp-Wine 0358, AGPL). 1: an ARM64 stack walk ends at a leaf function that returns to itself instead of looping forever. 0 / unset: off.'}
 OVERLAY["env.MADEIRA_NET_CONNECTION_COST"] = {"category": 'Wine libraries', "title": "Network: answer 'unmetered' for the connection cost", "kind": 'bool', "default": '0',
                    "note": '[net-connection-cost] Off by default (MetalSharp-Wine 0362, AGPL). 1: IConnectionProfile::GetConnectionCost answers Unrestricted instead of failing, for Unity and .NET games that ask whether the network is metered (VRChat). 0 / unset: off.'}
+OVERLAY["env.MADEIRA_DUAL_NETWORK_DOWNLOAD"] = {"category": "Steam & Dock", "kind": "bool", "default": "0",
+                   "note": "Download Steam chunks using both Wi-Fi and cellular data. Carrier charges may apply. Off by default."}
+OVERLAY["env.MADEIRA_AUTO_TUNE"] = {"category": "Logs and reports", "kind": "bool", "default": "1",
+                   "note": "After a crash, check this session for known problems. Log a suggested change only when the setting is unset. No settings are changed automatically."}
 OVERLAY["env.MADEIRA_LAYOUT_SHARE"] = {"category": 'App & front end', "title": 'Controller Layouts: share and download layouts', "kind": 'bool', "default": '0',
-                   "note": '[layout-share] Off by default. 1: the game page shows Controller Layouts (share your touch controls and controller settings, use community ones). With the Settings > Controllers page on, its toggle decides unless this line is set. 0: off.'}
+                   "note": 'Show controller layout import, export and undo. Community layouts require a separately configured service. Off by default.'}
 OVERLAY["env.MADEIRA_STEAM_MULTI_ACCOUNT"] = {"category": "Steam & Dock", "title": "Several Steam accounts", "kind": "bool", "default": "0",
                    "note": "[steam-multi-account] Off by default. 1: more than one Steam account can stay signed in, and a game only another saved account owns shows under that account. The Settings > Steam toggle (shown while signed in) sets the same thing; this line wins over the toggle. 0 / unset: off."}
 OVERLAY["env.MADEIRA_CONTROLLERS_TAB"] = {"category": 'App & front end', "title": 'Settings > Controllers page', "kind": 'bool', "default": '0',

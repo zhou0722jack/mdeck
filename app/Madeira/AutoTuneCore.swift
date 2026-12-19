@@ -210,11 +210,13 @@ enum AutoTuneCore {
     static let headCap = 256 << 10
 
     /// Reads the run's part of a log: from `offset` to the end, only the last `cap` bytes of it.
-    /// A first line cut by the cap is skipped. An offset past the end (another file) reads the last `cap` bytes.
-    static func scan(fileAt url: URL, from offset: UInt64, rules: [Rule], cap: Int = scanCap) -> Scan? {
+    /// A first line cut by the cap is skipped. An offset past the end indicates another file.
+    static func scan(fileAt url: URL, from offset: UInt64, rules: [Rule], cap: Int = scanCap, through limit: UInt64? = nil) -> Scan? {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
-        guard let end = try? handle.seekToEnd() else { return nil }
+        guard cap > 0, let size = try? handle.seekToEnd() else { return nil }
+        let end = limit ?? size
+        guard end <= size else { return nil }
         // An offset past the end belongs to another file (the log rotated again): read nothing.
         guard offset <= end else { return nil }
         let runStart = offset

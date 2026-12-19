@@ -154,7 +154,7 @@ enum PrivacyScrub {
     /// Writes a scrubbed copy of `source` to `target`, line by line (a log can be tens of MB).
     /// `fromByte` skips the start of the file: the copy then begins at the next whole line.
     @discardableResult
-    static func copy(from source: URL, to target: URL, fromByte: UInt64 = 0, slim: Bool = false) throws -> Int {
+    static func copy(from source: URL, to target: URL, fromByte: UInt64 = 0, slim: Bool = false, observe: ((String) -> Void)? = nil) throws -> Int {
         let fm = FileManager.default
         guard source != target, fm.isReadableFile(atPath: source.path) else { throw CocoaError(.fileReadUnknown) }
         try? fm.removeItem(at: target)
@@ -173,6 +173,7 @@ enum PrivacyScrub {
         }
         LogLines.forEach(in: source, fromByte: fromByte) { raw in
             let clean = line(raw)
+            observe?(clean)
             if clean != raw { changed += 1 }
             for row in compressor?.take(clean) ?? [clean] { append(row) }
         }

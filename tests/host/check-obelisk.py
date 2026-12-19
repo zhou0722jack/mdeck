@@ -23,7 +23,12 @@ with tempfile.TemporaryDirectory() as tmp:
                          "linux/wine/lib/wine/x86_64-unix/ntdll.so",
                          "linux/wine/lib/wine/x86_64-unix/nptunix.so"]:
                 info = tarfile.TarInfo(f"voile-{pin['version']}/{path}")
-                data = json.dumps(pin).encode()
+                data = json.dumps({
+                    "version": pin["version"], "contract": 1,
+                    "voile": "929f119b2b39f44b7ac58ead53e6ca16b1c55db1",
+                    "linux": {"neptune": "08eb732ed8f77a7675455a86d79d8a24a5c6c928",
+                              "dxmt": "b7d97ee715fdfa8dc7ccd8c0ddbad7a22ac125f3"},
+                }).encode()
                 info.size = len(data)
                 if bad and path.endswith("bin/wine"):
                     info.name = info.name.rsplit("/", 1)[0]
@@ -55,6 +60,21 @@ try FileManager.default.moveItem(at: store.runtime, to: store.previous)
 let recovered = try store.recover()
 assert(recovered)
 try unpack("good")
+let manifest = store.staging.appendingPathComponent("runtime.json")
+let before = try Data(contentsOf: manifest)
+for key in ["version", "contract", "voile", "neptune", "dxmt"] {
+    var json = try JSONSerialization.jsonObject(with: before) as! [String: Any]
+    if key == "dxmt" || key == "neptune" {
+        var linux = json["linux"] as! [String: String]
+        linux[key] = "other"
+        json["linux"] = linux
+    } else { json[key] = "other" }
+    try JSONSerialization.data(withJSONObject: json).write(to: manifest)
+    do { try store.activate(pin); fatalError("wrong identity: \(key)") } catch {}
+    let valid = try store.recover()
+    assert(valid)
+}
+try before.write(to: manifest)
 var wrong = pin
 wrong.sha256 = String(repeating: "0", count: 64)
 do { try store.activate(wrong); fatalError("wrong release") } catch {}
@@ -79,6 +99,22 @@ print("PASS: Linux policy, pin, streaming tar, missing files, link containment, 
     subprocess.run([tmp / "run", tmp, root / "runtime/linux-runtime.json"], check=True)
     tool = ["python3", root / "tools/obelisk/payload.py", "--root", tmp / "payload"]
     assert subprocess.run(tool + ["--ipa", tmp / "bad"], capture_output=True).returncode
+    # No payload means a universal build must lose any outputs left by a previous build.
+    bundle = tmp / "Test.app"
+    old = [bundle / "Frameworks" / (name + ".framework") for name in ("ObeliskCore", "DXMTNative")]
+    old.append(bundle / "obelisk-guestfiles")
+    for path in old:
+        path.mkdir(parents=True)
+    unrelated = bundle / "Frameworks/Keep.framework"
+    unrelated.mkdir()
+    phase = ["bash", root / "tools/obelisk/bundle-core.sh"]
+    env = dict(os.environ, CODESIGNING_FOLDER_PATH=str(bundle), MADEIRA_OBELISK_PAYLOAD="")
+    subprocess.run(phase, env=env, check=True)
+    assert not any(p.exists() for p in old) and unrelated.is_dir()
+    env["MADEIRA_OBELISK_PAYLOAD"] = str(tmp / "missing")
+    assert subprocess.run(phase, env=env, capture_output=True).returncode
+    assert unrelated.is_dir()
+    print("PASS: default build cleans stale optional resources, missing explicit input fails")
     if "MADEIRA_TEST_IPA" in os.environ:
         subprocess.run(tool + ["--ipa", os.environ["MADEIRA_TEST_IPA"]], check=True)
         with zipfile.ZipFile(os.environ["MADEIRA_TEST_IPA"]) as ipa:

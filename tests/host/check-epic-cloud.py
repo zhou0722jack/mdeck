@@ -37,16 +37,19 @@ def build(work):
     src.mkdir()
     for name in ("EpicFormats.swift", "EpicCloudSaves.swift"):
         text = (EPIC / name).read_text(encoding="utf-8")
-        if sys.platform != "darwin":   # Linux splits URLSession into FoundationNetworking
-            text = text.replace("import Foundation\n", "import Foundation\n#if canImport(FoundationNetworking)\nimport FoundationNetworking\n#endif\n", 1)
+        if sys.platform == "linux":
+            from store_linux import linux_source
+            text = linux_source(text)
         (src / name).write_text(text, encoding="utf-8")
     shutil.copy(Path(__file__).parent / "epic-cloud" / "main.swift", src / "main.swift")
     args = [swiftc, "-O", "-swift-version", "5", "-o", str(work / "driver")]
     if sys.platform != "darwin":   # no zlib module on Linux: describe the system header
         mod = work / "zlibmod"
         mod.mkdir()
-        (mod / "module.modulemap").write_text('module zlib [system] {\n header "/usr/include/zlib.h"\n link "z"\n export *\n}\n')
-        args += ["-I", str(mod)]
+        (mod / "bridge.h").write_text("#include <zlib.h>\n")
+        (mod / "module.modulemap").write_text('module zlib [system] {\n header "bridge.h"\n link "z"\n export *\n}\n')
+        from store_linux import provider
+        args += ["-I", str(mod), *provider()]
     args += [str(ROOT / "app/Madeira/Localization.swift")] + [str(p) for p in sorted(src.glob("*.swift"))]
     r = subprocess.run(args, capture_output=True, text=True)
     if r.returncode:

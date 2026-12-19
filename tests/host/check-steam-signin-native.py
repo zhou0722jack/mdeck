@@ -59,7 +59,7 @@ signin_files = {'SteamSignIn.swift', 'SteamSignInView.swift', 'SteamAuthAPI.swif
                 'SteamDevice.swift', 'SteamLog.swift'}
 # The owned library and downloads (docs/STEAM_LIBRARY.md). SteamError and SteamProtoMessages are shared.
 library_files = {'CMServerList.swift', 'LicenseListBox.swift', 'SteamCMSession.swift', 'SteamConnection.swift', 'SteamMessageCodec.swift',
-                 'SteamProtocol.swift', 'SteamSession.swift', 'ContentDecryptor.swift', 'DepotDownloader.swift',
+                 'SteamProtocol.swift', 'SteamSession.swift', 'ContentDecryptor.swift', 'DepotDownloader.swift', 'DualNetworkDownload.swift',
                  'SteamCDNLog.swift', 'SteamDownloadRegion.swift', 'SteamRegionalCDN.swift', 'SteamPipeServer.swift',
                  'DepotManifest.swift', 'SteamLANPeer.swift', 'SteamAppInfo.swift', 'SteamLibraryFetcher.swift', 'AppManifestWriter.swift'}
 shared_files = {'SteamError.swift', 'SteamProtoMessages.swift'}
@@ -106,6 +106,14 @@ import FoundationNetworking
 #endif
 enum MadeiraConfig { static func get(_ key: String) -> String? { nil } }
 enum SteamLog { static func trace(_ m: @autoclosure () -> String) {}; static func event(_ m: String) {} }
+// Tests the single-account path without linking the iOS Keychain.
+enum SteamAccounts {
+    static let enabled = false
+    static func saved() -> [SteamTokenStore.StoredTokens] { [] }
+    static func switchTo(_ name: String) -> Bool { false }
+    static func remove(_ name: String) {}
+    static func parkActive(incoming name: String) -> Bool { true }
+}
 final class SteamTokenStore {
     struct StoredTokens { var accountName: String; var refreshToken: String; var accessToken: String; var steamID: UInt64; var savedAt: Date }
     static var saved: StoredTokens?

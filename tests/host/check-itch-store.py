@@ -60,7 +60,9 @@ require('https://api.itch.io' in api and 'api_key' not in api, 'the key goes in 
 library = (app / 'Library.swift').read_text()
 require('var itchGameID: Int?' in library, 'library entries record their itch.io game')
 require(library.count('$0.itchGameID == nil') >= 2, 'Other games: no itch.io game (it has its own section)')
-require('ItchGamesSection(search: search' in library and 'ItchSettingsSection()' in library, 'the library and Settings show itch.io')
+settings = (app / 'SettingsPages.swift').read_text()
+require('ItchGamesSection(search: search' in library and 'case .itch: ItchSettingsSection()' in settings
+        and 'SettingsPageView(page: .itch,' in settings, 'the library and Settings show itch.io')
 require('case .itch: ItchEntrySection(entry: $entry)' in library, 'Game details: the itch.io page')
 require('func upsertItch(' in library and 'func removeItch(' in library, 'installs and uninstalls keep the library in step')
 require('ItchLibrary.shared.installed[game] == nil' in library, 'an uninstalled itch.io game does not start')

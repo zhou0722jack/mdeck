@@ -60,25 +60,32 @@ by **@twentyrru** (<https://github.com/User-8753102/madeira-linux>, GPL-3.0-or-l
 
 | Component | License | Where | Notes |
 |---|---|---|---|
-| **Obelisk** (<https://github.com/Zagrios/Obelisk>) | GPL-3.0 | `ObeliskCore.framework` (prebuilt, bundled only when `MADEIRA_OBELISK_CORE_FRAMEWORK` is set at build time) | The iOS engine core is built from Obelisk's iOS sources. |
+| **Obelisk** (<https://github.com/Zagrios/Obelisk>) | GPL-3.0 | `ObeliskCore.framework` (prebuilt, bundled only when `MADEIRA_OBELISK_PAYLOAD` is set at build time) | The iOS engine core is built from Obelisk's iOS sources. |
 | **voile-lkd** (<https://github.com/Zagrios/voile-lkd>) | GPL-3.0 | inside `ObeliskCore.framework` | LKD (Linux Kernel on Darwin): a reimplementation of Linux system calls on Darwin, not Linux kernel code; plus the fexdarwin host and the wsd window server. Its own NOTICE lists HyperLinux (Apache-2.0), FEX-Emu (MIT) and the Linux uapi headers (GPL-2.0 WITH Linux-syscall-note, used as numeric ABI facts only). |
 | **Neptune** (<https://github.com/Zagrios/neptune>) | GPL-3.0 | inside `ObeliskCore.framework` and the guest files | UTM's D3D11/DXGI/D3D12-over-vtest work adapted for Voile's Linux engine (guest Mesa driver, virglrenderer render server). |
 | **Voile** (<https://github.com/Zagrios/Voile>) | GPL-3.0 | **not distributed**: the app downloads Zagrios's own release archive (`runtime/linux-runtime.json`, SHA-256 checked) | The Linux runtime (rootfs and Linux Wine). |
 | **FEX-Emu** | MIT | inside `ObeliskCore.framework` | As in the FEX-Emu row above. |
-| **DXMT native** (`DXMTNative.framework`, prebuilt, bundled only when `MADEIRA_OBELISK_DXMT_FRAMEWORK` is set) | MIT upstream + modifications (as in the DXMT row above) | `Frameworks/DXMTNative.framework` | The Wine Linux engine's D3D11 → Metal renderer (Neptune → DXMT native). |
+| **DXMT native** (`DXMTNative.framework`, prebuilt, bundled only when `MADEIRA_OBELISK_PAYLOAD` is set) | MIT upstream + modifications (as in the DXMT row above) | `Frameworks/DXMTNative.framework` | The Wine Linux engine's D3D11 → Metal renderer (Neptune → DXMT native). |
 | **Mesa / virglrenderer** (Neptune's guest driver and render server) | MIT (each file's SPDX identifier governs) | inside `ObeliskCore.framework` and the guest files | Adapted by Neptune. |
 | **Wine (Linux build)** | LGPL-2.1-or-later | **not distributed**: inside the Voile runtime archive the app downloads | Voile's Linux Wine. |
 
-The engine's own source is in this repository; the prebuilt framework's corresponding source is the
-upstream repositories above at the commits its build used.
+This branch contains the integration sources. The binary inputs are private and optional.
+The source references in `integration/ObeliskCore/SOURCES.md` describe an earlier rebuild.
+Matching source, modifications, licences and distribution rights for each supplied build still
+require confirmation before distribution. The -24 Wine guest belongs to the diagnostic payload.
+The separately downloaded -25 release supplies the Wine tree used for games.
 
 The Zagrios repositories state "GNU General Public License v3.0". Where that means GPL-3.0-only, a build that
 bundles the engine is GPL-3.0-only as a whole. The Converter Exception that some Madeira parts carry does NOT
-cover the Wine Linux engine or Zagrios's work: those parts keep their own GPL-3.0 licence. Cameron (camhawk) spoke
-with Zagrios and Twenty (@twentyrru) on a personal voice call (no business involved, Dec 2 2026): they agree to
-Madeira including the engine on the terms that their licence is copied and they are credited. So: their licence
-texts and notices are kept in `integration/ObeliskCore/` (`LICENSE`, `SOURCES.md`, README) and in the rows above, and
-the credits are in Settings > Credits, the release notes and the README. Voice agreement only, not a written grant.
+cover the Wine Linux engine or Zagrios's work: those parts keep their own GPL-3.0 licence. The upstream notes describe a verbal agreement with the engine authors.
+That account does not establish distribution rights for the extracted 215 binaries.
+
+## Game settings directories
+
+`app/Madeira/game-config-folders.txt` is the 215 project's Windows path list derived from
+the [Ludusavi manifest](https://github.com/mtkennerly/ludusavi-manifest) (MIT, snapshot
+dated 2026-11-08), with paths from [PCGamingWiki](https://www.pcgamingwiki.com/).
+Regenerate from a local manifest using `build/tools/gen-game-config-folders.py`.
 
 ## Why GPL-3.0-or-later
 

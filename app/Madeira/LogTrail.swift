@@ -10,6 +10,8 @@ enum LogTrail {
     private static let lock = NSLock()
     private struct Session {
         var title: String?
+        var windowsPath: String?
+        var offset: UInt64?
         var started = Date()
         var steps: [(String, Double)] = []
         var crash: String?
@@ -22,8 +24,9 @@ enum LogTrail {
 
     static func began(_ entry: LibraryEntry, dock: Bool) {
         guard enabled else { return }
+        let offset = sizeOfLog()
         lock.lock()
-        session = Session(title: entry.title)
+        session = Session(title: entry.title, windowsPath: entry.windowsPath, offset: offset)
         lock.unlock()
         LogRuns.start(title: entry.title, store: dock ? "Madeira Dock" : "", windowsPath: entry.windowsPath,
                       settings: RunLedger.settingsText(entry))
@@ -37,15 +40,34 @@ enum LogTrail {
         lock.unlock()
         LogRuns.stepped(name, seconds: seconds)
     }
-    static func end(_ reason: String, requested: Bool) {
+    private static func sizeOfLog() -> UInt64? {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: LogStore.shared.logURL.path)
+        return (attributes?[.size] as? NSNumber)?.uint64Value
+    }
+    static func end(_ reason: String, requested: Bool, failed: Bool = false, shown: Bool = false) {
         lock.lock()
         let previous = session
         session = Session()
         lock.unlock()
         guard previous.title != nil else { return }
         let words = [reason, previous.crash, previous.dockResult, previous.lastError].compactMap { $0 }.joined(separator: " · ")
-        LogRuns.ended(clip(words, 300), seconds: Date().timeIntervalSince(previous.started), quit: requested ? "player" : "process")
-        FlightRecorder.queue.async { FlightRecorder.runEnded(started: previous.started) }
+        let stopped = !requested && (failed || previous.crash != nil)
+        let quit = requested ? (shown ? "user" : "before-window") : (stopped ? "crash" : "process")
+        // LogRuns.ended drains the recorder once. Never call runEnded from its own queue.
+        LogRuns.ended(clip(words, 300), seconds: Date().timeIntervalSince(previous.started), quit: quit)
+        RunBadge.lastRun(windowsPath: previous.windowsPath, stopped: stopped ? true : (shown ? false : nil))
+        guard stopped, MadeiraConfig.flag("MADEIRA_AUTO_TUNE"), let path = previous.windowsPath,
+              let offset = previous.offset, let end = sizeOfLog() else { return }
+        let url = LogStore.shared.logURL
+        DispatchQueue.global(qos: .utility).async {
+            let rules = AutoTuneCore.builtIn.rules
+            guard let scan = AutoTuneCore.scan(fileAt: url, from: offset, rules: rules, through: end) else { return }
+            let config = MadeiraConfig.all().merging(GameProfile(windowsPath: path).values) { _, game in game }
+            guard let rule = AutoTuneCore.pick(rules, scan: scan, ending: .crashed, build: BuildStamp.text,
+                                               config: config, getHelpKeys: [], tried: []) else { return }
+            let lines = rule.lines.map { "\($0.key) = \($0.value)" }.joined(separator: ", ")
+            LogStore.shared.log("[auto-tune] \(rule.id) · \(rule.reason) · suggested only: \(lines)")
+        }
     }
     static func see(_ line: String) {
         guard enabled else { return }

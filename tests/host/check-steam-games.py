@@ -193,6 +193,11 @@ head = dock[dock.index('enum DockPerformancePolicy {'):dock.index('enum MadeiraD
 body = (dock[dock.index('enum MadeiraDock {'):dock.index('    @MainActor private static var lastReport =')] +
         dock[dock.index("    /// The host's environment for one launch."):])
 stubs = r'''
+final class LogStore { static let shared = LogStore(); func log(_ m: String) {} }
+@MainActor final class JITNetworkShortcut { static let shared = JITNetworkShortcut(); let cellularOffOnPurpose = false }
+#if os(Linux)
+let F_FULLFSYNC: Int32 = -1 // fcntl falls back to the production fsync path.
+#endif
 func L(_ text: String) -> String { text }
 func LF(_ text: String, _ args: CVarArg...) -> String { String(format: text, arguments: args) }
 enum ExternalDrives { static var steamLibraries: [String] { [] } }

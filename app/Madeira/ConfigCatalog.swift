@@ -27,6 +27,17 @@ struct ConfigOption: Identifiable {
     var id: String { key }
     var displayTitle: String { title.isEmpty ? key : title }
 
+    // Preserve imported keys even for 215 screens, tester controls and upload services
+    // which are absent from DroidDeck. Do not suggest that editing them activates a service.
+    var compatibilityOnly: Bool {
+        if key.hasPrefix("env.MADEIRA_GET_HELP") || key.hasPrefix("env.MADEIRA_AUTO_FIX_") { return true }
+        if ["env.MADEIRA_ONBOARDING", "env.MADEIRA_ONBOARDING_TRANSLATE", "env.MADEIRA_FLUX_LOOK",
+            "env.MADEIRA_CONTROLLERS_TAB", "env.MADEIRA_GRID_LIBRARY", "env.MADEIRA_PRESS_TO_PLAY",
+            "env.MADEIRA_LOG_OUTBOX", "env.MADEIRA_GAME_PAGE_FIX", "env.MADEIRA_AUTO_TEST"].contains(key) { return true }
+        let absent = ["GetHelpView", "PadHighlight", "NewLook", "FluxLook", "AutoTest", "LogsView", "VersionLine", "AutoTune"]
+        return !sources.isEmpty && sources.allSatisfy { path in absent.contains { path == "app/Madeira/" + $0 + ".swift" } }
+    }
+
     init(key: String, title: String, kind: Kind, defaultValue: String, category: String, note: String,
          choices: [(String, String)], sources: [String], testDefault: String = "", testGames: String = "") {
         self.key = key; self.title = title; self.kind = kind; self.defaultValue = defaultValue; self.testDefault = testDefault; self.testGames = testGames
@@ -71,7 +82,7 @@ struct AllSettingsView: View {
             MadeiraConfig.set(key, stored)
             values = MadeiraConfig.all()
             changed = true
-            LogStore.shared.log("[all-settings] \(key) = \(stored ?? "(default)")")
+            LogStore.shared.log("[all-settings] \(key) \(stored == nil ? "reset" : "updated")")
         })
     }
 
@@ -144,8 +155,13 @@ struct ConfigOptionRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            control
-            if !option.note.isEmpty {
+            if option.compatibilityOnly {
+                Text(L(option.displayTitle))
+                Text("仅为兼容已有配置保留，当前 DroidDeck 界面未启用此功能。").font(.caption).foregroundStyle(.secondary)
+            } else {
+                control
+            }
+            if !option.compatibilityOnly, !option.note.isEmpty {
                 Text(L(option.note)).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             HStack(spacing: 8) {
@@ -156,7 +172,7 @@ struct ConfigOptionRow: View {
             .foregroundStyle(.secondary)
         }
         .swipeActions {
-            if value != nil { Button("Reset", role: .destructive) { value = nil; draft = "" } }
+            if !option.compatibilityOnly, value != nil { Button("Reset", role: .destructive) { value = nil; draft = "" } }
         }
     }
 
@@ -217,7 +233,7 @@ struct SettingsSearchResults: View {
             guard stored != values[key] else { return }
             MadeiraConfig.set(key, stored)
             values = MadeiraConfig.all()
-            LogStore.shared.log("[settings-search] \(key) = \(stored ?? "(default)")")
+            LogStore.shared.log("[settings-search] \(key) \(stored == nil ? "reset" : "updated")")
         })
     }
 

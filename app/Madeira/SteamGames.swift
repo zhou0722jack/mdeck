@@ -1601,6 +1601,7 @@ struct SteamEntrySection: View {
     @State private var freeSpace: Int64?
     /// "The game": the install folder's programs (the Program picker) and whether
     /// Steam's launch configuration is being read.
+    @State private var dockProgram: String?
     @State private var programs: [String] = []
     @State private var resolving = false
     /// The DLC Steam's install record lists for this game (app ID, bytes), and their names.
@@ -1643,6 +1644,15 @@ struct SteamEntrySection: View {
             } else {
                 Text("Steam starts this game by App ID using the global Steam settings. The Steam client handles sign-in, ownership and first-run dependencies.")
                     .font(.caption).foregroundStyle(.secondary)
+                if MadeiraDock.enabled, installed?.installed == true, appID > 0 {
+                    let steamStarts = Binding(get: { dockProgram ?? "" }, set: { pickDockProgram($0) })
+                    Picker("Steam starts", selection: steamStarts) {
+                        Text("Steam's choice").tag("")
+                        ForEach(dockPrograms, id: \.self) { Text($0).tag($0) }
+                    }.pickerStyle(.navigationLink)
+                    Text("此项仅用于 Madeira Dock。启动时会备份并替换启动程序。选回 Steam 默认程序，下次通过 Dock 启动时即可恢复。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
             if let download {
                 SteamDownloadStatus(download: download)
@@ -1735,7 +1745,7 @@ struct SteamEntrySection: View {
                 Text("Starts through Valve's Steam client, signed in as you.")
             }
         }
-        .onAppear { games.refresh() }
+        .onAppear { games.refresh(); dockProgram = DockStartProgram.chosen(appID) }
         .task(id: "\(String(describing: download?.state)) \(installed?.library ?? "")") {
             freeSpace = SteamOwnedLibrary.drive.appendingPathComponent(installed?.library ?? steam.library(for: appID)).freeSpace
         }
@@ -1747,6 +1757,23 @@ struct SteamEntrySection: View {
                 if let installed { steam.uninstall(installed, onRemoved: uninstalled) }
             }
         }
+    }
+
+    /// "Steam starts" rows: the folder's programs, and a kept choice that is not among them.
+    private var dockPrograms: [String] {
+        guard let chosen = dockProgram, !programs.contains(chosen) else { return programs }
+        return [chosen] + programs
+    }
+
+    /// Madeira Dock's "Steam starts": the next Dock start puts the program in place
+    /// (or the kept launcher back for Steam's choice).
+    private func pickDockProgram(_ program: String) {
+        guard let appID = entry.steamAppID else { return }
+        let next: String? = program.isEmpty ? nil : program
+        guard next != dockProgram else { return }
+        dockProgram = next
+        DockStartProgram.setChosen(appID, next)
+        LogStore.shared.log("[dock-start-program] app=\(appID) chosen=\(next ?? "steam")")
     }
 
     /// The Program picker's rows: the folder's programs, and a kept choice that is not among them.

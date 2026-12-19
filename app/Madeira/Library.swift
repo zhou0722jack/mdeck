@@ -376,7 +376,6 @@ struct LibraryEntry: Codable, Identifiable {
         if engine == "linux" { return true }
         guard ObeliskLinuxSession.bundled else { return false }
         guard MadeiraConfig.flag("MADEIRA_EAC_LINUX_SUGGEST", fallback: true) else { return true }
-        if engine == "linux" { return true }
         if let app = epicAppName, Self.wineLinuxEpicProgram[app] != nil { return true }
         return hasEasyAntiCheatFiles
     }
@@ -2276,8 +2275,8 @@ final class LibraryModel: ObservableObject {
     /// `offerJIT`: the launch failed because no debugger is attached, so the alert
     /// offers Enable JIT instead of only reporting.
     func launchFailed(_ reason: String? = nil, offerJIT: Bool = false) {
-        LogTrail.end(reason ?? "start failed", requested: false)
         guard current != nil && !sawProcess else { return }
+        LogTrail.end(reason ?? "start failed", requested: false, failed: true)
         finish()
         if offerJIT, let reason { jitNotice = reason }
         else { error = reason ?? L("The session could not start. Check the diagnostic log and JIT status.") }
@@ -2437,7 +2436,10 @@ final class LibraryModel: ObservableObject {
     }
     private func finish() {
         SessionSummary.shared.end()
-        LogTrail.end("session ended", requested: quitRequested)
+        var exitStatus: UInt32 = 0
+        let crash = sawProcess && activeEntry?.runsOnWineLinux != true && wine_crash_exit_status(&exitStatus) != 0
+        let shown = madeira_frame_count() > launchPresent || winios_surface_present_count() > launchSurface
+        LogTrail.end(crash ? "Windows error" : "session ended", requested: quitRequested, failed: crash, shown: shown)
         HardwareInput.shared.cs2Session(false)
         winios_cs2_diag_end(0, 0)
         madeira_config_end()
@@ -6763,6 +6765,9 @@ struct LibraryDetail: View {
 
     @ViewBuilder private var controlsPage: some View {
         Section("On screen") {
+            if CommunityLayouts.enabled {
+                NavigationLink("控制器布局") { ControlLayoutsView(entry: $entry) { model.save(entry) } }
+            }
             Toggle("Touch controls", isOn: $entry.touchControls)
             if GamepadInput.keyboardMouseAvailable {
                 ControllerModeChoice(mode: $entry.controllerMode)
@@ -6836,6 +6841,9 @@ struct LibraryDetail: View {
             if !iniGameFolder.isEmpty, !iniGameFolder.split(separator: "/").contains("..") {
                 NavigationLink("Mods") { ModsPage(game: modGame) }
                     .disabled(LibraryModel.shared.current != nil)
+            }
+            if RunBadge.enabled && RunBadge.stoppedLastTime(entry) {
+                Label("上次运行异常停止", systemImage: "exclamationmark.triangle")
             }
             let history = RunStatusStore.status(entry)
             if let result = history.result {

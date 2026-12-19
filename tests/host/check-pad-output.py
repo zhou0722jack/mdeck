@@ -331,8 +331,11 @@ need('#import "PadOutput.h"' in bridge, 'bridging header must import PadOutput.h
 swift = (root / 'app/Madeira/GamepadInput.swift').read_text()
 need('madeira_pad_output_configure(' in swift and 'madeira_pad_output_set_slot(Int32(i), controllers[i])' in swift
      and 'madeira_pad_output_set_active(' in swift, 'GamepadInput.swift must drive PadOutput')
-# four exits (the HID mode's non-PlayStation pad takes XInput, ml2100) and the definition
-need(swift.count('beginPadOutput(') == 5, 'every beginPadSession exit configures the output once')
+# Keep all four Wine iOS routes and the definition. Linux has a separate early return.
+linux = swift.split("if ObeliskLinuxSession.shared.isGameSession {", 1)[1].split("let mode = Self.configuredPadMode()", 1)[0]
+need(linux.count("beginPadOutput(") == 1 and 'beginPadOutput(xinput: false, hid: false, value: "linux")' in linux
+     and "return" in linux, 'Linux suppresses native rumble and HID output')
+need(swift.replace(linux, "").count('beginPadOutput(') == 5, 'every native beginPadSession exit configures the output once')
 need('MadeiraConfig.get("env.MADEIRA_PAD_OUTPUT")' in swift, 'the switch must be readable by the config catalog')
 
 driver = (root / 'build/win32u-unix/driver_ios.c').read_text()

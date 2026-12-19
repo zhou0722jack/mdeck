@@ -31,7 +31,8 @@ print('PASS: three pinned packages from one HTTPS Valve host; redirects stay on 
 with tempfile.TemporaryDirectory(prefix='madeira-runtime-') as tmp:
     tmp = Path(tmp)
     if sys.platform != 'darwin':
-        (tmp/'module.modulemap').write_text('module zlib [system] { header "/usr/include/zlib.h" export * link "z" }')
+        (tmp/'bridge.h').write_text('#include <zlib.h>\n')
+        (tmp/'module.modulemap').write_text('module zlib [system] { header "bridge.h" export * link "z" }')
     main = r'''
 import Foundation
 // The fixture exercises ZIP parsing and registry updates, not Wine startup.

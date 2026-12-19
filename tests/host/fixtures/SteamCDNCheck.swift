@@ -216,8 +216,13 @@ final class RegionalProtocol: URLProtocol {
 }
 
 #if BUILD149
+#if os(Linux)
+import Glibc
+import CommonCrypto
+#else
 import CryptoKit
 import Darwin
+#endif
 
 /// Inject a short read or EINTR at the system call boundary, without
 /// replacing the production read loop or any hashing.
@@ -225,11 +230,11 @@ enum FixtureRead {
     static var mode = ""
     static var calls = 0
     static func read(_ fd: Int32, _ bytes: UnsafeMutableRawPointer, _ count: Int, _ offset: off_t) -> Int {
-        if mode.isEmpty { return Darwin.pread(fd, bytes, count, offset) }
+        if mode.isEmpty { return pread(fd, bytes, count, offset) }
         calls += 1
         if mode == "short" {
             if calls == 1 { errno = EINTR; return -1 }
-            return Darwin.pread(fd, bytes, min(count, 8191), offset)
+            return pread(fd, bytes, min(count, 8191), offset)
         }
         if mode == "eof" { return 0 }
         errno = EIO
@@ -239,7 +244,15 @@ enum FixtureRead {
 
 @MainActor private func verificationChecks(_ root: URL) throws {
     let file = root.appendingPathComponent("private-fixture-file")
-    func digest(_ data: Data) -> Data { Data(Insecure.SHA1.hash(data: data)) }
+    func digest(_ data: Data) -> Data {
+#if os(Linux)
+        var bytes = [UInt8](repeating: 0, count: 20)
+        _ = data.withUnsafeBytes { CC_SHA1($0.baseAddress, CC_LONG(data.count), &bytes) }
+        return Data(bytes)
+#else
+        return Data(Insecure.SHA1.hash(data: data))
+#endif
+    }
     let zero = Data(repeating:0, count:20)
     func verify(_ size: Int, _ chunks: [DepotManifest.ChunkEntry], _ hash: Data?, fault: String? = nil) throws {
         let request = DepotDownloader.Verification(depot: 91, file: 73, size: UInt64(size),

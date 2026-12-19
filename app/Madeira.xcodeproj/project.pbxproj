@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		D589E2A28FC2D6F75B88F819 /* LayoutShare.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3B3EC1EBE8A259536D9D3C30 /* LayoutShare.swift */; };
 		7DCC73E425D06243F867C464 /* StorageManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10486686BECB7EB23B0F17C6 /* StorageManager.swift */; };
 		5968B6DE278AB8F522F39722 /* BatchUninstall.swift in Sources */ = {isa = PBXBuildFile; fileRef = 23E40E6C67D3855E4C25B30D /* BatchUninstall.swift */; };
 		DAEBB569CE17AAACB1A23D8B /* BatchMove.swift in Sources */ = {isa = PBXBuildFile; fileRef = A70578DC7937012FD7DAA288 /* BatchMove.swift */; };
@@ -363,6 +364,7 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		3B3EC1EBE8A259536D9D3C30 /* LayoutShare.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "LayoutShare.swift"; sourceTree = "<group>"; };
 		10486686BECB7EB23B0F17C6 /* StorageManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "StorageManager.swift"; sourceTree = "<group>"; };
 		23E40E6C67D3855E4C25B30D /* BatchUninstall.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "BatchUninstall.swift"; sourceTree = "<group>"; };
 		A70578DC7937012FD7DAA288 /* BatchMove.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "BatchMove.swift"; sourceTree = "<group>"; };
@@ -920,6 +922,7 @@
 				A2000911 /* GameRecommendations.swift */,
 				A2000912 /* GameRecommendationsApply.swift */,
 				A2000400 /* Library.swift */,
+				3B3EC1EBE8A259536D9D3C30 /* LayoutShare.swift */,
 				10486686BECB7EB23B0F17C6 /* StorageManager.swift */,
 				23E40E6C67D3855E4C25B30D /* BatchUninstall.swift */,
 				A70578DC7937012FD7DAA288 /* BatchMove.swift */,
@@ -1485,6 +1488,7 @@
 				A1000911 /* GameRecommendations.swift in Sources */,
 				A1000912 /* GameRecommendationsApply.swift in Sources */,
 				A1000400 /* Library.swift in Sources */,
+				D589E2A28FC2D6F75B88F819 /* LayoutShare.swift in Sources */,
 				7DCC73E425D06243F867C464 /* StorageManager.swift in Sources */,
 				5968B6DE278AB8F522F39722 /* BatchUninstall.swift in Sources */,
 				DAEBB569CE17AAACB1A23D8B /* BatchMove.swift in Sources */,

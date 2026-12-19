@@ -150,7 +150,8 @@ for path in library_swift:
         if re.search(r'SteamLog\.(event|trace)|LogStore|print\(|NSLog|fputs', line):
             bad = re.search(r'\\\((account|accountName|name|token|password|signIn|refresh|steamID|steamid|path|folder)\b', line)
             require(bad is None, f'{path}: no account data or path in "{line.strip()[:70]}"')
-require('MadeiraConfig' not in sources['SteamOwnedLibrary.swift'] and 'SteamSignIn.flag("MADEIRA_STEAM_LIBRARY", default: true)' in sources['SteamOwnedLibrary.swift'],
+require([line.strip() for line in sources['SteamOwnedLibrary.swift'].splitlines() if 'MadeiraConfig' in line] ==
+        ['if MadeiraConfig.flag("MADEIRA_EXTERNAL_VERIFY_CACHE") {'] and 'SteamSignIn.flag("MADEIRA_STEAM_LIBRARY", default: true)' in sources['SteamOwnedLibrary.swift'],
         'one switch, MADEIRA_STEAM_LIBRARY, on by default')
 info = (app / 'Info.plist').read_text()
 permitted = re.findall(r'<key>BGTaskSchedulerPermittedIdentifiers</key>\s*<array>(.*?)</array>', info, re.S)
@@ -211,7 +212,7 @@ downloader = sources['SwiftSteam/Content/DepotDownloader.swift']
 settings_page = (app / 'SettingsPages.swift').read_text()
 settings_rows = (app / 'Onboarding.swift').read_text()
 library = (app / 'Library.swift').read_text()
-require('Section("下载") { SteamCDNSettingsRows() }' in settings_page and 'SteamCDNSettingsRows()' in settings_rows
+require('SteamCDNSettingsRows()' in block(settings_page, 'Section("下载")') and 'SteamCDNSettingsRows()' in settings_rows
         and '跟随 Steam 登录地区' in settings_rows and '8 路并发' in settings_rows
         and 'SteamRegionPicker(selection: settings.cell)' in settings_rows
         and 'SteamRegionSetting.save(cell: value)' in settings_rows and 'SteamDownloadRegion.search(query)' in settings_rows
@@ -239,7 +240,9 @@ require(plistlib.loads(info.encode())['NSAppTransportSecurity'] ==
         'RegionalChunkTransport.shared.fetch' in downloader and 'sha1(data) == chunk.sha' in downloader and
         'concurrentChunks' not in downloader, 'exact ATS exceptions, shared switch and checked regional chunks')
 require(owned_text.count('downloader.install(info, steamApps: steamApps') == 1 and
-        'private lazy var downloader = DepotDownloader(session: session)' in owned_text and
+        'private lazy var downloader: DepotDownloader = {' in owned_text and
+        'let downloader = DepotDownloader(session: session)' in block(owned_text, 'private lazy var downloader: DepotDownloader') and
+        owned_text.count('downloader.rotatesContentServers = Self.cdnRotationEnabled') == 2 and
         'queue.append(appID)' in block(owned_text, 'func install(_ appID: Int') and
         'await self.run(appID)' in block(owned_text, 'private func pump()') and
         'directory = try await contentServers(appID: app.appID, region: region, log: log)' in downloader and
@@ -1430,7 +1433,8 @@ try:
         modules += ['-I', str(directory)]
     if not native:
         (shim / 'zlib').mkdir()
-        (shim / 'zlib/module.modulemap').write_text('module zlib [system] { header "/usr/include/zlib.h" link "z" export * }\n')
+        (shim / 'zlib/bridge.h').write_text('#include <zlib.h>\n')
+        (shim / 'zlib/module.modulemap').write_text('module zlib [system] { header "bridge.h" link "z" export * }\n')
         modules += ['-I', str(shim / 'zlib')]
     (work / 'decoders.h').write_text(DECODERS_H.format(app=app))
 

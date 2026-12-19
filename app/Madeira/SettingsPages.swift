@@ -172,12 +172,24 @@ struct SettingsPageView: View {
             if SteamOwnedLibrary.enabled {
                 Section("下载") {
                     SteamCDNSettingsRows()
+                    Toggle("同时使用 Wi-Fi 和蜂窝网络", isOn: Binding(
+                        get: { DualNetworkDownload.enabled },
+                        set: { value in
+                            if MadeiraConfig.set("env.MADEIRA_DUAL_NETWORK_DOWNLOAD", value ? "1" : "0") { refresh += 1 }
+                        }))
+                    Text("仅用于 Steam 游戏分块下载。开启后可能产生蜂窝流量费用。")
+                        .font(.footnote).foregroundStyle(.secondary)
                     if BatchUninstall.enabled { NavigationLink("批量卸载 Steam 游戏") { SteamBatchRemoval() } }
                 }
                 Section("Steam 账户") {
                     Picker("Dock 在线状态", selection: $steamStatus) {
                         ForEach(SteamOnlineStatus.allCases) { Text($0.title).tag($0) }
                     }.onChange(of: steamStatus) { _, value in SteamOnlineStatus.current = value }
+                    Toggle("保存多个 Steam 账户", isOn: Binding(
+                        get: { SteamAccounts.enabled },
+                        set: { value in
+                            if MadeiraConfig.set("env.MADEIRA_STEAM_MULTI_ACCOUNT", value ? "1" : "0") { refresh += 1 }
+                        }))
                     Button("管理 Steam 账户") { sheet = .steamSignIn }
                     TextField("免费游戏的 Steam 应用 ID 或商店链接", text: $freeApp)
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -202,6 +214,12 @@ struct SettingsPageView: View {
         case .epic: EpicSettingsSection(open: { sheet = $0 })
         case .ea: EASettingsSection(open: { sheet = $0 })
         case .runtimes:
+            Section("其他商店") {
+                if EpicLibrary.enabled { NavigationLink("Epic Games") { AnyView(SettingsPageView(page: .epic, startDock: startDock)) } }
+                if GOGLibrary.enabled { NavigationLink("GOG") { AnyView(SettingsPageView(page: .gog, startDock: startDock)) } }
+                if EALibrary.enabled { NavigationLink("EA") { AnyView(SettingsPageView(page: .ea, startDock: startDock)) } }
+                if ItchLibrary.enabled { NavigationLink("itch.io") { AnyView(SettingsPageView(page: .itch, startDock: startDock)) } }
+            }
             if GameJoltLibrary.enabled { GameJoltSettingsSection() }
             WineMonoSettingsSection()
             ObeliskLinuxSettingsSection()

@@ -456,8 +456,21 @@ struct PrivateLogShare: View {
                     Task {
                         let result = await Task.detached(priority: .utility) { () -> URL? in
                             let dest = FileManager.default.temporaryDirectory.appendingPathComponent("madeira-\(UUID().uuidString).txt")
-                            do { try PrivacyScrub.copy(from: source, to: dest, slim: true); return dest }
-                            catch { return nil }
+                            do {
+                                var errors = CrashReportsCore.Scanner()
+                                try PrivacyScrub.copy(from: source, to: dest, slim: true) { errors.see($0) }
+                                if !errors.errors.isEmpty {
+                                    let handle = try FileHandle(forWritingTo: dest)
+                                    defer { try? handle.close() }
+                                    try handle.seekToEnd()
+                                    let lines = errors.errors.map { "\($0.count) × \($0.text)" }
+                                    try handle.write(contentsOf: Data(("\n[error-summary]\n" + lines.joined(separator: "\n") + "\n").utf8))
+                                }
+                                return dest
+                            } catch {
+                                try? FileManager.default.removeItem(at: dest)
+                                return nil
+                            }
                         }.value
                         busy = false
                         failed = result == nil

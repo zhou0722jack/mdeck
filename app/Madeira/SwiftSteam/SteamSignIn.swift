@@ -76,7 +76,7 @@ enum SteamSignIn {
     /// Stores a sign-in. Returns false when the Keychain did not keep it.
     static func store(accountName: String, refreshToken: String, accessToken: String) -> Bool {
         let store = SteamTokenStore()
-        SteamAccounts.parkActive(incoming: accountName)   // steam-multi-account (no-op when off)
+        guard SteamAccounts.parkActive(incoming: accountName) else { return false }
         store.saveTokens(accountName: accountName, refreshToken: refreshToken, accessToken: accessToken, steamID: 0)
         let saved = store.loadTokens()?.refreshToken == refreshToken
         notifyChange()

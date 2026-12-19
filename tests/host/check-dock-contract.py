@@ -102,6 +102,15 @@ import Glibc
 #else
 import Darwin
 #endif
+final class LogStore { static let shared = LogStore(); func log(_ m: String) {} }
+@MainActor final class JITNetworkShortcut { static let shared = JITNetworkShortcut(); let cellularOffOnPurpose = false }
+#if os(Linux)
+let F_FULLFSYNC: Int32 = -1
+#endif
+enum MadeiraConfig {
+    static func get(_ key: String) -> String? { nil }
+    static func gameValue(_ key: String) -> String? { nil }
+}
 enum SteamSignIn {
     static func flag(_ name: String, default fallback: Bool) -> Bool { getenv(name).map { String(cString: $0) != "0" } ?? fallback }
 }
@@ -270,8 +279,11 @@ func jwt(_ claims: String) -> String {
         require(!MadeiraDock.launchArguments(width: 1280, height: 720).contains("\""), "no quotes: MADEIRA_ARGS is split at spaces and passed on as is")
         require(!MadeiraDock.executable.contains(" "), "the host path has no spaces")
         require(MadeiraDock.launchArguments(width: 1280, height: 720, installers: "C:\\i.cmd") ==
-                "/desktop=madeira,1280x720 C:\\windows\\system32\\cmd.exe /c call C:\\i.cmd & C:\\windows\\system32\\dockhost.exe",
+                "/desktop=madeira,1280x720 C:\\windows\\system32\\cmd.exe /c call C:\\i.cmd & C:\\windows\\system32\\dockhost.exe <nul >nul 2>nul",
                 "with one-time installs: cmd.exe runs them, then the host, in the same session")
+        require(MadeiraDock.launchArguments(width: 1280, height: 720, installers: "C:\\i.cmd", host: false) ==
+                "/desktop=madeira,1280x720 C:\\windows\\system32\\cmd.exe /c call C:\\i.cmd",
+                "installs-only mode still runs the command file without starting Dock")
         require(MadeiraDock.handoffGuestPath(URL(fileURLWithPath: "/var/x/launch.auth")) == "\\\\?\\unix\\var\\x\\launch.auth", "transfer path through Wine's Unix namespace")
 
         if failures > 0 { print("FAILURES: \(failures)"); exit(1) }

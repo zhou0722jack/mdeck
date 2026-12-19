@@ -208,6 +208,10 @@ final class ObeliskLinuxSession: ObservableObject {
         }
         let loaded: Core
         do { loaded = try Core() } catch { status = error.localizedDescription; return }
+        // Both Linux routes bypass WineProcessBridge's Wine iOS session setup.
+        // Start the same dispatch-once monitor even when donor memory is off.
+        MadeiraMemoryPressureMonitorStart()
+        madeira_mem_policy_session_reset()
         core = loaded
         self.mode = mode
         running = true
@@ -535,7 +539,7 @@ struct ObeliskLinuxGame {
 }
 
 extension ObeliskLinuxSession {
-    /// Copied by cable (tools/obelisk/install-linux-runtime.py): Obelisk's Debian rootfs and, per game,
+    /// The validated Voile installation contains Obelisk's Debian rootfs and, per game,
     /// a Linux Wine prefix. Each copy has a state file that reads "complète" once sizes were checked.
     static var linuxSupport: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("ObeliskLinux", isDirectory: true)
@@ -558,11 +562,11 @@ extension ObeliskLinuxSession {
         if !fm.fileExists(atPath: game.folder.appendingPathComponent(game.program).path) {
             return "\(game.program) is missing from the game folder."
         }
-        if !installed { return "The Linux runtime is missing, incomplete or incompatible. Install it in Settings › Runtimes › Wine Linux." }
+        if !installed { return "Wine Linux 运行时缺失、不完整或版本不符。请在“运行时”中安装匹配版本，或在游戏详情中改用 Wine iOS。" }
         // No prefix yet: Wine makes a new one on the first start (launchScript). A copy by cable that
         // did not finish is refused instead of being mixed with a new prefix.
         if fm.fileExists(atPath: prefixState(game.key).path), !complete(prefixState(game.key)) {
-            return "The Linux prefix for \(game.title) was not copied completely. Copy it again with tools/obelisk/install-linux-runtime.py, or reset it in Game details."
+            return "The Linux prefix for \(game.title) was not copied completely. Back up your saves, then reset the prefix in Game details or choose Wine iOS."
         }
         return LinuxSwapSettings.selected().refusal(available: LinuxSwapSettings.freeBytes(at: linuxSupport))
     }
@@ -789,6 +793,10 @@ extension ObeliskLinuxSession {
               FileManager.default.fileExists(atPath: dxmt.path) else {
             status = "DXMTNative.framework is missing from this build."; return
         }
+        // Both Linux routes bypass WineProcessBridge's Wine iOS session setup.
+        // Start the same dispatch-once monitor even when donor memory is off.
+        MadeiraMemoryPressureMonitorStart()
+        madeira_mem_policy_session_reset()
         core = loaded
         mode = .game
         gameTitle = game.title

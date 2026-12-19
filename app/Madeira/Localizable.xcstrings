@@ -86277,6 +86277,39 @@
           }
         }
       }
+    },
+    "After a crash, check this session for known problems. Log a suggested change only when the setting is unset. No settings are changed automatically.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "游戏异常退出后，检查本次会话的已知问题。仅在相关选项未设置时记录建议，不会自动更改配置。"
+          }
+        }
+      }
+    },
+    "Show controller layout import, export and undo. Community layouts require a separately configured service. Off by default.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显示控制器布局导入、导出及撤销功能。使用社区布局需另外配置服务。默认关闭。"
+          }
+        }
+      }
+    },
+    "Download Steam chunks using both Wi-Fi and cellular data. Carrier charges may apply. Off by default.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通过 Wi-Fi 和蜂窝网络同时下载 Steam 游戏分块，可能产生数据流量费用。默认关闭。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

@@ -1,6 +1,12 @@
 {
   "frontend": [
     "check-localization.py",
+    "check-config-catalog.py",
+    "check-obelisk.py",
+    "check-port-business.py",
+    "check-port-policies.py",
+    "check-ini-editor.py",
+    "check-game-setup-share.py",
     "check-bundled-steam.py",
     "check-native-deck.py",
     "check-runtime-settings.py",

@@ -275,11 +275,16 @@ final class EpicDownloader: @unchecked Sendable {
 
     /// Free bytes on the volume of `url`, or nil when the volume does not say.
     static func freeSpace(at url: URL) -> Int64? {
+        #if os(Linux)
+        let attributes = try? FileManager.default.attributesOfFileSystem(forPath: url.path)
+        return (attributes?[.systemFreeSize] as? NSNumber)?.int64Value
+        #else
         guard let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
         else { return nil }
         let important = values.volumeAvailableCapacityForImportantUsage, plain = values.volumeAvailableCapacity.map(Int64.init)
         if important == nil && plain == nil { return nil }
         return max(important ?? 0, plain ?? 0)
+        #endif
     }
 
 

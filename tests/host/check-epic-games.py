@@ -322,8 +322,15 @@ work = Path(tempfile.mkdtemp(prefix='epic-check-'))
 try:
     (work / 'main.swift').write_text(DRIVER)
     exe = work / 'driver'
-    build = subprocess.run([SWIFTC, '-swift-version', '5', '-O', '-o', str(exe), str(epic / 'EpicFormats.swift'),
-                            str(epic / 'EpicDownloader.swift'), str(epic.parent / 'Localization.swift'), str(work / 'main.swift')], capture_output=True, text=True)
+    providers = []
+    swift_sources = [epic / 'EpicFormats.swift', epic / 'EpicDownloader.swift']
+    if sys.platform == 'linux':
+        from store_linux import provider, linux_source
+        providers = provider()
+        for source in swift_sources:
+            (work / source.name).write_text(linux_source(source.read_text()))
+        swift_sources = [work / source.name for source in swift_sources]
+    build = subprocess.run([SWIFTC, *providers, '-swift-version', '5', '-O', '-o', str(exe), *map(str, swift_sources), str(epic.parent / 'Localization.swift'), str(work / 'main.swift')], capture_output=True, text=True)
     require(build.returncode == 0, 'production EpicFormats.swift and EpicDownloader.swift compile' + ('' if build.returncode == 0 else ':\n' + build.stderr[-3000:]))
     if build.returncode != 0:
         sys.exit(1)

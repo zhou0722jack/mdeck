@@ -41,8 +41,11 @@ struct LinuxRuntimeStore {
         }
         guard let data = try? Data(contentsOf: tree.appendingPathComponent("runtime.json")),
               let manifest = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let version = manifest["version"] as? String,
-              version == pin.version || "v" + version == pin.version else { return false }
+              manifest["version"] as? String == pin.version, manifest["contract"] as? Int == 1,
+              manifest["voile"] as? String == "929f119b2b39f44b7ac58ead53e6ca16b1c55db1",
+              let linux = manifest["linux"] as? [String: Any],
+              linux["neptune"] as? String == "08eb732ed8f77a7675455a86d79d8a24a5c6c928",
+              linux["dxmt"] as? String == "b7d97ee715fdfa8dc7ccd8c0ddbad7a22ac125f3" else { return false }
         for name in ["root/usr/bin/dash", "windows/dxgi.dll", "windows/d3d11.dll", "windows/d3d12.dll"] {
             let file = tree.appendingPathComponent(name)
             guard let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),

@@ -152,27 +152,33 @@ enum SteamAccounts {
             kSecAttrService as String: serviceName,
             kSecAttrAccount as String: itemName
         ]
-        SecItemDelete(base as CFDictionary)
-        guard !list.isEmpty else { return true }
+        if list.isEmpty {
+            let status = SecItemDelete(base as CFDictionary)
+            return status == errSecSuccess || status == errSecItemNotFound
+        }
         guard let data = try? JSONEncoder().encode(list) else { return false }
-        var add = base
-        add[kSecValueData as String] = data
-        add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
+        let attributes: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        ]
+        let status = SecItemUpdate(base as CFDictionary, attributes as CFDictionary)
+        guard status == errSecItemNotFound else { return status == errSecSuccess }
+        return SecItemAdd(base.merging(attributes) { _, new in new } as CFDictionary, nil) == errSecSuccess
     }
 
     /// A new sign-in (`incoming`) is about to become the active account: the
     /// active one, when it is another account, is kept; `incoming` leaves the
     /// saved list (it is active from now on).
-    static func parkActive(incoming: String) {
-        guard enabled else { return }
+    static func parkActive(incoming: String) -> Bool {
+        guard enabled else { return true }
         var list = saved().filter { !same($0.accountName, incoming) }
         if let active = SteamTokenStore().loadTokens(), !same(active.accountName, incoming) {
             list.removeAll { same($0.accountName, active.accountName) }
             list.append(active)
         }
-        write(list)
+        guard write(list) else { return false }
         SteamLog.event("[steam-account] saved accounts=\(list.count)")
+        return true
     }
 
     /// Makes a saved account the active one; the active one is kept in its place.
@@ -191,7 +197,7 @@ enum SteamAccounts {
             others.removeAll { same($0.accountName, active.accountName) }
             others.append(active)
         }
-        guard write(others) else { write(list); return false }
+        guard write(others) else { return false }
         store.saveTokens(accountName: target.accountName, refreshToken: target.refreshToken,
                          accessToken: target.accessToken, steamID: target.steamID)
         guard store.loadTokens()?.refreshToken == target.refreshToken else {

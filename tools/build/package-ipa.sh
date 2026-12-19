@@ -60,6 +60,9 @@ codesign --force --sign - \
 bundle_required=(
   "$APP/Madeira"
   "$APP/prefix-template.tar.gz"
+  "$APP/game-config-folders.txt"
+  "$APP/run-status.json"
+  "$APP/runtime-build.json"
   "$APP/arm64ec-windows/xtajit64.dll"
   "$APP/x86_64-vcruntime/vcruntime140.dll"
   "$APP/fonts-zh/NotoSansSC-Regular.otf"
@@ -69,6 +72,21 @@ bundle_required=(
 )
 for path in "${bundle_required[@]}"; do
   [[ -e "$path" ]] || { echo "ERROR: required bundle resource missing: $path" >&2; exit 1; }
+done
+for resource in game-config-folders.txt run-status.json; do
+  cmp -s "$ROOT/app/Madeira/$resource" "$APP/$resource" || {
+    echo "ERROR: bundled game data differs from source: $resource" >&2
+    exit 1
+  }
+done
+for resource in Frameworks/ObeliskCore.framework Frameworks/DXMTNative.framework obelisk-guestfiles; do
+  if [[ -n "${MADEIRA_OBELISK_PAYLOAD:-}" ]]; then
+    [[ -d "$APP/$resource" ]] || { echo "ERROR: optional resource missing: $resource" >&2; exit 1; }
+    if [[ "$resource" == *.framework ]]; then codesign --verify --strict "$APP/$resource"; fi
+  elif [[ -e "$APP/$resource" ]]; then
+    echo "ERROR: stale optional resource: $resource" >&2
+    exit 1
+  fi
 done
 for resource in NotoSansSC-Regular.otf LICENSE-NotoSansSC-OFL-1.1.txt NOTICE.txt source.json; do
   cmp -s "$ROOT/app/Madeira/fonts-zh/$resource" "$APP/fonts-zh/$resource" || {

@@ -39,8 +39,11 @@ final class LogSlim {
             let number = line[r.upperBound...].prefix { $0.isNumber }
             if !number.isEmpty { skipEnd = "[run-end] #\(number)"; skipped = 1; return [] }
         }
-        if Self.keeps(line) { return [line] }
+        // Bound the repeat index for logs containing many distinct paths and shader dumps.
+        // Once full, new shapes pass through unchanged. The caller has already scrubbed them.
+        if Self.keeps(line) || line.utf8.count > 512 { return [line] }
         let shape = Self.shape(line)
+        guard seen.count < 8192 || seen[shape] != nil else { return [line] }
         let n = (seen[shape] ?? 0) + 1
         seen[shape] = n
         if n <= Self.keepFirst { return [line] }

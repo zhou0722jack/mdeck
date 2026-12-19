@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright 2026 Madeira contributors
+// Madeira Converter Exception: see LICENSE-EXCEPTION.md
+
 import Foundation
 import Network
 
@@ -6,8 +10,9 @@ import Network
 /// OFF by default (uses cellular data): Settings key "dualNetworkDownload" or env MADEIRA_DUAL_NETWORK_DOWNLOAD=1.
 enum DualNetworkDownload {
     static var enabled: Bool {
-        if UserDefaults.standard.bool(forKey: "dualNetworkDownload") { return true }
-        return ProcessInfo.processInfo.environment["MADEIRA_DUAL_NETWORK_DOWNLOAD"] == "1"
+        let value = MadeiraConfig.get("env.MADEIRA_DUAL_NETWORK_DOWNLOAD")
+            ?? ProcessInfo.processInfo.environment["MADEIRA_DUAL_NETWORK_DOWNLOAD"]
+        return value.map { $0 == "1" } ?? UserDefaults.standard.bool(forKey: "dualNetworkDownload")
     }
 
     /// A depot chunk is at most a few MB; anything larger is not a chunk.
@@ -139,9 +144,10 @@ enum DualNetworkDownload {
     }
 
     private static func get(_ url: URL, over link: NWInterface.InterfaceType) async throws -> Data {
-        guard let host = url.host else { throw URLError(.badURL) }
-        let tls = url.scheme == "https"
-        let port = NWEndpoint.Port(rawValue: UInt16(url.port ?? (tls ? 443 : 80)))!
+        guard let host = url.host, url.scheme == "https" else { throw URLError(.badURL) }
+        let tls = true
+        guard let number = UInt16(exactly: url.port ?? 443), number > 0,
+              let port = NWEndpoint.Port(rawValue: number) else { throw URLError(.badURL) }
         guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { throw URLError(.badURL) }
         var path = comps.percentEncodedPath.isEmpty ? "/" : comps.percentEncodedPath
         if let q = comps.percentEncodedQuery { path += "?" + q }

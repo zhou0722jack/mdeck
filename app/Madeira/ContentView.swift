@@ -2616,7 +2616,7 @@ struct ContentView: View {
         if entry.isAddedByHand { startWineLinuxCustomEntry(entry); return }
         if entry.eaOfferID != nil { startWineLinuxEAEntry(entry); return }
         guard let app = entry.epicAppName, let record = EpicLibrary.shared.installed[app] else {
-            library.error = "Wine Linux starts Epic games only for now."; return
+            library.error = "此 Epic 游戏没有可用的安装记录，请先完成安装。"; return
         }
         guard !record.requiresOwnershipToken else {
             library.error = "This Epic game needs an ownership token, which Wine Linux does not pass yet."; return
@@ -2811,6 +2811,10 @@ struct ContentView: View {
         if entry.runsOnWineLinux {
             guard !EpicCloud.shared.isBusy, !LinuxRuntimeModel.shared.busy else {
                 library.error = "Wait for saves or the runtime installation to finish."
+                return
+            }
+            guard ObeliskLinuxSession.installed else {
+                library.error = "Wine Linux 运行时缺失、不完整或版本不符。请在“运行时”中安装匹配版本，或在游戏详情中改用 Wine iOS。"
                 return
             }
             let target = entry

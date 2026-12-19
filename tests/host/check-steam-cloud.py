@@ -76,8 +76,12 @@ require('$0.kind == .cloudOnly' in owned[owned.index('func resolveCloud'):owned.
 # ------------------------------------------------------------------ Swift
 main = r'''
 import Foundation
+enum MadeiraConfig { static func flag(_ name: String) -> Bool { true } }
+enum SteamCloudTransfer { static let maxFileBytes = 256 << 20 }
+final class ExternalDrives { static let statValidate = true }
+struct SteamCloudDownloadInfo { var fileSize: UInt64 = 0; var rawSize: UInt64 = 0 }
 enum SteamAppInfo {
-    struct SaveFile: Equatable { var root: String; var path: String; var pattern: String; var recursive: Bool; var platforms: [String] }
+    struct SaveFile: Equatable { var root: String; var path: String; var pattern: String; var recursive: Bool; var platforms: [String]; var siblings: [String] = [] }
     struct RootOverride: Equatable { var root: String; var os: String; var useInstead: String; var addPath: String }
 }
 struct SteamCloudFile { var prefix: String; var name: String; var sha: Data; var timestamp: UInt64; var size: UInt64; var persistState: UInt32
@@ -283,9 +287,29 @@ exit(failed == 0 ? 0 : 1)''')
 
 with tempfile.TemporaryDirectory() as tmp:
     src = Path(tmp) / 'main.swift'
-    src.write_text('import Foundation\nimport CryptoKit\n' + compare + '\n' + plan + '\n' + state + '\n' + fault_probe + '\n' + main.replace('import Foundation\n', '', 1))
+    imports, args = 'import CryptoKit\nimport Compression\n', []
+    if sys.platform == 'linux':
+        # Keep the production file reads and error handling. Use libcrypto as the digest provider.
+        from store_linux import provider
+        imports, args = '', provider()
+    import gzip, zlib
+    payload = b"fixture save"
+    compressed = [gzip.compress(payload), zlib.compress(payload), zlib.compress(payload)[2:-4], payload]
+    main = main.replace("exit(failed == 0 ? 0 : 1)", """
+let expected = Data("fixture save".utf8)
+let digest = Data(Insecure.SHA1.hash(data: expected))
+let variants: [[UInt8]] = %s
+for v in variants {
+    let body = Data(v)
+    check(SteamCloudRepair.unpack(body, rawSize: expected.count, expectedSHA: digest)?.file == expected, "cloud repair verified")
+    check(SteamCloudRepair.unpack(body, rawSize: expected.count, expectedSHA: Data()) == nil, "cloud repair rejects bad digest")
+    check(SteamCloudRepair.unpack(body, rawSize: expected.count + 1, expectedSHA: digest) == nil, "cloud repair rejects wrong length")
+}
+exit(failed == 0 ? 0 : 1)
+""" % [list(b) for b in compressed])
+    src.write_text('import Foundation\n' + imports + compare + '\n' + plan + '\n' + state + '\n' + fault_probe + '\n' + main.replace('import Foundation\n', '', 1))
     out = Path(tmp) / 'cloud'
-    build = subprocess.run([SWIFTC, '-O', str(src), str(app / 'ExternalStorage.swift'), str(app / 'Localization.swift'), str(app / 'SteamKeyValues.swift'), '-o', str(out)], capture_output=True, text=True)
+    build = subprocess.run([SWIFTC, '-O', '-j', '1', *args, str(src), str(app / 'ExternalStorage.swift'), str(app / 'Localization.swift'), str(app / 'SteamKeyValues.swift'), '-o', str(out)], capture_output=True, text=True)
     if build.returncode != 0:
         print(build.stderr[-3000:])
         require(False, 'the production comparison and SteamCloudPlan compile on the host')
