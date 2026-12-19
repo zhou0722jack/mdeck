@@ -237,8 +237,7 @@ struct SteamCloudPaths: Sendable {
     /// Enumeration also calls this before inspecting a local-only save.
     func validateInstallURL(_ url: URL) throws -> URL {
         guard let externalLibraryRoot else { return url }
-        guard try externalLibraryRoot.checkResourceIsReachable() else { throw ExternalStorageError.unavailable }
-        if let externalLibraryID { try ExternalStorageIdentity.verify(externalLibraryID, root: externalLibraryRoot, useStat: ExternalDrives.statValidate) }
+        try ExternalDrives.validateRoot(externalLibraryRoot, identity: externalLibraryID)
         let path = url.standardizedFileURL.path
         let install = installFolder.standardizedFileURL.path
         guard path == install || path.hasPrefix(install + "/") else { return url }

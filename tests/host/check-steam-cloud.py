@@ -74,11 +74,18 @@ require('$0.kind == .cloudOnly' in owned[owned.index('func resolveCloud'):owned.
         "keeping this device's side leaves a missing save missing instead of uploading nothing")
 
 # ------------------------------------------------------------------ Swift
+drives = (app / 'ExternalDrives.swift').read_text()
+validation = drives[drives.index('    static var statValidate:'):drives.index('    static func nativeURL(')]
 main = r'''
 import Foundation
-enum MadeiraConfig { static func flag(_ name: String) -> Bool { true } }
+enum MadeiraConfig {
+    static var useStat = true
+    static func flag(_ name: String) -> Bool { name != "MADEIRA_EXTERNAL_STAT_VALIDATE" || useStat }
+}
 enum SteamCloudTransfer { static let maxFileBytes = 256 << 20 }
-final class ExternalDrives { static let statValidate = true }
+final class ExternalDrives {
+''' + validation + r'''
+}
 struct SteamCloudDownloadInfo { var fileSize: UInt64 = 0; var rawSize: UInt64 = 0 }
 enum SteamAppInfo {
     struct SaveFile: Equatable { var root: String; var path: String; var pattern: String; var recursive: Bool; var platforms: [String]; var siblings: [String] = [] }
@@ -247,6 +254,20 @@ do {
     check(false, "external cloud: a download must not create a file through a dangling link")
 } catch { check(true, "external cloud: destination validation rejects dangling links") }
 externalPaths.externalLibraryID = try! ExternalStorageIdentity.register(root: externalRoot)
+for enabled in [true, false] {
+    MadeiraConfig.useStat = enabled
+    check(ExternalDrives.statValidate == enabled, "drive validation follows the selected policy")
+    try! ExternalDrives.validateRoot(externalRoot, identity: externalPaths.externalLibraryID)
+    do {
+        try ExternalDrives.validateRoot(externalRoot, identity: "different")
+        check(false, "a different drive identity must be rejected")
+    } catch { check(true, "drive identity mismatch rejected") }
+    do {
+        try ExternalDrives.validateRoot(externalRoot.appendingPathComponent(ExternalStorageIdentity.marker), identity: nil)
+        check(false, "a regular file must not be accepted as a drive")
+    } catch { check(true, "regular files rejected as drive roots") }
+}
+MadeiraConfig.useStat = true
 try! FileManager.default.removeItem(at: externalRoot.appendingPathComponent(ExternalStorageIdentity.marker))
 do {
     _ = try externalPaths.resolve(base: paths.userFolder, parts: ["Documents", "save.dat"])

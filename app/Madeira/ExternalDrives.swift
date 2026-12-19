@@ -93,10 +93,21 @@ final class ExternalDrives: ObservableObject {
         return folder
     }
 
-    private static func validateRoot(_ root: URL, identity: String?) throws {
-        guard try root.checkResourceIsReachable(),
-              try root.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else { throw ExternalStorageError.unavailable }
-        if let identity { try ExternalStorageIdentity.verify(identity, root: root) }
+    // The stat path avoids the process-wide CoreServices mount lock.
+    static var statValidate: Bool { MadeiraConfig.flag("MADEIRA_EXTERNAL_STAT_VALIDATE") }
+
+    static func validateRoot(_ root: URL, identity: String?) throws {
+        let useStat = statValidate
+        if useStat {
+            var info = stat()
+            guard stat(root.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR else {
+                throw ExternalStorageError.unavailable
+            }
+        } else {
+            guard try root.checkResourceIsReachable(),
+                  try root.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else { throw ExternalStorageError.unavailable }
+        }
+        if let identity { try ExternalStorageIdentity.verify(identity, root: root, useStat: useStat) }
     }
 
     static func nativeURL(_ relative: String, write: Bool = false) throws -> URL {
