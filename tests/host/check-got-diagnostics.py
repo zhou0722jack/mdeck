@@ -57,9 +57,11 @@ check("skip-ps-cycle defaults to 0", 'mad_cfg_int_pe("skip-ps-cycle", 0)' in SRC
 check("dxil-dump read as a string (unset = nothing dumped)", 'mad_cfg_str_pe("dxil-dump", g_dxil_dump, sizeof g_dxil_dump)' in SRC)
 check("draw hook behind the skip-ps fast path",
       "if (g_skip_ps_state && mad_skip_ps_match(e->pso)) { MAD_SKIP(e); return; }" in SRC)
+draw = SRC[SRC.index("static void exec_draw(struct mad_exec *e, const struct mad_cmd *c) {"):]
+draw = draw[:draw.index("\n}\n")]
 check("draw hook after the render pass began (clears still run)",
-      SRC.index("if (g_skip_ps_state && mad_skip_ps_match(e->pso))") >
-      SRC.index("if (!exec_begin_render(e)) { MAD_SKIP(e); return; }\n    if (g_skip_ps_state"))
+      draw.index("if (g_skip_ps_state && mad_skip_ps_match(e->pso))") >
+      draw.index("if (!exec_begin_render(e)) { MAD_SKIP(e); return; }"))
 check("dxil-dump hooks behind their fast path",
       SRC.count("if (g_dxil_dump_state && ") == 2)
 check("the geometry-shader path keeps the plain topology",

@@ -93,6 +93,9 @@ inc, lib = Path(prefix) / "include", Path(prefix) / "lib"
 
 # ------------------------------------------------------------------ harness
 harness = r"""
+/* Wine 11.22 combaseapi.h references this opaque COM interface before
+   the generated Wine headers declare it in a standalone Unix test. */
+typedef struct IActivationFilter IActivationFilter;
 #include "winegstreamer_unixlib_ios.c"
 #include <math.h>
 

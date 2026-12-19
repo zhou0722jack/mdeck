@@ -36,7 +36,8 @@ def function(signature):
     return src[start:src.index('\n}\n', start) + 3]
 
 
-code = (function('static int ios_emulate_store_rel( ucontext_t *ctx, uint32_t insn, uintptr_t addr )') +
+code = (function('static int ios_rcpc2_unscaled( uint32_t insn, unsigned *bytes, int *opc )') +
+        function('static int ios_emulate_store_rel( ucontext_t *ctx, uint32_t insn, uintptr_t addr )') +
         function('static int ios_pc_in_app_text( uint64_t pc )') +
         function('static int ios_emulate_load_acq( ucontext_t *ctx, uint32_t insn, uintptr_t addr )') +
         function('static int ios_native_unaligned_emulate( ucontext_t *ctx, uint32_t insn, uintptr_t addr, uint64_t pc )'))
@@ -45,6 +46,8 @@ harness = r'''
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+static int lrcpc2;
+#define PP_FIX_ON(key) (lrcpc2 && !strcmp(key, "lrcpc2"))
 #include <stdlib.h>
 typedef struct { uint64_t __x[29], __fp, __lr, __sp, __pc; } ss_t;
 typedef struct { __uint128_t __v[32]; } ns_t;
@@ -71,6 +74,12 @@ static uint64_t fex_pc = 0x128b08590ull;
 
 int main(void)
 {
+    unsigned width;
+    int op;
+    CHECK(!ios_rcpc2_unscaled(0x99000000, &width, &op), "disabled RCpc2 accepted");
+    lrcpc2 = 1;
+    CHECK(ios_rcpc2_unscaled(0x99000000, &width, &op) && width == 4 && op == 0, "STLUR word");
+    CHECK(!ios_rcpc2_unscaled(0x99c00000, &width, &op), "unallocated encoding");
     unsigned char *odd = mem + 15;            /* ...f: a 4-byte access crosses mem+16 */
 
     /* 1: the crash: stlr w21, [x19] on an address crossing 16 bytes */

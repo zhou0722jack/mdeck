@@ -35,7 +35,8 @@ def function(signature):
     return src[start:src.index('\n}\n', start) + 3]
 
 
-code = (function('static int ios_guest_ctx_read( uint64_t va, void *buf, size_t len )') +
+code = (function('static int ios_tls_probe_on_sig( void )') +
+        function('static int ios_guest_ctx_read( uint64_t va, void *buf, size_t len )') +
         function('static uint64_t ios_guest_ctx_image( uint64_t va, uint32_t *size )') +
         function('static void ios_guest_ctx_hex( const char *what, uint64_t base, uint64_t from, int len )') +
         function('static int ios_guest_ctx_is_call( uint64_t ret )') +

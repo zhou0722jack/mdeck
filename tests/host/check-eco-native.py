@@ -109,8 +109,8 @@ with tempfile.TemporaryDirectory(prefix="madeira-eco-native-") as t:
             check(res[val][0] == ["0", "-1", "1"] and res[val][1] == "",
                   "MADEIRA_ECO_NATIVE=%r: no QoS call, no line, env read once (%s)" % (val, res[val][0]))
         check(res["1"][0] == ["2", str(0x11), "1"], "MADEIRA_ECO_NATIVE=1: both helpers move to QOS_CLASS_UTILITY (%s)" % res["1"][0])
-        check(res["1"][1].count("[eco-native] madeira-bcd pool-warmer thread at utility QoS") == 1
-              and res["1"][1].count("[eco-native] madeira-bcd wine-stale-heal thread at utility QoS") == 1,
+        check(res["1"][1].count("[eco-native] madeira-cmp pool-warmer thread at utility QoS") == 1
+              and res["1"][1].count("[eco-native] madeira-cmp wine-stale-heal thread at utility QoS") == 1,
               "one [eco-native] line per thread")
 
 warm = func_body(virt, "static void *ios_pool_warmer_thread( void *arg )")
@@ -125,7 +125,7 @@ check("pthread_set_qos_class_self_np( QOS_CLASS_USER_INTERACTIVE, 0 );" in exc a
 callers = [p.name for p in (ROOT / "build/ntdll-unix").glob("*.c") if "ios_eco_native_self(" in p.read_text(errors="ignore")]
 check(sorted(callers) == ["signal_arm64_ios.c", "thread_ios.c", "virtual_ios.c"], "no other thread is moved (%s)" % callers)
 check(not any("ios_eco_native_self" in p.read_text(errors="ignore") for p in WS.glob("*.c")), "the wineserver is untouched")
-start = func_body(thread, "static void start_thread( TEB *teb )")
+start = func_body(server, "void server_init_thread( struct thread_data *data )")
 check("ios_eco_apply_self();" in start and "ios_eco_native_self" not in start, "guest threads still start through ECO's ios_eco_apply_self")
 
 gen = GEN.read_text(encoding="utf-8")

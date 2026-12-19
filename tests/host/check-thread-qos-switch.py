@@ -14,6 +14,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 src = (ROOT / 'build/ntdll-unix/thread_ios.c').read_text(encoding='utf-8', errors='replace')
+server = (ROOT / 'build/ntdll-unix/server_ios.c').read_text()
 build = (ROOT / 'build/ntdll-unix/build.sh').read_text(encoding='utf-8', errors='replace')
 failures = 0
 
@@ -42,7 +43,10 @@ check(all(f'"{n}"' in cls for n in ('user-interactive', 'user-initiated', 'defau
       'classes: user-interactive, user-initiated, default, utility, background')
 
 hook = body('int madeira_guest_qos_self( qos_class_t cls, int rel )')
-check('if (cls == QOS_CLASS_USER_INTERACTIVE && tq_self_tid && tq_enabled())' in hook,
+check('if (cls == QOS_CLASS_USER_INTERACTIVE)' in hook
+      and '(tq_self_tid && tq_enabled()) ? tq_lookup( tq_self_tid, name ) : QOS_CLASS_UNSPECIFIED' in hook
+      and 'if (proc_override && proc_cls) want = proc_cls;' in hook
+      and 'else if (thread_cls) { want = thread_cls; from_thread = 1; }' in hook,
       'the hook replaces only the USER_INTERACTIVE request, and only when on')
 check('int r = pthread_set_qos_class_self_np( want, 0 );' in hook and 'if (!r) return 0;' in hook
       and hook.rstrip().endswith('return pthread_set_qos_class_self_np( cls, rel );'),
@@ -54,7 +58,9 @@ check(build.count('-Dpthread_set_qos_class_self_np=madeira_guest_qos_self') == 1
 check('if (!tq_enabled()) return;' in body('static void ios_thread_qos_named( HANDLE handle, const char *name )')
       and 'ios_thread_qos_named( handle, nm );' in src, 'naming a thread applies its rule, only when on')
 check('if (tq_enabled()) tq_store( tid, QOS_CLASS_UNSPECIFIED, NULL );' in body('\nvoid ios_thread_qos_exit( unsigned tid )\n{')
-      and 'ios_thread_qos_start( (unsigned)(ULONG_PTR)teb->ClientId.UniqueThread );' in src,
+      and 'ios_thread_qos_start( (unsigned)(ULONG_PTR)teb->ClientId.UniqueThread );' in server
+      and 'tq_self_tid = tid;' in body('void ios_thread_qos_start( unsigned tid )')
+      and 'ios_eco_apply_self();' in body('void ios_thread_qos_start( unsigned tid )'),
       'a thread named before it ran gets its class at start; a reused tid does not inherit one')
 
 catalog = ROOT / 'app/Madeira/ConfigCatalog.generated.swift'

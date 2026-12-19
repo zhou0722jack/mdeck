@@ -217,7 +217,7 @@ with tempfile.TemporaryDirectory() as tmp:
 # --- textual wiring -----------------------------------------------------------
 call = src[src.index('unsigned int server_call_unlocked( void *req_ptr )'):]
 call = call[:call.index('\n}\n')]
-assert call.index('ios_bg_qos_check();') < call.index('send_request( req )'), 'every server call checks first'
+assert call.index('ios_bg_qos_check();') < call.index('send_request( get_thread_data()->request_fd, req )'), 'every server call checks first'
 sampler = src[src.index("if (r->role && strchr( r->role, 'P' ) && teb && pt + et >= 1.0)"):][:400]
 assert 'ios_ts_read( teb + 0x40, &gp, 4 );' in sampler and 'ios_bg_game_note( gp, w );' in sampler
 print('PASS: every server call checks; the game is noted only from its presenting thread, by ClientId.UniqueProcess')
