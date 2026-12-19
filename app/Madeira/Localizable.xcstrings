@@ -86387,6 +86387,17 @@
           }
         }
       }
+    },
+    "(Obelisk rendered frames or visible Wine iOS frames), the worst frame interval of that second (from the active renderer), the memory iOS judges the app on (phys_footprint) and the thermal state. A second with no frame is not counted as s...": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会话摘要按当前引擎统计可见帧或实际渲染帧、每秒最长帧间隔、应用内存占用和温度。无新画面时会区分停顿与静止。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"
