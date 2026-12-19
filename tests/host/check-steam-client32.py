@@ -48,6 +48,9 @@ with tempfile.TemporaryDirectory(prefix='mdeck-client32-') as directory:
     swift=r'''
 import Foundation
 import CryptoKit
+enum SteamLog {
+    static func event(_ message: String) { precondition(message.hasPrefix("[dock-client-reseed]")) }
+}
 func wine_process_is_running()->Int32{0}
 func wineserver_is_running()->Int32{0}
 func madeira_seed_prefix_if_needed(_ path:String){}

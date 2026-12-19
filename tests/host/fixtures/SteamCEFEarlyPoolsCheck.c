@@ -110,6 +110,17 @@ static void check_cage(void)
             MEMORY_OBJECT_NULL, 0, 0, VM_PROT_NONE, VM_PROT_ALL, VM_INHERIT_COPY))
         { cage_base = candidate; break; }
     }
+    /* ASan can reserve the entire low candidate band for shadow memory
+     * on Apple Silicon. Still require an aligned, real 8 GiB Mach mapping
+     * and the same fixed-address adoption, edge and rollback checks. */
+    if (!cage_base) {
+        address = 0;
+        assert(!mach_vm_map(mach_task_self(), &address, full, full - 1, VM_FLAGS_ANYWHERE,
+            MEMORY_OBJECT_NULL, 0, 0, VM_PROT_NONE, VM_PROT_ALL, VM_INHERIT_COPY));
+        assert(!(address & (full - 1)));
+        cage_base = address;
+        assert(!mach_vm_deallocate(mach_task_self(), address + IOS_CAGE_REAL_SIZE, full - IOS_CAGE_REAL_SIZE));
+    }
     assert(cage_base);
     const uint64_t base = cage_base;
     /* Free the probe, then use virtual_init's actual boot mmap path. */

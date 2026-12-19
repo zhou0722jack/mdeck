@@ -76,8 +76,8 @@ jobs:
     runs-on: ${{ inputs.runner || 'xcode-27' }}
     strategy:
       fail-fast: false
-      # LLVM can occupy the third macOS runner during checks.
-      max-parallel: 2
+      # Three checks plus LLVM and FEX fit five standard macOS runners.
+      max-parallel: 3
       matrix:
         group: [frontend, runtime, build]
     env:
@@ -196,7 +196,7 @@ jobs:
           retention-days: 1
 
   fex:
-    needs: [plan, checks]
+    needs: plan
     if: needs.plan.outputs.build == 'true' && needs.plan.outputs.reuse != 'true'
     runs-on: ${{ inputs.runner || 'xcode-27' }}
     env:
@@ -236,7 +236,8 @@ jobs:
           retention-days: 1
 
   i386:
-    needs: [plan, checks]
+    # Take over the LLVM slot while checks and FEX can still run.
+    needs: [plan, llvm]
     if: needs.plan.outputs.build == 'true' && needs.plan.outputs.reuse != 'true'
     runs-on: ${{ inputs.runner || 'xcode-27' }}
     env:
@@ -287,13 +288,13 @@ jobs:
 
   runtime:
     # Only i386 can still be running when this matrix starts.
-    needs: [plan, llvm, fex]
+    needs: [plan, checks, llvm, fex]
     if: needs.plan.outputs.build == 'true' && needs.plan.outputs.reuse != 'true'
     runs-on: ${{ inputs.runner || 'xcode-27' }}
     timeout-minutes: 360
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: 4
       matrix:
         component: [dock, windows, moltenvk, zink, mesa-d3d12, vulkan-pe, kosmickrisp]
     env:

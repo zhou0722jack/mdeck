@@ -73,12 +73,17 @@ typedef int NTSTATUS;
 typedef struct { void *glTable; } TEB;
 typedef struct { unsigned char reserved[0xfdc]; int32_t WowTebOffset; } TEB32;
 _Static_assert(offsetof(TEB32,WowTebOffset)==0xfdc,"offset from the device fault");
+/* Keep the weak declarations visible at the call site. Provide the
+ * driver's telemetry symbols below, as required by the Darwin linker. */
 extern unsigned int madeira_gl_wow64_calls __attribute__((weak));
 extern void madeira_gl_count_call( const char *thunk ) __attribute__((weak));
 static uintptr_t window;
 static int null_opengl_funcs;
 static void *ios_wow_host_ptr(ULONG p) { return p ? (void *)(window+p) : NULL; }
 ''' + helper + '\n' + attach + '\n' + wow + '\n' + old + r'''
+unsigned int madeira_gl_wow64_calls;
+static unsigned int thunk_calls;
+void madeira_gl_count_call(const char *thunk) { assert(thunk && *thunk); thunk_calls++; }
 int main(void) {
     struct rlimit limit={0,0};setrlimit(RLIMIT_CORE,&limit);
     unsigned char *storage=mmap(NULL,0x10000,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0);
@@ -94,6 +99,7 @@ int main(void) {
     teb32->WowTebOffset=0x2000;
     assert(get_teb64(0x302000)==(TEB *)((char *)teb32+0x2000));
     teb32->WowTebOffset=-0x2000;
+    assert(madeira_gl_wow64_calls == 4 && thunk_calls == 4);
     pid_t child=fork();assert(child>=0);
     if(!child) { volatile TEB *p=old_get_teb64_from((ULONG)(uintptr_t)teb32, __func__);(void)p;_exit(0); }
     int status=0;assert(waitpid(child,&status,0)==child && WIFSIGNALED(status));

@@ -409,7 +409,7 @@ private enum SteamClientPendingStore {
             }
             return
         }
-        guard let selection = pending.compactMap({ candidate in account(for: candidate).map { (candidate, $0) } }).first else {
+        guard let selection = pending.compactMap({ candidate in self.account(for: candidate).map { (candidate, $0) } }).first else {
             if phase != .waitingForAccount { SteamLog.event("[steam-signin-sync] waiting for selected account metadata") }
             phase = .waitingForAccount; return
         }

@@ -108,6 +108,12 @@ static NTSTATUS get_shared_window_class(HWND h,struct object_lock *lock,const cl
     shared.name_len=copy_text(shared.name,32,c)*2;shared.name_offset=0;*out=&shared;
     lock->pending=1;return STATUS_PENDING;
 }
+/* The installer asks for the visible class, never the built-in atom. */
+typedef uint16_t ATOM, WORD;
+static const struct { ATOM atom; } builtin_classes[2] = {{0},{1}};
+static WORD get_window_fnid(HWND h) { (void)h; abort(); }
+static HWND get_desktop_window(void) { abort(); }
+static INT NtUserGetAtomName(ATOM a, UNICODE_STRING *n) { (void)a; (void)n; abort(); }
 /* REAL_CLASS_READER */
 static int NtUserBuildHwndList(int a,HWND parent,int c,int d,unsigned thread,unsigned cap,HWND *out,ULONG *n) {
     (void)a;(void)c;(void)d;(void)thread;assert(cap>=6);

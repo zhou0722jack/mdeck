@@ -45,15 +45,29 @@ for name in ['app', 'reuse']:
     needs = re.search(r'^    needs: \[([^\]]+)\]', jobs[name], re.M)
     assert needs and 'checks' in [item.strip() for item in needs[1].split(',')], name
     assert 'always()' not in re.search(r'^    if: (.+)$', jobs[name], re.M)[1]
-# The two matrices must never overlap. At most one native job can run
-# alongside either matrix, even if LLVM or i386 takes longer than expected.
-for name in ['checks', 'runtime']:
+# Standard GitHub Free macOS concurrency is five. Check the actual
+# dependency graph and both matrix widths, not just the individual caps.
+from itertools import combinations
+width = {job: 1 for job in jobs}
+for name, parallel in [('checks', 3), ('runtime', 4)]:
     strategy = jobs[name].split('    strategy:\n', 1)[1].split('      matrix:', 1)[0]
-    assert re.search(r'^      max-parallel: 2$', strategy, re.M), name
-assert 'needs: plan' in jobs['llvm']
-for name in ['fex', 'i386']:
-    assert 'needs: [plan, checks]' in jobs[name], name
-assert 'needs: [plan, llvm, fex]' in jobs['runtime']
+    width[name] = int(re.search(r'^      max-parallel: (\d+)$', strategy, re.M)[1])
+    assert width[name] == parallel
+assert 'needs: plan' in jobs['llvm'] and 'needs: plan' in jobs['fex']
+assert 'needs: [plan, llvm]' in jobs['i386']
+assert 'needs: [plan, checks, llvm, fex]' in jobs['runtime']
+def dependencies(name):
+    line = re.search(r'^    needs: (.+)$', jobs[name], re.M)
+    direct = set(re.findall(r'[a-z0-9_-]+', line[1])) if line else set()
+    return direct.union(*(dependencies(dep) for dep in direct))
+deps = {name: dependencies(name) for name in jobs}
+for branch in ['reuse','build']:
+    active = ['plan','checks','reuse'] if branch == 'reuse' else [n for n in jobs if n != 'reuse']
+    peak = max(sum(width[n] for n in group)
+               for size in range(1, len(active)+1) for group in combinations(active, size)
+               if all(deps[n].isdisjoint(group) for n in group))
+    assert peak <= 5, (branch, peak)
+    print('PASS macOS concurrency', branch, peak)
 checks = jobs['checks']
 assert 'HEAD^{tree}' in checks and 'steps.sdk.outputs.ipa' in checks
 assert 'sw_vers; xcrun swiftc --version; python3 --version' in checks

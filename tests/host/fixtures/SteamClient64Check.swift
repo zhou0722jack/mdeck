@@ -2,6 +2,9 @@ import Foundation
 import Darwin
 
 var running: Int32 = 0
+enum SteamLog {
+    static func event(_ message: String) { precondition(message.hasPrefix("[dock-client-reseed]")) }
+}
 func wine_process_is_running() -> Int32 { running }
 func wineserver_is_running() -> Int32 { 0 }
 func madeira_seed_prefix_if_needed(_ path: String) { fatalError() }
