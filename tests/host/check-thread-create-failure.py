@@ -96,7 +96,14 @@ its = thread[thread.index('NTSTATUS init_thread_stack( TEB *teb, ULONG_PTR limit
 its = its[:its.index('\n}\n')]
 allocs = re.findall(r'virtual_alloc_thread_stack\(', its)
 steps = re.findall(r'ios_its_step = "([^"]+)";\s*\n\s*if \(\(status = virtual_alloc_thread_stack\(', its)
-assert len(allocs) == 5 and steps == ['kernel stack', 'WoW64 64-bit stack', 'WoW64 32-bit stack', 'emulator stack', 'stack'], \
+# The fifth stack moved to the thread data mapping in Wine 11.22.
+mapping = virtual[virtual.index("static struct thread_data *ios_map_thread_data(void)"):].split('\n}', 1)[0]
+assert 'signal_stack_mask + 1 + kernel_stack_size' in mapping and 'map_view( &view, NULL, size' in mapping
+assert 'data = ios_map_thread_data();' in virtual[virtual.index('struct thread_data *virtual_alloc_thread_data(void)'):].split('\n}', 1)[0]
+failed = thread[thread.index('if (!(data = virtual_alloc_thread_data()))'):].split('data->request_fd =', 1)[0]
+assert 'ios_note_thread_create_failure( "thread data (kernel stack)", STATUS_NO_MEMORY, 0, 0, 0 );' in failed
+assert 'NtClose( *handle );' in failed and 'close( request_pipe[1] );' in failed and 'return STATUS_NO_MEMORY;' in failed
+assert len(allocs) == 4 and steps == ['WoW64 64-bit stack', 'WoW64 32-bit stack', 'emulator stack', 'stack'], \
     (len(allocs), steps)
 create = thread[thread.index('NTSTATUS WINAPI NtCreateThreadEx('):]
 create = create[:create.index('\n}\n')]
@@ -104,8 +111,8 @@ assert 'ios_note_thread_create_failure( "TEB", status, 0, stack_reserve, stack_c
 assert 'ios_note_thread_create_failure( ios_its_step, status, 0, stack_reserve, stack_commit );' in create
 assert 'ios_note_thread_create_failure( "pthread_create", status, pthread_err, stack_reserve, stack_commit );' in create
 assert create.index('ios_its_step = NULL;') < create.index('init_thread_stack( teb,')
-print('PASS: init_thread_stack names each of its 5 stacks; NtCreateThreadEx reports TEB, stack and pthread_create failures')
+print('PASS: kernel stack reported at thread-data allocation and four stacks named by init_thread_stack; NtCreateThreadEx reports TEB, stack and pthread_create failures')
 
-assert ': ceiling_relaxable ? (++vs_relaxed <= 64 || !(vs_relaxed % 1024)) : (vs_fails++ < 256))' in virtual, \
+assert ': (ceiling_relaxable || stack_spill_late) ? (++vs_relaxed <= 64 || !(vs_relaxed % 1024)) : (vs_fails++ < 256))' in virtual, \
     'a [va-scan] failure absorbed by the unclamped retry must not spend the STATUS_NO_MEMORY budget'
 print('PASS: absorbed [va-scan] failures have their own budget; the 256 lines stay for STATUS_NO_MEMORY')

@@ -60,19 +60,19 @@ require('if (!process_exiting) pthread_mutex_lock( mutex );' in locks,
 
 start = server.index('#define IOS_MAX_PROC_SOCKETS')
 table = server[start:server.index('\n}\n', server.index('BOOL *ios_process_exiting_ptr(void)')) + 3]
-register = function(server, 'static void ios_register_proc_socket(void *peb_id, int fd)')
+register = re.search(r'^#define IOS_PROC_SLOT_CLAIMED .+$', server, re.M).group(0) + '\n' + function(server, 'static void ios_register_proc_socket(void *peb_id, int fd)')
 
 # ------------------------------------------------------------------ static
 require('&process_exiting' not in server, 'server_ios.c hands out no pointer to the global')
 terminate = function(process, 'NTSTATUS WINAPI NtTerminateProcess( HANDLE handle, LONG exit_code )')
 require('BOOL *exiting_flag = ios_process_exiting_ptr();' in terminate and
-        '#ifdef WINE_IOS\n        if (!handle) *exiting_flag = TRUE;' in terminate,
+        re.search(r'#ifdef WINE_IOS[^#]*if \(\*exiting_flag\) exit_process\( exit_code \);\s*else if \(!handle\) \*exiting_flag = TRUE;\s*else abort_process\( exit_code \);', terminate),
         'NtTerminateProcess sets the flag ios_process_exiting_ptr() returned')
 writes = [(f.name, line.strip()) for f in sorted(ntdll.glob('*.c'))
           for line in f.read_text().splitlines() if re.search(r'\bprocess_exiting\s*=\s*\w+\s*;', line)]
-require(writes == [('process_ios.c', 'if (!handle) process_exiting = TRUE;'),
+require(writes == [('process_ios.c', 'else if (!handle) process_exiting = TRUE;'),
                    ('server_ios.c', 'BOOL process_exiting = FALSE;')] and
-        '#else\n        if (!handle) process_exiting = TRUE;' in terminate,
+        '#else\n        if (process_exiting) exit_process( exit_code );\n        else if (!handle) process_exiting = TRUE;' in terminate,
         'the global is written only by its definition and the non-iOS branch of NtTerminateProcess')
 
 harness = r'''
@@ -82,7 +82,7 @@ harness = r'''
 
 #include <stdint.h>
 typedef uintptr_t ULONG_PTR;
-typedef int BOOL;
+typedef int BOOL; typedef int32_t LONG;
 #define TRUE 1
 #define FALSE 0
 #define FDT_MASTER 1

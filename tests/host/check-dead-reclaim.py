@@ -2,6 +2,7 @@
 """Host verification for dead-child private-view MADV_FREE reclamation."""
 from pathlib import Path
 import os
+import sys
 import re
 import subprocess
 import tempfile
@@ -32,7 +33,7 @@ stack_fn_start = virtual.index("NTSTATUS virtual_alloc_thread_stack(")
 stack_fn_end = virtual.index("\n}\n", stack_fn_start)
 stack_fn = virtual[stack_fn_start:stack_fn_end]
 assert stack_fn.index("map_view(") < stack_fn.index("view->ios_flags |= IOS_VIEW_THREAD_STACK;")
-for signature in ("TEB *virtual_alloc_first_teb(", "NTSTATUS virtual_alloc_teb("):
+for signature in ("struct thread_data *virtual_alloc_first_thread_data(", "NTSTATUS virtual_alloc_teb("):
     start = virtual.index(signature)
     fn = virtual[start:virtual.index("\n}\n", start)]
     assert "teb_view->ios_flags |= IOS_VIEW_TEB;" in fn
@@ -86,6 +87,8 @@ begin_marker = "/* BEGIN_IOS_DEAD_RECLAIM_CORE */"
 end_marker = "/* END_IOS_DEAD_RECLAIM_CORE */"
 core = virtual[virtual.index(begin_marker) + len(begin_marker):virtual.index(end_marker)]
 
+begin = virtual.index('static struct thread_data *ios_map_thread_data(void)')
+map_thread = virtual[begin:virtual.index('\n}\n', begin)+3]
 HARNESS = r'''
 #include <assert.h>
 #include <pthread.h>
@@ -139,6 +142,20 @@ static inline int is_view_valloc( const struct file_view *view )
 }
 
 ''' + core + r'''
+typedef size_t SIZE_T;
+static const size_t signal_stack_mask = 65535, kernel_stack_size = 1048576;
+static const uintptr_t limit_4g = 1ull<<32;
+static struct file_view allocated;
+static int allocation_failure;
+static int map_view(struct file_view **v, void *base, size_t size, int kind, unsigned prot, uintptr_t low, uintptr_t high, uintptr_t align) {
+    assert(!base && !kind && !align && !high && low==limit_4g && size==65536+kernel_stack_size);
+    if (allocation_failure) return -1;
+    allocated.protect=prot; allocated.size=size; *v=&allocated; return 0;
+}
+#define WINE_IOS 1
+#define VIRTUAL_DEBUG_DUMP_VIEW(v) ((void)(v))
+static struct thread_data *init_thread_data(void *base) { return (struct thread_data *)base; }
+''' + map_thread + r'''
 
 static void reset_state( void )
 {
@@ -333,6 +350,18 @@ static void test_eligibility_and_jit_pool_exclusion( void )
 
     /* Baseline valid view */
     assert( ios_dead_reclaim_view_eligible( &v, dead_peb, dead_gen, &ec_view, rx, rw, pool_sz, low_rx, low_rw, low_sz ) == 1 );
+
+    /* Wine 11.22 maps the signal and kernel stacks together, separately
+     * from the TEB. That mapping must remain protected through reaping. */
+    allocated = v;
+    allocation_failure = 1;
+    assert(!ios_map_thread_data());
+    allocation_failure = 0;
+    assert(ios_map_thread_data() == v.base);
+    assert(allocated.ios_flags & IOS_VIEW_THREAD_STACK);
+    assert(!ios_dead_reclaim_view_eligible(&allocated, dead_peb, dead_gen, &ec_view, rx, rw, pool_sz, low_rx, low_rw, low_sz));
+    allocated.ios_flags &= ~IOS_VIEW_THREAD_STACK;
+    assert(ios_dead_reclaim_view_eligible(&allocated, dead_peb, dead_gen, &ec_view, rx, rw, pool_sz, low_rx, low_rw, low_sz));
 
     /* Owner mismatch & zero gen & ec_view */
     t = v; t.owner_peb = other_peb;
@@ -597,6 +626,7 @@ int main( int argc, char **argv )
 }
 '''
 
+portable = sys.argv[1:] == ["--portable"]
 with tempfile.TemporaryDirectory(prefix="mdeck-dead-reclaim-") as temporary:
     folder = Path(temporary)
     harness_c = folder / "dead_reclaim_test.c"
@@ -605,7 +635,7 @@ with tempfile.TemporaryDirectory(prefix="mdeck-dead-reclaim-") as temporary:
 
     subprocess.run(
         [
-            "xcrun", "clang", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-pthread",
+            *([os.environ.get("CC", "cc")] if portable else ["xcrun", "clang"]), "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-pthread",
             "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
             str(harness_c), "-o", str(harness_bin),
         ],
@@ -623,6 +653,10 @@ with tempfile.TemporaryDirectory(prefix="mdeck-dead-reclaim-") as temporary:
         out = subprocess.check_output([str(harness_bin), "--check-env"], env=env, text=True).strip()
         assert out == expected, f"MADEIRA_DEAD_CHILD_RECLAIM={val!r}: expected {expected}, got {out}"
     print("PASS: MADEIRA_DEAD_CHILD_RECLAIM gating (unset=1, 0=0, 1=1)")
+
+    if portable:
+        print("PASS: portable reclaimer and thread-data exclusions. iPhoneOS objects and symbols require the default Xcode check.")
+        sys.exit(0)
 
     # 3. Compile real virtual_ios.c and loader_ios.c for iPhoneOS arm64 into /tmp (never touching libntdll_unix.a)
     ios_env = dict(os.environ)

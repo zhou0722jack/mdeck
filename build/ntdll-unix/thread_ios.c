@@ -1978,6 +1978,8 @@ static NTSTATUS create_server_thread( HANDLE *handle, struct thread_data **data_
 
     if (!(data = virtual_alloc_thread_data()))
     {
+        /* Wine 11.22 moved the kernel stack out of init_thread_stack. */
+        ios_note_thread_create_failure( "thread data (kernel stack)", STATUS_NO_MEMORY, 0, 0, 0 );
         NtClose( *handle );
         {
             extern void ios_fdt_mark_closed( int fd );

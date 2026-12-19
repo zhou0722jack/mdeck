@@ -33045,6 +33045,12 @@ static struct thread_data *ios_map_thread_data(void)
      * (virtual_alloc_thread_stack( &stack, limit_4g, ... ) in init_thread_stack). */
     if (map_view( &view, NULL, size, 0, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED, limit_4g, 0, 0 ))
         return NULL;
+#ifdef WINE_IOS
+    /* Wine 11.22 moved both stacks into thread_data. A lagging thread may
+     * still run on this mapping after its pseudo-process has been retired.
+     * Keep it out of dead-view advice and swap until the checked join. */
+    view->ios_flags |= IOS_VIEW_THREAD_STACK;
+#endif
     VIRTUAL_DEBUG_DUMP_VIEW( view );
     return init_thread_data( view->base );
 }

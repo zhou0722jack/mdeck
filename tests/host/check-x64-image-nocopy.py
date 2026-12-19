@@ -50,7 +50,7 @@ assert flag > 0x0800, 'above the per-mapping flags that exist'
 # --- the mark in map_image_into_view ------------------------------------------
 mapper = function(native, 'static NTSTATUS map_image_into_view(')
 mark = mapper.index('view->protect |= VPROT_X64DATA;')
-cond_start = mapper.rindex('if (ios_x64_image_nocopy_enabled()', 0, mark)
+cond_start = mapper.rindex('if ((ios_x64_image_nocopy_enabled() || ios_x64_image_auto_nocopy( total_size ))', 0, mark)
 cond = mapper[cond_start:mark]
 for need in ('!ios_map_resource_view', '!ios_wow_base()', 'nt->FileHeader.Machine == IMAGE_FILE_MACHINE_AMD64',
              'nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC', '!(view->protect & VPROT_ARM64EC)',
@@ -61,7 +61,7 @@ assert mapper.index('ios_sc_render_handler_patch( ptr, total_size, nt, sec, nt_n
 # (the comment "set the image protections" appears twice in the file; the header set_vprot is unique)
 assert mark < mapper.index('set_vprot( view, ptr, ROUND_SIZE( 0, header_size, align_mask ), VPROT_COMMITTED | VPROT_READ );'), \
     'before the section protections'
-assert mark < mapper.index('mprotect_exec(sec_addr, sec_size, prot);'), 'before the eager copy loop'
+assert mark < mapper.index('mprotect_exec(sec_addr, sec_size, prot)'), 'before the eager copy loop'
 assert '[x64-image]' in mapper[mark:mark + 600], 'names the image'
 print('PASS: the mark is set after the EC ranges, before the protections, with the full guard')
 
@@ -77,7 +77,7 @@ assert 'ios_jit_copy_refused' not in block, 'a dropped bit is not a refusal'
 assert '!ios_in_mach_exc' in block, 'silent on the Mach exception thread (ml374)'
 
 helper = function(native, 'static int ios_x64_image_is_host_data(')
-assert 'ios_x64_image_nocopy_enabled()' in helper
+assert 'ios_x64_image_nocopy_enabled()' not in helper, 'the stored flag must also work after auto-selection'
 # build 423: a host-page rounded request for the last section runs past a 4 KB
 # aligned SizeOfImage; the view must be found by its start, not by the range
 assert 'find_view( base, 0 )' in helper and 'find_view( base, size )' not in helper
@@ -91,9 +91,18 @@ tail_prog = r'''
 #include <stdint.h>
 #include <stdio.h>
 #include <stddef.h>
-''' + covers + r'''
+#include <assert.h>
+#include <stdlib.h>
+static size_t ios_jit_pool_size_global, jit_pool_offset, ios_jit_tail_reserved;
+''' + function(native, 'static int ios_x64_image_auto_nocopy(') + covers + r'''
 int main(void)
 {
+    assert(!ios_x64_image_auto_nocopy(17)); /* no pool */
+    ios_jit_pool_size_global=64; jit_pool_offset=32; ios_jit_tail_reserved=16;
+    assert(!ios_x64_image_auto_nocopy(16)); /* exactly fits */
+    assert(ios_x64_image_auto_nocopy(17)==!getenv("MADEIRA_X64_IMAGE_NOCOPY_AUTO"));
+    jit_pool_offset=48;
+    assert(ios_x64_image_auto_nocopy(1)==!getenv("MADEIRA_X64_IMAGE_NOCOPY_AUTO"));
     const uintptr_t vb = 0x72d4840000u;      /* GTA5_Enhanced.exe, build 423 */
     const size_t vs = 0x5b46000u;            /* SizeOfImage, 4 KB aligned */
     int bad = 0;
@@ -116,8 +125,12 @@ with tempfile.TemporaryDirectory() as d:
     exe = Path(d) / 'tail'
     subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-fsanitize=undefined', '-o', str(exe), str(src)],
                    check=True)
-    r = subprocess.run([str(exe)], capture_output=True, text=True)
-    assert r.returncode == 0, r.stdout + r.stderr
+    import os
+    env = os.environ.copy()
+    env.pop("MADEIRA_X64_IMAGE_NOCOPY_AUTO", None)
+    for mode in [env, dict(env, MADEIRA_X64_IMAGE_NOCOPY_AUTO="0")]:
+        r = subprocess.run([str(exe)], capture_output=True, text=True, env=mode)
+        assert r.returncode == 0, r.stdout + r.stderr
 print('PASS: a last-section request that ends inside the view\'s last 16 KB host page counts as the view')
 
 # --- the switch, compiled -----------------------------------------------------

@@ -60,7 +60,8 @@ runs_typedef = runs_typedef[:runs_typedef.index(';') + 1] + '\n'
 runs = function(native, 'static int ios_pool_execable_runs(')
 
 # --- call sites ---------------------------------------------------------------
-bump = native[native.index('/* madeira-bcd split pool: never into a hole (ios_jit_hole_off, pool-mid'):][:3200]
+bump = native[native.index('/* madeira-bcd split pool: never into a hole (ios_jit_hole_off, pool-mid'):]
+bump = bump[:bump.index('\n}\n')]
 assert ('ios_pool_holes_head_place( jit_pool_offset, alloc_size,\n'
         '                                                 ios_jit_hole_off_eff, ios_jit_hole_end_eff,\n'
         '                                                 ios_jit_hole2_off, ios_jit_hole2_end );') in bump
@@ -95,7 +96,8 @@ assert 'ios_pool_freelist[ios_pool_free_count].off = poff[k];' in bump
 warmer = function(native, 'static void *ios_pool_warmer_thread(')
 assert warmer.count('if (IOS_POOL_IN_HOLE(o)) continue;') == 4, 'all four warmer loops skip the hole'
 
-tail = native[native.index('size_t reserve_offset, tail_added, tail_skipped = 0;'):][:16000]
+tail = native[native.index('size_t reserve_offset, tail_added, tail_skipped = 0;'):]
+tail = tail[:tail.index('\n}\n')]
 assert 'ios_pool_holes_tail_start( ios_jit_pool_size_global, cur, alloc_size,' in tail
 # two rollbacks of a refused tail, plus the tail-carve exec check's refusal (MADEIRA_TAIL_CARVE_EXEC_CHECK=0 skips it)
 assert tail.count('ios_pool_tail_unreserve( &ios_jit_tail_reserved, reserve_offset + alloc_size, tail_added,') == 3

@@ -40,6 +40,8 @@ assert 'if (kept_large_carve && !reuse_all_carves)' in ec
 assert 'reuse_all_carves = 1;\n                low_fits = 0;' in ec
 assert ec.count('(low_ok || !ios_tail_carve_in_low( ios_tail_carves[') == 2
 helpers = ''.join(function(native, signature) for signature in (
+    'static size_t ios_code_buffer_big(',
+    'static size_t ios_pool_low_carve_max(',
     'static size_t ios_pool_hole_between(',
     'static size_t ios_pool_code_cap(',
     'int ios_jit_low_contains(',

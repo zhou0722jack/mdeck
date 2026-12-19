@@ -43,7 +43,8 @@ def function(source, signature):
     return source[start:source.index('\n}\n', start) + 3]
 
 
-clear = function(virtual, 'NTSTATUS virtual_clear_tls_index( ULONG index )')
+probe = virtual[virtual.index('static int ios_tls_probe_on( void )'):].split('#endif', 1)[0]
+clear = probe + function(virtual, 'NTSTATUS virtual_clear_tls_index( ULONG index )')
 require('case ThreadZeroTlsCell:\n        if (handle == GetCurrentThread())' in thread,
         'ThreadZeroTlsCell only runs for the calling thread, so NtCurrentTeb() names the process')
 
@@ -53,6 +54,7 @@ harness = r'''
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 #define WINE_IOS 1
 #define _WIN64 1
@@ -69,7 +71,10 @@ struct list { struct list *next, *prev; };
     for ((elem) = CONTAINING_RECORD((list)->next, type, field); &(elem)->field != (list); \
          (elem) = CONTAINING_RECORD((elem)->field.next, type, field))
 
-struct ntdll_thread_data { struct list entry; };   /* kept in TEB.GdiTebBatch */
+typedef int LONG;
+typedef unsigned int DWORD;
+#define HandleToULong(x) ((ULONG)(uintptr_t)(x))
+#define InterlockedIncrement(x) __atomic_add_fetch((x),1,__ATOMIC_SEQ_CST)
 typedef struct { ULONG TlsExpansionBitmapBits[32]; } PEB;
 typedef struct
 {
@@ -77,7 +82,7 @@ typedef struct
     void *TlsSlots[64];
     void **TlsExpansionSlots;
     long WowTebOffset;
-    union { struct ntdll_thread_data data; char pad[64]; } GdiTebBatch;
+    struct { ULONG_PTR UniqueThread; } ClientId;
 } TEB;
 typedef struct { ULONG TlsSlots[64]; ULONG TlsExpansionSlots; } WOW_TEB;
 
@@ -85,6 +90,7 @@ typedef struct { ULONG TlsSlots[64]; ULONG TlsExpansionSlots; } WOW_TEB;
 struct ios_wow_window { ULONG_PTR base; };
 
 PEB *peb;
+struct thread_data { TEB *teb; struct list entry; };
 static struct list teb_list = { &teb_list, &teb_list };
 static pthread_mutex_t virtual_mutex = PTHREAD_MUTEX_INITIALIZER;
 static TEB *current_teb;
@@ -113,7 +119,7 @@ static void server_leave_uninterrupted_section( pthread_mutex_t *mutex, sigset_t
 '''
 
 harness_main = r'''
-struct thread { TEB teb; WOW_TEB wow; void *expansion[1024]; };
+struct thread { struct thread_data data; TEB teb; WOW_TEB wow; void *expansion[1024]; };
 static struct thread threads[8];
 static ULONG guest[8][1024];   /* WoW64 expansion slots, inside the guest window */
 static int nthreads, bad;
@@ -142,10 +148,11 @@ static TEB *add_thread( PEB *owner, int wow )
         t->teb.TlsExpansionSlots = t->expansion;
         for (i = 0; i < 1024; i++) t->expansion[i] = (void *)(ULONG_PTR)(0x4000 + i);
     }
-    t->teb.GdiTebBatch.data.entry.next = teb_list.next;
-    t->teb.GdiTebBatch.data.entry.prev = &teb_list;
-    teb_list.next->prev = &t->teb.GdiTebBatch.data.entry;
-    teb_list.next = &t->teb.GdiTebBatch.data.entry;
+    t->data.teb = &t->teb;
+    t->data.entry.next = teb_list.next;
+    t->data.entry.prev = &teb_list;
+    teb_list.next->prev = &t->data.entry;
+    teb_list.next = &t->data.entry;
     nthreads++;
     return &t->teb;
 }

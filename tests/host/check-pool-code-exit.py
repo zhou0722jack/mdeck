@@ -35,6 +35,8 @@ helpers = ''.join(function(signature) for signature in (
     'static size_t ios_pool_hole_tail_start(',
     'static size_t ios_pool_hole_between(',
     'static size_t ios_pool_code_cap(',
+    'static size_t ios_code_buffer_big(',
+    'static size_t ios_pool_low_carve_max(',
     'static size_t ios_pool_holes_tail_start(',
     'static int ios_pool_skip_pieces(',
     'int ios_jit_low_contains(',
@@ -78,6 +80,9 @@ fixture = r'''
 #include <time.h>
 #include <pthread.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 #define MB ((size_t)1 << 20)
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "failed line %d: %s\n", __LINE__, #c); exit(1); } } while (0)
 #define STATUS_SUCCESS 0
@@ -147,6 +152,8 @@ static int tail_carve(size_t *size_ptr, void **ret)
     return STATUS_SUCCESS;
 }
 
+static char *pool, *low;
+#define POOL_BYTES (0x38000000u + 0x71d0000u)
 /* FEX's CodeBuffer: ask, halve on refusal. */
 static size_t fex_ask(uintptr_t peb, size_t want, void **rx)
 {
@@ -154,6 +161,13 @@ static size_t fex_ask(uintptr_t peb, size_t want, void **rx)
     for (size_t ask = want; ask >= 0x4000; ask >>= 1)
     {
         size_t size = ask;
+#ifdef __linux__
+        /* The replay checks grants and addresses, never executes the test
+         * pool. Drop old backing between grants while retaining all addresses,
+         * ledger entries, scans and the full production NOP write. unit()
+         * checks the first and last filled words before the replay. */
+        CHECK(madvise(pool, POOL_BYTES, MADV_DONTNEED) == 0);
+#endif
         int status = allocate(&size, rx);
         if (status == FALLBACK_TAIL) status = tail_carve(&size, rx);
         if (status == STATUS_SUCCESS) return size;
@@ -170,7 +184,6 @@ static void fex_release(uintptr_t peb, void *rx)
 }
 
 struct proc { uintptr_t peb; void *misc, *code; size_t code_size; };
-static char *pool, *low;
 
 static size_t off_of(const void *rx) { return (size_t)((const char *)rx - pool); }
 static size_t c_off(const void *rx) { return (size_t)((const char *)rx - low); }
@@ -391,8 +404,14 @@ int main(void)
     void *p = NULL;
     size_t off, on;
 
-    CHECK(!posix_memalign(&p, 0x4000, 0x38000000 + 0x71d0000));
+#ifdef __linux__
+    p = mmap(NULL, POOL_BYTES + 0x4000u, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+    CHECK(p != MAP_FAILED);
+    pool = (char *)(((uintptr_t)p + 0x3fffu) & ~(uintptr_t)0x3fffu);
+#else
+    CHECK(!posix_memalign(&p, 0x4000, POOL_BYTES));
     pool = p;
+#endif
     low = pool + 0x38000000;
     unit();
     off = replay(0);
@@ -400,7 +419,11 @@ int main(void)
     on = replay(1);
     CHECK(on == 128 * MB);
     printf("PASS: by default the dead helpers' buffers are reused and the game gets 0x%zx (128 MB)\n", on);
+#ifdef __linux__
+    CHECK(munmap(p, POOL_BYTES + 0x4000u) == 0);
+#else
     free(p);
+#endif
     return 0;
 }
 '''
@@ -409,7 +432,7 @@ with tempfile.TemporaryDirectory(prefix='madeira-pool-code-exit-') as directory:
     cfile = Path(directory) / 'pool-code-exit.c'
     binary = Path(directory) / 'pool-code-exit'
     cfile.write_text(fixture)
-    subprocess.run([os.environ.get('CC', 'cc'), '-std=c11', '-D_POSIX_C_SOURCE=200809L',
+    subprocess.run([os.environ.get('CC', 'cc'), '-std=c11', '-D_POSIX_C_SOURCE=200809L', '-D_DEFAULT_SOURCE',
                     '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined', '-fno-sanitize-recover=undefined',
                     '-fno-omit-frame-pointer', '-pthread', str(cfile), '-o', str(binary)], check=True)
     # The allocator's own log lines go to stderr; show them only on failure.
