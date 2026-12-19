@@ -77,10 +77,11 @@ assert checks.index('name: Run check group') < checks.index('name: Retain succes
 groups = json.loads((root / 'tools/build/ci-check-groups.json').read_text())
 assert set(groups) == {'frontend', 'runtime', 'build'}
 names = [name for group in groups.values() for name in group]
-assert len(names) == len(set(names)) == 71
+assert len(names) == len(set(names)) == 72
 assert {"check-config-catalog.py", "check-obelisk.py", "check-linux-session.py", "check-port-business.py",
         "check-port-policies.py", "check-ini-editor.py", "check-game-setup-share.py"} <= set(groups["frontend"])
 assert 'check-d3d12-fences.py' in groups['runtime']
+assert "check-fex-bridge.py" in groups["runtime"]
 # check-cs2-graphics.py archives the pinned DXMT tree before applying patches.
 runtime_fetch = checks.split("matrix.group == 'runtime'", 1)[1].split('      - ', 1)[0]
 assert re.search(r'git submodule update .*\bdxmt\b', runtime_fetch)

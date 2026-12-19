@@ -45,6 +45,7 @@
     "check-winemetalgl.py",
     "check-sendport-cache-port.py",
     "check-fex-l1-index.py",
+    "check-fex-bridge.py",
     "check-wine-sync-fastpaths.py",
     "check-steam-alloc-stats.py",
     "check-cs2-diagnostics.py",
