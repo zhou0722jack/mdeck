@@ -5,24 +5,8 @@ DEST="$ROOT/app/Madeira/x86_64-vcruntime"
 CACHE="$ROOT/toolchains/downloads"
 EXE="${VC_REDIST_X64:-$CACHE/vc_redist.x64.exe}"
 URL="https://aka.ms/vc14/vc_redist.x64.exe"
-DLLS=(
-  concrt140.dll
-  msvcp140.dll
-  msvcp140_1.dll
-  msvcp140_2.dll
-  msvcp140_atomic_wait.dll
-  msvcp140_codecvt_ids.dll
-  vcamp140.dll
-  vccorlib140.dll
-  vcomp140.dll
-  vcruntime140.dll
-  vcruntime140_1.dll
-  vcruntime140_threads.dll
-)
-
-all_present=1
-for dll in "${DLLS[@]}"; do [[ -f "$DEST/$dll" ]] || all_present=0; done
-if (( all_present )); then
+CHECK="$(dirname "${BASH_SOURCE[0]}")/vcruntime.py"
+if python3 "$CHECK" "$DEST" >/dev/null 2>&1; then
   echo "Visual C++ runtime: cached"
   exit 0
 fi
@@ -37,17 +21,29 @@ fi
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
-7zz x -y "$EXE" -o"$TMP/redist" >/dev/null
+mkdir -p "$TMP/redist"
 
-# 7-Zip 26 extracts only the Burn UX container, not the attached one that holds
-# the CABs, so also carve every embedded CAB out of the EXE by its MSCF header.
+# 7-Zip 26 normally exposes only the Burn UX. Locate every intact embedded
+# cabinet, including the attached container that holds the MFC payload.
 python3 - "$EXE" "$TMP/redist" <<'PYCAB'
 import struct, sys
 from pathlib import Path
-data = Path(sys.argv[1]).read_bytes()
+installer = Path(sys.argv[1])
+if not 0 < installer.stat().st_size <= 128 << 20:
+    sys.exit("Unexpected redistributable size")
+data = installer.read_bytes()
 i = 0
+carved = 0
 while (i := data.find(b"MSCF\0\0\0\0", i)) >= 0:
+    if i + 36 > len(data):
+        break
     size = struct.unpack_from("<I", data, i + 8)[0]
+    if size < 36 or i + size > len(data):
+        i += 8
+        continue
+    carved += size
+    if carved > 256 << 20:
+        sys.exit("Unexpected cumulative cabinet size")
     Path(sys.argv[2], f"carved-{i:x}.cab").write_bytes(data[i:i + size])
     i += 8
 PYCAB
@@ -70,38 +66,5 @@ for i in "${!CABS[@]}"; do
   7zz x -y "${CABS[$i]}" -o"$TMP/cabs/$i" >/dev/null || true
 done
 
-is_amd64_pe() {
-  python3 - "$1" <<'PYPE'
-from pathlib import Path
-import struct
-import sys
-
-p = Path(sys.argv[1])
-try:
-    data = p.read_bytes()
-    if data[:2] != b"MZ" or len(data) < 0x40:
-        raise ValueError
-    pe = struct.unpack_from("<I", data, 0x3C)[0]
-    if data[pe:pe + 4] != b"PE\0\0":
-        raise ValueError
-    machine = struct.unpack_from("<H", data, pe + 4)[0]
-except (OSError, ValueError, struct.error):
-    sys.exit(2)
-
-sys.exit(0 if machine == 0x8664 else 1)
-PYPE
-}
-
-for dll in "${DLLS[@]}"; do
-  src=""
-  while IFS= read -r candidate; do
-    if is_amd64_pe "$candidate"; then
-      src="$candidate"
-      break
-    fi
-  done < <(find "$TMP/cabs" -type f \( -iname "$dll" -o -iname "${dll}_*" \) | sort)
-  [[ -n "$src" ]] || { echo "ERROR: x86_64 $dll not found in Microsoft redistributable" >&2; exit 1; }
-  cp "$src" "$DEST/$dll"
-done
-
+python3 "$CHECK" "$DEST" --select-from "$TMP/cabs"
 echo "Visual C++ runtime: extracted to $DEST"

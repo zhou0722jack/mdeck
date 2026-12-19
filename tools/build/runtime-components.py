@@ -18,6 +18,15 @@ CONTRACT = json.loads((ROOT / 'tools/build/runtime-components.json').read_text()
 MANIFEST = 'runtime-build.json'
 
 
+def load_vcruntime():
+    # Standalone component builders use a minimal snapshot. Only a complete
+    # package has (and needs) the separate redistributable verifier.
+    spec = importlib.util.spec_from_file_location('vcruntime', Path(__file__).with_name('vcruntime.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -270,9 +279,14 @@ def validate_ipa(ipa, sdk):
         for name in CONTRACT:
             validate_manifest(name, manifest['components'][name], lambda p: archive.read(prefix + p), sdk)
         for path in ['Madeira', 'Madeira.debug.dylib', 'prefix-template.tar.gz',
-                     'x86_64-vcruntime/vcruntime140.dll', 'i386-windows/ntdll.dll']:
+                     'i386-windows/ntdll.dll']:
             if not archive.read(prefix + path):
                 raise ValueError(f'empty app resource: {path}')
+        vcruntime = load_vcruntime()
+        for dll in vcruntime.FILES:
+            member = prefix + 'x86_64-vcruntime/' + dll
+            if archive.getinfo(member).file_size > vcruntime.MAX_DLL_SIZE or not vcruntime.check_sig(archive.read(member)):
+                raise ValueError(f'invalid x64 runtime: {dll}')
         if archive.testzip():
             raise ValueError('corrupt IPA archive')
     print(f'Validated complete IPA: {ipa}')

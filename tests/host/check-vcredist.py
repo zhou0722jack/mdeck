@@ -180,6 +180,9 @@ func expect(_ c: Bool, _ what: String) { print((c ? "ok   " : "FAIL ") + what); 
             }, "\(package.arch): machine, signature directory and the pinned version on every DLL")
             let out = tmp.appendingPathComponent("real-" + package.arch, isDirectory: true)
             try VCRedistInstaller.install(found, into: out)
+            if package.arch == "x64", let stage = env["MADEIRA_VC_BUNDLE_FIXTURE"] {
+                try FileManager.default.copyItem(at: out, to: URL(fileURLWithPath: stage))
+            }
             expect(VCRedistInstaller.installedVersion(in: out, package: package) == VCRedistPin.version, "\(package.arch): the installed folder reads back the pinned version")
         }
         try? FileManager.default.removeItem(at: tmp)
@@ -206,10 +209,31 @@ func expect(_ c: Bool, _ what: String) { print((c ? "ok   " : "FAIL ") + what); 
                 require(False, "the pin, PE, cabinet and install code compiles with the cabinet reader")
             else:
                 env = {**os.environ, **{f"MADEIRA_VCREDIST_{a.upper()}": str(p) for a, p in installers.items()}}
+                extracted = tmp / "extracted"
+                env["MADEIRA_VC_BUNDLE_FIXTURE"] = str(extracted)
                 run = subprocess.run([str(tmp / "check")], capture_output=True, text=True, env=env)
                 print(run.stdout.rstrip())
                 if run.stderr.strip(): print(run.stderr[-2000:])
                 require(run.returncode == 0, "compiled checks pass")
+                if run.returncode == 0 and "x64" in installers:
+                    dest = tmp / "app/Madeira/x86_64-vcruntime"
+                    select = [sys.executable, ROOT / "tools/build/vcruntime.py", dest, "--select-from", extracted]
+                    for name, cab in [("mfc140.dll", "mfc140.dll_amd64"), ("mfc140u.dll", "F_CENTRAL_mfc140u_x64")]:
+                        (extracted / name).rename(extracted / cab)
+                    subprocess.run(select, check=True)
+                    require(len(list(dest.glob("*.dll"))) == 14, "all CRT and MFC files selected from pinned Microsoft x64 payload")
+                    subprocess.run(["bash", ROOT / "tools/build/prepare-vcruntime.sh"], check=True, env=dict(env, ROOT=str(tmp)))
+                    dll = extracted / "mfc140.dll_amd64"
+                    good = dll.read_bytes()
+                    arm = bytearray(good)
+                    offset = int.from_bytes(arm[60:64], "little") + 4
+                    arm[offset:offset+2] = bytes.fromhex("64aa")
+                    for reason, data in [("missing", None), ("wrong machine", arm), ("truncated", good[:1024])]:
+                        if data is None: dll.unlink()
+                        else: dll.write_bytes(data)
+                        bad = subprocess.run(select, capture_output=True, text=True)
+                        require(bad.returncode != 0 and "mfc140.dll" in bad.stderr and (dest / "mfc140.dll").read_bytes() == good,
+                                f"{reason} MFC rejected without overwriting the previous DLL")
 
 if failures:
     print(f"FAIL: check-vcredist ({failures} failure(s))")

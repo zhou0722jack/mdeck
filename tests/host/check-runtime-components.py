@@ -107,8 +107,13 @@ class RuntimeTests(unittest.TestCase):
         bundle = self.root / 'app/Madeira'
         runtime.bundle_manifest(bundle, self.sdk)
         for path in ['Madeira', 'Madeira.debug.dylib', 'prefix-template.tar.gz',
-                     'x86_64-vcruntime/vcruntime140.dll', 'i386-windows/ntdll.dll']:
+                     'i386-windows/ntdll.dll']:
             self.write('app/Madeira/' + path, b'app fixture')
+        dll = bytearray(pe(0x8664))
+        struct.pack_into('<II', dll, 88 + 112 + 32, len(dll), 16)
+        dll += struct.pack('<IHH8s', 16, 0x200, 2, b'fixture')
+        for name in runtime.load_vcruntime().FILES:
+            self.write('app/Madeira/x86_64-vcruntime/' + name, dll)
         ipa = self.root / 'test.ipa'
         with zipfile.ZipFile(ipa, 'w') as archive:
             for path in bundle.rglob('*'):
@@ -342,6 +347,13 @@ exit 86
         runtime.validate_ipa(ipa, self.sdk)
         with zipfile.ZipFile(ipa) as archive:
             original = {p: archive.read(p) for p in archive.namelist()}
+        for missing in ['vcruntime140.dll', 'mfc140.dll', 'mfc140u.dll']:
+            with zipfile.ZipFile(ipa, 'w') as archive:
+                for filename, data in original.items():
+                    if filename != 'Payload/Madeira.app/x86_64-vcruntime/' + missing:
+                        archive.writestr(filename, data)
+            with self.assertRaises(KeyError, msg=missing):
+                runtime.validate_ipa(ipa, self.sdk)
         for name, entry in runtime.CONTRACT.items():
             for path in entry['required']:
                 with zipfile.ZipFile(ipa, 'w') as archive:
