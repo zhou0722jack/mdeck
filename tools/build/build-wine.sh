@@ -30,13 +30,16 @@ make -C "$WINE/build-macos" -j"$JOBS" tools/all tools/widl/all tools/winebuild/a
 # directory named build-arm64ec. Configure that tree reproducibly and build only
 # the generated headers required by the iOS static libraries. The shared
 # windows-runtime stage rebuilds the PE half before packaging.
-if [[ ! -f "$WINE/build-arm64ec/Makefile" ]]; then
+# The PE side of kerberos.dll only needs Wine headers. Without an explicit
+# request configure omits the target on a Mac with no GSSAPI development kit.
+if [[ ! -f "$WINE/build-arm64ec/Makefile" ]] ||
+   ! grep -q '^dlls/kerberos/arm64ec-windows/kerberos\.dll:' "$WINE/build-arm64ec/Makefile"; then
   echo "Configuring Wine (ARM64EC headers)..."
   mkdir -p "$WINE/build-arm64ec"
   (
     cd "$WINE/build-arm64ec"
     ../configure --enable-archs=arm64ec --without-x --disable-tests \
-      --without-freetype --without-gnutls --enable-winegstreamer
+      --without-freetype --without-gnutls --enable-winegstreamer --enable-kerberos
   )
 fi
 

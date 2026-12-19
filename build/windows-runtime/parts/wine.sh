@@ -5,6 +5,7 @@ if command -v brew >/dev/null 2>&1; then
     export PATH="$(brew --prefix bison)/bin:$PATH"
 fi
 bash "$R/tools/build/build-wine.sh"
+python3 "$R/build/windows-runtime/targets.py" check-extended
 modules=()
 while IFS= read -r name; do
     [ "$name" = ntdll ] || modules+=("$name")

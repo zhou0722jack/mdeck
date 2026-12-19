@@ -127,7 +127,7 @@ for m in "$@"; do
 done
 
 if [ ! -f "$B/config.status" ]; then
-    mkdir -p "$B" && (cd "$B" && ../configure --enable-archs=arm64ec --without-x --disable-tests --without-freetype --without-gnutls --enable-winegstreamer)
+    mkdir -p "$B" && (cd "$B" && ../configure --enable-archs=arm64ec --without-x --disable-tests --without-freetype --without-gnutls --enable-winegstreamer --enable-kerberos)
 fi
 # A module directory added to configure after this build tree was configured (dbgcore) has no
 # rules in its Makefile yet: configure again, with the same options, so make knows it.
@@ -135,7 +135,7 @@ for t in "${targets[@]}"; do
     d="${t%/*/*}"
     if [ -f "$B/Makefile" ] && ! grep -q "^$d/" "$B/Makefile"; then
         echo "build-modules: $d is new in configure; re-running configure in $B"
-        (cd "$B" && ../configure --enable-archs=arm64ec --without-x --disable-tests --without-freetype --without-gnutls --enable-winegstreamer)
+        (cd "$B" && ../configure --enable-archs=arm64ec --without-x --disable-tests --without-freetype --without-gnutls --enable-winegstreamer --enable-kerberos)
         break
     fi
 done

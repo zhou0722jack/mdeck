@@ -71,21 +71,36 @@ def install(arch, selected):
         Path(str(dest) + '.tmp').replace(dest)
 
 
-def install_extended():
-    """Build optional programs and DLLs straight into the hidden farm, never system32."""
+def extended_targets():
     spec = json.loads((ROOT / 'tools/build/runtime-components.json').read_text())['windows']
     optional = set(spec['extra_modules'])
     console = {'wineconsole.exe', 'chcp.com'}
     if len(optional) != len(spec['extra_modules']) or any(
             not re.fullmatch(r'[a-zA-Z0-9_.+-]+\.(dll|exe)', name) for name in optional):
         raise ValueError('invalid extra module inventory')
+    selected = targets('arm64ec', optional | console, extended=True)
+    if {name for _, name, _ in selected} != optional | console:
+        raise ValueError('extra Wine modules include a non-Wine target')
+    return spec, optional, console, selected
+
+
+def verify_extended_targets():
+    _, _, _, selected = extended_targets()
+    makefile = (ROOT / 'wine/build-arm64ec/Makefile').read_text()
+    rules = set(re.findall(r'^(?:dlls|programs)/[^/]+/arm64ec-windows/[^/ :\n]+(?=[ :])', makefile, re.M))
+    missing = sorted(target for target, _, _ in selected if target not in rules)
+    if missing:
+        raise ValueError(f'Wine configure omitted {len(missing)} optional PE targets: {missing}')
+    print(f'PASS: all {len(selected)} additional ARM64EC targets exist in the configured Makefile')
+
+
+def install_extended():
+    """Build optional programs and DLLs straight into the hidden farm, never system32."""
+    spec, optional, console, selected = extended_targets()
     bundle = ROOT / 'app/Madeira'
     farm = bundle / 'arm64ec-windows'
     extra = farm / 'extra-modules/arm64ec-windows'
     extra.mkdir(parents=True, exist_ok=True)
-    selected = targets('arm64ec', optional | console, extended=True)
-    if {name for _, name, _ in selected} != optional | console:
-        raise ValueError('extra Wine modules include a non-Wine target')
     build = ROOT / 'wine/build-arm64ec'
     strip = ROOT / 'toolchains/llvm-mingw-20260421-ucrt-macos-universal/bin/arm64ec-w64-mingw32-strip'
     subprocess.run(['make', '-C', str(build), '-j' + os.environ.get('JOBS', '8'),
@@ -130,6 +145,9 @@ def close_imports():
 
 
 def main():
+    if sys.argv[1:] == ['check-extended']:
+        verify_extended_targets()
+        return
     if sys.argv[1:] == ['extended']:
         install_extended()
         return
