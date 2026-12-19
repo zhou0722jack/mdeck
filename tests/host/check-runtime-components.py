@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -60,6 +61,9 @@ def fixture(path):
 
 class RuntimeTests(unittest.TestCase):
     def setUp(self):
+        env = patch.dict(os.environ, MADEIRA_OBELISK_PAYLOAD='')
+        env.start()
+        self.addCleanup(env.stop)
         self.tmp = tempfile.TemporaryDirectory(prefix='madeira-runtime-')
         self.root = Path(self.tmp.name)
         self.previous = runtime.ROOT
@@ -340,6 +344,59 @@ exit 86
         path.symlink_to(outside)
         with self.assertRaises(ValueError):
             runtime.stage('dock', self.sdk)
+
+    def test_optional_payload_isolation(self):
+        # Identical source tree, SDK and component manifests. Only the
+        # application resources and the requested engine differ.
+        self.snapshots()
+        ipa = self.ipa()
+        with zipfile.ZipFile(ipa) as z:
+            app = {p: z.read(p) for p in z.namelist()}
+        resources = [
+            'Frameworks/ObeliskCore.framework/ObeliskCore',
+            'Frameworks/ObeliskCore.framework/Info.plist',
+            'Frameworks/DXMTNative.framework/DXMTNative',
+            'Frameworks/DXMTNative.framework/Info.plist',
+            'obelisk-guestfiles/runtime-id.txt',
+            'obelisk-guestfiles/dash',
+            'obelisk-guestfiles/wine/bin/wine',
+            'obelisk-guestfiles/wine/bin/wineserver',
+            'obelisk-guestfiles/wine/lib/wine/x86_64-unix/ntdll.so',
+        ]
+
+        def verify(files, private, allowed, empty=None):
+            output = self.root / 'step-output'
+            output.write_text('')
+            env = {'MADEIRA_OBELISK_PAYLOAD': '/synthetic-input' if private else '',
+                   'GITHUB_OUTPUT': str(output), 'MADEIRA_RUNTIME_SDK': self.sdk}
+            with zipfile.ZipFile(ipa, 'w') as z:
+                for name, data in app.items():
+                    z.writestr(name, data)
+                for name in files:
+                    z.writestr('Payload/Madeira.app/' + name, b'' if name == empty or name.endswith('/') else b'fixture')
+            with patch.dict(os.environ, env), patch.object(sys, 'argv', ['runtime-components.py', 'ipa', str(ipa)]):
+                if allowed:
+                    runtime.main()
+                    self.assertEqual(output.read_text(), 'ipa_cacheable=false\n' if private else 'ipa_cacheable=true\n')
+                else:
+                    with self.assertRaisesRegex(ValueError, 'Obelisk'):
+                        runtime.main()
+                    self.assertEqual(output.read_text(), '')
+
+        verify([], False, True)
+        verify(resources, True, True)
+        with self.subTest('generic build rejects a private archive'):
+            verify(resources, False, False)
+        with self.subTest('private build rejects a generic archive'):
+            verify([], True, False)
+        for missing in resources:
+            with self.subTest(missing=missing):
+                verify([p for p in resources if p != missing], True, False)
+            with self.subTest(empty=missing):
+                verify(resources, True, False, empty=missing)
+        for leftover in resources + ['Frameworks/OBELISKCORE.framework/', 'Obelisk-GuestFiles/extra']:
+            with self.subTest(leftover=leftover):
+                verify([leftover], False, False)
 
     def test_package_completeness_source_and_corruption(self):
         self.snapshots()

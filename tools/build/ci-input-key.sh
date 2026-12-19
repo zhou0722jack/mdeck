@@ -17,7 +17,10 @@ flags() { env | LC_ALL=C sort | awk -F= -v pattern="$1" '$1 ~ pattern'; }
 key=$( { printf '%s\n' "$xcode" "$sdk" "$sdk_build" "$macos_sdk" "$macos_sdk_build" "$compiler_key"; uname -sm; flags '^(CC|CXX|AR|RANLIB|CFLAGS|CXXFLAGS|CPPFLAGS|LDFLAGS|SDKROOT|MACOSX_DEPLOYMENT_TARGET|IPHONEOS_DEPLOYMENT_TARGET|ImageOS)$'; } | fingerprint)
 rust=$( { printf '%s\n' "$key" "$rustc"; flags '^(RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS|RUSTUP_TOOLCHAIN)$'; } | fingerprint)
 graphics=$( { printf '%s\n' "$key"; flags '^(DXMT_METAL_STD|MADEIRA_ONLY|MADEIRA_MSC_ROOT)$'; } | fingerprint)
-ipa=$( { printf '%s\n' "$key" "$rust" "$graphics"; flags '^(CONFIGURATION|MADEIRA_MOLTENVK)$'; } | fingerprint)
+# The shared IPA cache is universal-only. Never emit the private input path.
+ipa_cacheable=true
+if [[ -n "${MADEIRA_OBELISK_PAYLOAD:-}" ]]; then ipa_cacheable=false; fi
+ipa=$( { printf '%s\n' "$key" "$rust" "$graphics" "cacheable=$ipa_cacheable"; flags '^(CONFIGURATION|MADEIRA_MOLTENVK)$'; } | fingerprint)
 if [[ -n "${MADEIRA_PLANNED_SDK:-}" && "$key" != "$MADEIRA_PLANNED_SDK" ]]; then
   printf '%s\n' "$xcode" "iOS SDK: $sdk ($sdk_build)" "macOS SDK: $macos_sdk ($macos_sdk_build)" "$compiler" >&2
   echo "ERROR: this runner's build inputs differ from the planned IPA key" >&2
@@ -29,4 +32,4 @@ if [[ -n "${MADEIRA_PLANNED_IPA:-}" && "$ipa" != "$MADEIRA_PLANNED_IPA" ]]; then
   echo "ERROR: this runner's app build inputs differ from the planned IPA key" >&2
   exit 1
 fi
-printf 'key=%s\nrust=%s\ngraphics=%s\nipa=%s\n' "$key" "$rust" "$graphics" "$ipa" >> "$GITHUB_OUTPUT"
+printf 'key=%s\nrust=%s\ngraphics=%s\nipa=%s\nipa_cacheable=%s\n' "$key" "$rust" "$graphics" "$ipa" "$ipa_cacheable" >> "$GITHUB_OUTPUT"

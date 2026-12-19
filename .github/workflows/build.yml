@@ -40,7 +40,7 @@ env:
   GIT_CONFIG_KEY_0: url.https://github.com/camhoc/Madeira.git.insteadOf
   GIT_CONFIG_VALUE_0: https://github.com/willfaust/rpmalloc.git
 
-# A complete IPA cache is scoped by the checked-out tree and build environment.
+# Cache only universal IPAs, scoped by the checked-out tree and build environment.
 # Native libraries and runtime components have separate source/SDK caches.
 # Default runner is xcode-27; macos-26 is selectable via workflow_dispatch because
 # build/ntdll-unix/build.sh probes rusage_info_v6.ri_page_wait_time_mach from the SDK
@@ -62,7 +62,7 @@ jobs:
       - id: key
         run: echo "ipa=ipa-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.sdk.outputs.ipa }}-$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
       - id: ipa
-        if: github.event_name == 'workflow_dispatch' && inputs.build_ipa
+        if: github.event_name == 'workflow_dispatch' && inputs.build_ipa && steps.sdk.outputs.ipa_cacheable == 'true'
         uses: actions/cache/restore@v4
         with:
           key: ${{ steps.key.outputs.ipa }}
@@ -120,6 +120,7 @@ jobs:
     if: needs.plan.outputs.build == 'true' && needs.plan.outputs.reuse == 'true'
     runs-on: ${{ inputs.runner || 'xcode-27' }}
     env:
+      MADEIRA_PLANNED_IPA: ${{ needs.plan.outputs.ipaenv }}
       MADEIRA_PLANNED_SDK: ${{ needs.plan.outputs.sdk }}
       MADEIRA_RUNTIME_SDK: ${{ needs.plan.outputs.sdk }}
     steps:
@@ -127,6 +128,7 @@ jobs:
       - id: sdk
         run: bash tools/build/ci-input-key.sh
       - uses: actions/cache/restore@v4
+        if: steps.sdk.outputs.ipa_cacheable == 'true'
         with:
           key: ${{ needs.plan.outputs.ipa }}
           path: dist/Madeira.ipa
@@ -601,8 +603,10 @@ jobs:
           path: .runtime-cache
           merge-multiple: true
       - name: Build IPA
+        id: package
         run: tools/build-ipa.sh
       - uses: actions/cache/save@v4
+        if: steps.sdk.outputs.ipa_cacheable == 'true' && steps.package.outputs.ipa_cacheable == 'true'
         with:
           key: ${{ needs.plan.outputs.ipa }}
           path: dist/Madeira.ipa

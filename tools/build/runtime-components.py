@@ -261,6 +261,33 @@ def bundle_manifest(bundle, sdk):
     }, sort_keys=True, indent=2) + '\n')
 
 
+def validate_ipa_variant(archive, prefix):
+    # The build phase verifies the pinned inputs and nested signatures.
+    # Check the archive itself, including directories from an earlier build.
+    frameworks = ('ObeliskCore', 'DXMTNative')
+    guest = 'obelisk-guestfiles'
+    if not os.environ.get('MADEIRA_OBELISK_PAYLOAD'):
+        excluded = {guest, *(name.casefold() + '.framework' for name in frameworks)}
+        for path in archive.namelist():
+            if excluded.intersection(path.casefold().split('/')):
+                raise ValueError('universal IPA contains private Obelisk resources')
+        return True
+
+    # Match the guest files required at app launch in ObeliskLinux.swift.
+    required = [guest + '/' + name for name in (
+        'runtime-id.txt', 'dash', 'wine/bin/wine', 'wine/bin/wineserver', 'wine/lib/wine/x86_64-unix/ntdll.so')]
+    for name in frameworks:
+        required.extend(f'Frameworks/{name}.framework/{leaf}' for leaf in (name, 'Info.plist'))
+    for path in required:
+        try:
+            member = archive.getinfo(prefix + path)
+        except KeyError as exc:
+            raise ValueError(f'Obelisk IPA missing {path}') from exc
+        if not member.file_size:
+            raise ValueError(f'Obelisk IPA contains empty {path}')
+    return False
+
+
 def validate_ipa(ipa, sdk):
     with zipfile.ZipFile(ipa) as archive:
         names = archive.namelist()
@@ -271,6 +298,7 @@ def validate_ipa(ipa, sdk):
             if (entry.external_attr >> 16) & 0o170000 == 0o120000:
                 raise ValueError(f'IPA symlink is not supported: {entry.filename}')
         prefix = 'Payload/Madeira.app/'
+        cacheable = validate_ipa_variant(archive, prefix)
         manifest = json.loads(archive.read(prefix + MANIFEST))
         if manifest.get('schema') != 1 or manifest.get('tree') != git('rev-parse', 'HEAD^{tree}'):
             raise ValueError('IPA manifest does not match this source tree')
@@ -290,6 +318,7 @@ def validate_ipa(ipa, sdk):
         if archive.testzip():
             raise ValueError('corrupt IPA archive')
     print(f'Validated complete IPA: {ipa}')
+    return cacheable
 
 
 def main():
@@ -301,7 +330,11 @@ def main():
     if args.target not in (None, 'all') and args.action not in ('ipa', 'bundle') and args.target not in CONTRACT:
         parser.error('unknown runtime component: ' + args.target)
     if args.action == 'ipa':
-        validate_ipa(Path(args.target), sdk)
+        cacheable = validate_ipa(Path(args.target), sdk)
+        # Only grant cache eligibility after all component and archive checks.
+        if os.environ.get('GITHUB_OUTPUT'):
+            with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+                print('ipa_cacheable=' + ('true' if cacheable else 'false'), file=out)
     elif args.action == 'bundle':
         bundle_manifest(Path(args.target), sdk)
     else:

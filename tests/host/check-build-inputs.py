@@ -22,6 +22,19 @@ assert workflow.count('MADEIRA_PLANNED_SDK: ${{ needs.plan.outputs.sdk }}') == 7
 assert "'.github/workflows/build.yml')" not in workflow, 'workflow-only edits must not rebuild LLVM/FEX'
 assert 'toolchains/llvm-ios-build/.madeira-cache.sha256' in workflow
 assert 'toolchains/gnutls-ios' in workflow and 'build/gnutls-ios/obj/*.done' in workflow
+# Lookup, restore and save are separate steps. Saving also requires the
+# universal-only receipt from validation of the actual final ZIP.
+plan = workflow.split('\n  plan:\n', 1)[1].split('\n  checks:', 1)[0]
+reuse = workflow.split('\n  reuse:\n', 1)[1].split('\n  llvm:', 1)[0]
+app = workflow.split('\n  app:\n', 1)[1]
+gate = "steps.sdk.outputs.ipa_cacheable == 'true'"
+assert "inputs.build_ipa && " + gate + "\n        uses: actions/cache/restore@v4" in plan
+assert 'MADEIRA_PLANNED_IPA: ${{ needs.plan.outputs.ipaenv }}' in reuse
+assert "uses: actions/cache/restore@v4\n        if: " + gate in reuse
+assert "id: package\n        run: tools/build-ipa.sh" in app
+assert ("uses: actions/cache/save@v4\n        if: " + gate +
+        " && steps.package.outputs.ipa_cacheable == 'true'\n        with:\n"
+        "          key: ${{ needs.plan.outputs.ipa }}\n          path: dist/Madeira.ipa") in app
 with tempfile.TemporaryDirectory(prefix='madeira-build-inputs-') as folder:
     folder = Path(folder)
     for name, content in {
@@ -48,7 +61,7 @@ with tempfile.TemporaryDirectory(prefix='madeira-build-inputs-') as folder:
     rust_flags = ('RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'RUSTUP_TOOLCHAIN')
     graphics_flags = ('DXMT_METAL_STD', 'MADEIRA_ONLY', 'MADEIRA_MSC_ROOT')
     app_flags = ('CONFIGURATION', 'MADEIRA_MOLTENVK')
-    for key in (*native_flags, *rust_flags, *graphics_flags, *app_flags, 'MADEIRA_PLANNED_SDK', 'MADEIRA_PLANNED_IPA'):
+    for key in (*native_flags, *rust_flags, *graphics_flags, *app_flags, 'MADEIRA_PLANNED_SDK', 'MADEIRA_PLANNED_IPA', 'MADEIRA_OBELISK_PAYLOAD'):
         env.pop(key, None)
     def fingerprint(extra=None):
         output.unlink(missing_ok=True)
@@ -56,6 +69,17 @@ with tempfile.TemporaryDirectory(prefix='madeira-build-inputs-') as folder:
         return dict(line.split('=', 1) for line in output.read_text().splitlines())
     first = fingerprint()
     assert first == fingerprint()
+    optional = fingerprint({'MADEIRA_OBELISK_PAYLOAD': '/synthetic-input'})
+    assert first['ipa'] != optional['ipa'], 'same tree must not share an IPA key across engine variants'
+    assert first == fingerprint({'MADEIRA_OBELISK_PAYLOAD': ''})
+    assert all(first[k] == optional[k] for k in ('key', 'rust', 'graphics'))
+    assert first['ipa_cacheable'] == 'true' and optional['ipa_cacheable'] == 'false'
+    assert optional == fingerprint({'MADEIRA_OBELISK_PAYLOAD': '/different-local-input'})
+    assert '/synthetic-input' not in str(optional)
+    for planned, path in [(first, '/synthetic-input'), (optional, '')]:
+        run = subprocess.run(['bash', '-euo', 'pipefail', '-c', script], cwd=root, capture_output=True,
+                             env=dict(env, MADEIRA_PLANNED_IPA=planned['ipa'], MADEIRA_OBELISK_PAYLOAD=path))
+        assert run.returncode != 0, 'a runner cannot switch variants after planning'
     assert first == fingerprint({'JOBS': '3'})
     assert first == fingerprint({'ImageVersion': 'different fleet image'}), 'runner rollout metadata is not an SDK change'
     sdk.write_text('27.2\n')
