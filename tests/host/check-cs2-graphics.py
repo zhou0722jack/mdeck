@@ -6,31 +6,51 @@ import subprocess
 import tempfile
 
 root = Path(__file__).resolve().parents[2]
+
+
+def find_submodule(name: str) -> Path:
+    direct = root / name
+    if (direct / '.git').exists() or (direct / 'src').exists():
+        return direct
+    common = Path(subprocess.check_output(
+        ['git', '-C', str(root), 'rev-parse', '--git-common-dir'], text=True).strip())
+    if not common.is_absolute():
+        common = (root / common).resolve()
+    cand = common.parent / name
+    assert (cand / '.git').exists() or (cand / 'src').exists(), f'Missing {name} submodule'
+    return cand
+
+
+dxmt_repo = find_submodule('dxmt')
+
 with tempfile.TemporaryDirectory(prefix='cs2-graphics-') as name:
     base = Path(name)
-    dx = base/'dxmt'
+    dx = base / 'dxmt'
     dx.mkdir()
-    patches = base/'build/dxmt-patches'
-    shutil.copytree(root/'build/dxmt-patches', patches)
-    src = dx/'src'
-    archive = subprocess.check_output(['git','-C',root/'dxmt','archive','HEAD'])
-    subprocess.run(['tar','-xf','-','-C',dx],input=archive,check=True)
+    patches = base / 'build/dxmt-patches'
+    shutil.copytree(root / 'build/dxmt-patches', patches)
+    src = dx / 'src'
+    archive = subprocess.check_output(['git', '-C', str(dxmt_repo), 'archive', 'HEAD'])
+    subprocess.run(['tar', '-xf', '-', '-C', str(dx)], input=archive, check=True)
+    subprocess.run(['git', '-C', str(dx), 'init', '-q'], check=True)
+
     def run(*args):
-        return subprocess.check_output(['bash',patches/'apply.sh',*args], text=True)
-    assert 'applied 0012-' in run()
-    assert '0012-cs2-crash.patch already applied' in run()
-    wmt = (src/'winemetal/unix/winemetal_unix.c').read_text()
-    bridge = (src/'winemetal/winemetal.h').read_text()
-    adapter = (src/'dxgi/dxgi_adapter.cpp').read_text()
+        return subprocess.check_output(['bash', str(patches / 'apply.sh'), *args], text=True)
+
+    assert 'applied 0026-' in run()
+    assert '0026-cs2-crash.patch already applied' in run()
+    wmt = (src / 'winemetal/unix/winemetal_unix.c').read_text()
+    bridge = (src / 'winemetal/winemetal.h').read_text()
+    adapter = (src / 'dxgi/dxgi_adapter.cpp').read_text()
     assert 'madeira_cs2_note(43, pVideoMemoryInfo->Budget, pVideoMemoryInfo->CurrentUsage)' in adapter
-    assert wmt.count('&& cs2_enabled()) cs2_graphics(0, 0, 0);')==2
-    assert wmt.count('&& cs2_enabled()) cs2_graphics(1, 0, 0);')==3
+    assert wmt.count('&& cs2_enabled()) cs2_graphics(0, 0, 0);') == 2
+    assert wmt.count('&& cs2_enabled()) cs2_graphics(1, 0, 0);') == 3
     assert 'cs2_ticket = cs2_enabled() ? cs2_gpu_commit() : 0;' in wmt
-    assert wmt.count('cs2_retired(cs2_ticket, buffer)')==2
+    assert wmt.count('cs2_retired(cs2_ticket, buffer)') == 2
     cpp = r'''
-#include <cassert>
-#include <cstdint>
-#include <cstdlib>
+#include <assert.h>
+#include <stdint.h>
+#include <stdlib.h>
 #define DXMT_IOS 1
 #define _WIN64 1
 using UINT=unsigned;
@@ -50,15 +70,15 @@ static void cs2_graphics(unsigned kind,uint64_t budget,uint64_t usage) {
 ''' + bridge[bridge.index('struct madeira_ctl_args {'):bridge.index('WINEMETAL_API void MadeiraCtl(')] + r'''
 static void MadeiraCtl(madeira_ctl_args *a){
     switch(a->op){
-''' + wmt[wmt.index('  case 40: a->ret = cs2_thread_token()'):wmt.index('  case 0: {',wmt.index('  case 40: a->ret = cs2_thread_token()'))] + r'''
+''' + wmt[wmt.index('  case 40: a->ret = cs2_thread_token()'):wmt.index('  case 0: {', wmt.index('  case 40: a->ret = cs2_thread_token()'))] + r'''
     default: assert(false);
     }
 }
 ''' + bridge[bridge.index('#if defined(__cplusplus) && defined(DXMT_IOS)'):bridge.index('WINEMETAL_API void MTLCommandQueue_addResidencySet')]
-    for kind in ('imm','def'):
-        text=(src/f'd3d11/d3d11_context_{kind}.cpp').read_text()
-        wrapper=text[text.index('  Map(ID3D11Resource'):text.index('  HRESULT MapImpl(')]
-        cpp += 'struct '+kind+' { HRESULT '+wrapper.replace(' override {',' {') + r'''
+    for kind in ('imm', 'def'):
+        text = (src / f'd3d11/d3d11_context_{kind}.cpp').read_text()
+        wrapper = text[text.index('  Map(ID3D11Resource'):text.index('  HRESULT MapImpl(')]
+        cpp += 'struct ' + kind + ' { HRESULT ' + wrapper.replace(' override {', ' {') + r'''
         HRESULT MapImpl(int *v,unsigned,int,unsigned,D3D11_MAPPED_SUBRESOURCE *out){
             calls++;
             if(*v>=0)out->pData=*v ? v : nullptr;
@@ -83,14 +103,21 @@ int main(int argc,char**){
     assert(checks==1 && calls==22 && counts[2]==2*on && counts[3]==16*on && counts[4]==on);
 }
 '''
-    exe=base/'check'
-    subprocess.run(['clang++','-std=c++20','-fsanitize=address,undefined','-x','c++','-','-o',exe],
-                   input=cpp,text=True,check=True)
-    subprocess.run([exe],check=True)
-    subprocess.run([exe,'on'],check=True)
-    assert 'reverted 0012-' in run('--revert')
-    original=base/'original'
+    exe = base / 'check'
+    obj = base / 'check.o'
+    cxx = shutil.which('clang++') or shutil.which('c++') or shutil.which('g++')
+    cc = shutil.which('clang') or shutil.which('cc') or shutil.which('gcc')
+    # Compile without exceptions/RTTI and link with C driver so minimal Linux hosts without libstdc++-dev run too.
+    subprocess.run([cxx, '-std=c++20', '-fno-exceptions', '-fno-rtti', '-fno-threadsafe-statics',
+                    '-fsanitize=address,undefined', '-x', 'c++', '-c', '-', '-o', str(obj)],
+                   input=cpp, text=True, check=True)
+    subprocess.run([cc, '-fsanitize=address,undefined', str(obj), '-o', str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)
+    subprocess.run([str(exe), 'on'], check=True)
+    assert 'reverted 0026-' in run('--revert')
+    shutil.rmtree(dx / '.git')
+    original = base / 'original'
     original.mkdir()
-    subprocess.run(['tar','-xf','-','-C',original],input=archive,check=True)
-    subprocess.run(['diff','-qr',original,dx],check=True)
-    print('PASS complete patch stack twice and clean reversal, Map result and output, expected busy, nil, failures, DXGI payload and off/on')
+    subprocess.run(['tar', '-xf', '-', '-C', str(original)], input=archive, check=True)
+    subprocess.run(['diff', '-qr', str(original), str(dx)], check=True)
+    print('PASS complete 22-patch DXMT stack twice and clean reversal, Map result and output, expected busy, nil, failures, DXGI payload and off/on')

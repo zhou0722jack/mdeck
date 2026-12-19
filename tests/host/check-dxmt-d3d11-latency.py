@@ -1,18 +1,31 @@
 #!/usr/bin/env python3
-"""Host regression for build/dxmt-patches/0004-d3d11-getdata-backoff-and-latency.patch."""
-import os
+"""Host regression for build/dxmt-patches/0027-d3d11-getdata-backoff-and-latency.patch."""
 import pathlib
 import struct
 import subprocess
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-PATCH = ROOT / "build/dxmt-patches/0004-d3d11-getdata-backoff-and-latency.patch"
+PATCH = ROOT / "build/dxmt-patches/0027-d3d11-getdata-backoff-and-latency.patch"
 README = ROOT / "build/dxmt-patches/README.md"
 DLLS = [
     ROOT / "app/Madeira/arm64ec-windows/d3d11.dll",
     ROOT / "app/Madeira/aarch64-windows/d3d11.dll",
 ]
+
+
+def find_submodule(name: str) -> pathlib.Path:
+    direct = ROOT / name
+    if (direct / ".git").exists() or (direct / "src").exists():
+        return direct
+    common = pathlib.Path(subprocess.check_output(
+        ["git", "-C", str(ROOT), "rev-parse", "--git-common-dir"], text=True
+    ).strip())
+    if not common.is_absolute():
+        common = (ROOT / common).resolve()
+    cand = common.parent / name
+    assert (cand / ".git").exists() or (cand / "src").exists(), f"Missing {name} submodule checkout"
+    return cand
 
 
 def run(cmd, cwd=None):
@@ -60,12 +73,13 @@ def main():
     assert PATCH.is_file(), f"Missing {PATCH}"
     patch_text = PATCH.read_text(encoding="utf-8")
     readme_text = README.read_text(encoding="utf-8")
-    assert "0004-d3d11-getdata-backoff-and-latency.patch" in readme_text
+    assert PATCH.name in readme_text
 
-    # 1. Verify key invariants in patch source
+    # 1. Verify key invariants in patch source (including 0018 deferral and 215 query support)
     required_tokens = [
         "MADEIRA_D3D11_GETDATA_BACKOFF",
         "MADEIRA_D3D11_MAX_LATENCY",
+        "MADEIRA_DXMT_MAX_FRAME_LATENCY",
         "NtDelayExecution",
         "SleepShortUs",
         "GetDataBackoffEnabled",
@@ -74,16 +88,20 @@ def main():
         "kEventStallThreshold = 8",
         "last_poll_async_",
         "poll_spin_count_",
+        "D3D11_QUERY_SO_STATISTICS",
+        "MTLD3D11TimestampQuery",
     ]
     for tok in required_tokens:
         assert tok in patch_text, f"Missing token {tok!r} in {PATCH.name}"
 
+    dxmt_dir = find_submodule("dxmt")
+
     # 2. Verify full DXMT patch stack applies & reverts cleanly on a scratch copy of dxmt
-    with tempfile.TemporaryDirectory(prefix="mdeck-dxmt-0004-") as td:
+    with tempfile.TemporaryDirectory(prefix="mdeck-dxmt-0027-") as td:
         tmp = pathlib.Path(td)
         dxmt_copy = tmp / "dxmt"
         dxmt_copy.mkdir()
-        archive = subprocess.check_output(["git", "-C", str(ROOT / "dxmt"), "archive", "HEAD"])
+        archive = subprocess.check_output(["git", "-C", str(dxmt_dir), "archive", "HEAD"])
         subprocess.run(["tar", "-xf", "-", "-C", str(dxmt_copy)], input=archive, check=True)
         patches = sorted((ROOT / "build/dxmt-patches").glob("*.patch"))
         assert PATCH.name in [p.name for p in patches], [p.name for p in patches]
@@ -97,11 +115,12 @@ def main():
         gd_body = imm_src[gd_start:gd_end]
         assert "lock_guard" not in gd_body and "unique_lock" not in gd_body, "GetData must not hold mutex across backoff sleep"
         assert "SleepShortUs(" in gd_body and "this_thread::yield();" in gd_body
+        assert "MTLD3D11TimestampQuery" in gd_body and "D3D11_QUERY_SO_STATISTICS" in gd_body
         for p in reversed(patches):
             run(["git", "apply", "--reverse", "--check", str(p)], cwd=dxmt_copy)
             run(["git", "apply", "--reverse", str(p)], cwd=dxmt_copy)
 
-    # 3. Verify compiled d3d11.dll binaries embed the new markers and valid Wine builtin PE structure
+    # 3. Verify compiled d3d11.dll binaries embed the backoff/latency markers and valid Wine builtin PE structure
     for dll in DLLS:
         assert dll.is_file(), f"Missing {dll}"
         data = dll.read_bytes()
@@ -113,10 +132,10 @@ def main():
         assert "winemetal.dll" in imports, f"{dll.relative_to(ROOT)} imports={imports}"
         print(f"PASS {dll.relative_to(ROOT)}: size={len(data)} imports={len(imports)}")
 
-    # 4. Verify live dxmt submodule working tree is clean
-    dxmt_status = run(["git", "-C", str(ROOT / "dxmt"), "status", "--porcelain"]).strip()
+    # 4. Verify dxmt submodule working tree is clean
+    dxmt_status = run(["git", "-C", str(dxmt_dir), "status", "--porcelain"]).strip()
     assert dxmt_status == "", f"dxmt submodule dirty:\n{dxmt_status}"
-    print("PASS: DXMT 0004 patch stack, lock discipline, and rebuilt d3d11.dll binaries verified")
+    print(f"PASS: DXMT {PATCH.name} stack ({len(patches)} patches), lock discipline, and d3d11.dll binaries verified")
 
 
 if __name__ == "__main__":
