@@ -42,3 +42,9 @@ patches onto it (or drop a patch the new pin already covers).
 0044 fex-term-suspend (build 205; off by default; source and credit: pending-prs/fex-term-suspend/README.md)
 
 0045 fex-wow64-int81 (build 205; off by default; source and credit: pending-prs/fex-wow64-int81/README.md)
+
+| `0058-ios-wow64-region-c.patch` | Registers optional low JIT Region C (`WINE_IOS_JIT_TAIL_REGION`) separately from the main pool in WOW64 executable allocations and harmonizes `IosAtomicWritableAlias` with `0031-fexcore-pool-hole-alias.patch` (`WINE_IOS_JIT_HOLE`/`HOLE2`). Checked by `tests/host/check-wow64-region-c.py`. |
+| `0059-ios-m4-frintts-ecv-rpres.patch` | Enables explicit-probe Apple Silicon `FEAT_FRINTTS`, `FEAT_ECV` (`MADEIRA_FEX_ECV=0` opt-out), and `FEAT_RPRES` (gated on `SupportsAFP`) in `CPUFeatures.cpp`. |
+| `0060-write-priority-mutex-safe-ra-and-lean-read.patch` | Keeps only the compiler-owned return address in `WritePriorityMutex::IosFrameReturnAddresses` (never walking ARM64EC guest RBP), isolates `Futex` on a 128-byte cache line, and gates the diagnostic 16-slot read-holder CASAL ring on `MADEIRA_FEX_LOCK_READ_RING=1` while keeping TEB `0x16f0`/`0x16f8` stamps unconditional. |
+
+Note: `steam_probe_abi.h` and `steam_compile_reason_abi.h` remain in this directory as host-side ABI headers included by `build/ntdll-unix/steam_hotspot.c` and `build/ntdll-unix/steam_compile_log.c`; they are not patched into `FEX/`.
