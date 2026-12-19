@@ -157,6 +157,8 @@ entry = block(lib, 'struct LibraryEntry: Codable, Identifiable')
 drive = block(entry, '    static var hostDrive: URL {')
 swift += entry.replace(drive, '    static var hostDrive: URL { URL(fileURLWithPath: CommandLine.arguments[1]) }') + '\n'
 swift += 'enum SteamClient {\n' + re.search(r'    static let installerID = .*', steam_client)[0] + '\n'
+swift += re.search(r'    static let clientID = .*', steam_client)[0] + '\n'
+swift += block(steam_client, '    static func owns(_ entry: LibraryEntry)') + '\n'
 swift += 'static func entry(install:Bool, appID:Int?)->LibraryEntry { var e = LibraryEntry(title:"Steam", relativePath:"Program Files/Steam Client/Steam.exe", bits:64);e.startServices=true;e.launchMode="desktop";return e }\n'
 swift += block(steam_client, '    static func normalizeLaunch(') + '\n}\n'
 swift += block(lib, 'enum SyncEngine: String, CaseIterable, Identifiable') + '\n'
@@ -214,6 +216,13 @@ expect(published == (1280, 720), "desktop size published to the display shim")
 // Migrate old installer entries away from explorer and services wrappers.
 var installer = LibraryEntry(title: "Steam 安装程序", relativePath: "Madeira/Installers/SteamSetup.exe", bits: 32)
 installer.id = SteamClient.installerID
+for target in ["Program Files/Steam Client32/Steam.exe", "Program Files/Steam Client/Steam.exe", "Madeira/Installers/SteamSetup.exe", "legacy/renamed.exe"] {
+    var managed = LibraryEntry(title: "Steam", relativePath: target, bits: 32)
+    if target.hasPrefix("legacy") { managed.id = SteamClient.clientID }
+    managed.engine = "linux"
+    expect(SteamClient.owns(managed) && !managed.supportsLinux && !managed.runsOnWineLinux && !managed.showsEngineChoice,
+           "a saved Linux setting cannot reroute managed Steam " + target)
+}
 installer.startServices = true
 installer.launchMode = "desktop"
 installer.arguments = "/D=C:\\Program Files\\Steam Client"

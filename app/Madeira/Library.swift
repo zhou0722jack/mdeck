@@ -372,7 +372,13 @@ struct LibraryEntry: Codable, Identifiable {
         return found
     }
     /// Whether this game's page offers the Engine choice (a build that bundles Wine Linux only).
-    var supportsLinux: Bool { epicAppName != nil || eaOfferID != nil || (isAddedByHand && steamClientAppID == nil) }
+    var supportsLinux: Bool {
+        // Steam's own client can start without an app ID. A stale profile or
+        // imported installer shortcut must still go through the client route.
+        guard desktop != true, steamAppID == nil, steamClientAppID == nil,
+              gogProductID == nil, itchGameID == nil, !SteamClient.owns(self) else { return false }
+        return epicAppName != nil || eaOfferID != nil || isAddedByHand
+    }
     var showsEngineChoice: Bool {
         guard supportsLinux else { return false }
         if engine == "linux" { return true }
