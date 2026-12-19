@@ -125,6 +125,14 @@ class RuntimeTests(unittest.TestCase):
                     archive.write(path, 'Payload/Madeira.app/' + path.relative_to(bundle).as_posix())
         return ipa
 
+    def test_urlmon_native_import(self):
+        parts = json.loads((ROOT / 'build/windows-runtime/parts.json').read_text())
+        files = {'urlmon.dll': pe(0xaa64, ['iertutil.dll'])}
+        self.assertEqual(runtime.missing_imports(files), {'iertutil.dll'})
+        self.assertIn('aarch64-windows/iertutil.dll', parts['wine_imports']['outputs'])
+        files['iertutil.dll'] = pe(0xaa64)
+        self.assertFalse(runtime.missing_imports(files))
+
     def test_missing_runtime_imports_are_rejected(self):
         files = {'caller.dll': pe(0x8664, ['needed.dll']), 'apisetschema.dll': pe(0x8664)}
         self.assertEqual(runtime.missing_imports(files), {'needed.dll'})
