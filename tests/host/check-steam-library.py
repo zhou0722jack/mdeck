@@ -553,7 +553,31 @@ enum { kCCAlgorithmAES = 0 };
 enum { kCCOptionPKCS7Padding = 1, kCCOptionECBMode = 2 };
 enum { kCCSuccess = 0, kCCParamError = -4300, kCCBufferTooSmall = -4301, kCCDecodeError = -4304 };
 enum { kCCBlockSizeAES128 = 16 };
+#define OPENSSL_SUPPRESS_DEPRECATED
+#include <openssl/sha.h>
+#include <openssl/hmac.h>
 #define CC_SHA1_DIGEST_LENGTH 20
+#define CC_SHA256_DIGEST_LENGTH 32
+typedef SHA_CTX CC_SHA1_CTX;
+static inline int CC_SHA1_Init(CC_SHA1_CTX *c) { return SHA1_Init(c); }
+static inline int CC_SHA1_Update(CC_SHA1_CTX *c, const void *p, CC_LONG n) { return SHA1_Update(c, p, n); }
+static inline int CC_SHA1_Final(unsigned char *v, CC_SHA1_CTX *c) { return SHA1_Final(v, c); }
+static inline unsigned char *SHA256_digest(const void *p, size_t n, unsigned char *v) { return SHA256(p, n, v); }
+typedef unsigned int CCHmacAlgorithm;
+enum { kCCHmacAlgSHA256 = 2 };
+typedef struct { HMAC_CTX *ctx; } CCHmacContext;
+static inline void CCHmacInit(CCHmacContext *c, CCHmacAlgorithm a, const void *k, size_t n) {
+    c->ctx = HMAC_CTX_new();
+    if (!c->ctx || a != kCCHmacAlgSHA256 || HMAC_Init_ex(c->ctx, k, n, EVP_sha256(), NULL) != 1) abort();
+}
+static inline void CCHmacUpdate(CCHmacContext *c, const void *p, size_t n) {
+    if (HMAC_Update(c->ctx, p, n) != 1) abort();
+}
+static inline void CCHmacFinal(CCHmacContext *c, unsigned char *v) {
+    if (HMAC_Final(c->ctx, v, NULL) != 1) abort();
+    HMAC_CTX_free(c->ctx);
+    c->ctx = NULL;
+}
 CCCryptorStatus CCCrypt(CCOperation op, CCAlgorithm alg, CCOptions options, const void *key, size_t keyLength,
                         const void *iv, const void *dataIn, size_t dataInLength, void *dataOut,
                         size_t dataOutAvailable, size_t *dataOutMoved);
@@ -607,6 +631,17 @@ import Foundation
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
+final class LogStore { static let shared = LogStore(); func log(_ m: String) { SteamLog.event(m) } }
+@MainActor final class JITNetworkShortcut { static let shared = JITNetworkShortcut(); let cellularOffOnPurpose = false }
+#if os(Linux)
+let F_FULLFSYNC: Int32 = -1
+func autoreleasepool<T>(_ body: () throws -> T) rethrows -> T { try body() }
+#endif
+// No real Wi-Fi/cellular requests in an offline test. A bad route must fail.
+enum DualNetworkDownload {
+    static let enabled = false
+    static func fetch(_ url: URL) async throws -> Data { fatalError("external network access") }
+}
 
 nonisolated(unsafe) private var events: [String] = []
 private let logLock = NSLock()
@@ -1478,7 +1513,7 @@ try:
                           and (comparison_app / path.relative_to(app)).is_file() else path for path in production]
             modules += ['-D', 'BUILD144' if baseline144 else 'BUILD143' if baseline143 else 'BUILD142']
         else:
-            modules += ['-D', 'BUILD144', '-D', 'BUILD145', '-D', 'BUILD146', '-D', 'BUILD148', '-D', 'BUILD149']
+            modules += ['-D', 'BUILD144', '-D', 'BUILD145', '-D', 'BUILD146', '-D', 'BUILD148', '-D', 'BUILD149', '-D', 'PORT215']
             # Inject partial and failing reads only in the synthetic verification case.
             assert downloader_host.count('pread(fd, $0.baseAddress! + blockLength') == 1
             downloader_host = downloader_host.replace('pread(fd, $0.baseAddress! + blockLength',
@@ -1488,8 +1523,9 @@ try:
             # download, journal and file publication. Substitute the device dependencies only.
             model = owned_source[owned_source.index('@MainActor\nfinal class SteamOwnedLibrary'):owned_source.index('    // MARK: Steam Workshop')]
             model += '''
-    var branchesRead = Set<Int>(), deleting = Set<Int>()
-    var cloudBaseline: Int?, cloud = [Int: Int](), cloudAudited = false
+    var branchesRead = Set<Int>(), deleting = Set<Int>(), cloudBusy = Set<Int>()
+    struct Cloud { enum Phase { case checking, ready }; var phase: Phase }
+    var cloudBaseline: Int?, cloud = [Int: Cloud](), cloudAudited = false
 '''
             model += owned_source[owned_source.index('    // MARK: Game sessions'):owned_source.index('    // MARK: Branches')]
             model += owned_source[owned_source.index('    // MARK: Local installation inventory'):owned_source.index('    /// Stops a download.')]
@@ -1503,29 +1539,85 @@ try:
             direct = block((app / 'SteamWorkshop.swift').read_text(), 'private nonisolated static func downloadFile(')
             assert direct.count('URLSession.shared.download(from: url)') == 1
             direct = direct.replace('private nonisolated', 'nonisolated').replace('URLSession.shared.download(from: url)', 'FixtureNetwork.direct(url)')
-            (work / 'direct.swift').write_text('import Foundation\nenum WorkshopDirect {\n' + direct + '}\n')
+            (work / 'direct.swift').write_text('import Foundation\n#if canImport(FoundationNetworking)\nimport FoundationNetworking\n#endif\nenum WorkshopDirect {\n' + direct + '}\n')
             production += [steam / 'Content/SteamPipeServer.swift', app / 'SteamWorkshopFiles.swift', work / 'direct.swift']
         content = comparison_app / 'SwiftSteam/Content'
         regional = (content / 'SteamRegionalCDN.swift').read_text()
+        if not native:
+            # Production refuses direct transfers without CFNetwork. Keep the
+            # production URL and domain checks. Model the system policy only
+            # inside the URLProtocol-intercepted, synthetic transport.
+            missing = "        #else\n        throw RegionalRouteError.proxyBlocked\n        #endif"
+            assert regional.count(missing) == 1
+            regional = regional.replace(missing, """        #else
+        guard RegionalProtocol.permitsFixture(url) else { throw RegionalRouteError.proxyBlocked }
+        #endif""")
         assert regional.count('let config = URLSessionConfiguration.ephemeral') == 1
         (work / 'SteamRegionalCDN.swift').write_text(regional.replace('let config = URLSessionConfiguration.ephemeral',
             'let config = URLSessionConfiguration.ephemeral\n        config.protocolClasses = [RegionalProtocol.self]'))
         production += [content / 'SteamDownloadRegion.swift', content / 'SteamCDNLog.swift', work / 'SteamRegionalCDN.swift']
+    if sys.platform == 'linux':
+        # Emit separate primary files for the independent ASan suites. This keeps
+        # frontend memory bounded without changing any checks or their call order.
+        if not (reference or baseline):
+            # Keep stored properties together; compile long method groups as
+            # extensions of the same MainActor class. Only this temporary
+            # Linux module needs visibility across the generated source files.
+            source = (work / 'downloader.swift').read_text()
+            source = re.sub(r'(?m)^    (?:file)?private ', '    ', source)
+            # Include the original stored-property declarations in the class.
+            props = re.findall(r'^    var (?:manifestStats = .*|manifestCacheFolder: .*\n        .*|depotCache: .*)$', source, re.M)
+            assert len(props) == 3
+            for declaration in props:
+                source = source.replace(declaration, '')
+            marks = ['    // MARK: - ' + name + '\n' for name in (
+                'Public API', 'Plan', 'Checking files on disk', 'Chunks', 'Manifest', 'Depot Key',
+                'CDN Discovery + Auth')]
+            marks.insert(4, '    nonisolated static func download(_ urlString: String,')
+            starts = [source.index(marker) for marker in marks]
+            end = source.index('\n}\n', starts[-1])
+            starts.append(end)
+            assert starts == sorted(starts)
+            pieces = [source[lo:hi] for lo, hi in zip(starts, starts[1:])]
+            (work / 'downloader.swift').write_text(source[:starts[0]] + '\n'.join(props) + source[end:])
+            for i, piece in enumerate(pieces):
+                path = work / f'chunks-{i}.swift'
+                path.write_text('import Foundation\nimport FoundationNetworking\nimport zlib\nimport CommonCrypto\n'
+                                + 'extension DepotDownloader {\n' + piece + '}\n')
+                production.append(path)
+        fixture = root / 'tests/host/fixtures/SteamCDNCheck.swift'
+        text = fixture.read_text()
+        split = [0] + [text.index(mark) for mark in (
+            '\n@MainActor func cdnChecks(', '\n#if !REFERENCE\n@MainActor private func regionalCases(',
+            '\n@MainActor private func recoveryCases(', '\n#if BUILD144 || BUILD143\n',
+            '\n#if BUILD146\n', '\n#if BUILD146\n@MainActor private func strictChanges',
+            '\n#if BUILD148\n', '\n#if BUILD148\n@MainActor private func failoverCases')] + [len(text)]
+        assert split == sorted(split)
+        production.remove(fixture)
+        for i, (lo, hi) in enumerate(zip(split, split[1:])):
+            path = work / f'cdn-{i}.swift'
+            body = text[lo:hi].replace('@MainActor private func ', '@MainActor func ')
+            path.write_text('import Foundation\nimport FoundationNetworking\nimport Glibc\n' + body)
+            production.append(path)
     exe = work / 'check'
     shutil.copyfile(app / 'SteamDownloadRegions.json', work / 'SteamDownloadRegions.json')
-    build = subprocess.run([SWIFTC, '-parse-as-library', '-swift-version', '5', '-sanitize=address', '-g', '-D', 'REFERENCE' if reference else 'MDECK', '-o', str(exe),
+    build = subprocess.run([SWIFTC, '-j1', '-parse-as-library', '-swift-version', '5', '-sanitize=address', '-g' if native else '-gnone', '-D', 'REFERENCE' if reference else 'MDECK', '-o', str(exe),
                             '-import-objc-header', str(work / 'decoders.h'),
                             str(work / 'stubs.swift'), str(work / 'checks.swift'), str(work / 'dock.swift'), str(work / 'owned.swift'),
                             str(work / 'downloader.swift')] + modules + [str(x) for x in production] + objects +
                            ([] if native else ['-Xlinker', '-lcrypto']) + ['-Xlinker', '-llzma', '-Xlinker', '-lz'], capture_output=True, text=True)
     require(build.returncode == 0, 'the production Steam library, download and decoder code compile on the host')
     if build.returncode:
-        sys.stdout.write(build.stderr[-6000:])
+        sys.stdout.write(build.stderr)
         print(f'check-steam-library: {failures} FAILED')
         sys.exit(1)
 
     # The Swift crash handler would sit on the pipes for 30 s after a trap; AddressSanitizer reports on its own.
-    env = dict(os.environ, ASAN_OPTIONS='detect_leaks=0', SWIFT_BACKTRACE='enable=no', HOME=str(work), CFFIXED_USER_HOME=str(work))
+    asan = 'detect_leaks=0'
+    if sys.platform == 'linux':
+        # Keep the long scripted transfer under the host's resident-memory budget.
+        asan += ':quarantine_size_mb=16:thread_local_quarantine_size_kb=128:malloc_context_size=12'
+    env = dict(os.environ, ASAN_OPTIONS=asan, SWIFT_BACKTRACE='enable=no', HOME=str(work), CFFIXED_USER_HOME=str(work))
     output = {}
     def run(phase, fixture, timeout=300):
         path = work / f'fixture-{phase}.json'

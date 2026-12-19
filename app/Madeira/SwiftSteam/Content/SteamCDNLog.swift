@@ -65,6 +65,16 @@ struct CDNEndpoint: Hashable, Sendable {
         return raw.lowercased()
     }
 
+    /// A chunk fetched over a selected interface has no URLSession metrics.
+    /// Do not claim a remote address or expose the signed request.
+    init(dualNetworkURL url: URL) {
+        origin = "dual"
+        host = Self.safeHost(url.host)
+        scheme = url.scheme == "https" ? "https" : "unknown"
+        transport = "dual"
+        remote = "hidden"
+    }
+
     init(request: URL, final: URL?, measured: URL? = nil, ip: String? = nil,
          local: String? = nil, proxy: Bool = false, proto: String? = nil) {
         origin = Self.safeHost(request.host)

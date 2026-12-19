@@ -392,7 +392,10 @@ with tempfile.TemporaryDirectory(prefix='mdeck-client-route-') as tmp:
     # Real path/VDF implementation, not a fake success for registration.
     keyvalues=(ROOT/'app/Madeira/SteamKeyValues.swift').read_text()
     dock=(ROOT/'app/Madeira/MadeiraDock.swift').read_text()
-    discovery=block(dock,'struct DockGame:')+'\nenum MadeiraDock {\n'
+    discovery=block(dock,'struct DockGame:')+'\n'+block(dock,'enum ManifestKeep {')+'\n'
+    discovery+='enum SteamSignIn { static func flag(_ key:String, default fallback:Bool)->Bool { fallback } }\n'
+    discovery+='enum MadeiraDock {\n'
+    discovery+=dock[dock.index('    private static let duplicateLock'):dock.index('    static func steamLibraries(drive:')]
     for method in ['static func validAppID(', 'static func validFolderName(', 'static func game(manifest',
                    'static func depots(manifest', 'static func games(drive:', 'static func steamLibraries(drive:', 'static func libraryRelative(']:
         discovery+=block(dock,method)+'\n'

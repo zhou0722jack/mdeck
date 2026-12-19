@@ -5,6 +5,7 @@ import base64
 import json
 import re
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -63,7 +64,11 @@ with tempfile.TemporaryDirectory(prefix='mdeck-signin-sync-') as temporary:
     fixture = (ROOT / 'tests/host/fixtures/SteamSignInSyncCheck.swift').read_text()
     harness = temp / 'Checks.swift'
     account_fixture = r'''
-struct SteamAppInfo { var appID: UInt32; var name: String; var installableOnWindows = true }
+struct SteamAppInfo {
+    var appID: UInt32; var name: String; var installableOnWindows = true
+    struct AppType { let isPlayable = true }
+    let type = AppType()
+}
 struct SteamOwnedGame {
     var name: String
     init(_ app: SteamAppInfo, ownedDLC: [UInt32: SteamAppInfo]) { name=app.name }
@@ -73,6 +78,7 @@ struct SteamOwnedGame {
     var first: Bool
     var waiting: CheckedContinuation<[SteamAppInfo],Never>?
     var ownedDLC:[SteamAppInfo]=[]
+    func fetchAppInfos(appIDs: [UInt32]) async throws -> [SteamAppInfo] { fatalError("unexpected free app lookup") }
     func fetchOwnedApps() async throws -> [SteamAppInfo] {
         if first { first=false;return await withCheckedContinuation { waiting=$0 } }
         return [.init(appID:2,name:"new fixture")]
@@ -80,7 +86,10 @@ struct SteamOwnedGame {
 }
 @MainActor final class AccountSessionCheck { var logoffs=0;func logoff(){logoffs+=1} }
 @MainActor final class AccountLibraryCheck {
-    static let enabled=true,dlcEnabled=false
+    static let enabled=true,dlcEnabled=false,cdnRotationEnabled=true
+    var libraryUnreachable: Date?
+    func freeApps() -> [UInt32] { [] }
+    func reloadOtherAccounts() {}
     var signedIn=true,inSession=false,refreshing=false
     var cachedAccount:String?="old_fixture"
     var accountRevision=UUID(),refreshAfterSignIn=false,libraryUpdated:Date?
@@ -100,6 +109,7 @@ struct SteamOwnedGame {
         func stopForSession(){ stops += 1 }
     }
     final class DepotDownloader {
+        var rotatesContentServers = false
         let session: AccountSessionCheck
         init(session: AccountSessionCheck) { self.session = session }
     }
@@ -109,7 +119,8 @@ struct SteamOwnedGame {
     var paused:[Int]=[],writes:[[String]]=[]
     static func accountKey(_ name:String?)->String?{name}
     func pause(_ id:Int){paused.append(id)}
-    func clearCaches(){cachedAccount=nil}
+    enum SteamAccounts { static let enabled = false }
+    func clearCaches(preservingAccounts: Bool = false){cachedAccount=nil}
     func writeCache(){writes.append(owned.map(\.name))}
     func refreshPlaytime() async {}
     func handleSessionError(_ error:Error,context:String,report:Bool){}
@@ -119,6 +130,38 @@ struct SteamOwnedGame {
     dependencies = [APP / 'SteamKeyValues.swift', APP / 'SwiftSteam/Proto/SteamProtoMessages.swift',
                     APP / 'SwiftSteam/Core/SteamError.swift', APP / 'Localization.swift']
     binary = temp / 'check'
+    if sys.platform == 'linux':
+        # Same synthetic account and stale-session cases as macOS. Only
+        # CryptoKit SHA256 and the inert property wrappers need providers.
+        rules_file.write_text(rules.replace('import CryptoKit', ''))
+        harness.write_text(harness.read_text().replace('import Combine', '').replace('import CryptoKit', '') + """
+protocol ObservableObject: AnyObject {}
+@propertyWrapper struct Published<Value> { var wrappedValue: Value }
+enum SHA256 {
+    static func hash(data: Data) -> [UInt8] {
+        var digest = [UInt8](repeating: 0, count: 32)
+        data.withUnsafeBytes { SHA256_digest($0.baseAddress, $0.count, &digest) }
+        return digest
+    }
+}
+""")
+        model_file = temp / 'Model.swift'
+        preamble, body = harness.read_text().split('@main struct Checks', 1)
+        # Foundation on Linux deadlocks synchronously enqueueing back onto
+        # OperationQueue.main from the main actor. All synthetic posts already
+        # run on that actor. Keep assumeIsolated checks and observer bodies.
+        model_file.write_text(preamble.replace('object: nil, queue: .main)', 'object: nil, queue: nil)'))
+        first, extra = body.split('\nextension Checks {', 1)
+        harness.write_text('import Foundation\n@main struct Checks' + first)
+        extra_file = temp / 'Manual.swift'
+        extra_file.write_text('import Foundation\nextension Checks {' + extra)
+        sha = temp / 'hash.h'
+        sha.write_text('#include <openssl/sha.h>\nstatic inline void SHA256_digest(const void *p, size_t n, unsigned char *d) { SHA256(p,n,d); }\n')
+        subprocess.run(['swiftc', '-j1', '-parse-as-library', '-import-objc-header', str(sha),
+                        str(rules_file), *map(str, dependencies), str(model_file), str(extra_file), str(harness), '-lcrypto', '-o', str(binary)], check=True)
+        subprocess.run([str(binary), str(temp / 'drive')], check=True, timeout=40)
+        print('SKIP: real Keychain, Apple SDK typechecks and full Wine bridge require the macOS CI runner')
+        sys.exit(0)
     subprocess.run(['xcrun', 'swiftc', '-parse-as-library', str(rules_file), *map(str, dependencies), str(harness), '-o', str(binary)], check=True)
     subprocess.run([str(binary), str(temp / 'drive')], check=True)
 
@@ -132,6 +175,7 @@ enum SteamClient { static let clientDirectory="Program Files/Steam Client" }
 enum SteamLog { static func event(_ value:String){}; static func trace(_ value:String){} }
 @MainActor final class SteamOwnedLibrary {
     static let shared=SteamOwnedLibrary()
+    var accountBusy:Bool { false }
     func prepareClientSignInVerification() async {}
     func finishClientSignInVerification(imported:Bool){}
 }
@@ -144,6 +188,7 @@ enum SteamConnectionState { case disconnected,authenticated }
 }
 enum SteamSignIn {
     static let didSignOut=Notification.Name("out"), didChange=Notification.Name("changed")
+    static func usable(accountName:String,refreshToken:String,now:Date)->(String,String)?{nil}
     static func flag(_ name:String,default value:Bool)->Bool{value}
     static func credentialsForDock()->(accountName:String,refreshToken:String)?{nil}
     static func store(accountName:String,refreshToken:String,accessToken:String)->Bool{true}
@@ -162,6 +207,7 @@ enum SteamClient { static let clientDirectory="Program Files/Steam Client" }
 enum SteamLog { static func event(_ value:String){}; static func trace(_ value:@autoclosure ()->String){} }
 @MainActor final class SteamOwnedLibrary {
     static let shared=SteamOwnedLibrary()
+    var accountBusy:Bool { false }
     func prepareClientSignInVerification() async {}
     func finishClientSignInVerification(imported:Bool){}
 }
@@ -195,7 +241,11 @@ let kSecValueData="data",kSecAttrAccessible="accessible",kSecAttrAccessibleWhenU
 let kSecReturnData="return",kSecMatchLimit="limit",kSecMatchLimitOne="one"
 let errSecSuccess:Int32=0,errSecItemNotFound:Int32 = -25300
 enum SecurityFixture { static var data:Data?;static var fail=false;static var deletes=0 }
-enum SteamLog { static func trace(_ value:@autoclosure ()->String){} }
+enum SteamLog { static func trace(_ value:@autoclosure ()->String){}; static func event(_ value:String){} }
+enum SteamSignIn {
+    static func flag(_ name:String,default value:Bool)->Bool{false}
+    static func usable(accountName:String,refreshToken:String,now:Date)->(String,String)?{nil}
+}
 func SecItemUpdate(_ query:CFDictionary,_ attributes:CFDictionary)->Int32 {
     if SecurityFixture.fail{return -34018}
     guard SecurityFixture.data != nil else{return errSecItemNotFound}

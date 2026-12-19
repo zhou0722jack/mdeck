@@ -9,6 +9,18 @@ import FoundationNetworking
 // Intercept every request at the session boundary, including a malformed
 // origin. The production response delegate and byte cap still run.
 final class RegionalProtocol: URLProtocol {
+    #if os(Linux)
+    private static let policyLock = NSLock()
+    private static var direct = false
+    static func permitsFixture(_ url: URL) -> Bool {
+        policyLock.lock(); defer { policyLock.unlock() }
+        return direct && SteamRegionalCDN.domains.contains(url.host ?? "")
+    }
+    static func setFixturePolicy(direct: Bool) {
+        policyLock.lock(); defer { policyLock.unlock() }
+        self.direct = direct
+    }
+    #endif
     private var work: Task<Void, Never>?
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -348,11 +360,20 @@ enum FixtureRead {
 @MainActor func cdnChecks(_ fx: [String: Any]) async throws {
     typealias N = FixtureNetwork
     let root = URL(fileURLWithPath: fx["tmp"] as! String)
-    #if canImport(Darwin)
+    #if os(Linux) && !REFERENCE
+    let fixtureURL = URL(string: "https://dl.steam.clngaa.com/depot/1/manifest/1/5")!
+    require(!SteamRegionalCDN.direct(fixtureURL), "unknown proxy policy refuses direct requests")
+    RegionalProtocol.setFixturePolicy(direct: true)
+    defer { RegionalProtocol.setFixturePolicy(direct: false) }
+    require(SteamRegionalCDN.direct(fixtureURL) &&
+            !SteamRegionalCDN.direct(URL(string: "https://invalid.example/depot/1")!),
+            "fixture transport allows only configured regional origins")
+    #endif
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     #if BUILD149
     try verificationChecks(root)
     #endif
+    #if canImport(Darwin)
     let sparse = root.appendingPathComponent("early-stop.bin")
     let unit = 1 << 20
     let chunkData = Data(repeating: 23, count: unit)
@@ -452,6 +473,130 @@ enum FixtureRead {
             lines.contains("akamai-only=1") && lines.contains("login-cell=7 manual-cell=47 effective-cell=47 region=中国 - 上海") &&
             lines.contains("cache=hit") && lines.contains("manifest success") && lines.contains("chunk success") &&
             lines.contains("remote=unavailable") && lines.contains("authorization depot="), "log 119 fallback, chosen cell, cache, authorization, actual manifest and chunk hosts")
+    try await regionalCases(fx, root: root, session: session, downloader: downloader, single: single,
+                            mixed: mixed, alt: alt, run: run)
+    #endif
+    try await recoveryCases(fx, root: root, session: session, app: app, single: single, hosts: hosts,
+                            mixed: mixed, alt: alt, run: run)
+    N.reset()
+    session.requestCode = 0
+    let before = session.codeRequests.count
+    _ = try await run("no-code-needed", single)
+    require(session.codeRequests.count == before + 1 && N.manifests == [alt], "Steam success without a code permits older manifests")
+    N.reset()
+    session.codeResult = 15
+    N.fail = [alt, N.reserve]
+    do { _ = try await run("code-denied", single); require(false, "mock content refusal") }
+    catch {
+        require(N.manifests == [alt, N.reserve] && N.chunks.isEmpty && session.codeRequests.count == before + 4,
+                "upstream retries missing code three times, attempts code-free manifest and honors content refusal")
+    }
+    session.codeResult = 1
+    session.requestCode = 424242
+    N.rows = [["host": alt]]
+    N.reset()
+    downloader = DepotDownloader(session: session)
+    N.optionalOutage = true
+    N.rows = mixed + N.edges.map { ["host": $0, "https_support": "unavailable"] }
+    session.publicHosts = Set(N.edges)
+    session.appInfo[730] = """
+        "appinfo" { "common" { "name" "Fixture" "type" "Game" } "extended" { "isfreeapp" "1" }
+          "depots" { "1" { "manifests" { "public" "1" } } "2" { "sharedinstall" "1" "depotfromapp" "228980" } }
+        }
+        """
+    session.appInfo[228980] = """
+        "appinfo" { "common" { "name" "Runtime" "type" "Tool" } "config" { "installdir" "Runtime" }
+          "depots" { "2" { "manifests" { "public" "2" } } }
+        }
+        """
+    let withRuntime = try await SteamLibraryFetcher(session: session).fetchInstallInfo(appID: 730)!
+    let runtimeAuthStart = session.authRequests.count
+    do { _ = try await run("optional-outage", withRuntime); require(false, "upstream fails on a planned runtime chunk error") } catch {}
+    let runtimeAuth = session.authRequests.dropFirst(runtimeAuthStart).filter { N.edges.contains($0.host) }
+    require(runtimeAuth.count == 3 && runtimeAuth.allSatisfy { $0.depot == 1 } &&
+            loggedEvents.contains { $0.contains("depot=2 fallback=https reason=shared-install") } &&
+            session.codeRequests.last?.app == 228980 && N.scoped, "shared runtime keeps its owner and gets no regional authorization")
+    N.rows = [["host": alt]]
+    session.publicHosts = []
+    let optionalRoot = root.appendingPathComponent("optional-outage")
+    require(!FileManager.default.fileExists(atPath: optionalRoot.appendingPathComponent("appmanifest_730.acf").path) &&
+            !FileManager.default.fileExists(atPath: optionalRoot.appendingPathComponent("appmanifest_228980.acf").path),
+            "a failed planned runtime chunk aborts the install before recording it")
+    N.optionalOutage = false
+    N.reset(); N.owner = 731; single.depots[0].fromApp = 731
+    downloader = DepotDownloader(session: session)
+    _ = try await run("owner", single)
+    session.steamID += 1; N.account = session.steamID
+    downloader = DepotDownloader(session: session) // signInChanged creates a fresh downloader
+    _ = try await run("account", single)
+    require(N.scoped, "new account uses a new downloader and fresh content authorization")
+    downloader.contentHosts = { _ in [fx["redirect"] as! String] }
+    do { _ = try await run("redirect", single); require(false, "redirect destination denied the fixture request") }
+    catch { require(error as? SteamError == .contentRefused(403), "default redirect followed and destination refusal honored") }
+    #if !REFERENCE
+    #if PORT215
+    let dual = CDNEndpoint(dualNetworkURL: URL(string: "https://cache1.steamcontent.com/chunk/secret?token=private")!)
+    require(dual.fields == "origin=dual host=cache1.steamcontent.com scheme=https protocol=dual remote=hidden",
+            "dual-network telemetry excludes the request path, query and remote address")
+    #endif
+    #if canImport(Darwin)
+    let metrics = CDNRequestMetrics()
+    let redirect = URL(string: fx["redirect"] as! String)!
+    let (_, reply) = try await URLSession.shared.data(from: redirect, delegate: metrics)
+    let measured = metrics.result(request: redirect, final: reply.url)
+    require((reply as? HTTPURLResponse)?.statusCode == 302 && measured.remote == "hidden" && measured.host == "redacted" &&
+            measured.scheme == "http", "production delegate blocks loopback redirect and hides peer and port")
+    #endif
+    let requestURL = URL(string: "https://user:secret@cache1.steamcontent.com:9876/token?auth=secret")!
+    let final = URL(string: "https://other.akamaized.net/test")!
+    let edge = CDNEndpoint(request: requestURL, final: final, measured: final, ip: "8.8.8.8", proto: "h2")
+    require(edge.host == "other.akamaized.net" && edge.remote == "8.8.8.8" && edge.origin == alt && edge.transport == "h2" &&
+            CDNEndpoint(request: requestURL, final: final, measured: requestURL, ip: "8.8.8.8").remote == "unavailable" &&
+            CDNEndpoint(request: requestURL, final: final, measured: final, ip: "8.8.8.8", proxy: true).remote == "proxy", "redirect final endpoint only and proxy")
+    for ip in ["127.0.0.1","192.168.1.2","10.0.0.2","172.31.0.1","100.64.0.1","100.127.255.255","169.254.1.2","::1","fc00::1","fe80::1","::ffff:10.0.0.1","8.8.8.8:80","8.8.8.8\nsecret","2001:db8::1"] {
+        require(CDNEndpoint.publicIP(ip, local: nil, proxy: false) == "hidden", "nonpublic or unsafe address hidden")
+    }
+    require(CDNEndpoint.publicIP("2606:4700:4700::1111", local: nil, proxy: false) == "2606:4700:4700::1111" &&
+            CDNEndpoint.publicIP("8.8.8.8", local: "8.8.8.8", proxy: false) == "hidden", "public IPv6 and own IP filter")
+    for host in ["evil\nsecret.steamcontent.com", "x:123", "127.0.0.1", "pc.local", "secret@cache.example", "a/b.org", "x?auth=test.com", "192.168.1.2.example.com", "76561197960265729.example.com"] {
+        require(CDNEndpoint.safeHost(host) == "redacted", "malicious host hidden")
+    }
+    final class Clock: @unchecked Sendable { var time: Double = 0 }
+    let clock = Clock()
+    let meter = SteamCDNLog(app: 141, clock: { clock.time })
+    meter.inFlight(1)
+    DispatchQueue.concurrentPerform(iterations: 100) { _ in meter.written(edge, bytes: 20, elapsedMS: 1) }
+    meter.written(CDNEndpoint(request: requestURL, final: requestURL), bytes: 1000, elapsedMS: 2)
+    for _ in 0..<50 { meter.failure("test") }
+    clock.time = 10
+    meter.sample()
+    require(loggedEvents.last!.contains("bytes=3000 Bps=300 total=3000") && loggedEvents.last!.contains("other.akamaized.net=2000/200/2000") &&
+            loggedEvents.last!.contains("suppressed=38"), "thread-safe two-host ten second rates and throttled failures")
+    clock.time = 20
+    meter.sample()
+    require(loggedEvents.last!.contains("stalled=1") && loggedEvents.last!.contains("bytes=0 Bps=0 total=3000"), "zero progress while in flight")
+    clock.time = 22
+    meter.written(edge, bytes: 30, elapsedMS: 2)
+    meter.sample(end: "complete")
+    require(loggedEvents.last!.contains("bytes=30 Bps=15 total=3030") &&
+            loggedEvents.filter { $0.contains("app=141 ") && $0.contains("chunk success") }.count == 2, "partial tail and bounded per endpoint detail")
+    let evidence = loggedEvents.filter { $0.hasPrefix("[steam-cdn]") }.joined(separator: "\n")
+    for marker in ["rate=paused", "rate=failed", "rate=complete", "chunk failed", "manifest failed", "reason=duplicate", "reason=proxy", "reason=app-restricted", "reason=no-https", "reason=lan-cache", "akamai-only=0", "verify-existing-ms="] {
+        require(evidence.contains(marker), "diagnostic \(marker)")
+    }
+    require(!evidence.contains("secret") && !evidence.contains(":9876") && !evidence.contains("127.0.0.1") && !evidence.contains(root.path), "no raw path, port, LAN IP or URL secrets")
+    #endif
+    let log = loggedEvents.joined(separator: "\n")
+    require(!log.contains("424242") && !log.contains("auth=") && !log.contains("fixture-") && !log.contains("://"), "logs contain no credentials, codes or URLs")
+}
+
+#if !REFERENCE
+@MainActor private func regionalCases(_ fx: [String: Any], root: URL, session: ScriptedSession,
+                                      downloader: DepotDownloader, single: SteamAppInfo,
+                                      mixed: [[String: Any]], alt: String,
+                                      run: @MainActor (String, SteamAppInfo) async throws -> URL) async throws {
+    typealias N = FixtureNetwork
+    let store = SettingsFile.shared
     N.reset()
     let offered = N.rows
     session.publicHosts = Set(N.edges)
@@ -686,7 +831,14 @@ enum FixtureRead {
     require(N.cells == [7], "invalid cell follows login")
     require(SteamRegionSetting.save(cell: "") && store.values("ui")[SteamRegionSetting.cellKey] == nil &&
             store.values("ui")["keep"] == "3", "return to automatic without changing unrelated preferences")
-    #endif
+}
+#endif
+
+@MainActor private func recoveryCases(_ fx: [String: Any], root: URL, session: ScriptedSession,
+                                      app: SteamAppInfo, single: SteamAppInfo, hosts: [String],
+                                      mixed: [[String: Any]], alt: String,
+                                      run: @escaping @MainActor (String, SteamAppInfo) async throws -> URL) async throws {
+    typealias N = FixtureNetwork
     N.reset(); N.outage = true; session.cellID = 0
     _ = try await run("directory-error", single)
     #if BUILD144
@@ -718,6 +870,19 @@ enum FixtureRead {
     for seed in 0..<64 {
         require(fair.order(hosts, seed: seed).first == hosts[seed % hosts.count], "round robin seed \(seed)")
     }
+    #if BUILD149 && PORT215
+    let legacyHealth = ContentHostHealth(rotates: false)
+    legacyHealth.recordFailure(alt, reason: "fixture")
+    require(legacyHealth.order(hosts, seed: 0) == Array(hosts.dropFirst()) + [alt], "legacy mode demotes on one failure")
+    require(ContentHostHealth.demoteAfter == 3, "215 demotes at a net penalty of three")
+    for _ in 0..<2 {
+        fair.recordFailure(alt, reason: "fixture")
+        require(fair.order(hosts, seed: 0) == hosts, "two failures preserve rotation")
+    }
+    fair.recordSuccess(alt)
+    fair.recordFailure(alt, reason: "fixture")
+    require(fair.order(hosts, seed: 0) == hosts, "a success reduces the penalty from two to one")
+    #endif
     fair.recordFailure(alt, reason: "fixture")
     require(fair.order(hosts, seed: 0) == Array(hosts.dropFirst()) + [alt], "failure demotes")
     fair.recordSuccess(alt)
@@ -792,111 +957,6 @@ enum FixtureRead {
         require(repaired == original && (mode == "unrecorded" ? requests == 0 : requests > 0),
                 "\(mode) despite stale completion entries is checked against the manifest")
     }
-    N.reset()
-    session.requestCode = 0
-    let before = session.codeRequests.count
-    _ = try await run("no-code-needed", single)
-    require(session.codeRequests.count == before + 1 && N.manifests == [alt], "Steam success without a code permits older manifests")
-    N.reset()
-    session.codeResult = 15
-    N.fail = [alt, N.reserve]
-    do { _ = try await run("code-denied", single); require(false, "mock content refusal") }
-    catch {
-        require(N.manifests == [alt, N.reserve] && N.chunks.isEmpty && session.codeRequests.count == before + 4,
-                "upstream retries missing code three times, attempts code-free manifest and honors content refusal")
-    }
-    session.codeResult = 1
-    session.requestCode = 424242
-    N.rows = [["host": alt]]
-    N.reset()
-    downloader = DepotDownloader(session: session)
-    N.optionalOutage = true
-    N.rows = mixed + N.edges.map { ["host": $0, "https_support": "unavailable"] }
-    session.publicHosts = Set(N.edges)
-    session.appInfo[730] = """
-        "appinfo" { "common" { "name" "Fixture" "type" "Game" } "extended" { "isfreeapp" "1" }
-          "depots" { "1" { "manifests" { "public" "1" } } "2" { "sharedinstall" "1" "depotfromapp" "228980" } }
-        }
-        """
-    session.appInfo[228980] = """
-        "appinfo" { "common" { "name" "Runtime" "type" "Tool" } "config" { "installdir" "Runtime" }
-          "depots" { "2" { "manifests" { "public" "2" } } }
-        }
-        """
-    let withRuntime = try await SteamLibraryFetcher(session: session).fetchInstallInfo(appID: 730)!
-    let runtimeAuthStart = session.authRequests.count
-    do { _ = try await run("optional-outage", withRuntime); require(false, "upstream fails on a planned runtime chunk error") } catch {}
-    let runtimeAuth = session.authRequests.dropFirst(runtimeAuthStart).filter { N.edges.contains($0.host) }
-    require(runtimeAuth.count == 3 && runtimeAuth.allSatisfy { $0.depot == 1 } &&
-            loggedEvents.contains { $0.contains("depot=2 fallback=https reason=shared-install") } &&
-            session.codeRequests.last?.app == 228980 && N.scoped, "shared runtime keeps its owner and gets no regional authorization")
-    N.rows = [["host": alt]]
-    session.publicHosts = []
-    let optionalRoot = root.appendingPathComponent("optional-outage")
-    require(!FileManager.default.fileExists(atPath: optionalRoot.appendingPathComponent("appmanifest_730.acf").path) &&
-            !FileManager.default.fileExists(atPath: optionalRoot.appendingPathComponent("appmanifest_228980.acf").path),
-            "a failed planned runtime chunk aborts the install before recording it")
-    N.optionalOutage = false
-    N.reset(); N.owner = 731; single.depots[0].fromApp = 731
-    downloader = DepotDownloader(session: session)
-    _ = try await run("owner", single)
-    session.steamID += 1; N.account = session.steamID
-    downloader = DepotDownloader(session: session) // signInChanged creates a fresh downloader
-    _ = try await run("account", single)
-    require(N.scoped, "new account uses a new downloader and fresh content authorization")
-    downloader.contentHosts = { _ in [fx["redirect"] as! String] }
-    do { _ = try await run("redirect", single); require(false, "redirect destination denied the fixture request") }
-    catch { require(error as? SteamError == .contentRefused(403), "default redirect followed and destination refusal honored") }
-    #if !REFERENCE
-    #if canImport(Darwin)
-    let metrics = CDNRequestMetrics()
-    let redirect = URL(string: fx["redirect"] as! String)!
-    let (_, reply) = try await URLSession.shared.data(from: redirect, delegate: metrics)
-    let measured = metrics.result(request: redirect, final: reply.url)
-    require((reply as? HTTPURLResponse)?.statusCode == 302 && measured.remote == "hidden" && measured.host == "redacted" &&
-            measured.scheme == "http", "production delegate blocks loopback redirect and hides peer and port")
-    #endif
-    let requestURL = URL(string: "https://user:secret@cache1.steamcontent.com:9876/token?auth=secret")!
-    let final = URL(string: "https://other.akamaized.net/test")!
-    let edge = CDNEndpoint(request: requestURL, final: final, measured: final, ip: "8.8.8.8", proto: "h2")
-    require(edge.host == "other.akamaized.net" && edge.remote == "8.8.8.8" && edge.origin == alt && edge.transport == "h2" &&
-            CDNEndpoint(request: requestURL, final: final, measured: requestURL, ip: "8.8.8.8").remote == "unavailable" &&
-            CDNEndpoint(request: requestURL, final: final, measured: final, ip: "8.8.8.8", proxy: true).remote == "proxy", "redirect final endpoint only and proxy")
-    for ip in ["127.0.0.1","192.168.1.2","10.0.0.2","172.31.0.1","100.64.0.1","100.127.255.255","169.254.1.2","::1","fc00::1","fe80::1","::ffff:10.0.0.1","8.8.8.8:80","8.8.8.8\nsecret","2001:db8::1"] {
-        require(CDNEndpoint.publicIP(ip, local: nil, proxy: false) == "hidden", "nonpublic or unsafe address hidden")
-    }
-    require(CDNEndpoint.publicIP("2606:4700:4700::1111", local: nil, proxy: false) == "2606:4700:4700::1111" &&
-            CDNEndpoint.publicIP("8.8.8.8", local: "8.8.8.8", proxy: false) == "hidden", "public IPv6 and own IP filter")
-    for host in ["evil\nsecret.steamcontent.com", "x:123", "127.0.0.1", "pc.local", "secret@cache.example", "a/b.org", "x?auth=test.com", "192.168.1.2.example.com", "76561197960265729.example.com"] {
-        require(CDNEndpoint.safeHost(host) == "redacted", "malicious host hidden")
-    }
-    final class Clock: @unchecked Sendable { var time: Double = 0 }
-    let clock = Clock()
-    let meter = SteamCDNLog(app: 141, clock: { clock.time })
-    meter.inFlight(1)
-    DispatchQueue.concurrentPerform(iterations: 100) { _ in meter.written(edge, bytes: 20, elapsedMS: 1) }
-    meter.written(CDNEndpoint(request: requestURL, final: requestURL), bytes: 1000, elapsedMS: 2)
-    for _ in 0..<50 { meter.failure("test") }
-    clock.time = 10
-    meter.sample()
-    require(loggedEvents.last!.contains("bytes=3000 Bps=300 total=3000") && loggedEvents.last!.contains("other.akamaized.net=2000/200/2000") &&
-            loggedEvents.last!.contains("suppressed=38"), "thread-safe two-host ten second rates and throttled failures")
-    clock.time = 20
-    meter.sample()
-    require(loggedEvents.last!.contains("stalled=1") && loggedEvents.last!.contains("bytes=0 Bps=0 total=3000"), "zero progress while in flight")
-    clock.time = 22
-    meter.written(edge, bytes: 30, elapsedMS: 2)
-    meter.sample(end: "complete")
-    require(loggedEvents.last!.contains("bytes=30 Bps=15 total=3030") &&
-            loggedEvents.filter { $0.contains("app=141 ") && $0.contains("chunk success") }.count == 2, "partial tail and bounded per endpoint detail")
-    let evidence = loggedEvents.filter { $0.hasPrefix("[steam-cdn]") }.joined(separator: "\n")
-    for marker in ["rate=paused", "rate=failed", "rate=complete", "chunk failed", "manifest failed", "reason=duplicate", "reason=proxy", "reason=app-restricted", "reason=no-https", "reason=lan-cache", "akamai-only=0", "verify-existing-ms="] {
-        require(evidence.contains(marker), "diagnostic \(marker)")
-    }
-    require(!evidence.contains("secret") && !evidence.contains(":9876") && !evidence.contains("127.0.0.1") && !evidence.contains(root.path), "no raw path, port, LAN IP or URL secrets")
-    #endif
-    let log = loggedEvents.joined(separator: "\n")
-    require(!log.contains("424242") && !log.contains("auth=") && !log.contains("fixture-") && !log.contains("://"), "logs contain no credentials, codes or URLs")
 }
 
 #if BUILD144 || BUILD143
@@ -1387,6 +1447,20 @@ enum FixtureRead {
     _ = try await d.install(update, steamApps: base) { _ in }
     require(N.chunks.count == 2 && bytes(folder.appendingPathComponent("part-3.bin"))?.count == 3000 &&
             (try? String(contentsOf:record))?.contains("\"buildid\"\t\t\"101\"") == true, "strict update writes changed files and new record")
+    try await strictChanges(game, session: session, root: root, d: d, full: full, tls: tls, plain: plain,
+                            account: account, priorPart: priorPart, initial: initial, blocked: blocked)
+}
+#endif
+
+#if BUILD146
+@MainActor private func strictChanges(_ game: SteamAppInfo, session: ScriptedSession, root: URL, d: DepotDownloader,
+                                      full: SteamAppInfo, tls: [[String: String]], plain: [[String: String]],
+                                      account: UInt64, priorPart: Data?, initial: Int,
+                                      blocked: @MainActor (SteamAppInfo, String) async throws -> Void) async throws {
+    typealias N = FixtureNetwork
+    let fm = FileManager.default
+    var final = SteamDownloadProgress()
+    func bytes(_ url: URL) -> Data? { try? Data(contentsOf: url) }
     let resumed = root.appendingPathComponent("resume-strict")
     N.reset(); N.pauseAfterFirst = true
     let job = Task { try await d.install(full, steamApps: resumed) { _ in } }
@@ -1815,6 +1889,23 @@ enum FixtureRead {
             "148 HTTP manifest 401 refreshes grant+code and HTTP chunk 403 refreshes grant")
     session.requestCode = 989898
 
+    try await failoverCases(game, session: session, base: base, d: d, cs731: cs731, depot6: depot6,
+                            paidApp: paidApp, shanghaiRows: shanghaiRows, cache128: cache128, fx: fx)
+    // Zero foreign, zero LAN, zero log leakage assertions across all Build 148 scenarios
+    let all148Logs = loggedEvents.dropFirst(logStart).joined(separator: "\n")
+    let leaked = ["SYNTH_ECC_TOK", "SYNTH_CLN_TOK", "SYNTH_PPH_TOK", "expiration_time=", "auth_key=", "989898", "989899", "424242", "evil-redirect.example", "://"]
+        .filter { all148Logs.contains($0) }
+    require(N.forbidden == 0 && N.peerRequests == 0 && leaked.isEmpty,
+            "148 strict boundary: forbidden=\(N.forbidden) lan=\(N.peerRequests) leaked=\(leaked)")
+}
+#endif
+
+#if BUILD148
+@MainActor private func failoverCases(_ game: SteamAppInfo, session: ScriptedSession, base: URL,
+                                      d: DepotDownloader, cs731: SteamAppInfo, depot6: SteamAppInfo,
+                                      paidApp: SteamAppInfo, shanghaiRows: [[String: Any]], cache128: URL, fx: [String: Any]) async throws {
+    typealias N = FixtureNetwork
+    let fm = FileManager.default
     // 4b. MainlandGrants cooldown renewal unit test (30s window allows second renewal after cooldown)
     final class GrantClock: @unchecked Sendable { var now: TimeInterval = 100 }
     let grantClock = GrantClock()
@@ -1989,11 +2080,5 @@ enum FixtureRead {
                 "148 probe mode HTTP+Token end-to-end sample-ok, no install write or cache write, progress preserved")
     }
 
-    // Zero foreign, zero LAN, zero log leakage assertions across all Build 148 scenarios
-    let all148Logs = loggedEvents.dropFirst(logStart).joined(separator: "\n")
-    let leaked = ["SYNTH_ECC_TOK", "SYNTH_CLN_TOK", "SYNTH_PPH_TOK", "expiration_time=", "auth_key=", "989898", "989899", "424242", "evil-redirect.example", "://"]
-        .filter { all148Logs.contains($0) }
-    require(N.forbidden == 0 && N.peerRequests == 0 && leaked.isEmpty,
-            "148 strict boundary: forbidden=\(N.forbidden) lan=\(N.peerRequests) leaked=\(leaked)")
 }
 #endif

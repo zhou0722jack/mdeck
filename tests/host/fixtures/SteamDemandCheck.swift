@@ -2,8 +2,23 @@
 // Production startup, refresh, queue and install in an isolated fixture sandbox.
 // This harness has no Steam socket or sign-in implementation.
 import Foundation
+#if canImport(Combine)
 import Combine
 import CryptoKit
+#else
+import FoundationNetworking
+import CommonCrypto
+// The fixture exercises the model directly. No view subscribes on Linux.
+protocol ObservableObject: AnyObject {}
+@propertyWrapper struct Published<Value> { var wrappedValue: Value }
+enum SHA256 {
+    static func hash(data: Data) -> [UInt8] {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        data.withUnsafeBytes { _ = SHA256_digest($0.baseAddress, $0.count, &bytes) }
+        return bytes
+    }
+}
+#endif
 
 private let sandbox = URL(fileURLWithPath: CommandLine.arguments[2]).deletingLastPathComponent()
     .appendingPathComponent("demand-sandbox", isDirectory: true)
@@ -14,7 +29,16 @@ extension ScriptedSession {
     func resume() {}
     func logoff() { steamID = 0 }
 }
+enum SteamAccounts {
+    static var enabled = false
+    static var savedNames = [String]()
+}
 extension SteamSignIn {
+    static func switchAccount(to name: String) -> Bool {
+        guard SteamAccounts.enabled, SteamAccounts.savedNames.contains(name) else { return false }
+        accountName = name
+        return true
+    }
     static let didChange = Notification.Name("fake-account")
     static let isEnabled = true
     static var accountName: String? = "fixture-account-one"
@@ -42,6 +66,8 @@ func wineserver_is_running() -> Int32 { 0 }
 }
 @MainActor final class LibraryModel {
     static let shared = LibraryModel()
+    static var sessionsThisRun = 0
+    var restartNotice: String?
     var current: Int?
     func upsertSteam(_ game: DockGame, title: String) {}
 }
@@ -115,6 +141,30 @@ extension SteamDemandModel {
         func waitForQueue(_ model: SteamDemandModel) async {
             await model.active?.task.value
         }
+        // Synthetic account lists must remain isolated. Reading the saved
+        // owner's list must not invalidate the detached active-cache read.
+        SteamAccounts.enabled = true
+        SteamAccounts.savedNames = ["fixture-account-two"]
+        try seed(Date())
+        let savedGame = SteamOwnedGame(SteamAppInfo.parse(appID: 731, from: Data(vdf.utf8))!)
+        let savedKey = accountKey("fixture-account-two")!
+        let savedURL = accountCacheURL(savedKey)
+        try fm.createDirectory(at: savedURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let savedCache = Cache(version: 2, updated: Date(), account: savedKey, games: [game, savedGame])
+        try JSONEncoder().encode(savedCache).write(to: savedURL)
+        let multi = startup()
+        try await browse(multi)
+        require(multi.owned.map(\.id) == [730] && multi.otherGames.map(\.id) == [731] &&
+                multi.otherOwner(of: 731) == "fixture-account-two", "active and saved library lists merge once, active wins duplicates")
+        multi.cloudBusy.insert(730)
+        require(multi.useOwner(of: 731) != nil && SteamSignIn.accountName == "fixture-account-one",
+                "cloud work prevents an owner switch")
+        multi.clearCaches(preservingAccounts: true)
+        require(fm.fileExists(atPath: savedURL.path), "account switch keeps the offline owner cache")
+        multi.clearCaches()
+        require(!fm.fileExists(atPath: savedURL.path), "full sign-out removes offline owner caches")
+        SteamAccounts.enabled = false
+        SteamAccounts.savedNames = []
         let empty = startup()
         try await browse(empty)
         require(empty.owned.isEmpty && empty.playtime.isEmpty, "empty cache remains idle")
@@ -156,7 +206,16 @@ extension SteamDemandModel {
         N.account = 76561197960265728 + 4242
         N.slow = false
         N.pauseAfterFirst = true
+        let cacheRead = cold.initialCacheLoad
+        let delayedCache = Task { @MainActor in
+            await cacheRead?.value
+            try? await Task.sleep(nanoseconds: 60_000_000)
+        }
+        cold.initialCacheLoad = delayedCache
         cold.install(id)
+        try await Task.sleep(nanoseconds: 20_000_000)
+        require(cold.session.connects == 0 && cold.session.picsAppRequests.isEmpty,
+                "cold start waits for the initial cache before committing to an install selection")
         for _ in 0..<1000 where (cold.downloads[id]?.progress.doneBytes ?? 0) == 0 {
             try await Task.sleep(nanoseconds: 5_000_000)
         }

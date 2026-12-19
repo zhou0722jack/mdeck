@@ -35,6 +35,62 @@ enum SteamInstallPaths {
 }
 
 enum SteamInstallFiles {
+    /// This branch stages every unpublished chunk under downloading/<appID>.
+    /// common/ can contain a different title or user files, even without an ACF.
+    /// Publish a checked staging copy before the account switches its target.
+    static func copyPartial(appID: Int, from source: URL, to destination: URL) throws -> URL? {
+        let fm = FileManager.default
+        guard appID > 0, appID < Int(UInt32.max) else { throw CocoaError(.fileWriteInvalidFileName) }
+        let name = "downloading/\(appID)"
+        let input = try ExternalStoragePath.native(name, root: source)
+        let target = try ExternalStoragePath.native(name, root: destination)
+        guard input != target, !fm.fileExists(atPath: target.path) else { throw CocoaError(.fileWriteFileExists) }
+        guard fm.fileExists(atPath: input.path) else { return nil }
+        // A publication rollback contains original files. Only the source
+        // library's own recovery code can restore them safely.
+        let entries = try fm.contentsOfDirectory(atPath: input.path)
+        guard !entries.contains(where: { $0.hasPrefix("rollback-") || $0 == ".madeira-complete" }) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        let parent = target.deletingLastPathComponent()
+        try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+        let staging = parent.appendingPathComponent(".retarget-" + UUID().uuidString)
+        try fm.createDirectory(at: staging, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: staging) }
+        func regular(_ url: URL) throws -> Bool {
+            try fm.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType == .typeRegular
+        }
+        for item in entries {
+            try Task.checkCancellation()
+            let src = input.appendingPathComponent(item), dst = staging.appendingPathComponent(item)
+            if item.hasPrefix("depot_") && item.hasSuffix(".parts") {
+                guard try fm.attributesOfItem(atPath: src.path)[.type] as? FileAttributeType == .typeDirectory else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                try fm.createDirectory(at: dst, withIntermediateDirectories: false)
+                for file in try fm.contentsOfDirectory(atPath: src.path) {
+                    try Task.checkCancellation()
+                    let before = src.appendingPathComponent(file), after = dst.appendingPathComponent(file)
+                    guard UInt64(file) != nil, try regular(before) else { throw CocoaError(.fileReadCorruptFile) }
+                    try fm.copyItem(at: before, to: after)
+                    guard try regular(after), fm.contentsEqual(atPath: before.path, andPath: after.path) else {
+                        throw CocoaError(.fileWriteUnknown)
+                    }
+                }
+            } else if item.hasPrefix("depot_"), item.hasSuffix(".journal"), try regular(src) {
+                try fm.copyItem(at: src, to: dst)
+                guard fm.contentsEqual(atPath: src.path, andPath: dst.path) else { throw CocoaError(.fileWriteUnknown) }
+            } else {
+                // Unknown bookkeeping may belong to another installer.
+                throw CocoaError(.fileReadCorruptFile)
+            }
+        }
+        try Task.checkCancellation()
+        try fm.moveItem(at: staging, to: target)
+        return input
+    }
+
+
     /// The `buildid` the install record of an app states, or nil when there is
     /// no readable record.
     static func buildID(appID: Int, steamApps: URL) -> Int? {

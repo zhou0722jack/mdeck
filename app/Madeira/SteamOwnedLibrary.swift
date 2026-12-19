@@ -304,7 +304,9 @@ final class SteamOwnedLibrary: ObservableObject {
     static var cdnRotationEnabled: Bool { SteamSignIn.flag("MADEIRA_STEAM_CDN_ROTATE", default: true) }
 
     @Published private(set) var signedIn = false
-    @Published private(set) var owned: [SteamOwnedGame] = [] { didSet { ownedRevision &+= 1 } }
+    @Published private(set) var owned: [SteamOwnedGame] = [] { didSet { ownedRevision &+= 1; activeListRevision &+= 1 } }
+    private var activeListRevision = 0
+    private var initialCacheLoad: Task<Void, Never>?
     /// steam-multi-account (`env.MADEIRA_STEAM_MULTI_ACCOUNT = 1`): the games only the
     /// other saved accounts own, from their last cached lists. Empty when the switch is off.
     @Published private(set) var otherGames: [SteamOwnedGame] = [] { didSet { ownedRevision &+= 1 } }
@@ -456,7 +458,7 @@ final class SteamOwnedLibrary: ObservableObject {
             if now {
                 for id in Array(downloads.keys) { pause(id) }
                 session.logoff()
-                clearCaches()
+                clearCaches(preservingAccounts: SteamAccounts.enabled)
                 downloads = [:]
             }
             resumeAfterBackgroundIDs.removeAll()
@@ -534,9 +536,8 @@ final class SteamOwnedLibrary: ObservableObject {
     }
 
     func useOwner(of appID: Int) -> String? {
-        guard SteamAccounts.enabled, signedIn, !owned.isEmpty, !owned.contains(where: { $0.id == appID }),
+        guard SteamAccounts.enabled, signedIn, !owned.contains(where: { $0.id == appID }),
               let owner = otherOwners[appID] else { return nil }
-        guard !inSession, !sessionRunning, !gate.heldForDock else { return nil }
         guard !accountBusy else {
             return "Finish active transfers before switching Steam accounts."
         }
@@ -566,7 +567,7 @@ final class SteamOwnedLibrary: ObservableObject {
     private func loadCaches() {
         cachedAccount = Self.accountKey(SteamSignIn.accountName)
         guard let account = cachedAccount else { return }
-        let revision = accountRevision, version = ownedRevision
+        let revision = accountRevision, version = activeListRevision
         let saved = Self.accountCacheURL(account)
         let library = SteamAccounts.enabled && FileManager.default.fileExists(atPath: saved.path) ? saved : Self.cacheURL
         let times = Self.playtimeURL
@@ -587,9 +588,9 @@ final class SteamOwnedLibrary: ObservableObject {
             }
             return (result, [:])
         }
-        Task {
+        initialCacheLoad = Task {
             let (cache, entries) = await read.value
-            guard revision == accountRevision, account == cachedAccount, version == ownedRevision else { return }
+            guard revision == accountRevision, account == cachedAccount, version == activeListRevision else { return }
             if let cache { owned = cache.games; libraryUpdated = cache.updated }
             reloadOtherAccounts()
             if playtime.isEmpty { playtime = entries }
@@ -598,7 +599,9 @@ final class SteamOwnedLibrary: ObservableObject {
         }
     }
 
-    private func clearCaches() {
+    private func clearCaches(preservingAccounts: Bool = false) {
+        initialCacheLoad?.cancel()
+        initialCacheLoad = nil
         cancelCloudWork?()
         candidates.removeAll()
         cachedAccount = nil
@@ -613,8 +616,11 @@ final class SteamOwnedLibrary: ObservableObject {
         try? FileManager.default.removeItem(at: Self.cacheURL)
         try? FileManager.default.removeItem(at: Self.playtimeURL)
         try? FileManager.default.removeItem(at: Self.freeAppsURL)
-        // steam-multi-account: no account is signed in, so no account's list is kept.
-        try? FileManager.default.removeItem(at: Self.supportFolder.appendingPathComponent("steam-accounts", isDirectory: true))
+        // A switch invalidates the previous account's live state, but its
+        // offline list is still needed. reloadOtherAccounts prunes removed owners.
+        if !preservingAccounts {
+            try? FileManager.default.removeItem(at: Self.supportFolder.appendingPathComponent("steam-accounts", isDirectory: true))
+        }
     }
 
     // MARK: Library
@@ -631,6 +637,7 @@ final class SteamOwnedLibrary: ObservableObject {
         do {
             SteamLog.event("[steam-demand] network=library-refresh")
             var apps = try await fetcher.fetchOwnedApps()
+            guard accountRevision == requestRevision, signedIn, !inSession else { return }
             // Free games granted as an app with no package are not in the license list.
             let known = Set(apps.map(\.appID))
             let extra = freeApps().filter { !known.contains($0) }
@@ -687,11 +694,20 @@ final class SteamOwnedLibrary: ObservableObject {
         }
         guard Self.enabled, signedIn else { return L("Sign in to Steam first.") }
         guard !inSession else { return L("Quit the game that is running, then try again.") }
-        if let game = game(Int(appID)) {
+        if let game = owned.first(where: { $0.id == Int(appID) }) {
             return String(format: L("%@ is already in your Steam library."), game.name)
         }
+        let revision = accountRevision
+        let owner = Self.accountKey(SteamSignIn.accountName)
+        func current() -> Bool {
+            !Task.isCancelled && signedIn && !inSession && owner != nil &&
+                revision == accountRevision && Self.accountKey(SteamSignIn.accountName) == owner
+        }
+        let interrupted = L("The active Steam account or session changed. Try again.")
+        guard current() else { return interrupted }
         do {
             let answer = try await fetcher.requestFreeLicense(appID: appID)
+            guard current() else { return interrupted }
             guard answer.eresult == 1, !(answer.grantedApps.isEmpty && answer.grantedPackages.isEmpty) else {
                 return L("Steam did not add this game. It may not be free, or it may not be available in your region.")
             }
@@ -703,8 +719,10 @@ final class SteamOwnedLibrary: ObservableObject {
                 var waited = 0
                 while refreshing && waited < 40 { try? await Task.sleep(nanoseconds: 250_000_000); waited += 1 }
                 if attempt > 1 { try? await Task.sleep(nanoseconds: 1_500_000_000) }
+                guard current() else { return interrupted }
                 await refreshLibrary(interactive: false)
-                if let game = game(Int(appID)) {
+                guard current() else { return interrupted }
+                if let game = owned.first(where: { $0.id == Int(appID) }) {
                     SteamLog.event("[steam-free] added app=\(appID) reads=\(attempt)")
                     return String(format: L("%@ was added to your Steam library."), game.name)
                 }
@@ -712,6 +730,7 @@ final class SteamOwnedLibrary: ObservableObject {
             }
             // Still not there: say why when Steam's app info tells (no Windows download).
             if let info = try? await fetcher.fetchAppInfo(appID: appID) {
+                guard current() else { return interrupted }
                 SteamLog.event("[steam-free] app=\(appID) type=\(info.type) windows=\(info.supportsWindows ? 1 : 0) installable=\(info.installableOnWindows ? 1 : 0)")
                 if !info.installableOnWindows {
                     return String(format: L("Steam added %@ to your account, but it has no Windows download Madeira can install."), info.name)
@@ -720,6 +739,7 @@ final class SteamOwnedLibrary: ObservableObject {
             }
             return L("Steam added the game to your account. Pull down on the Library to show it.")
         } catch {
+            guard current() else { return interrupted }
             handleSessionError(error, context: "free", report: false)
             return SteamSignIn.message(error)
         }
@@ -1072,7 +1092,7 @@ final class SteamOwnedLibrary: ObservableObject {
     }
     @Published private(set) var deleting: Set<Int> = []
     var hasStorageWork: Bool {
-        hasActiveDownload || !cloudBusy.isEmpty || !deleting.isEmpty || cloud.values.contains { $0.phase == .checking }
+        hasActiveDownload || !cloudBusy.isEmpty || !deleting.isEmpty || !retargeting.isEmpty || cloud.values.contains { $0.phase == .checking }
     }
 
     /// `env.MADEIRA_MOVE_IGNORE_STALE_CLOUD = 0`: moving a game (and removing a
@@ -1105,7 +1125,7 @@ final class SteamOwnedLibrary: ObservableObject {
         func relevant(_ id: Int) -> Bool { !(relaxed && scoped) || id == appID }
         var result = StorageBlockers()
         result.download = hasActiveDownload
-        result.deleting = deleting.sorted()
+        result.deleting = deleting.union(retargeting).sorted()
         // A running transfer (cloudBusy) always counts for the game it belongs to.
         result.cloudBusy = cloudBusy.filter(relevant).sorted()
         result.checking = cloud.keys.filter { id in
@@ -1133,7 +1153,7 @@ final class SteamOwnedLibrary: ObservableObject {
     @discardableResult
     func checkCloud(_ appID: Int) async -> SteamCloudPlan? {
         guard Self.cloudEnabled, signedIn, !cloudBlocked else { return nil }
-        guard !deleting.contains(appID), GameMover.shared.moving == nil else { return nil }
+        guard !deleting.contains(appID), !retargeting.contains(appID), GameMover.shared.moving == nil else { return nil }
         var state = cloud[appID] ?? SteamCloudState()
         let current = cloudLifetime()
         state.phase = .checking
@@ -1207,7 +1227,7 @@ final class SteamOwnedLibrary: ObservableObject {
     /// device's (which are backed up first), or the device's replace the cloud's.
     func resolveCloud(_ appID: Int, useCloud: Bool) async {
         guard Self.cloudEnabled, !cloudBusy.contains(appID), let state = cloud[appID], state.phase == .ready, !state.conflicts.isEmpty else { return }
-        guard !deleting.contains(appID), GameMover.shared.moving == nil else { return }
+        guard !deleting.contains(appID), !retargeting.contains(appID), GameMover.shared.moving == nil else { return }
         let current = cloudLifetime()
         cloudBusy.insert(appID)
         defer { cloudBusy.remove(appID) }
@@ -1872,7 +1892,7 @@ final class SteamOwnedLibrary: ObservableObject {
     /// (or the default from Settings › External drives).
     func install(_ appID: Int, library: String? = nil, latest: Bool = false) {
         guard Self.enabled, MadeiraDock.validAppID(appID) else { return }
-        guard !deleting.contains(appID), GameMover.shared.moving == nil else { error = "Wait for the file operation to finish."; return }
+        guard !deleting.contains(appID), !retargeting.contains(appID), GameMover.shared.moving == nil else { error = "Wait for the file operation to finish."; return }
         guard signedIn else { error = L("Sign in to Steam to download games."); return }
         if let active, active.id == appID {
             if active.task.isCancelled { restartAfterPause = appID }
@@ -1908,18 +1928,8 @@ final class SteamOwnedLibrary: ObservableObject {
     }
     private static var restartHintShown = false
 
-    /// (install-on-retarget, Nov 22 2026) A download that has not finished moves to another library
-    /// (the install sheet's Install on). Cameron's Fallout 4 was aimed at a drive that was unplugged:
-    /// every Try Again failed with "<drive> is not connected", and install(library:) keeps the earlier
-    /// target first (ExternalInstallTarget.select), so the sheet could not change it.
-    /// - The old place is reachable: the game's folder (steamapps/common/<folder>) moves first, and its
-    ///   journal (steamapps/downloading/<id>) only after the folder moved in full (or there was none):
-    ///   the journal marks chunks as done without checking them, so a journal without its files would
-    ///   finish with empty files. Without the journal, files already there are checked by SHA-1.
-    ///   If either already exists at the new place, nothing is moved and the download starts over there.
-    /// - The old place is an unplugged drive: nothing can be moved; the download starts over on the
-    ///   new place, and the parts stay on that drive.
-    /// Then the download starts again. env.MADEIRA_INSTALL_ON_RETARGET = 0: no retarget (as in 0.2.84).
+    /// Retarget an unfinished install. Local builds keep data in the staged
+    /// depot files, never in the journal entries or the installed common folder.
     static var retargetEnabled: Bool { enabled && SteamSignIn.flag("MADEIRA_INSTALL_ON_RETARGET", default: true) }
     /// Games whose parts are being moved by retarget: Install, Cancel and Uninstall wait for it.
     @Published private(set) var retargeting: Set<Int> = []
@@ -1930,58 +1940,44 @@ final class SteamOwnedLibrary: ObservableObject {
         if refusedForRecord(appID) { return }
         let old = self.library(for: appID)
         guard library != old || targets[appID] == nil, SteamInstallPaths.isManaged(library: library) else { return }
-        if inSession { error = "Close the game first."; return }
+        if inSession || sessionRunning { error = "Close the game first."; return }
         guard active?.id != appID, !queue.contains(appID), !deleting.contains(appID), !retargeting.contains(appID),
               GameMover.shared.moving == nil else { error = "Pause the download and wait for the file operation to finish."; return }
         guard !SteamGamesModel.shared.games.contains(where: { $0.id == appID }) else { return }   // installed: Move, not this
-        let folder = game(appID)?.folderName
+        guard !cloudBusy.contains(appID), cloud[appID]?.phase != .checking else {
+            error = L("Wait for downloads and cloud operations to finish.")
+            return
+        }
         resumeAfterSession.remove(appID)
-        setTarget(appID, library)
         guard connected, library != old else {
-            SteamLog.event("[install-on] app=\(appID) retarget old=\(connected ? "same" : "unreachable") parts-moved=0")
+            setTarget(appID, library)
             install(appID)
             return
         }
+        let revision = accountRevision
         retargeting.insert(appID)
         Task { @MainActor in
-            let moved = await Task.detached(priority: .utility) { () -> String in
-                let fm = FileManager.default
-                // Each path through nativeURL (its per-part checks), as GameMover does.
-                func url(_ base: String, _ part: String) -> URL? { try? ExternalDrives.nativeURL(base + "/" + part, write: true) }
-                let journal = "downloading/\(appID)"
-                let common = folder.map { "common/" + $0 }
-                guard let jFrom = url(old, journal), let jTo = url(library, journal) else { return "unreadable" }
-                let cFrom = common.flatMap { url(old, $0) }, cTo = common.flatMap { url(library, $0) }
-                if fm.fileExists(atPath: jTo.path) || (cTo.map { fm.fileExists(atPath: $0.path) } ?? false) { return "target-exists" }
-                var folderMoved = false
-                if let cFrom, let cTo, fm.fileExists(atPath: cFrom.path) {
-                    do {
-                        try fm.createDirectory(at: cTo.deletingLastPathComponent(), withIntermediateDirectories: true)
-                        try fm.moveItem(at: cFrom, to: cTo)
-                        folderMoved = true
-                    } catch {
-                        // Files already copied are kept as a head start (no journal: checked by SHA-1).
-                        return "files-failed"
-                    }
+            defer { retargeting.remove(appID) }
+            do {
+                let source = try ExternalDrives.nativeURL(old, write: true)
+                let destination = try ExternalDrives.nativeURL(library, write: true)
+                let partial = try await Task.detached(priority: .utility) {
+                    try SteamInstallFiles.copyPartial(appID: appID, from: source, to: destination)
+                }.value
+                guard revision == accountRevision, destination == (try? ExternalDrives.nativeURL(library, write: true)),
+                      !inSession, !sessionRunning, self.library(for: appID) == old else {
+                    throw CocoaError(.fileWriteUnknown)
                 }
-                // The journal only goes with its files: no folder moved (none found under this name, or
-                // unreadable) leaves it behind, and the download starts over at the new place.
-                guard folderMoved else { return "none" }
-                guard fm.fileExists(atPath: jFrom.path) else { return "files" }
-                do {
-                    try fm.createDirectory(at: jTo.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    try fm.moveItem(at: jFrom, to: jTo)
-                    return "files+journal"
-                } catch {
-                    try? fm.removeItem(at: jTo)   // never a part-copied journal
-                    return "files"
+                setTarget(appID, library)
+                if let partial, (try? ExternalDrives.nativeURL(old, write: true)) == source {
+                    await Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: partial) }.value
                 }
-            }.value
-            retargeting.remove(appID)
-            SteamLog.event("[install-on] app=\(appID) retarget old=reachable moved=\(moved)")
-            // Cancelled meanwhile (its target was cleared): stay cancelled.
-            guard targets[appID] == library else { return }
-            install(appID)
+                retargeting.remove(appID)
+                guard revision == accountRevision, targets[appID] == library else { return }
+                install(appID)
+            } catch {
+                self.error = "无法迁移下载进度，原文件已保留。" + error.localizedDescription
+            }
         }
     }
 
@@ -2048,7 +2044,7 @@ final class SteamOwnedLibrary: ObservableObject {
               !DeckSteamLaunchPreparation.shared.presented else {
             return refuse(L("End the Windows session before deleting a game."))
         }
-        guard !deleting.contains(game.id), !cloudBusy.contains(game.id), cloud[game.id]?.phase != .checking,
+        guard !deleting.contains(game.id), !retargeting.contains(game.id), !cloudBusy.contains(game.id), cloud[game.id]?.phase != .checking,
               GameMover.shared.moving == nil else { return refuse(L("Wait for the file operation to finish.")) }
         let running = active?.id == game.id ? active?.task : nil
         pause(game.id)
@@ -2088,7 +2084,7 @@ final class SteamOwnedLibrary: ObservableObject {
 
     /// A delete, a cloud sync or a cloud check of this game is running (the batch uninstall waits for it).
     func storageBusy(_ appID: Int) -> Bool {
-        deleting.contains(appID) || cloudBusy.contains(appID) || cloud[appID]?.phase == .checking
+        deleting.contains(appID) || retargeting.contains(appID) || cloudBusy.contains(appID) || cloud[appID]?.phase == .checking
     }
 
     private func pump() {
@@ -2118,6 +2114,11 @@ final class SteamOwnedLibrary: ObservableObject {
             pump()
         }
         do {
+            // A cold install can race the detached cache read. Capture the
+            // selection only after its account's advertised build has settled.
+            await initialCacheLoad?.value
+            try Task.checkCancellation()
+            guard revision == accountRevision, signedIn, !inSession else { throw CancellationError() }
             // The chosen drive is unplugged: fail rather than fill this device.
             let library = library(for: appID)
             if targets[appID] == nil, let missing = ExternalDrives.steamInstallMissing {

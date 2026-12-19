@@ -86310,6 +86310,28 @@
           }
         }
       }
+    },
+    "The active Steam account or session changed. Try again.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前 Steam 账户或会话已更改，请重试。"
+          }
+        }
+      }
+    },
+    "Retarget an unfinished install. Local builds keep data in the staged depot files, never in the journal entries or the installed common folder.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "变更未完成的 Steam 下载位置。仅迁移暂存的分块和日志，保留原安装目录中的文件。续传时重新校验分块。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

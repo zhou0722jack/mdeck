@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Madeira Converter Exception: see LICENSE-EXCEPTION.md
-"""Exercise production chunk retries, host health and POSIX writes on macOS.
+"""Exercise production chunk retries, host health and POSIX writes on macOS and Linux.
 Network/decryption are deterministic fixtures; real file errors must not retry
 content downloads. No Steam account, CDN requests or installed game is used.
 """
@@ -30,13 +30,40 @@ health = block('final class ContentHostHealth:')
 plan = block('struct DepotPlan:')
 fixture = r'''
 import Foundation
+#if os(Linux)
+import Glibc
+#else
 import Darwin
+import CryptoKit
+#endif
 
-enum SteamError: Error { case chunkDownloadFailed(String), chunkDecodeFailed(String), checksumMismatch }
+enum SteamError: Error { case contentHTTP(Int), chunkDownloadFailed(String), chunkDecodeFailed(String), checksumMismatch }
+enum RegionalRouteError: Error { case proxyBlocked, redirectBlocked, invalidURL }
+struct MainlandPool: Sendable {}
+struct MainlandGrants: Sendable {}
+struct SteamPeerChunkSource {
+    let failures = 0
+    func serves(_ id: UInt32) -> Bool { false }
+    func recordFailure() -> Bool { fatalError("no LAN transfer expected") }
+}
+struct CDNEndpoint { static func server(_ host: String) -> String { host } }
+struct RegionalChunkTransport {
+    static let shared = Self()
+    func fetch(origin: String, depot: UInt32, chunk: DepotManifest.ChunkEntry) async throws -> (Data, CDNEndpoint) {
+        fatalError("no regional transfer expected")
+    }
+}
+struct SteamCDNLog {
+    static let now = 0
+    static func ms(_ time: Int) -> Int { 0 }
+    func inFlight(_ n: Int) {}
+    func failure(_ text: String) {}
+    func written(_ endpoint: CDNEndpoint, bytes: Int, elapsedMS: Int) {}
+}
 enum SteamLog { static func trace(_ text: String) {}; static func event(_ text: String) {} }
 struct DepotManifest {
     struct ChunkEntry {
-        var shaHex = "fixture"; var crc: UInt32 = 0
+        var compressedSize: UInt32 = 16; var sha = Data([13, 180, 190, 211, 203, 30, 240, 85, 60, 150, 142, 35, 60, 57, 242, 251, 168, 70, 186, 75]); var shaHex = "fixture"; var crc: UInt32 = 0
         var uncompressedSize: UInt32 = 16; var offset: UInt64 = 7
     }
 }
@@ -50,21 +77,33 @@ enum ContentDecryptor {
 fixture += health + '\nenum Harness {\n' + plan + '\n' + helpers + r'''
     static var mode = "ok", downloads = 0
     static let payload = Data(repeating: 0x73, count: 16)
-    private static func download(_ url: String) async throws -> Data {
+    private static func sha1(_ data: Data) -> Data {
+        #if os(Linux)
+        var bytes = [UInt8](repeating: 0, count: 20)
+        data.withUnsafeBytes { _ = SHA1($0.baseAddress, $0.count, &bytes) }
+        return Data(bytes)
+        #else
+        return Data(Insecure.SHA1.hash(data: data))
+        #endif
+    }
+    private static func mainlandChunk(_ chunk: DepotManifest.ChunkEntry, plan: DepotPlan, pool: MainlandPool, log: SteamCDNLog, path: String) async throws { fatalError("no mainland route") }
+    private static func fetchChunkFromPeer(_ chunk: DepotManifest.ChunkEntry, plan: DepotPlan, peer: SteamPeerChunkSource, path: String) async throws { fatalError("no peer") }
+    private static func download(_ url: String) async throws -> (Data, CDNEndpoint) {
         downloads += 1
         if mode == "cancel" { throw CancellationError() }
         if mode == "network-exhausted" { throw URLError(.timedOut) }
         if downloads == 1 {
             if mode == "network" { throw URLError(.timedOut) }
-            if mode == "size" { return Data([1]) }
-            if mode == "decode" { return Data([0xff]) }
+            if mode == "checksum" { return (Data(repeating: 0, count: 16), CDNEndpoint()) }
+            if mode == "size" { return (Data([1]), CDNEndpoint()) }
+            if mode == "decode" { return (Data([0xff]), CDNEndpoint()) }
         }
-        return payload
+        return (payload, CDNEndpoint())
     }
     static func fetch(_ path: String, _ health: ContentHostHealth) async throws {
         let plan = DepotPlan(depotID: 1, manifestGID: 1, key: Data(), manifest: DepotManifest(),
-                             hosts: ["https://a", "https://b"], auth: [:], declaredSize: 16, health: health)
-        try await fetchChunk(DepotManifest.ChunkEntry(), plan: plan, path: path, attempts: 3, seed: 0)
+                             hosts: ["https://a", "https://b"], auth: [:], declaredSize: 16, health: health, installURL: URL(fileURLWithPath: path).deletingLastPathComponent())
+        try await fetchChunk(DepotManifest.ChunkEntry(), plan: plan, log: SteamCDNLog(), path: path, attempts: 3, seed: 0)
     }
 }
 @main struct Main {
@@ -88,7 +127,7 @@ fixture += health + '\nenum Harness {\n' + plan + '\n' + helpers + r'''
                         (fifo.path, "Cannot write a game file (errno \(ESPIPE)).")]
         for (path, expectedError) in badPaths {
             Harness.mode = "ok"; Harness.downloads = 0
-            let health = ContentHostHealth()
+            let health = ContentHostHealth(rotates: false)
             var errorText = ""
             do { try await Harness.fetch(path, health) }
             catch SteamError.chunkDownloadFailed(let text) { errorText = text }
@@ -98,10 +137,10 @@ fixture += health + '\nenum Harness {\n' + plan + '\n' + helpers + r'''
                   "local file failure does not demote a healthy CDN")
         }
         let file = tmp.appendingPathComponent("game.dat")
-        for mode in ["ok", "network", "size", "decode", "cancel"] {
+        for mode in ["ok", "network", "size", "checksum", "decode", "cancel"] {
             try Data(repeating: 0, count: 32).write(to: file)
             Harness.mode = mode; Harness.downloads = 0
-            let health = ContentHostHealth()
+            let health = ContentHostHealth(rotates: false)
             var cancelled = false
             do { try await Harness.fetch(file.path, health) }
             catch is CancellationError { cancelled = true }
@@ -134,6 +173,11 @@ with tempfile.TemporaryDirectory(prefix='madeira-depot-io-') as directory:
     src = Path(directory) / 'main.swift'
     exe = Path(directory) / 'test'
     src.write_text(fixture)
+    libs = []
+    if os.uname().sysname == 'Linux':
+        header = Path(directory) / 'hash.h'
+        header.write_text('#include <openssl/sha.h>\n')
+        libs = ['-import-objc-header', str(header), '-lcrypto']
     subprocess.run([os.environ.get('SWIFTC', 'swiftc'), '-swift-version', '5', '-parse-as-library', '-sanitize=address',
-                    str(src), '-o', str(exe)], check=True)
+                    *libs, str(src), '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True, timeout=30)

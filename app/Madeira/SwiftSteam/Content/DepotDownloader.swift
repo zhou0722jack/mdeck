@@ -1566,7 +1566,7 @@ final class DepotDownloader {
         if !direct, url.scheme == "https", url.path.contains("/chunk/"), DualNetworkDownload.enabled {
             do {
                 let data = try await DualNetworkDownload.fetch(url)
-                return (data, CDNEndpoint(origin: "dual", host: CDNEndpoint.safeHost(url.host), scheme: "https", transport: "dual", remote: "hidden"))
+                return (data, CDNEndpoint(dualNetworkURL: url))
             } catch { try Task.checkCancellation() }
         }
         let metrics = CDNRequestMetrics()

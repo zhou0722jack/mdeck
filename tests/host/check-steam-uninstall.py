@@ -4,6 +4,7 @@
 """Exercise the production uninstall coordinator with synthetic tasks and storage failures."""
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -22,6 +23,8 @@ def block(text, header):
 
 
 method = block(source, '    func uninstall(_ game: DockGame,')
+assert '_ = beginUninstall(game, onRemoved: onRemoved)' in method
+method += '\n' + block(source, '    func beginUninstall(_ game: DockGame,')
 assert '@Published private(set) var deleting: Set<Int>' in source
 catalog = (APP / 'DeckSteamCatalog.swift').read_text()
 assert '.confirmationDialog("Delete game?"' in catalog
@@ -74,6 +77,8 @@ struct Cloud { enum Phase { case checking, done }; var phase: Phase }
 @MainActor final class SteamOwnedLibrary {
     var inSession = false
     var deleting: Set<Int> = []
+    var retargeting: Set<Int> = []
+    var lastUninstallError: String?
     var cloudBusy: Set<Int> = []
     var cloud: [Int: Cloud] = [:]
     var active: (id: Int, task: Task<Void, Never>)?
@@ -102,7 +107,7 @@ checks = r'''
     @MainActor static func main() async {
         let game = DockGame()
         // These guards must run before pausing downloads or scheduling file work.
-        for gate in 0..<9 {
+        for gate in 0..<10 {
             let library = SteamOwnedLibrary()
             var selected = game
             if gate == 0 { selected.library = "unmanaged" }
@@ -114,6 +119,7 @@ checks = r'''
             if gate == 6 { library.cloudBusy.insert(game.id) }
             if gate == 7 { library.cloud[game.id] = Cloud(phase: .checking) }
             if gate == 8 { GameMover.shared.moving = game.id }
+            if gate == 9 { library.retargeting.insert(game.id) }
             var callback = false
             library.uninstall(selected) { callback = true }
             precondition(library.error != nil && library.pauses == 0 && !callback)
@@ -163,6 +169,18 @@ checks = r'''
         precondition(SteamInstallFiles.calls == 2 && callbacks == 1 && raced.error != nil)
         precondition(raced.downloads[game.id] != nil && raced.targets[game.id] != nil)
         print("PASS: Windows session starting while a download stops prevents file deletion")
+        LibraryModel.shared.current = nil
+        let batch = SteamOwnedLibrary()
+        SteamInstallFiles.fails = true
+        let failedTask = batch.beginUninstall(game, report: false)!
+        let success = await failedTask.value
+        precondition(!success && batch.lastUninstallError != nil && batch.error == nil)
+        precondition(batch.targets[game.id] != nil && batch.downloads[game.id] != nil)
+        SteamInstallFiles.fails = false
+        let retry = await batch.beginUninstall(game, report: false)!.value
+        precondition(retry && batch.lastUninstallError == nil && batch.deleting.isEmpty)
+        precondition(batch.targets.isEmpty && batch.downloads.isEmpty)
+        print("PASS: batch removal reports the actual async result and preserves progress on failure")
     }
 }
 '''
@@ -170,6 +188,7 @@ with tempfile.TemporaryDirectory(prefix='mdeck-uninstall-') as tmp:
     folder = Path(tmp)
     harness, binary = folder / 'Uninstall.swift', folder / 'check'
     harness.write_text(stubs + method + checks)
-    subprocess.run(['xcrun', 'swiftc', '-parse-as-library', str(harness), '-o', str(binary)], check=True)
+    compiler = ['xcrun', 'swiftc'] if sys.platform == 'darwin' else ['swiftc']
+    subprocess.run([*compiler, '-parse-as-library', str(harness), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
 print('PASS: production uninstall coordination and catalog/settings/launch wiring; no real game data touched')

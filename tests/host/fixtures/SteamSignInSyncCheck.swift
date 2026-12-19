@@ -271,8 +271,17 @@ extension SteamClientSignInSync {
         current.testDispose()
         print("PASS: changing Windows accounts invalidates an older validation response; only the newly selected account imports")
 
+        try account()
+        try await manualChecks(root: root, autoLogin: autoLogin, candidate: candidate, refresh: refresh, key: key, fresh: fresh)
+        await staleResponse()
+    }
+}
+
+extension Checks {
+    @MainActor static func manualChecks(root: URL, autoLogin: String, candidate: SteamClientSignInRules.Candidate,
+                                        refresh: String, key: String, fresh: () -> SteamClientSignInSync) async throws {
         // The manual button must never turn account metadata into a sign-in.
-        current = fresh(); try account()
+        var current = fresh()
         current.rereadInstalledSignIn(); await settle()
         precondition(current.rereadNotice != nil && CMVerifierFixture.calls == 0 && SteamSignIn.saved == nil)
         let executable = root.appendingPathComponent(SteamClient.clientDirectory + "/Steam.exe")
@@ -354,6 +363,11 @@ extension SteamClientSignInSync {
         current.testDispose(); SteamClient.clientDirectory = "Program Files/Steam Client"
         print("PASS: ambiguous account metadata and disabled sync never authorize an import")
 
+    }
+}
+
+extension Checks {
+    @MainActor static func staleResponse() async {
         let library = AccountLibraryCheck()
         SteamSignIn.saved = ("old_fixture", "", "")
         let loading = Task { await library.refreshLibrary(interactive: false) }
