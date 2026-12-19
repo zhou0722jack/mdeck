@@ -57,6 +57,9 @@ void winios_cancel_text(void);
  * dispatch inside. */
 void winios_set_compositor_frame(double x, double y, double w, double h);
 void winios_set_desktop_rect(double x, double y, double w, double h, int set);
+/* TV / AirPlay (ExternalDisplay), main thread: put the compositor on the TV's
+ * view (external = 1) or back on the phone window (external = 0). */
+void winios_compositor_set_host(void *view, int external);
 /* Scaling filter override for compositor GDI and Metal layers:
  * -1 = default (linear Metal, nearest GDI), 0 = linear, 1 = nearest. */
 void winios_set_layer_filter(int mode);
@@ -90,6 +93,8 @@ int winios_compositor_set_hidden(int hidden);
  * presents from (IOSDisplayShim) is never drawn as a GDI window; a Wine
  * session start clears the overlay. */
 void winios_note_game_metal_hwnd(void *hwnd);
+/* cover-window: the OpenGL presenter took the game layer (WiniosGL.m). */
+void winios_note_game_picture(void);
 void winios_session_reset(void);
 /* Session worker, after effective env config is applied. Independent of the
  * first-frame census; 0 also cancels its timer and invalidates queued samples. */
@@ -146,6 +151,7 @@ void winios_window_census_enable(int on);
 /* diagnostics bits: 1 legacy session logs, 2 bounded crash history. */
 void winios_cs2_begin(int enabled, int diagnostics);
 void winios_look_session(int enabled);
+void winios_look_reader(int motion);
 unsigned winios_look_poll(int allowed, int automatic, int gc);
 void winios_look_choice(int mode);
 /* source is used only for aggregate counters. 0 finger, 1 GCMouse, 2 UIKit pointer. */

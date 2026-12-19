@@ -10,7 +10,7 @@ enum look_suppression { LOOK_AUTO, LOOK_RELEASED, LOOK_ESC };
 struct cs2_look {
     uint64_t ticket;
     unsigned hwnd, pid, tid;
-    int cx, cy, hidden, pinned, raw, centered, suppress, manual;
+    int cx, cy, hidden, pinned, raw, centered, suppress, manual, reader;
     double sample, hiddenSince, lastCenter, lastRaw, nextReader;
 };
 
@@ -83,5 +83,6 @@ static inline const char *look_reason(const struct cs2_look *s, double now, int 
     if (s->pinned) { *capture = 1; return "center-clip"; }
     if (s->centered && now - s->lastCenter <= .35) { *capture = 1; return "recenter"; }
     if (s->raw && now - s->lastRaw <= .75) { *capture = 1; return s->raw == 2 ? "raw-clip" : "raw-capture"; }
+    if (s->reader) { *capture = 1; return "reader-motion"; }
     return "hidden-only";
 }

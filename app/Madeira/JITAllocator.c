@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <mach-o/dyld.h>
+#include <crt_externs.h>
 #include <os/log.h>
 #include <os/proc.h>
 
@@ -766,6 +767,109 @@ int64_t jit_test_execute_strategy2(void) {
 }
 
 /* ============================================================================
+ * [pool-addr-probe] R-J2 (Dec 2): test-only, default off
+ * (madeira.cfg pool-addr-probe = 1 or 2), log-only probe using its own 1 MB
+ * regions without touching the production pool. */
+#include <setjmp.h>
+static sigjmp_buf g_pap_jmp;
+static volatile sig_atomic_t g_pap_armed;
+static void pap_fault(int sig) { if (g_pap_armed) siglongjmp(g_pap_jmp, sig); }
+static void pap_log(const char *fmt, ...) {
+    char buf[512];
+    va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof(buf), fmt, ap); va_end(ap);
+    jit_log("[pool-addr-probe] %s", buf);
+    const char *home = getenv("HOME");
+    if (!home) return;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/Documents/pool-addr-probe.log", home);
+    FILE *f = fopen(path, "a");
+    if (!f) return;
+    fprintf(f, "%s\n", buf); fflush(f); fsync(fileno(f)); fclose(f);
+}
+static int64_t pap_run(const char *what, void *addr) {
+    struct sigaction sa, o1, o2, o3;
+    memset(&sa, 0, sizeof(sa)); sa.sa_handler = pap_fault; sa.sa_flags = SA_NODEFER;
+    sigaction(SIGSEGV, &sa, &o1); sigaction(SIGBUS, &sa, &o2); sigaction(SIGILL, &sa, &o3);
+    pap_log("RUN %s at %p ...", what, addr);
+    int64_t r;
+    int sig = sigsetjmp(g_pap_jmp, 1);
+    if (sig == 0) {
+        g_pap_armed = 1;
+        r = ((int64_t (*)(void))addr)();
+        g_pap_armed = 0;
+    } else { g_pap_armed = 0; r = -1000 - sig; }
+    sigaction(SIGSEGV, &o1, NULL); sigaction(SIGBUS, &o2, NULL); sigaction(SIGILL, &o3, NULL);
+    pap_log("RESULT %s: %lld (%s)", what, (long long)r,
+            r == 42 ? "EXECUTED OK" : (r <= -1000 ? "FAULTED, signal=-(r+1000)" : "wrong value"));
+    return r;
+}
+static void pap_put_code(void *rw) {
+    static const uint32_t code[] = { 0xD2800540 /* mov x0,#42 */, 0xD65F03C0 /* ret */ };
+    memcpy((char *)rw + 0x200, code, sizeof(code));
+}
+void madeira_pool_addr_probe(int mode) {
+    const vm_size_t size = 1 << 20;
+    mach_port_t task = mach_task_self();
+    pap_log("=== begin mode %d, debugged=%d ===", mode, jit_check_debugged() ? 1 : 0);
+    if (!jit_check_debugged()) { pap_log("not debugged: stop"); return; }
+    if (mode == 1) {
+        vm_address_t p = 0;
+        kern_return_t kr = vm_allocate(task, &p, size, VM_FLAGS_ANYWHERE);
+        pap_log("vm_allocate plain RW kr=%d at 0x%lx", kr, (unsigned long)p);
+        if (kr != KERN_SUCCESS) return;
+        pap_log("prepare(P,size) ...");
+        void *r = jit26_prepare_region((void *)p, size);
+        pap_log("prepare returned %p (0 = refused; equal to P = accepted)", r);
+        pap_put_code((void *)p);
+        sys_icache_invalidate((char *)p + 0x200, 8);
+        kr = vm_protect(task, p, size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
+        pap_log("vm_protect RX kr=%d (%s)", kr, kr == KERN_SUCCESS ? "ok" : mach_error_string(kr));
+        if (kr != KERN_SUCCESS) {
+            kr = vm_protect(task, p, size, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
+            pap_log("vm_protect RWX kr=%d (%s)", kr, kr == KERN_SUCCESS ? "ok" : mach_error_string(kr));
+        }
+        pap_run("plain region", (char *)p + 0x200);
+        vm_deallocate(task, p, size);
+    } else if (mode == 2) {
+        pap_log("debugger allocates RX region X ...");
+        void *x = jit26_prepare_region(NULL, size);
+        pap_log("X = %p", x);
+        if (!x) return;
+        vm_address_t rw = 0; vm_prot_t cp = 0, mp = 0;
+        kern_return_t kr = vm_remap(task, &rw, size, 0, VM_FLAGS_ANYWHERE, task, (vm_address_t)x, FALSE, &cp, &mp, VM_INHERIT_NONE);
+        pap_log("RW alias kr=%d at 0x%lx cur=0x%x max=0x%x", kr, (unsigned long)rw, cp, mp);
+        if (kr != KERN_SUCCESS) return;
+        kr = vm_protect(task, rw, size, FALSE, VM_PROT_READ | VM_PROT_WRITE);
+        pap_log("RW alias protect kr=%d", kr);
+        pap_put_code((void *)rw);
+        sys_icache_invalidate((char *)x + 0x200, 8);
+        int64_t ctl = pap_run("control X (debugger address)", (char *)x + 0x200);
+        vm_address_t y = 0;
+        kr = vm_allocate(task, &y, size, VM_FLAGS_ANYWHERE);
+        pap_log("placeholder Y (our chosen address) kr=%d at 0x%lx", kr, (unsigned long)y);
+        if (kr != KERN_SUCCESS) return;
+        vm_address_t yy = y; cp = mp = 0;
+        kr = vm_remap(task, &yy, size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, task, (vm_address_t)x, FALSE, &cp, &mp, VM_INHERIT_NONE);
+        pap_log("remap X -> Y kr=%d at 0x%lx cur=0x%x max=0x%x", kr, (unsigned long)yy, cp, mp);
+        if (kr != KERN_SUCCESS || yy != y) return;
+        if (!(cp & VM_PROT_EXECUTE)) {
+            kr = vm_protect(task, y, size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
+            pap_log("Y protect RX kr=%d (%s)", kr, kr == KERN_SUCCESS ? "ok" : mach_error_string(kr));
+        }
+        sys_icache_invalidate((char *)y + 0x200, 8);
+        int64_t at_y = pap_run("Y (remapped, chosen address)", (char *)y + 0x200);
+        if (ctl == 42 && at_y == 42) {
+            kr = vm_deallocate(task, (vm_address_t)x, size);
+            pap_log("free X kr=%d (the debugger address is given back)", kr);
+            pap_run("Y after X freed", (char *)y + 0x200);
+        }
+        vm_deallocate(task, rw, size);
+        vm_deallocate(task, y, size);
+    }
+    pap_log("=== end ===");
+}
+
+/* ============================================================================
  * ml748 -- W^X A/B PROBE: does PROT_WRITE survive on FILE-BACKED image pages?
  *
  * Loading xtajit64.dll on the jailbroken research VM faults writing its .rdata
@@ -912,6 +1016,12 @@ unsigned long madeira_early_window_base, madeira_early_window_size;
 unsigned long madeira_early_pool_base, madeira_early_pool_size;
 unsigned long madeira_early_intruder_base, madeira_early_intruder_size;   /* ml1135 */
 unsigned madeira_early_intruder_tag, madeira_early_intruder_prot;
+unsigned long madeira_early_poolb_base, madeira_early_poolb_size;   /* [pool-b-hold] */
+unsigned madeira_early_poolb_state;   /* [pool-b-hold] 0 off, 1 held, 2 on but nothing held, 3 skipped */
+/* [win-occupants] up to 6 mappings inside [0x140000000,+480MB) seen at image load when the
+ * window claim failed. Log-only. */
+struct madeira_win_occ madeira_early_win_occ[6];
+int madeira_early_win_occ_n;
 
 /* Read-only views of the above, for callers that cannot take a mutable global.
  * The values are written once by the constructor below, before main runs, and
@@ -1078,6 +1188,18 @@ __attribute__((constructor(101), used)) static void madeira_early_va_claim(void)
     if (vm_allocate(mach_task_self(), &a, winsz, VM_FLAGS_FIXED) == KERN_SUCCESS && a == win) {
         vm_protect(mach_task_self(), a, winsz, 0, VM_PROT_NONE);
         madeira_early_window_base = win; madeira_early_window_size = winsz;
+    } else {
+        /* [win-occupants] record what already sits in the window (read-only, no allocation). */
+        vm_address_t ra = win;
+        while (madeira_early_win_occ_n < 6) {
+            vm_size_t rs = 0; natural_t depth = 0;
+            vm_region_submap_info_data_64_t info; mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
+            if (vm_region_recurse_64(mach_task_self(), &ra, &rs, &depth, (vm_region_recurse_info_t)&info, &cnt) != KERN_SUCCESS) break;
+            if (ra >= win + (480ul << 20)) break;
+            struct madeira_win_occ *o = &madeira_early_win_occ[madeira_early_win_occ_n++];
+            o->base = ra; o->size = rs; o->tag = info.user_tag; o->prot = (unsigned)info.protection;
+            ra += rs;
+        }
     }
     /* Largest no-overwrite run starting at the window's end, 16MB granularity. */
     for (sz = 1024ul << 20; sz >= (256ul << 20); sz -= (16ul << 20)) {
@@ -1144,4 +1266,172 @@ void madeira_metal_validation_opt_in(void)
     setenv("MTL_DEBUG_LAYER_ERROR_MODE", "nslog", 1);
     setenv("MTL_DEBUG_LAYER_WARNING_MODE", "nslog", 1);
     setenv("CFLOG_FORCE_STDERR", "1", 1);
+}
+
+/* [main-stack-move] OFF unless madeira.cfg says `main-stack-move = 1`.
+ *
+ * Moves the main thread stack below 0x140000000 before UIApplicationMain so a
+ * fixed-base program > ~730 MB can widen its executable window. Protected by a
+ * crash-guard marker (Documents/main-stack-move.trying) cleared once the app
+ * finishes opening. env.MADEIRA_MSM_CRASH_GUARD = 0 disables the guard. */
+#define MSM_STACK_SIZE   (8ul << 20)
+#define MSM_GUARD_SIZE   (16ul << 10)
+static char madeira_msm_note[200] = "off";
+static void (*madeira_msm_fn)(void);
+static vm_address_t madeira_msm_old_lo, madeira_msm_old_hi;
+
+const char *madeira_stack_move_note(void) { return madeira_msm_note; }
+
+static int madeira_msm_marker_path(char *out, size_t cap)
+{
+    if (!madeira_cfg__dir(out, cap - 32)) return 0;
+    strcat(out, "/main-stack-move.trying");
+    return 1;
+}
+
+static int madeira_msm_guard_on(void)
+{
+    const char *k = getenv("MADEIRA_MSM_CRASH_GUARD");
+    return !(k && (!strcmp(k, "0") || !strcmp(k, "off") || !strcmp(k, "no")));
+}
+
+int madeira_main_stack_move_wanted(void)
+{
+    char marker[1024];
+    int have = madeira_msm_marker_path(marker, sizeof marker);
+    if (!madeira_cfg_bool("main-stack-move", 0)) {
+        if (have) unlink(marker);
+        return 0;
+    }
+    if (have && madeira_msm_guard_on() && access(marker, F_OK) == 0) {
+        snprintf(madeira_msm_note, sizeof(madeira_msm_note),
+                 "skipped (crash guard): the last start with main-stack-move = 1 never finished opening; "
+                 "remove the line from madeira.cfg and add it again to retry");
+        return 0;
+    }
+    return 1;
+}
+
+void madeira_stack_move_survived(void)
+{
+    char marker[1024];
+    if (madeira_msm_marker_path(marker, sizeof marker)) unlink(marker);
+}
+
+static char **madeira_msm_dup_vec(char **v)
+{
+    size_t n = 0, i;
+    char **out;
+    while (v && v[n]) n++;
+    out = (char **)malloc((n + 1) * sizeof(char *));
+    if (!out) return v;
+    for (i = 0; i < n; i++) { out[i] = strdup(v[i]); if (!out[i]) out[i] = v[i]; }
+    out[n] = NULL;
+    return out;
+}
+
+__attribute__((noreturn, noinline)) static void madeira_msm_after_switch(void)
+{
+    /* On the NEW stack. Free the old stack run [lo,hi) (guard page, stack, strings). */
+    kern_return_t kr = vm_deallocate(mach_task_self(), madeira_msm_old_lo, madeira_msm_old_hi - madeira_msm_old_lo);
+    snprintf(madeira_msm_note, sizeof(madeira_msm_note),
+             "moved: old stack 0x%lx-0x%lx %s (kr=%d)", (unsigned long)madeira_msm_old_lo,
+             (unsigned long)madeira_msm_old_hi, kr == KERN_SUCCESS ? "freed" : "NOT freed", (int)kr);
+    madeira_msm_fn();
+    exit(0);   /* fn (UIApplicationMain) does not return */
+}
+
+int madeira_run_on_new_stack(void (*fn)(void))
+{
+    vm_address_t sp_here = (vm_address_t)__builtin_frame_address(0);
+    vm_address_t lo, hi, base, top;
+    vm_size_t sz = 0;
+    natural_t depth = 0;
+    vm_region_submap_info_data_64_t info;
+    mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
+    vm_address_t a;
+    int tries;
+
+    /* 1. The old stack run: the region holding SP, the guard page below it, and every
+     * contiguous VM tag 30 region above it (the kernel puts argv/env/apple at the top). */
+    a = sp_here;
+    if (vm_region_recurse_64(mach_task_self(), &a, &sz, &depth, (vm_region_recurse_info_t)&info, &cnt) != KERN_SUCCESS
+        || a > sp_here || info.user_tag != 30) {
+        snprintf(madeira_msm_note, sizeof(madeira_msm_note), "skipped: SP 0x%lx is not in a VM tag 30 region", (unsigned long)sp_here);
+        return 0;
+    }
+    lo = a; hi = a + sz;
+    for (tries = 0; tries < 8; tries++) {           /* guard page(s) directly below, tag 30 too */
+        vm_address_t g = lo - 1; vm_size_t gs = 0; natural_t d = 0; mach_msg_type_number_t c = VM_REGION_SUBMAP_INFO_COUNT_64;
+        vm_region_submap_info_data_64_t gi;
+        if (vm_region_recurse_64(mach_task_self(), &g, &gs, &d, (vm_region_recurse_info_t)&gi, &c) != KERN_SUCCESS) break;
+        if (g + gs != lo || gi.user_tag != 30) break;
+        lo = g;
+    }
+    for (tries = 0; tries < 8; tries++) {           /* tag 30 regions directly above */
+        vm_address_t g = hi; vm_size_t gs = 0; natural_t d = 0; mach_msg_type_number_t c = VM_REGION_SUBMAP_INFO_COUNT_64;
+        vm_region_submap_info_data_64_t gi;
+        if (vm_region_recurse_64(mach_task_self(), &g, &gs, &d, (vm_region_recurse_info_t)&gi, &c) != KERN_SUCCESS) break;
+        if (g != hi || gi.user_tag != 30) break;
+        hi = g + gs;
+    }
+    if (hi - lo > (64ul << 20)) {
+        snprintf(madeira_msm_note, sizeof(madeira_msm_note), "skipped: stack run 0x%lx-0x%lx is implausibly large", (unsigned long)lo, (unsigned long)hi);
+        return 0;
+    }
+    /* Only worth doing when it actually sits in the executable window's way. */
+    if (!(hi > 0x148000000ul && lo < 0x180000000ul)) {
+        snprintf(madeira_msm_note, sizeof(madeira_msm_note), "skipped: stack 0x%lx-0x%lx is not in [0x148000000,0x180000000)", (unsigned long)lo, (unsigned long)hi);
+        return 0;
+    }
+
+    /* 2. The new stack, fixed BELOW the executable window, top-down from 0x13f000000. */
+    base = 0;
+    for (tries = 0; tries < 16 && !base; tries++) {
+        vm_address_t want = 0x13f000000ul - (vm_address_t)(tries + 1) * (MSM_STACK_SIZE + MSM_GUARD_SIZE);
+        a = want;
+        if (vm_allocate(mach_task_self(), &a, MSM_STACK_SIZE + MSM_GUARD_SIZE, VM_FLAGS_FIXED) == KERN_SUCCESS) {
+            if (a == want) base = a; else vm_deallocate(mach_task_self(), a, MSM_STACK_SIZE + MSM_GUARD_SIZE);
+        }
+    }
+    if (!base) {
+        snprintf(madeira_msm_note, sizeof(madeira_msm_note), "skipped: no free room for an 8MB stack below 0x140000000");
+        return 0;
+    }
+    vm_protect(mach_task_self(), base, MSM_GUARD_SIZE, 0, VM_PROT_NONE);   /* guard at the bottom */
+    top = (base + MSM_GUARD_SIZE + MSM_STACK_SIZE) & ~(vm_address_t)15;
+
+    /* 3. Copy everything the old stack's top holds that C code reads: environ, argv, progname. */
+    {
+        char ***pe = _NSGetEnviron();
+        char ***pv = _NSGetArgv();
+        *pe = madeira_msm_dup_vec(*pe);
+        *pv = madeira_msm_dup_vec(*pv);
+        if (*pv && (*pv)[0]) setprogname((*pv)[0]);
+    }
+
+    /* Crash guard: from here on a failure kills the app, so leave the marker first. */
+    {
+        char marker[1024];
+        if (madeira_msm_marker_path(marker, sizeof marker)) {
+            int fd = open(marker, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (fd >= 0) { (void)write(fd, "1\n", 2); fsync(fd); close(fd); }
+        }
+    }
+
+    madeira_msm_fn = fn;
+    madeira_msm_old_lo = lo;
+    madeira_msm_old_hi = hi;
+
+    /* 4. Switch this thread's SP and continue on the new stack; never returns here. */
+    __asm__ volatile(
+        "mov sp, %0\n"
+        "mov x29, xzr\n"
+        "mov x30, xzr\n"
+        "blr %1\n"
+        "brk #1\n"
+        :
+        : "r"(top), "r"(madeira_msm_after_switch)
+        : "memory");
+    __builtin_unreachable();
 }

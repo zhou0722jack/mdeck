@@ -2,16 +2,29 @@
 """Drive both Wine paths in one process. Stub IPC, focus, DPI and hooks, not
 the server queue, WM_INPUT conversion, raw data copy or captured mouse message."""
 from pathlib import Path
-import runpy, subprocess, tempfile
+import os, runpy, shutil, subprocess, tempfile
 
 root = Path(__file__).resolve().parents[2]
+def find_wine_root():
+    if os.environ.get('WINE_SRC'):
+        return Path(os.environ['WINE_SRC'])
+    if (root / 'wine/dlls/win32u/rawinput.c').exists():
+        return root / 'wine'
+    common = subprocess.check_output(['git', '-C', str(root), 'rev-parse', '--git-common-dir'], text=True).strip()
+    common_path = Path(common) if Path(common).is_absolute() else (root / common).resolve()
+    cand = common_path.parent / 'wine'
+    if (cand / 'dlls/win32u/rawinput.c').exists():
+        return cand
+    return root / 'wine'
+
+wine_root = find_wine_root()
 native = root / 'app/Madeira/Winios'
 unix = root / 'build/win32u-unix'
 q = (root/'build/wineserver/queue_ios.c').read_text()
 m = (unix/'message_ios.c').read_text()
 d = (unix/'driver_ios.c').read_text()
 w = (native/'Winios.m').read_text()
-raw = (root/'wine/dlls/win32u/rawinput.c').read_text()
+raw = (wine_root/'dlls/win32u/rawinput.c').read_text()
 swift = runpy.run_path(str(Path(__file__).with_name('check-cs2-look.py')))['s'].split('let mouse=Mouse()')[0]
 swift += r'''
 let mouse=Mouse()
@@ -193,7 +206,7 @@ static struct {BOOL (*pGetCursorPos)(POINT *);} *user_driver;
 #define send_parent_notify(...)
 #define get_window_long(...) 0
 #define set_foreground_window(...) 0
-''' + fn((root/'wine/dlls/win32u/input.c').read_text(),'BOOL WINAPI NtUserGetCursorPos(').replace('NtUserGetCursorPos','desktop_GetCursorPos') + \
+''' + fn((wine_root/'dlls/win32u/input.c').read_text(),'BOOL WINAPI NtUserGetCursorPos(').replace('NtUserGetCursorPos','desktop_GetCursorPos') + \
     fn((unix/'input_ios.c').read_text(),'BOOL WINAPI NtUserGetCursorPos(') + \
     fn(m,'static BOOL process_mouse_message(') + \
     fn(raw,'UINT WINAPI NtUserGetRawInputData(').replace('NtUserGetRawInputData','wine_GetRawInputData') + \
@@ -445,19 +458,44 @@ int main(void){
     current=&reader;assert(!readmsg(&msg) && lookCounts[LOOK_DROP]==1);current=&ui;
     printf("PASS %s +/-80000 reverse 160000, packed bounds, full MSG.pt/GetCursorPos/raw, warp, explicit clip, PAGEONLY, EXCLUDE, INPUTSINK, stale target and mode\n",automatic?"automatic":"manual");
     }
+    // MouseReader auxiliary signal through CS2Look + full Wine delivery without double-delta
+    {
+        MSG msg;
+        winios_look_session(1);
+        winios_look_sample(winios_look_probe(),(HWND)GAME,PID,123,1,0,0,640,360);
+        winios_look_reader(1);
+        now+=.13;assert(!winios_look_poll(1,1,1)); // visible menu cursor: reader alone does not capture
+        winios_look_sample(winios_look_probe(),(HWND)GAME,PID,123,1,LOOK_TRANSPARENT,0,640,360);
+        now+=.13;unsigned re=winios_look_poll(1,1,1);assert(re);
+        device=(struct rawinput_device){.target=0,.flags=0,.usage=MAKELONG(HID_USAGE_GENERIC_MOUSE,HID_USAGE_PAGE_GENERIC)};
+        game.rawinput_devices=&device;game.rawinput_device_count=1;game.rawinput_mouse=&device;
+        winios_look_move(re,42,-17,1);assert(winios_drain_input());
+        assert(readmsg(&msg) && msg.message==WM_INPUT);
+        RAWINPUT data;UINT bytes=sizeof(data);
+        assert(NtUserGetRawInputData((HRAWINPUT)msg.lParam,RID_INPUT,&data,&bytes,sizeof(RAWINPUTHEADER))==sizeof(data));
+        assert(data.data.mouse.lLastX==42 && data.data.mouse.lLastY==-17);
+        assert(readmsg(&msg) && msg.message==WM_MOUSEMOVE && !readmsg(&msg));
+        winios_look_reader(0);assert(!winios_look_poll(1,1,1));
+        game.rawinput_mouse=NULL;game.rawinput_device_count=0;
+    }
     free(local.rawinput);
-    puts("PASS manual +/-4800 then reverse 9600: WM_MOUSEMOVE, GetCursorPos, explicit and focus raw targets, NOLEGACY, buffered, warp, stale queue, foreign target");
+    puts("PASS manual +/-4800 then reverse 9600: WM_MOUSEMOVE, GetCursorPos, explicit and focus raw targets, NOLEGACY, buffered, warp, stale queue, foreign target, MouseReader fusion");
 }
 '''
 
+cc = [os.environ['CC']] if os.environ.get('CC') else (['xcrun', 'clang'] if shutil.which('xcrun') else ['clang'])
+sc = [os.environ['SWIFTC']] if os.environ.get('SWIFTC') else (['xcrun', 'swiftc'] if shutil.which('xcrun') else ['swiftc'])
+wine_build_inc = wine_root / 'build-macos/include'
+inc_flags = ['-I', native, '-I', wine_root / 'include']
+if wine_build_inc.exists():
+    inc_flags += ['-I', wine_build_inc]
 with tempfile.TemporaryDirectory() as td:
     exe = Path(td)/'wine-motion'
-    subprocess.run(['xcrun','clang','-std=gnu11','-D__WINESRC__','-DWINE_UNIX_LIB','-fshort-wchar',
-                    '-fsanitize=address,undefined','-fno-sanitize-recover=all','-I',native,
-                    '-I',root/'wine/include','-I',root/'wine/build-macos/include',
+    subprocess.run([*cc,'-std=gnu11','-D__WINESRC__','-DWINE_UNIX_LIB','-fshort-wchar',
+                    '-fsanitize=address,undefined','-fno-sanitize-recover=all',*inc_flags,
                     '-x','c','-','-o',exe],input=c,text=True,check=True)
     motion = Path(td)/'motion'
-    subprocess.run(['xcrun','swiftc','-','-o',motion],input=swift,text=True,check=True)
+    subprocess.run([*sc,'-','-o',motion],input=swift,text=True,check=True)
     samples = subprocess.check_output([motion],text=True)
     result = subprocess.run([exe],input=samples,capture_output=True,text=True)
     if result.returncode: print(result.stderr[-1200:])

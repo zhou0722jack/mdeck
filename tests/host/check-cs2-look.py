@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run production Wine sampler, bridge, event queue and Swift motion on a fake clock."""
 from pathlib import Path
-import subprocess, tempfile
+import os, shutil, subprocess, tempfile
 
 root = Path(__file__).resolve().parents[2]
 app = root / 'app/Madeira'
@@ -230,7 +230,20 @@ int main(void){
     hidden=0;assert(!poll());winios_post_key(27,1);
     hidden=1;assert(!poll() && !poll() && poll());
     hidden=pinned=0;assert(!poll());winios_drain_input();
-    puts("PASS transparent/visible/partial images, destroy, raw and center before hide, expiry, release and mode changes");
+    // 215 MouseReader fusion into CS2Look: auxiliary signal activates capture
+    // only while cursor is hidden/transparent and never overrides buy/Esc menus.
+    winios_look_reader(1);
+    assert(!poll() && !lookEpoch); // visible cursor (buy menu / Esc): never captures
+    hidden=1;
+    assert(!poll() && !poll()); // < 0.12s hide settle
+    e=poll();assert(e && look.reader==1 && lookOverride==1);
+    winios_look_move(e,12,0,1);winios_drain_input();assert(total==3512);
+    winios_post_key(27,1);assert(!poll() && !lookEpoch && lookOverride==-1); // Esc releases even with reader=1
+    hidden=0;assert(!poll());
+    hidden=1;assert(!poll() && !poll() && poll()); // resumes cleanly once menu closes
+    winios_look_reader(0);assert(!lookEpoch && !poll()); // clearing reader revokes immediately
+    hidden=0;assert(!poll());winios_drain_input();
+    puts("PASS transparent/visible/partial images, destroy, raw and center before hide, expiry, release, mode changes and MouseReader fusion");
     diagSession=1;diagFlags=1;for(int i=0;i<30;i++)poll();
     puts("PASS Wine foreground, ownership, clip, warp, raw, menu, Esc, focus, expiry, stale session, ring and flags");
 }
@@ -270,6 +283,19 @@ assert(!PointerPolicy.cs2Lock(epoch:0,focused:true,gcMotion:true,available:true)
 assert(!PointerPolicy.cs2Lock(epoch:7,focused:false,gcMotion:true,available:true))
 assert(PointerPolicy.cs2Lock(epoch:7,focused:true,gcMotion:true,available:true))
 assert(PointerPolicy.route(focused:true,hover:true,locked:false,cursorShown:false,absoluteAllowed:true) == .relative)
+// 215 MouseReader policy: raw-capture (0x1) always reads motion; plain raw (0x4)
+// and ll-hook (0x2) require explicit MADEIRA_POINTER_RAW_LOOK=1 so menus do not misfire.
+assert(MouseReader.readsMotion(flags: MouseReader.rawCapture, enabled: true, rawLook: false))
+assert(!MouseReader.readsMotion(flags: MouseReader.raw, enabled: true, rawLook: false))
+assert(!MouseReader.readsMotion(flags: MouseReader.llHook, enabled: true, rawLook: false))
+assert(MouseReader.readsMotion(flags: MouseReader.raw, enabled: true, rawLook: true))
+assert(MouseReader.readsMotion(flags: MouseReader.llHook, enabled: true, rawLook: true))
+assert(!MouseReader.readsMotion(flags: MouseReader.rawCapture | MouseReader.raw | MouseReader.llHook, enabled: false, rawLook: true))
+assert(MouseReader.describe(0) == "cursor")
+assert(MouseReader.describe(MouseReader.rawCapture | MouseReader.llHook | MouseReader.raw) == "raw-capture+ll-hook+raw")
+assert(!PointerPolicy.cursorShown(desktop: true, directEnabled: true, reports: 1, shown: true, readsMotion: true))
+assert(PointerPolicy.cursorShown(desktop: false, directEnabled: true, reports: 1, shown: false, hiddenAbsolute: true, readsMotion: true))
+// When lookEpoch != 0, moved/uikitMoved MUST send only via winios_look_move (postMotion calls fatalError).
 mouse.moved(300,1);assert(packets.isEmpty)
 mouse.motionEpoch=7;mouse.route = .relative
 for _ in 0..<3000 { mouse.moved(1,2) }
@@ -298,13 +324,15 @@ for i in 0..<6 {
 print("PASS 143 lift and repeated 1800 counts, 141 GCMouse 1500 counts with inverted y, 140 keyboard and hover no automatic lock")
 '''
 if __name__ == '__main__':
+    cc = [os.environ['CC']] if os.environ.get('CC') else (['xcrun', 'clang'] if shutil.which('xcrun') else ['clang'])
+    sc = [os.environ['SWIFTC']] if os.environ.get('SWIFTC') else (['xcrun', 'swiftc'] if shutil.which('xcrun') else ['swiftc'])
     with tempfile.TemporaryDirectory() as td:
         p=Path(td)
         (p/'look.c').write_text(c)
-        subprocess.run(['xcrun','clang','-std=c11','-fsanitize=address,undefined','-I',app/'Winios',p/'look.c','-o',p/'look'],check=True)
+        subprocess.run([*cc,'-std=c11','-fsanitize=address,undefined','-I',app/'Winios',p/'look.c','-o',p/'look'],check=True)
         res=subprocess.run([p/'look'],capture_output=True,text=True)
         print(res.stderr, res.stdout)
         assert res.returncode==0 and res.stderr.count('[cs2-diag] input')==2
         (p/'main.swift').write_text(s)
-        subprocess.run(['xcrun','swiftc',p/'main.swift','-o',p/'motion'],check=True)
+        subprocess.run([*sc,p/'main.swift','-o',p/'motion'],check=True)
         subprocess.run([p/'motion'],check=True)

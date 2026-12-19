@@ -60,6 +60,10 @@ static int fgMemShouldReclaim(int hasResources) {
 }
 #endif
 static _Atomic int g_fg_paused_by_mem = 0;
+/* Coordinated with MetalBackgroundGate.m: stop DisplayLink ticks and skip
+ * display commits while inactive so FrameGen never holds a drawable or
+ * g_display_commit_mu inside the background gate while the main thread runs. */
+static _Atomic int g_fg_bg_inactive = 0;
 
 // The host regression compiles this exact string under Metal 3.0.
 // === MADEIRA_FRAMEGEN_MSL_BEGIN ===
@@ -1469,6 +1473,18 @@ void madeira_fg_on_memory_warning(void) {
 
 static void ensureMemoryWarningObserver(void) {
 #if TARGET_OS_IOS
+    static dispatch_once_t bgOnce;
+    dispatch_once(&bgOnce, ^{
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        [nc addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:nil
+                    usingBlock:^(__unused NSNotification *note) {
+            atomic_store_explicit(&g_fg_bg_inactive, 1, memory_order_release);
+        }];
+        [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil
+                    usingBlock:^(__unused NSNotification *note) {
+            atomic_store_explicit(&g_fg_bg_inactive, 0, memory_order_release);
+        }];
+    });
     if (fgMemOwnsUIWarning())
         return;
     static dispatch_once_t once;
@@ -2225,6 +2241,7 @@ static id<MTLTexture> fgBlitViewForTarget(id<MTLTexture> src, MTLPixelFormat dst
 static id<CAMetalDrawable> acquireAdaptiveDrawable(MadeiraFGState *state, double sampleNow,
                                                    double *outEffectiveNow) {
     if (outEffectiveNow) *outEffectiveNow = sampleNow;
+    if (atomic_load_explicit(&g_fg_bg_inactive, memory_order_acquire)) return nil;
     CAMetalLayer *capturedLayer = state->layer;
     if (!capturedLayer) return nil;
 
@@ -2260,7 +2277,9 @@ static id<CAMetalDrawable> acquireAdaptiveDrawable(MadeiraFGState *state, double
 static BOOL commitDisplay(MadeiraFGState *state, id<MTLCommandBuffer> cb,
                           id<CAMetalDrawable> drawable, double targetTime) {
     pthread_mutex_lock(&g_display_commit_mu);
-    BOOL active = !atomic_load(&g_uncapped) && state->epoch == atomic_load(&g_epoch);
+    BOOL active = !atomic_load(&g_uncapped) &&
+                  !atomic_load_explicit(&g_fg_bg_inactive, memory_order_acquire) &&
+                  state->epoch == atomic_load(&g_epoch);
     if (active) {
         if (targetTime > 0 && targetTime > CACurrentMediaTime() + 0.001)
             [cb presentDrawable:drawable atTime:targetTime];
@@ -3091,6 +3110,7 @@ static void scheduleAdaptiveTick(MadeiraFGState *s, double sampleNow) {
 }
 - (void)tick:(CADisplayLink *)link {
     @autoreleasepool {
+        if (atomic_load_explicit(&g_fg_bg_inactive, memory_order_acquire)) return;
         MadeiraFGState *s = _state;
         if (!s || s->epoch != atomic_load(&g_epoch) || madeira_fg_hook_enabled() <= 0 || atomic_load(&_stopped)) {
             atomic_store(&_stopped, true);
