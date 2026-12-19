@@ -4,7 +4,7 @@
 // Wine Linux's runtime, installed from a Voile release (github.com/Zagrios/Voile, GPL-3.0),
 // the same archive Obelisk downloads on macOS. Madeira does not redistribute it: the app
 // downloads it from Zagrios's release, or unpacks a copy the player downloaded from there.
-// Only three parts of the archive are kept: linux/root (the Debian rootfs), linux/windows
+// Keep linux/root (Debian), linux/wine (the matching Wine distribution), linux/windows
 // (Neptune's guest DLLs that match it) and runtime.json. Symbolic links are made as they are
 // in the archive. Log tag: [linux-runtime].
 //
@@ -70,7 +70,7 @@ enum LinuxRuntimeInstaller {
         guard !entry.hasPrefix("/"), !parts.contains(".."), !parts.contains("."), parts.count >= 2,
               parts[0] == "voile-" + LinuxRuntimeRelease.pinned.version else { return nil }
         if parts.count == 2, parts[1] == "runtime.json" { return "runtime.json" }
-        guard parts.count >= 3, parts[1] == "linux", parts[2] == "root" || parts[2] == "windows" else { return nil }
+        guard parts.count >= 3, parts[1] == "linux", ["root", "wine", "windows"].contains(parts[2]) else { return nil }
         return parts[2...].joined(separator: "/")
     }
 

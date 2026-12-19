@@ -14,3 +14,13 @@ Run the last step on macOS with the project's normal build prerequisites. Xcode 
 The bundled -24 probe guest's runtime ID differs from the digest of the flattened IPA tree. Both are pinned separately. Games require the -25 archive in runtime/linux-runtime.json with its own Wine, rootfs and Neptune binaries. A missing component, unrecognized manifest or different release blocks activation. Verify the actual archive structure on macOS with tests/host/check-linux-runtime.py and device installation before release.
 
 Consult integration/ObeliskCore/SOURCES.md, its GPL terms and THIRD-PARTY-NOTICES.md. Source references are historical. The supplied source snapshot lacks the full matching native build inputs and patch trees. Hash and ABI verification establishes the identity of these supplied files only. Distribution requires separate rights and corresponding-source review.
+
+For offline validation, keep the SHA-256 pinned Voile archive in the ignored
+`.local/obelisk/voile-v26.3.0-25.tar.xz` and run
+`python3 tests/host/check-linux-runtime.py` (Python 3.11+ and Swift).
+On Linux Python supplies xz decompression. On Apple hosts the app uses
+Compression and CryptoKit. Both execute the Swift tar reader and activation
+transaction, then compare every file digest, mode and symlink target with
+the archive. The three sibling trees are linux/root, linux/wine and
+linux/windows. Only linux/wine is bound to /opt/wine for a game. This
+check does not run Wine or any code from the archive.

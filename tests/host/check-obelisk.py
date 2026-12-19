@@ -17,9 +17,9 @@ with tempfile.TemporaryDirectory() as tmp:
         with tarfile.open(tmp / ("bad" if bad else "good"), "w") as tar:
             for path in ["runtime.json", "linux/root/usr/bin/dash", "linux/windows/dxgi.dll",
                          "linux/windows/d3d11.dll", "linux/windows/d3d12.dll",
-                         "linux/root/opt/wine/bin/wine", "linux/root/opt/wine/bin/wineserver",
-                         "linux/root/opt/wine/lib/wine/x86_64-unix/ntdll.so",
-                         "linux/root/opt/wine/lib/wine/x86_64-unix/nptunix.so"]:
+                         "linux/wine/bin/wine", "linux/wine/bin/wineserver",
+                         "linux/wine/lib/wine/x86_64-unix/ntdll.so",
+                         "linux/wine/lib/wine/x86_64-unix/nptunix.so"]:
                 info = tarfile.TarInfo(f"voile-{pin['version']}/{path}")
                 data = json.dumps(pin).encode()
                 info.size = len(data)
@@ -60,7 +60,7 @@ try FileManager.default.removeItem(at: store.staging.appendingPathComponent("win
 do { try store.activate(pin); fatalError("missing frontend") } catch {}
 let intact = try store.recover()
 assert(intact)
-try FileManager.default.removeItem(at: store.runtime.appendingPathComponent("root/opt/wine"))
+try FileManager.default.removeItem(at: store.runtime.appendingPathComponent("wine"))
 let partial = try store.recover()
 assert(!partial)
 func available(_ major: Int, _ minor: Int, _ id: String, renderer: Bool = true) -> Bool {

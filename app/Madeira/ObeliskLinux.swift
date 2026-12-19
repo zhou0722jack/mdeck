@@ -644,8 +644,8 @@ extension ObeliskLinuxSession {
     /// The diagnostic guest is Voile -24. Games use only the Wine tree of
     /// the pinned -25 archive, alongside its own Neptune frontends.
     private static func prepareWine() throws -> URL {
-        let wine = runtimeRoot.appendingPathComponent("opt/wine", isDirectory: true)
-        guard LinuxRuntimeStore.hasGameWine(in: runtimeRoot) else {
+        let wine = runtimeStore.runtime.appendingPathComponent("wine", isDirectory: true)
+        guard LinuxRuntimeStore.hasGameWine(in: runtimeStore.runtime) else {
             throw Failure.message("The installed Voile runtime has no matching Wine tree. Reinstall it.")
         }
         return wine
@@ -1028,7 +1028,7 @@ extension ObeliskLinuxSession {
         var url = support; try url.setResourceValues(values)
         let free = try support.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage ?? 0
         guard free > bytes else {
-            throw LinuxRuntimeError.message(String(format: "The Linux runtime needs %.1f GB of free space while it installs (about 1.4 GB once installed).", Double(bytes) / 1e9))
+            throw LinuxRuntimeError.message(String(format: "The Linux runtime needs %.1f GB of free space while it installs (about 1.9 GB once installed).", Double(bytes) / 1e9))
         }
         return support
     }
@@ -1041,7 +1041,7 @@ extension ObeliskLinuxSession {
             await refreshRelease()
             let release = self.release
             let support: URL
-            do { support = try prepareFolder(needing: release.size + 2_000_000_000) }
+            do { support = try prepareFolder(needing: release.size + 2_200_000_000) }
             catch { fail(error); return }
             log("download \(release.version) \(release.url.absoluteString)")
             phase = .downloading(0)
@@ -1082,7 +1082,7 @@ extension ObeliskLinuxSession {
         phase = .checking
         Task {
             release = .pinned
-            do { _ = try prepareFolder(needing: 2_000_000_000) } catch { fail(error); return }
+            do { _ = try prepareFolder(needing: 2_200_000_000) } catch { fail(error); return }
             var accepted = [release]
             if release != .pinned { accepted.append(.pinned) }
             install(archive: file, accepted: accepted, removeAfter: false, scoped: file.startAccessingSecurityScopedResource())
@@ -1195,7 +1195,7 @@ struct ObeliskLinuxSettingsSection: View {
                 Link(destination: runtime.release.page) {
                     Label("Voile \(runtime.release.version) on GitHub", systemImage: "arrow.up.right.square")
                 }
-                Text("The runtime is Voile \(runtime.release.version) by Zagrios, the one Obelisk uses on macOS: Madeira downloads it from its GitHub release (about 506 MB, about 1.4 GB once installed). You can also download voile-\(runtime.release.version).tar.xz from that page yourself and pick it with Install from a file.")
+                Text("The runtime is Voile \(runtime.release.version) by Zagrios, the one Obelisk uses on macOS: Madeira downloads it from its GitHub release (about 506 MB, about 1.9 GB once installed). You can also download voile-\(runtime.release.version).tar.xz from that page yourself and pick it with Install from a file.")
                     .font(.caption).foregroundStyle(.secondary)
                 if installed {
                     Button("Remove the runtime", role: .destructive) { confirmRemove = true }

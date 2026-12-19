@@ -25,10 +25,10 @@ struct LinuxRuntimeStore {
     var previous: URL { support.appendingPathComponent("runtime.previous") }
 
     static func hasGameWine(in root: URL) -> Bool {
-        let base = root.appendingPathComponent("opt/wine")
+        let base = root.appendingPathComponent("wine")
         return ["bin/wine", "bin/wineserver", "lib/wine/x86_64-unix/ntdll.so", "lib/wine/x86_64-unix/nptunix.so"].allSatisfy {
             let file = base.appendingPathComponent($0).resolvingSymlinksInPath()
-            return file.path.hasPrefix(root.resolvingSymlinksInPath().path + "/") &&
+            return file.path.hasPrefix(base.resolvingSymlinksInPath().path + "/") &&
                 ((try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) > 0
         }
     }
@@ -48,7 +48,7 @@ struct LinuxRuntimeStore {
             guard let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
                   values.isRegularFile == true, (values.fileSize ?? 0) > 0 else { return false }
         }
-        return Self.hasGameWine(in: tree.appendingPathComponent("root"))
+        return Self.hasGameWine(in: tree)
     }
 
     @discardableResult func recover() throws -> Bool {
