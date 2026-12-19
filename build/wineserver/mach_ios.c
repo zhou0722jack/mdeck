@@ -1002,7 +1002,8 @@ static int ios_ctx_frame_enabled(void)
  * blocks the server thread for good, and the whole session with it. So the
  * switches are read before the suspend and the two capped log lines are printed
  * after the resume, from the values already captured.
- * env.MADEIRA_GETCTX_SAFE_WINDOW = 0 restores the old order (read once). */
+ * env.MADEIRA_GETCTX_SAFE_WINDOW = 0 restores the old switch-read order (read once).
+ * Diagnostics always wait for the target to resume, including in legacy mode. */
 static int ios_getctx_safe_window(void)
 {
     static int on = -1;
@@ -1050,8 +1051,9 @@ int ios_fill_thread_context( struct thread *thread,
     mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
     kern_return_t kr;
     int have_native = 0;
+    static int n_sub, n_ctx;
     /* ml-erE206: -1 = read inside the window (old order) */
-    int safe, fp_on = -1, frame_on = -1, keep_on = -1, log_sub = 0, log_ctx = 0;
+    int safe, fp_on = -1, frame_on = -1, keep_on = -1, log_sub = 0;
     uint64_t sub_pc = 0, sub_sp = 0, sub_frame = 0, sub_fpc = 0, sub_fsp = 0;
 
     if (thread->unix_pid == -1 || thread->unix_tid == (unsigned int)-1) return 0;
@@ -1181,7 +1183,6 @@ int ios_fill_thread_context( struct thread *thread,
                     if (fpc && fsp)
                     {
                         unsigned int i;
-                        static int n_sub;
                         for (i = 0; i < 29; i++)
                             if (i != 18) IOS_CTX_X( native, i ) = *(uint64_t *)(f + i * 8);
                         native->integer.arm64_regs.x19[10] = *(uint64_t *)(f + IOS_SCF_FP);
@@ -1189,15 +1190,8 @@ int ios_fill_thread_context( struct thread *thread,
                         native->ctl.arm64_regs.sp     = fsp;
                         native->ctl.arm64_regs.pc     = fpc;
                         native->ctl.arm64_regs.pstate = *(uint32_t *)(f + IOS_SCF_CPSR);
-                        if (n_sub++ < 48)
-                        {
-                            if (!safe) ios_log_ctx_frame( n_sub, thread, mach_pc, sp, frame, fpc, fsp );
-                            else   /* ml-erE206: printed after the resume */
-                            {
-                                log_sub = n_sub; sub_pc = mach_pc; sub_sp = sp;
-                                sub_frame = frame; sub_fpc = fpc; sub_fsp = fsp;
-                            }
-                        }
+                        log_sub = 1; sub_pc = mach_pc; sub_sp = sp;
+                        sub_frame = frame; sub_fpc = fpc; sub_fsp = fsp;
                     }
                 }
             }
@@ -1256,30 +1250,6 @@ int ios_fill_thread_context( struct thread *thread,
         }
     }
 
-    /* ml715: BOTH VIEWS OF THE SAME THREAD, SIDE BY SIDE.
-     *
-     * We capture a native ARM64 context AND the guest x86-64 context out of
-     * TEB->ChpeV2CpuAreaInfo->ContextAmd64 -- but the ARM64EC NtGetContextThread wrapper
-     * always asks for the NATIVE one and runs it through context_arm_to_x64(), which maps
-     * Pc straight into Rip. For a translated thread parked in ordinary Mach-O code (e.g.
-     * libsystem_kernel __ulock_wait2) that hands the caller a "RIP" that is a Mach-O
-     * address and ARM ABI registers reinterpreted as x64 ones -- while the saved AMD64
-     * view sitting right here holds the real guest RIP.
-     *
-     * That is the suspected Marvel Cosmic Invasion window blocker: Mono suspends a thread,
-     * cannot classify the context it gets back, resumes, and retries forever while holding
-     * the critical section its target needs. Pair this with the [ec-getctx] record on the
-     * ntdll side; correlate on tid/teb + native pc, NOT on line order, because the two
-     * counters live in different modules. Log-only, capped. */
-    {
-        static int n_ctx;
-        if (n_ctx++ < 48)
-        {
-            if (!safe) ios_log_srv_getctx( n_ctx, thread, native, wow, have_native );
-            else log_ctx = n_ctx;   /* ml-erE206: printed after the resume */
-        }
-    }
-
     /* ml730: if this capture IS the first logical suspend, keep the halt we
      * already have instead of resuming and re-suspending -- that window is
      * exactly where the target would leave its blocking region. A snapshot-only
@@ -1300,13 +1270,29 @@ int ios_fill_thread_context( struct thread *thread,
     }
     mach_port_deallocate( mach_task_self(), port );
 
+    /* ml715: BOTH VIEWS OF THE SAME THREAD, SIDE BY SIDE.
+     *
+     * We capture a native ARM64 context AND the guest x86-64 context out of
+     * TEB->ChpeV2CpuAreaInfo->ContextAmd64 -- but the ARM64EC NtGetContextThread wrapper
+     * always asks for the NATIVE one and runs it through context_arm_to_x64(), which maps
+     * Pc straight into Rip. For a translated thread parked in ordinary Mach-O code (e.g.
+     * libsystem_kernel __ulock_wait2) that hands the caller a "RIP" that is a Mach-O
+     * address and ARM ABI registers reinterpreted as x64 ones -- while the saved AMD64
+     * view sitting right here holds the real guest RIP.
+     *
+     * That is the suspected Marvel Cosmic Invasion window blocker: Mono suspends a thread,
+     * cannot classify the context it gets back, resumes, and retries forever while holding
+     * the critical section its target needs. Pair this with the [ec-getctx] record on the
+     * ntdll side; correlate on tid/teb + native pc, NOT on line order, because the two
+     * counters live in different modules. Log-only, capped. */
+
     /* ml-erE206 + Build 115 deadlock guard: only write to stderr when the
      * target is NOT held suspended (a persistently suspended thread may own
      * stderr's FILE lock). */
     if (!thread->ios_mach_suspended)
     {
-        if (log_sub) ios_log_ctx_frame( log_sub, thread, sub_pc, sub_sp, sub_frame, sub_fpc, sub_fsp );
-        if (log_ctx) ios_log_srv_getctx( log_ctx, thread, native, wow, have_native );
+        if (log_sub && n_sub < 48) ios_log_ctx_frame( ++n_sub, thread, sub_pc, sub_sp, sub_frame, sub_fpc, sub_fsp );
+        if (n_ctx < 48) ios_log_srv_getctx( ++n_ctx, thread, native, wow, have_native );
     }
 
     return have_native;
