@@ -2168,7 +2168,7 @@ final class LibraryModel: ObservableObject {
         dxScanRevision = UUID()
         dxLogStart = !entry.runsOnWineLinux && MadeiraConfig.flag("MADEIRA_DX_PILL") ? logOffset() : nil
         LogTrail.began(entry, dock: dock != nil)
-        if !entry.runsOnWineLinux { SessionSummary.shared.begin(title: entry.title) }
+        SessionSummary.shared.begin(title: entry.title)
         launchPresent = madeira_frame_count(); launchStarted = Date(); launchSlow = false; launchLogs = entry.liveLogs
         launchSurface = winios_surface_present_count()
         MetalBackedView.presentCountAtLaunch = launchPresent; laidOutAfterFirstPresent = false
@@ -2218,8 +2218,13 @@ final class LibraryModel: ObservableObject {
         sessionSettingsBase = try? initial.fields()
         initialSteamSessionProfile = entry.steamClientAppID == nil ? nil : encodedSessionProfile(initial)
         MetalHostView.shared.isHidden = false
-        ProMotionIntent.apply(mode: entry.effectiveFPSMode)
-        ThermalPacing.shared.begin()
+        if entry.runsOnWineLinux {
+            // Obelisk owns pacing. Only request the panel's full refresh rate.
+            ProMotionIntent.shared.setActive(true)
+        } else {
+            ProMotionIntent.apply(mode: entry.effectiveFPSMode)
+            ThermalPacing.shared.begin()
+        }
         if remember { var played = entry; played.lastPlayed = Date(); save(played) }
         launchDismissLogged = false
         DockStartScreen.shared.begin(dock, at: launchStarted)

@@ -23,6 +23,14 @@ start = content[content.index("    private func startWineLinuxEntry("):]
 preflight = start[:start.index("        if entry.isAddedByHand")]
 assert "LibraryModel.sessionsThisRun == 0" in preflight and "!StikJITHelper.poolTaken" in preflight
 
+summary = (app / 'SessionSummary.swift').read_text()
+intervals = summary[summary.index('    static func readIntervals('):summary.index('    private func sample()')]
+frames = linux[linux.index('    static func sessionShownFrames()'):linux.index('    private var linuxPointer')]
+pacing = lib[lib.index('        if entry.runsOnWineLinux {', lib.index('    func begin(_ entry: LibraryEntry,')):]
+pacing = pacing[:pacing.index('        if remember {')]
+assert summary.count('ObeliskLinuxSession.sessionShownFrames()') == 3
+assert 'SessionSummary.shared.begin(title: entry.title)' in lib
+
 swift = r'''
 import Foundation
 var native = [String]()
@@ -71,10 +79,36 @@ enum LogTrail {
         endings.append("\(reason) \(requested) \(failed) \(shown)")
     }
 }
+func madeira_shown_frame_count() -> UInt64 { 37 }
+func madeira_frame_times_us(_ buffer: inout [UInt32], _ cap: Int32, _ window: Int32, _ since: inout UInt32) -> Int32 {
+    precondition(cap == 4 && window == 3000)
+    buffer[0] = 123; since = 45; return 1
+}
+final class ProMotionIntent {
+    static let shared = ProMotionIntent()
+    static var mode: Int32 = -1
+    static func apply(mode: Int32) { self.mode = mode }
+    func setActive(_ active: Bool) { precondition(active); Self.mode = -2 }
+}
+final class ThermalPacing {
+    static let shared = ThermalPacing()
+    var starts = 0
+    func begin() { starts += 1 }
+}
 final class ObeliskLinuxSession {
+    var isGameSession = false
+    var gameFrames: UInt64 = 73
+    func frameTimes(windowMs: UInt32, capacity: Int) -> (intervals: [Double], sinceLast: Double) {
+        precondition(windowMs == 3000 && capacity == 4)
+        return ([16.625,100.5,-1,Double.nan,44], 9.32)
+    }
+    func applyPacing(_ entry: Entry) {
+''' + pacing + r'''
+    }
+''' + intervals + frames + r'''
     static let shared = ObeliskLinuxSession()
     var status = "done", restartNotice = ""
-    struct Entry { var runsOnWineLinux: Bool }
+    struct Entry { var runsOnWineLinux: Bool; var effectiveFPSMode: Int32 = 3 }
     var activeEntry: Entry?, quitRequested = false, finishes = 0
     func finish() { finishes += 1 }
     var running = false, linuxPointer = CGPoint.zero, linuxKeys = Set<Int32>()
@@ -125,6 +159,19 @@ final class EA {
     @MainActor static func main() async throws {
         let core = Core(), session = ObeliskLinuxSession.shared
         standard()
+        var buffer = [UInt32](repeating: 0, count: 4), since: UInt32 = 0
+        session.applyPacing(.init(runsOnWineLinux: true))
+        precondition(ProMotionIntent.mode == -2 && ThermalPacing.shared.starts == 0)
+        session.isGameSession = true
+        precondition(ObeliskLinuxSession.sessionShownFrames() == 73)
+        precondition(ObeliskLinuxSession.readIntervals(&buffer, sinceLastUS: &since) == 4)
+        precondition(buffer == [16625,100500,0,0] && since == 9320)
+        session.isGameSession = false
+        session.applyPacing(.init(runsOnWineLinux: false))
+        precondition(ProMotionIntent.mode == 3 && ThermalPacing.shared.starts == 1)
+        precondition(ObeliskLinuxSession.sessionShownFrames() == 37)
+        precondition(ObeliskLinuxSession.readIntervals(&buffer, sinceLastUS: &since) == 1 && buffer[0] == 123 && since == 45)
+        print("PASS Linux and iOS pacing, thermal cap isolation, frame counter and summary units")
         session.begin(core)
         GamepadInput.shared.send()
         SessionInput.key(0x10, 1); SessionInput.key(65, 1)

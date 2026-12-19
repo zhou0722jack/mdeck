@@ -10,8 +10,8 @@ import UIKit
 /// only suggest a fix for "it played, but badly" once the log says how it played. Our own design.
 ///
 /// Once a second, on the main thread while a game session is up, it reads the frame counter the FPS overlay reads
-/// (madeira_shown_frame_count: presented frames without hidden desktop windows), the worst frame interval of that
-/// second (madeira_frame_times_us), the memory iOS judges the app on (phys_footprint) and the thermal state. A second
+/// (Obelisk rendered frames or visible Wine iOS frames), the worst frame interval of that
+/// second (from the active renderer), the memory iOS judges the app on (phys_footprint) and the thermal state. A second
 /// with no frame is not counted as slow: under 10 s after the last frame it is a "freeze" second (the game stopped
 /// presenting mid-play), later it is "still" (loading, a menu that does not present). Time Madeira is not the active app
 /// is counted apart ("away"), and so is a stretch the timer did not run for more than 3 s (a blocked main thread, the app
@@ -121,7 +121,7 @@ final class SessionSummary {
         tally = Tally()
         hangOn = MadeiraConfig.flag("MADEIRA_HANG_DUMP")
         startedAt = Date(); framelessSeconds = 0; hangReported = false; hangDumps = 0   // (flight-recorder 2) per session
-        lastFrames = madeira_shown_frame_count()
+        lastFrames = ObeliskLinuxSession.sessionShownFrames()
         lastTickNS = Self.nowNS(); resumeNS = 0
         active = UIApplication.shared.applicationState == .active
         let center = NotificationCenter.default
@@ -154,11 +154,28 @@ final class SessionSummary {
         if log, tally.seconds > 0 { LogStore.shared.log(tally.line(title: title, final: true)) }
     }
 
+    /// FrameTimes and Obelisk expose milliseconds. Keep the native Wine iOS
+    /// ring in microseconds and avoid converting it twice.
+    static func readIntervals(_ buffer: inout [UInt32], sinceLastUS: inout UInt32) -> Int {
+        guard ObeliskLinuxSession.shared.isGameSession else {
+            return Int(madeira_frame_times_us(&buffer, Int32(buffer.count), 3000, &sinceLastUS))
+        }
+        let sample = ObeliskLinuxSession.shared.frameTimes(windowMs: 3000, capacity: buffer.count)
+        func micros(_ ms: Double) -> UInt32 {
+            guard ms.isFinite && ms > 0 else { return 0 }
+            return UInt32(min((ms * 1000).rounded(), Double(UInt32.max)))
+        }
+        sinceLastUS = micros(sample.sinceLast)
+        let count = min(buffer.count, sample.intervals.count)
+        for i in 0..<count { buffer[i] = micros(sample.intervals[i]) }
+        return count
+    }
+
     private func sample() {
         let now = Self.nowNS()
         let elapsedNS = now > lastTickNS ? now - lastTickNS : 0
         guard elapsedNS >= 500_000_000 else { return }   // a tick that came early: the next one covers this time too
-        let frames = madeira_shown_frame_count()
+        let frames = ObeliskLinuxSession.sessionShownFrames()
         let newFrames = frames >= lastFrames ? Int(min(frames - lastFrames, 1_000_000)) : 0
         lastFrames = frames
         let previousTick = lastTickNS
@@ -178,17 +195,18 @@ final class SessionSummary {
         // (now - sinceLast); walking back through the intervals gives each one's end. A 3 s window sees a long frame
         // whose start lies before the previous tick.
         var sinceLastUS: UInt32 = 0
-        let n = Int(madeira_frame_times_us(&intervals, Int32(intervals.count), 3000, &sinceLastUS))
+        let n = Self.readIntervals(&intervals, sinceLastUS: &sinceLastUS)
         let count = max(0, min(n, intervals.count))
-        var end = now &- UInt64(sinceLastUS) * 1000
+        var end = now - min(now, UInt64(sinceLastUS) * 1000)
         var newHitches = 0, worstUS: UInt32 = 0
         var i = count - 1
         while i >= 0, end > previousTick {
             let us = intervals[i]
-            if end &- UInt64(us) * 1000 < resumeNS { break }   // a frame that spans time away says nothing about the game
+            let start = end - min(end, UInt64(us) * 1000)
+            if start < resumeNS { break }   // a frame that spans time away says nothing about the game
             worstUS = max(worstUS, us)
             if us >= UInt32(Tally.hitchMS * 1000) { newHitches += 1 }
-            end = end &- UInt64(us) * 1000
+            end = start
             i -= 1
         }
         // A stall still going on raises the worst frame now (under the freeze limit, so not a load); it is counted as
@@ -196,7 +214,7 @@ final class SessionSummary {
         // The ring is off (env.MADEIRA_FRAME_TIMES = 0) when frames came but it holds none: no hitch data then.
         if newFrames > 0, count == 0, sinceLastUS == 0 { tally.frameTimesAvailable = false }
         // Since the last frame, but never across time away: a frame that came before the return counts from the return.
-        let lastFrameNS = now &- UInt64(sinceLastUS) * 1000
+        let lastFrameNS = now - min(now, UInt64(sinceLastUS) * 1000)
         let sinceUS = lastFrameNS < resumeNS ? UInt32(min((now &- resumeNS) / 1000, UInt64(UInt32.max))) : sinceLastUS
         let sinceLastMS = tally.frameTimesAvailable ? Int(sinceUS / 1000) : Int.max
         if newFrames == 0, sinceLastMS >= Tally.hitchMS, sinceLastMS < Tally.freezeLimitMS { worstUS = max(worstUS, sinceUS) }
@@ -251,7 +269,7 @@ final class SessionSummary {
         active = true
         lastTickNS = Self.nowNS()
         resumeNS = lastTickNS
-        lastFrames = madeira_shown_frame_count()
+        lastFrames = ObeliskLinuxSession.sessionShownFrames()
         framelessSeconds = 0   // (flight-recorder 2) time away is not a hang
     }
 

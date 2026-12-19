@@ -319,7 +319,7 @@ struct FPSOverlay: View {
                 VStack(spacing: 4) {
                     Text(String(format: "%.1f", fps))
                         .foregroundColor(fpsColor)
-                    pacingPill
+                    if !ObeliskLinuxSession.shared.isGameSession { pacingPill }
                     capturePill
                     ecoPill
                     fencePill
@@ -351,7 +351,7 @@ struct FPSOverlay: View {
                     Text(String(format: "%.1f", fps))
                         .foregroundColor(fpsColor)
                         .frame(width: 40, alignment: .trailing)
-                    pacingPill
+                    if !ObeliskLinuxSession.shared.isGameSession { pacingPill }
                     capturePill
                     ecoPill
                     fencePill
@@ -395,6 +395,7 @@ struct FPSOverlay: View {
             .overlay(RoundedRectangle(cornerRadius: 4)
                 .stroke(pillColor, lineWidth: 1))
             .onTapGesture {
+                guard !ObeliskLinuxSession.shared.isGameSession else { return }
                 vsyncMode = Self.nextVsyncMode(vsyncMode)
                 fputs("[hud] tap fps-cap -> \(pillLabel(for: vsyncMode))\n", stderr)
                 ThermalPacing.shared.userChose()
@@ -521,8 +522,10 @@ struct FPSOverlay: View {
         let c = ObeliskLinuxSession.sessionShownFrames()
         samples = [(now, c)]
         presentCount = c
-        vsyncMode = madeira_get_vsync_locked()
-        ProMotionIntent.apply(mode: vsyncMode)
+        if !ObeliskLinuxSession.shared.isGameSession {
+            vsyncMode = madeira_get_vsync_locked()
+            ProMotionIntent.apply(mode: vsyncMode)
+        }
 
         // 100ms sampling — keeps the buffer fresh
         timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in
