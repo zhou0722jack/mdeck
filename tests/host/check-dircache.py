@@ -7,8 +7,9 @@ the volume's case sensitivity and reading the whole directory, and
 lookup_unix_name does both again for the reparse name ("name?"). Team Fortress
 2 spent ~90% of its loading thread there on an iPhone, also during play. The
 listings are now kept per directory (dircache_find) and trusted for a short
-window while nothing changed through Wine; after that one stat of the directory
-decides whether it is read again.
+window while nothing changed through Wine. A notification or expiry refreshes
+the listing even when timestamps do not change. A zero window validates hits
+against disk and re-reads misses.
 
 The runtime part cuts the cache out of dlls/ntdll/unix/file.c and compiles it on
 the host with stand-ins (and AddressSanitizer), then checks it against a
@@ -29,7 +30,22 @@ from pathlib import Path
 import os, re, shutil, subprocess, sys, tempfile
 
 root = Path(__file__).resolve().parents[2]
-src = (root / "wine/dlls/ntdll/unix/file.c").read_text()
+# Exercise the actual iOS patch without applying it to the user's submodule.
+relative = Path("dlls/ntdll/unix/file.c")
+patch = root / "build/ntdll-unix/patches/0004-dircache-refresh.patch"
+with tempfile.TemporaryDirectory() as folder:
+    target = Path(folder) / relative
+    target.parent.mkdir(parents=True)
+    shutil.copyfile(root / "wine" / relative, target)
+    apply = ["git", "apply"]
+    if subprocess.run(apply + ["--reverse", "--check", str(patch)], cwd=folder,
+                      capture_output=True).returncode == 0:
+        subprocess.run(apply + ["--reverse", str(patch)], cwd=folder, check=True)
+    original = target.read_text()
+    subprocess.run(apply + ["--whitespace=error", str(patch)], cwd=folder, check=True)
+    src = target.read_text()
+assert 'bash "$BUILD_DIR/apply-patches.sh"' in (root / "build/ntdll-unix/build.sh").read_text()
+assert 'compile_one "$src" "$name"' in (root / "build/ntdll-unix/build.sh").read_text()
 fd = (root / "build/wineserver/fd_ios.c").read_text()
 ok = True
 
@@ -43,6 +59,8 @@ def check(what, cond):
 start = src.index("/* Madeira: directory listings kept in memory for case-insensitive lookups.")
 end = src.index("#endif /* WINE_IOS */", start)
 cut = src[start:end]
+old_start = original.index("/* Madeira: directory listings kept in memory for case-insensitive lookups.")
+old_cut = original[old_start:original.index("#endif /* WINE_IOS */", old_start)]
 check("cache found in file.c", "static int dircache_find(" in cut and "void madeira_dircache_changed(void)" in cut)
 check("locked with pthread_mutex_lock only",
       cut.count("pthread_mutex_lock( &dircache_mutex )") == 3 and not re.search(r"(?<!pthread_)mutex_lock\(", cut))
@@ -92,6 +110,10 @@ harness = r'''
 #include <dirent.h>
 #include <limits.h>
 #include <sys/stat.h>
+#include <assert.h>
+#ifdef __APPLE__
+#include <sys/attr.h>
+#endif
 #ifdef __linux__
 #define st_mtimespec st_mtim
 #define st_ctimespec st_ctim
@@ -121,7 +143,37 @@ static int ntdll_umbstowcs(const char *s, int len, WCHAR *out, int max)
     }
     return n;
 }
+/* Stop one reader at EOF so a later snapshot can publish first. Also
+ * inject an I/O error after a partial read, independently of permissions. */
+static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t signal_gate = PTHREAD_COND_INITIALIZER;
+static int paused, resume;
+static _Thread_local int pause_eof, fail_after, repeat_entry;
+static struct dirent *test_readdir(DIR *dir)
+{
+    struct dirent *de;
+    if (fail_after && !--fail_after) { errno = EIO; return NULL; }
+    if (repeat_entry) {
+        static struct dirent repeated;
+        strcpy(repeated.d_name, "duplicate");
+        if (!--repeat_entry) abort(); /* one past the allowed lookahead */
+        return &repeated;
+    }
+    de = readdir(dir);
+    if (!de && pause_eof) {
+        int saved = errno;
+        pthread_mutex_lock(&gate);
+        paused = 1;
+        pthread_cond_signal(&signal_gate);
+        while (!resume) pthread_cond_wait(&signal_gate, &gate);
+        pthread_mutex_unlock(&gate);
+        errno = saved;
+    }
+    return de;
+}
+#define readdir test_readdir
 #include "cut.c"
+#undef readdir
 
 static int fails;
 #define CHECK(what, cond) do { if (!(cond)) { printf("FAIL %s (line %d)\n", what, __LINE__); fails++; } } while (0)
@@ -156,7 +208,8 @@ static void touch(const char *dir, const char *name)
 {
     char p[PATH_MAX];
     snprintf(p, sizeof(p), "%s/%s", dir, name);
-    close(open(p, O_CREAT | O_WRONLY, 0644));
+    int fd = open(p, O_CREAT | O_WRONLY, 0644);
+    assert(fd >= 0 && !close(fd));
 }
 
 static void rmf(const char *dir, const char *name)
@@ -166,8 +219,133 @@ static void rmf(const char *dir, const char *name)
     unlink(p);
 }
 
+static void restore_time(const char *path, const struct stat *before)
+{
+    struct timespec times[2] = { {0, UTIME_OMIT}, before->st_mtimespec };
+    struct stat after;
+    assert(!utimensat(AT_FDCWD, path, times, 0) && !stat(path, &after));
+    assert(before->st_dev == after.st_dev && before->st_ino == after.st_ino);
+    assert(before->st_mtimespec.tv_sec == after.st_mtimespec.tv_sec &&
+           before->st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec);
+}
+
+/* The same sequence must reproduce the stale negative in unpatched Wine. */
+static void held_time(const char *dir, int original)
+{
+    struct stat before;
+    struct timespec times[2] = { {0, UTIME_OMIT}, {1700000000, 123456789} };
+    char out[300], a[PATH_MAX], b[PATH_MAX];
+    unsigned reads, checks;
+    assert(!mkdir(dir, 0755));
+    touch(dir, "Stable");
+    assert(!utimensat(AT_FDCWD, dir, times, 0) && !stat(dir, &before));
+    assert(dircache_enabled() && dircache_ttl_ms == 1000);
+    assert(find(dir, "added", out) == 0);
+    reads = dircache_stats.reads;
+    checks = dircache_stats.checks;
+    touch(dir, "ADDED");
+    restore_time(dir, &before);
+    assert(find(dir, "added", out) == 0 && find(dir, "stable", out) == 1);
+    assert(dircache_stats.reads == reads && dircache_stats.checks == checks);
+    madeira_dircache_changed();
+    int notified = find(dir, "added", out);
+    if (!original) assert(notified == 1 && !strcmp(out, "ADDED"));
+    dircache_ttl_ms = 0;
+    int zero = find(dir, "added", out);
+    dircache_ttl_ms = 20;
+    usleep(60000);
+    int expired = find(dir, "added", out);
+    printf("held mtime ns=%ld notified=%d zero=%d expired=%d\n",
+           (long)before.st_mtimespec.tv_nsec, notified, zero, expired);
+    if (original) {
+        assert(!notified && !zero && !expired);
+        times[1].tv_sec++;
+        assert(!utimensat(AT_FDCWD, dir, times, 0));
+        dircache_changed();
+        assert(find(dir, "added", out) == 1 && !strcmp(out, "ADDED"));
+        puts("ok   original stale negative reproduced, advancing mtime restores visibility");
+        return;
+    }
+    assert(zero == 1 && expired == 1);
+    snprintf(a, sizeof(a), "%s/ADDED", dir);
+    snprintf(b, sizeof(b), "%s/Renamed", dir);
+    assert(!rename(a, b));
+    restore_time(dir, &before);
+    dircache_changed();
+    assert(!find(dir, "added", out) && find(dir, "renamed", out) == 1 && !strcmp(out, "Renamed"));
+    dircache_ttl_ms = 0;
+    snprintf(a, sizeof(a), "%s/RENAMED", dir);
+    assert(!rename(b, a));
+    restore_time(dir, &before);
+    assert(find(dir, "renamed", out) == 1 && !strcmp(out, "RENAMED"));
+    assert(!unlink(a));
+    restore_time(dir, &before);
+    assert(!find(dir, "renamed", out));
+    touch(dir, "NewZero");
+    restore_time(dir, &before);
+    assert(find(dir, "stable", out) == 1);
+    assert(find(dir, "newzero", out) == 1 && !strcmp(out, "NewZero"));
+    dircache_ttl_ms = 20;
+    touch(dir, "Late");
+    rmf(dir, "NewZero");
+    restore_time(dir, &before);
+    usleep(60000);
+    assert(!find(dir, "newzero", out) && find(dir, "late", out) == 1);
+    rmf(dir, "Late");
+    restore_time(dir, &before);
+    madeira_dircache_changed();
+    assert(!find(dir, "late", out));
+    touch(dir, "AfterError");
+    restore_time(dir, &before);
+    dircache_changed();
+    fail_after = 2;
+    assert(find(dir, "aftererror", out) == -1);
+    assert(find(dir, "aftererror", out) == 1 && !strcmp(out, "AfterError"));
+    puts("ok   default hot hits, same-time create/delete/rename, zero TTL, expiry, partial read fallback");
+    dircache_changed();
+    repeat_entry = DIRCACHE_MAX_DIR_NAMES + 2;
+    assert(find(dir, "duplicate", out) == -1 && repeat_entry == 1);
+    repeat_entry = 0;
+    dircache_changed();
+    assert(find(dir, "aftererror", out) == 1);
+    puts("ok   bounded oversized directory falls back, next notification recovers");
+    dircache_ttl_ms = 1000;
+}
+
+static void *slow_reader(void *arg)
+{
+    char out[300];
+    pause_eof = 1;
+    assert(!find(arg, "new", out));
+    return NULL;
+}
+
+static void late_reader(const char *dir, int notify)
+{
+    char out[300];
+    pthread_t thread;
+    struct stat before;
+    assert(!mkdir(dir, 0755) && !stat(dir, &before));
+    assert(!pthread_create(&thread, NULL, slow_reader, (void *)dir));
+    pthread_mutex_lock(&gate);
+    while (!paused) pthread_cond_wait(&signal_gate, &gate);
+    touch(dir, "NEW");
+    restore_time(dir, &before);
+    if (notify) madeira_dircache_changed();
+    assert(find(dir, "new", out) == 1);
+    resume = 1;
+    pthread_cond_signal(&signal_gate);
+    pthread_mutex_unlock(&gate);
+    assert(!pthread_join(thread, NULL));
+    unsigned reads = dircache_stats.reads;
+    assert(find(dir, "new", out) == 1 && !strcmp(out, "NEW"));
+    assert(dircache_stats.reads == reads);
+    paused = resume = 0;
+    puts("ok   late reader cannot replace a newer snapshot");
+}
+
 static const char *base;
-static volatile int stop;
+static int stop;
 
 static void *reader(void *arg)
 {
@@ -175,7 +353,7 @@ static void *reader(void *arg)
     static const char *names[] = { "Stay.TXT", "stay.txt", "churn-1", "CHURN-2", "absent" };
     unsigned i;
     (void)arg;
-    for (i = 0; !stop; i++)
+    for (i = 0; !__atomic_load_n(&stop, __ATOMIC_ACQUIRE); i++)
     {
         const char *n = names[i % 5];
         int r = find(base, n, out);
@@ -191,9 +369,23 @@ int main(int argc, char **argv)
     char out[300], out2[300], dir[PATH_MAX], sub[PATH_MAX];
     const char *t = argv[1];
     int i, r, rb;
-    (void)argc;
-
-    dircache_on = 1;
+    if (!strcmp(t, "disabled")) {
+        assert(!dircache_enabled());
+        return 0;
+    }
+    if (!strcmp(t, "zero")) {
+        assert(dircache_enabled() && !dircache_ttl_ms);
+        return 0;
+    }
+    snprintf(dir, sizeof(dir), "%s/Held", t);
+    held_time(dir, argc > 2);
+    if (argc > 2) return 0;
+    snprintf(dir, sizeof(dir), "%s/Race", t);
+    late_reader(dir, 0);
+    snprintf(dir, sizeof(dir), "%s/NotifiedRace", t);
+    late_reader(dir, 1);
+    dircache_flush();  /* single-threaded again */
+    memset(&dircache_stats, 0, sizeof(dircache_stats));
     dircache_ttl_ms = 60000;   /* only changes and explicit windows below expire entries */
 
     snprintf(dir, sizeof(dir), "%s/Game", t);
@@ -299,7 +491,7 @@ int main(int argc, char **argv)
         touch(churn, "Stay.TXT");
         base = churn;
         dircache_ttl_ms = 5;
-        for (i = 0; i < 4; i++) pthread_create(&th[i], NULL, reader, NULL);
+        for (i = 0; i < 4; i++) assert(!pthread_create(&th[i], NULL, reader, NULL));
         for (i = 0; i < 3000; i++)
         {
             touch(churn, (i & 1) ? "churn-1" : "churn-2");
@@ -307,8 +499,8 @@ int main(int argc, char **argv)
             rmf(churn, (i & 1) ? "churn-2" : "churn-1");
             dircache_changed();
         }
-        stop = 1;
-        for (i = 0; i < 4; i++) pthread_join(th[i], NULL);
+        __atomic_store_n(&stop, 1, __ATOMIC_RELEASE);
+        for (i = 0; i < 4; i++) assert(!pthread_join(th[i], NULL));
     }
 
     printf("stats: lookups %u found %u absent %u scanned %u checks %u reads %u flushes %u\n",
@@ -324,21 +516,26 @@ if not cc:
     check("a C compiler", False)
 else:
     with tempfile.TemporaryDirectory() as d:
-        (Path(d) / "cut.c").write_text(cut)
-        (Path(d) / "h.c").write_text(harness)
-        exe = Path(d) / "h"
-        res = subprocess.run([cc, "-O1", "-g", "-fsanitize=address,undefined", "-Wall", "-Wno-unused-function",
-                              "-o", str(exe), str(Path(d) / "h.c"), "-lpthread"], capture_output=True, text=True)
-        check("harness compiles", res.returncode == 0)
-        if res.returncode:
-            print(res.stderr[-3000:])
-        else:
-            work = Path(d) / "fs"
-            work.mkdir()
-            run = subprocess.run([str(exe), str(work)], capture_output=True, text=True, timeout=300)
-            print(run.stdout, end="")
-            if run.returncode:
-                print(run.stderr[-3000:])
-            check("runtime checks pass", run.returncode == 0)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("MADEIRA_DIRCACHE")}
+        for version, text, args in (("original", old_cut, ["control"]), ("patched", cut, [])):
+            (Path(d) / "cut.c").write_text(text)
+            (Path(d) / "h.c").write_text(harness)
+            exe = Path(d) / version
+            res = subprocess.run([cc, "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-Wall", "-Wno-unused-function",
+                                  "-o", str(exe), str(Path(d) / "h.c"), "-lpthread"], capture_output=True, text=True)
+            check(version + " harness compiles", res.returncode == 0)
+            if res.returncode:
+                print(res.stderr[-3000:])
+            else:
+                if version == "patched":
+                    subprocess.run([str(exe), "disabled"], env=dict(env, MADEIRA_DIRCACHE="0"), check=True)
+                    subprocess.run([str(exe), "zero"], env=dict(env, MADEIRA_DIRCACHE_TTL_MS="0"), check=True)
+                work = Path(d) / (version + "-fs")
+                work.mkdir()
+                run = subprocess.run([str(exe), str(work), *args], env=env, capture_output=True, text=True, timeout=300)
+                print(run.stdout, end="")
+                if run.returncode:
+                    print(run.stderr[-3000:])
+                check(version + " runtime checks pass", run.returncode == 0)
 
 sys.exit(0 if ok else 1)
