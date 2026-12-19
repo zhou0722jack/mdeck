@@ -228,21 +228,37 @@ int main(void) { for (unsigned i=0;i<sizeof(required)/sizeof(required[0]);i++) a
     typedef void *HANDLE;
     typedef struct { int value; } PEB;
     typedef struct { PEB *Peb; struct { HANDLE UniqueProcess, UniqueThread; } ClientId; } TEB;
+    static PEB initial;
+    static PEB *peb = &initial;
+    static unsigned int pid = 32;
+    struct thread_data { unsigned int tid; };
+    static _Thread_local struct thread_data native;
+    static struct thread_data *get_thread_data(void) { return &native; }
+    #define ULongToHandle(value) ((HANDLE)(uintptr_t)(unsigned int)(value))
     static _Thread_local TEB *active_teb;
     static TEB *NtCurrentTeb(void) { return active_teb; }
     ''' + '\n'.join(function(env_source, head) for head in heads) + '''
     static void *check_guest(void *arg)
     {
         uintptr_t id = (uintptr_t)arg;
-        PEB peb = {0};
+        native.tid = (unsigned int)id;
+        assert(!active_teb && RtlGetCurrentPeb() == &initial);
+        assert(PsGetCurrentProcessId() == ULongToHandle(pid));
+        assert(PsGetCurrentThreadId() == ULongToHandle(id));
+        PEB peb = {0}, other = {0};
         TEB first = { &peb, { (void *)(id * 10), (void *)(id * 10 + 1) } };
-        TEB second = { &peb, { (void *)(id * 100), (void *)(id * 100 + 1) } };
+        TEB second = { &other, { (void *)(id * 100), (void *)(id * 100 + 1) } };
         for (int i = 0; i < 10000; ++i)
         {
             active_teb = i & 1 ? &first : &second;
+            native.tid = (unsigned int)(uintptr_t)active_teb->ClientId.UniqueThread;
             assert(RtlGetCurrentPeb() == active_teb->Peb);
             assert(PsGetCurrentProcessId() == active_teb->ClientId.UniqueProcess);
             assert(PsGetCurrentThreadId() == active_teb->ClientId.UniqueThread);
+            /* Wine 11.22 takes the tid from thread_data even if the TEB is stale. */
+            native.tid += 4;
+            assert(PsGetCurrentThreadId() == ULongToHandle(native.tid));
+            assert(PsGetCurrentThreadId() != active_teb->ClientId.UniqueThread);
         }
         return 0;
     }
@@ -255,7 +271,7 @@ int main(void) { for (unsigned i=0;i<sizeof(required)/sizeof(required[0]);i++) a
         assert(!pthread_join(second, 0));
     }
     ''')
-        print('PASS Wine 11 exports follow guest TEB changes across threads; ALPC/input build inputs are present')
+        print('PASS Wine 11.22 exports follow guest TEB and native tid changes across threads; ALPC/input build inputs are present')
 
     if 'static NSString *madeira_vulkan_library(' in bridge:
         vulkan = '''

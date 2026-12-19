@@ -30,6 +30,14 @@ bash "$ROOT/build/steam-bootstrap/build.sh"
 log "Building Madeira Dock"
 "$ROOT/build/madeira-dock/build.sh"
 "$ROOT/tools/build/build-wine.sh"
+if [[ "${MADEIRA_CHECK_RECLAIM:-0}" == 1 ]]; then
+  log "Checking iPhoneOS arm64 reclamation and symbols with generated Wine headers"
+  uname -m
+  xcrun --sdk iphoneos --show-sdk-version
+  test -s "$ROOT/wine/build-macos/include/config.h"
+  python3 "$ROOT/tests/host/check-dead-reclaim.py"
+  log "iPhoneOS reclamation checks exited 0"
+fi
 "$ROOT/tools/build/build-fex-ios.sh"
 "$ROOT/build/rppairing-ios/build.sh"
 "$ROOT/tools/build/build-freetype-ios.sh"

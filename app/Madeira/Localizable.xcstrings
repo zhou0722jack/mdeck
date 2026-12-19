@@ -86398,6 +86398,17 @@
           }
         }
       }
+    },
+    "[pc2fh-slot] Where the trampoline lives. It is the same for every ntdll copy, so one copy of it sits in the first 64 bytes of the pool's reserved second page (IOS_JIT_PC2FH_SLOT_OFF), which is no image's alias: no guest protect, write or...": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在内存池预留的第二页开头拨出 64 字节，供所有 ntdll 副本共用跳板，避免与映像别名重叠。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

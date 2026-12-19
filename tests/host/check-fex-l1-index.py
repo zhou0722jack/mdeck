@@ -69,6 +69,7 @@ fixture = r'''
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <vector>
 #define FEX_IOS_HOST 1
 #define _WIN32 1
@@ -87,7 +88,7 @@ struct Stats { uint64_t AccumulatedCacheReadLockTime{}, AccumulatedCacheWriteLoc
 struct Frame { struct { uint64_t L1Mask{}; } State; };
 struct InternalThreadState { Stats* ThreadStats{}; Frame* CurrentFrame{}; };
 }
-namespace CPU { struct CodeBuffer {}; }
+namespace CPU { struct CodeBuffer {}; @NULL_GUARD@ }
 struct LookupCacheBaseLockToken {};
 struct LookupCacheWriteLockToken : LookupCacheBaseLockToken {};
 struct GuestToHostMap {
@@ -99,8 +100,8 @@ struct GuestToHostMap {
   BlockEntry* FindBlock(uint64_t a, const LookupCacheBaseLockToken&) {
     ++reads; auto it = blocks.find(a); return it == blocks.end() ? nullptr : &it->second;
   }
-  const BlockEntry& AddBlockMapping(uint64_t a, const std::vector<uint64_t>& pages, void* code, const LookupCacheWriteLockToken&) {
-    return blocks.insert_or_assign(a, BlockEntry{(uintptr_t)code, pages}).first->second;
+  const BlockEntry& AddBlockMapping(uint64_t a, std::span<const uint64_t> pages, void* code, const LookupCacheWriteLockToken&) {
+    return blocks.insert_or_assign(a, BlockEntry{(uintptr_t)code, std::vector<uint64_t>(pages.begin(), pages.end())}).first->second;
   }
   void ClearCache(const LookupCacheWriteLockToken&) { blocks.clear(); }
 };
@@ -118,6 +119,7 @@ struct CacheFixture {
   uint64_t L2L3CacheHits{};
   std::chrono::time_point<std::chrono::system_clock> LastPeriod{};
   static constexpr std::chrono::seconds SamplePeriod{1};
+  bool RecommitOnClear = false;
   bool dynamic = true, l2 = false; double increase = 1e30, decrease = 0;
   bool DynamicL1Cache() const { return dynamic; }
   bool DisableL2Cache() const { return !l2; }
@@ -136,7 +138,8 @@ int main() {
   CacheFixture c; Core::Frame frame; Core::InternalThreadState thread{nullptr,&frame};
   LookupCacheWriteLockToken lock;
   const auto add=[&](CacheFixture& cache,uint64_t a,uint64_t code) {
-    cache.AddBlockMapping(&thread,a,{a&~0xfffull},(void*)code);
+    const uint64_t page = a & ~0xfffull;
+    cache.AddBlockMapping(&thread, a, std::span{&page, 1}, (void*)code);
   };
   const auto find=[&](CacheFixture& cache,uint64_t a){return cache.FindBlock(&thread,a);};
 
@@ -149,6 +152,11 @@ int main() {
     assert(find(c, b) == 0x120002000);
   }
   assert(c.own.reads == before_pair);
+  // Make the stale way observable even when a later insertion would evict it.
+  c.own.blocks.erase(a);
+  c.InvalidateCache(a, lock);
+  assert(!find(c, a) && find(c, b) == 0x120002000);
+  add(c, a, 0x120001000);
   add(c, wide, 0x120003000);
   assert(find(c, wide) == 0x120003000 && !find(c, wide + 0x100000000ull));
 
@@ -161,7 +169,7 @@ int main() {
   while ((guest & 4095) == (guest & 8191)) ++guest;
   add(grow, guest, 0x150001000);
   grow.LastPeriod = std::chrono::system_clock::now() - std::chrono::seconds(2);
-  grow.increase = 1; grow.L2L3CacheHits = 255; grow.UpdateDynamicL1Stats(&thread);
+  grow.increase = 1; grow.L2L3CacheHits = 255; grow.UpdateDynamicL1Stats(&thread,guest,0x150001000);
   assert(grow.CurrentL1Entries == 16384 && frame.State.L1Mask == (8191u << 5));
   grow.InvalidateCache(guest, lock); grow.own.blocks.erase(guest);
   assert(!find(grow, guest));
@@ -169,11 +177,11 @@ int main() {
   // Shrink and regrow must not resurrect invalidated entries.
   add(grow, guest, 0x150002000); grow.increase = 1e30; grow.decrease = 1e6;
   grow.LastPeriod = std::chrono::system_clock::now() - std::chrono::seconds(2);
-  grow.L2L3CacheHits = 255; grow.UpdateDynamicL1Stats(&thread);
+  grow.L2L3CacheHits = 255; grow.UpdateDynamicL1Stats(&thread,guest,0x150001000);
   assert(grow.CurrentL1Entries == 8192);
   grow.InvalidateCache(guest, lock); grow.own.blocks.erase(guest);
   grow.increase = 1; grow.LastPeriod = std::chrono::system_clock::now() - std::chrono::seconds(2);
-  grow.L2L3CacheHits = 255; grow.UpdateDynamicL1Stats(&thread);
+  grow.L2L3CacheHits = 255; grow.UpdateDynamicL1Stats(&thread,guest,0x150001000);
   assert(!find(grow, guest));
 
   // Generation switch and ClearCache.
@@ -245,12 +253,14 @@ with tempfile.TemporaryDirectory(prefix='mdeck-l1-') as tmp:
             '  uintptr_t FindBlock(', '  void UpdateDynamicL1Stats(',
             '  void AddBlockMapping(', '  void InvalidateCache(', '  bool InvalidateCacheRange(',
             '  void ChangeGuestToHostMapping(', '  uintptr_t GetScaledL1PointerMask(',
-            '  size_t L1SetMask(', '  LookupCacheEntry* GetL1Set(', '  void InsertL1Entry(',
+            '  uint64_t L1SetMask(', '  LookupCacheEntry* GetL1Set(', '  void InsertL1(',
             '  void CacheBlockMapping(']]
         selected += [method(cpp, s).replace('LookupCache::', '') for s in
                      ['void LookupCache::ClearThreadLocalCaches(', 'void LookupCache::ClearCache(']]
         source = work / 'lookup.cpp'
-        source.write_text(fixture.replace('@METHODS@', '\n'.join(selected)))
+        arm = (fex_work / 'FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp').read_text()
+        guard = method(arm, 'bool IosL1NullGuardEnabled() {')
+        source.write_text(fixture.replace('@NULL_GUARD@', guard).replace('@METHODS@', '\n'.join(selected)))
         flags = [cxx, '-std=c++20', '-O1', '-g', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
                  '-fsanitize=address,undefined', '-fno-sanitize-recover=all']
         for mode in ['wow64', 'arm64ec']:
@@ -260,13 +270,13 @@ with tempfile.TemporaryDirectory(prefix='mdeck-l1-') as tmp:
         # Negative control: invalidating only way 0 must fail under 2-way L1.
         broken = source.read_text().replace('for (size_t Way = 0; Way < L1_WAYS; ++Way) {\n        if (L1Set[Way].GuestCode == Address)',
                                             'for (size_t Way = 0; Way < 1; ++Way) {\n        if (L1Set[Way].GuestCode == Address)')
-        if broken != source.read_text():
-            bad = work / 'bad.cpp'
-            bad.write_text(broken)
-            subprocess.run(flags + [str(bad), '-o', str(work / 'bad')], check=True)
-            res = subprocess.run([str(work / 'bad')], capture_output=True, text=True, timeout=30)
-            assert res.returncode != 0, 'negative control failed to detect single-way invalidation'
-            print('PASS negative control: single-way invalidation bug detected')
+        assert broken != source.read_text(), 'single-way negative control must be applied'
+        bad = work / 'bad.cpp'
+        bad.write_text(broken)
+        subprocess.run(flags + [str(bad), '-o', str(work / 'bad')], check=True)
+        res = subprocess.run([str(work / 'bad')], capture_output=True, text=True, timeout=30)
+        assert res.returncode != 0, 'negative control failed to detect single-way invalidation'
+        print('PASS negative control: single-way invalidation bug detected')
     else:
         print('SKIP: host C++ standard library unavailable; skipped C++ 2-way LookupCache fixture execution')
 

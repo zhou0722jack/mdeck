@@ -31,7 +31,11 @@ gate = "steps.sdk.outputs.ipa_cacheable == 'true'"
 assert "inputs.build_ipa && " + gate + "\n        uses: actions/cache/restore@v4" in plan
 assert 'MADEIRA_PLANNED_IPA: ${{ needs.plan.outputs.ipaenv }}' in reuse
 assert "uses: actions/cache/restore@v4\n        if: " + gate in reuse
-assert "id: package\n        run: tools/build-ipa.sh" in app
+assert 'id: package\n        env:\n          MADEIRA_CHECK_RECLAIM: "1"\n        run: tools/build-ipa.sh' in app
+pipeline = (root / 'tools/build-ipa.sh').read_text()
+assert pipeline.index('tools/build/build-wine.sh') < pipeline.index('tests/host/check-dead-reclaim.py') < pipeline.index('tools/build/package-ipa.sh')
+assert "CC=clang python3 tests/host/check-jit-alias-write-fault.py" in workflow
+assert "(matrix.group == 'runtime' || matrix.group == 'frontend')\n        run: git submodule update --init --depth 1 wine FEX dxmt" in workflow
 assert ("uses: actions/cache/save@v4\n        if: " + gate +
         " && steps.package.outputs.ipa_cacheable == 'true'\n        with:\n"
         "          key: ${{ needs.plan.outputs.ipa }}\n          path: dist/Madeira.ipa") in app

@@ -96,12 +96,18 @@ jobs:
         with:
           key: ${{ steps.check-key.outputs.key }}
           path: .ci-checks/${{ matrix.group }}.json
-      - name: Fetch pinned runtime sources for checks
-        if: steps.checked.outputs.cache-hit != 'true' && matrix.group == 'runtime'
+      # The generated settings scan all three trees, including FEX and DXMT.
+      - name: Fetch pinned sources for runtime and frontend checks
+        if: steps.checked.outputs.cache-hit != 'true' && (matrix.group == 'runtime' || matrix.group == 'frontend')
         run: git submodule update --init --depth 1 wine FEX dxmt
-      - name: Fetch pinned Wine sources for frontend checks
-        if: steps.checked.outputs.cache-hit != 'true' && matrix.group == 'frontend'
-        run: git submodule update --init --depth 1 wine
+      - name: Exercise ARM64 JIT alias handling on the native Mac
+        if: matrix.group == 'runtime'
+        run: |
+          uname -m
+          xcrun --sdk macosx --show-sdk-version
+          test "$(uname -m)" = arm64
+          CC=clang python3 tests/host/check-jit-alias-write-fault.py
+          echo 'Native ARM64 CASPAL and alias checks exited 0'
       - name: Validate cached check receipt
         if: steps.checked.outputs.cache-hit == 'true'
         run: python3 tools/build/ci-checks.py '${{ matrix.group }}' --verify
@@ -604,6 +610,8 @@ jobs:
           merge-multiple: true
       - name: Build IPA
         id: package
+        env:
+          MADEIRA_CHECK_RECLAIM: "1"
         run: tools/build-ipa.sh
       - uses: actions/cache/save@v4
         if: steps.sdk.outputs.ipa_cacheable == 'true' && steps.package.outputs.ipa_cacheable == 'true'
