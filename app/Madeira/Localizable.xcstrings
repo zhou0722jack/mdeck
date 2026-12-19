@@ -87674,6 +87674,105 @@
           }
         }
       }
+    },
+    "This controller has no full gamepad profile.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此手柄不支持完整的游戏手柄配置。"
+          }
+        }
+      }
+    },
+    "Opening drive…": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在打开外置盘…"
+          }
+        }
+      }
+    },
+    "The drive did not answer in time. Check the drive and try again.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "外置盘响应超时，请检查连接后重试。"
+          }
+        }
+      }
+    },
+    "Reserve player one at launch": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "启动时预留玩家 1"
+          }
+        }
+      }
+    },
+    "By default a paired pad can reserve player one. Set 1 to include touch controls or 0 to disable early reservation.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "默认允许已配对的手柄提前占用玩家 1。设为 1 时也允许触控手柄占位，设为 0 则关闭提前占位。"
+          }
+        }
+      }
+    },
+    "Limit external drive wait": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "限制等待外置盘的时间"
+          }
+        }
+      }
+    },
+    "Wait up to ten seconds for external storage before starting Wine. A game that needs an unavailable drive will not start.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "启动 Wine 前最多等待外置盘十秒。若游戏所在磁盘不可用，将停止本次启动。"
+          }
+        }
+      }
+    },
+    "Check relative paths during moves": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "迁移时检查相对路径"
+          }
+        }
+      }
+    },
+    "Verify the list and size of copied files using paths relative to the original folder. Links and unreadable folders stop the move.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "根据原文件夹的相对路径核对文件清单和大小。遇到链接或无法读取的目录时停止迁移。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

@@ -153,53 +153,117 @@ final class ExternalDrives: ObservableObject {
         return parts.count == 2 ? external.root : try ExternalStoragePath.native(parts.dropFirst(2).joined(separator: "/"), root: external.root)
     }
 
-    /// Opens every saved folder and refreshes the links. Safe to call again; it
-    /// must run before the wineserver starts for Windows to list the drives.
-    /// Resolve security-scoped bookmarks on a worker at app entry. Starting Wine
-    /// still calls mountAll synchronously and invalidates any pending result.
+    /// The Wine startup worker waits on this object. Bookmark resolution runs
+    /// separately, so an offline provider cannot hold the main thread forever.
+    final class MountRequest: @unchecked Sendable {
+        private let signal = DispatchSemaphore(value: 0)
+        private let lock = NSLock()
+        private var finished = false
+        private var usable = false
+        var pending: Bool { lock.lock(); defer { lock.unlock() }; return !finished }
+        func complete(_ ready: Bool) {
+            lock.lock()
+            guard !finished else { lock.unlock(); return }
+            finished = true
+            usable = ready
+            lock.unlock()
+            signal.signal()
+        }
+        func wait(timeout: DispatchTime) -> Bool {
+            if signal.wait(timeout: timeout) == .timedOut { complete(false) }
+            lock.lock(); defer { lock.unlock() }
+            return usable
+        }
+    }
+
     @MainActor func mountAllAtLaunch() {
-        guard MadeiraConfig.flag("MADEIRA_EXTERNAL_LAUNCH_ASYNC") else { mountAll(); return }
-        guard !folders.isEmpty, loadFailure == nil, wine_process_is_running() == 0 else { return }
+        if MadeiraConfig.flag("MADEIRA_EXTERNAL_LAUNCH_ASYNC") {
+            let generation = pendingMount
+            Task {
+                guard generation == pendingMount else { return }
+                await refreshBookmarks(request: nil, required: nil)
+            }
+        } else {
+            mountAll()
+        }
+    }
+
+    /// Only the background Wine startup sequence calls this method. If a required
+    /// drive fails, don't create its game directory on the local volume instead.
+    static func prepareForWine(relativePath: String?) -> Bool {
+        let required = relativePath.flatMap { driveName(library: $0) }
+        let request = MountRequest()
+        Task { @MainActor in
+            await Self.shared.refreshBookmarks(request: request, required: required)
+        }
+        let bounded = MadeiraConfig.flag("MADEIRA_EXTERNAL_MOUNT_WAIT", fallback: true)
+        let ready = request.wait(timeout: bounded ? .now() + 10 : .distantFuture)
+        if !ready { LogStore.shared.log("[external] drive unavailable at Wine startup") }
+        return ready || required == nil
+    }
+
+    @MainActor private func refreshBookmarks(request: MountRequest?, required: String?) async {
+        guard request?.pending != false else { return }
+        guard loadFailure == nil, wine_process_is_running() == 0 else {
+            request?.complete(false)
+            return
+        }
         let token = UUID()
         pendingMount = token
-        let pending = folders.filter { mounted[$0.id] == nil }
-        Task { @MainActor in
-            for folder in pending {
-                guard token == pendingMount else { return }
-                let result = await Task.detached(priority: .utility) { () -> (URL, Data?)? in
-                    var stale = false
-                    guard let url = try? URL(resolvingBookmarkData: folder.bookmark, bookmarkDataIsStale: &stale),
-                          url.startAccessingSecurityScopedResource() else { return nil }
-                    do {
-                        try Self.validateRoot(url, identity: folder.libraryID)
-                        return (url, stale ? try url.bookmarkData() : nil)
-                    } catch {
-                        url.stopAccessingSecurityScopedResource()
-                        return nil
-                    }
-                }.value
-                guard token == pendingMount, wine_process_is_running() == 0, mounted[folder.id] == nil,
-                      let index = folders.firstIndex(where: { $0.id == folder.id && $0.bookmark == folder.bookmark }) else {
-                    result?.0.stopAccessingSecurityScopedResource()
-                    continue
+        // Resolve a required drive before spending time on optional volumes.
+        let pending = folders.sorted { ($0.name == required) && ($1.name != required) }
+        var ready = required == nil
+        defer { request?.complete(ready && token == pendingMount) }
+        guard !pending.isEmpty else { return }
+        for folder in pending {
+            guard token == pendingMount, request?.pending != false, wine_process_is_running() == 0 else { return }
+            let existing = mounted[folder.id]
+            let result = await Task.detached(priority: .utility) { () -> (url: URL, bookmark: Data?, opened: Bool)? in
+                if let existing, (try? Self.validateRoot(existing, identity: folder.libraryID)) != nil {
+                    return (existing, nil, false)
                 }
-                guard let (url, updated) = result else { unlink(folder); continue }
+                var stale = false
+                guard let url = try? URL(resolvingBookmarkData: folder.bookmark, bookmarkDataIsStale: &stale),
+                      url.startAccessingSecurityScopedResource() else { return nil }
                 do {
-                    try link(folder, to: url, owned: true)
-                    mounted[folder.id] = url
-                    if let updated {
-                        var next = folders
-                        next[index].bookmark = updated
-                        do { try save(next) } catch { LogStore.shared.log("[external] could not refresh bookmark") }
-                    }
-                    publishOpened()
-                } catch { url.stopAccessingSecurityScopedResource() }
+                    try Self.validateRoot(url, identity: folder.libraryID)
+                    let updated = stale ? try url.bookmarkData() : nil
+                    return (url, updated, true)
+                } catch {
+                    url.stopAccessingSecurityScopedResource()
+                    return nil
+                }
+            }.value
+            guard token == pendingMount, request?.pending != false, wine_process_is_running() == 0,
+                  let index = folders.firstIndex(where: { $0.id == folder.id && $0.bookmark == folder.bookmark }) else {
+                if let result, result.opened { result.url.stopAccessingSecurityScopedResource() }
+                continue
             }
-            guard token == pendingMount, wine_process_is_running() == 0 else { return }
-            refreshSteam()
-            SteamOwnedLibrary.shared.externalStorageReconnected()
-            SteamGamesModel.shared.refresh()
+            if let result, !result.opened {
+                if folder.name == required { ready = true }
+                continue
+            }
+            deepCache[folder.id] = nil
+            mounted.removeValue(forKey: folder.id)?.stopAccessingSecurityScopedResource()
+            guard let result else { unlink(folder); publishOpened(); continue }
+            do {
+                try link(folder, to: result.url, owned: true)
+                mounted[folder.id] = result.url
+                if let updated = result.bookmark {
+                    var next = folders
+                    next[index].bookmark = updated
+                    do { try save(next) } catch { LogStore.shared.log("[external] could not refresh bookmark") }
+                }
+                if folder.name == required { ready = true }
+            } catch {
+                result.url.stopAccessingSecurityScopedResource()
+            }
+            publishOpened()
         }
+        guard token == pendingMount, request?.pending != false, wine_process_is_running() == 0 else { return }
+        refreshSteam()
+        SteamOwnedLibrary.shared.externalStorageReconnected()
+        if request == nil { SteamGamesModel.shared.refresh() }
     }
 
     @MainActor func mountAll() {
@@ -527,13 +591,29 @@ final class ExternalDrives: ObservableObject {
     }
 
     /// Adds a folder picked with the folder picker and links it right away.
-    func add(_ url: URL) throws {
+    @MainActor func add(_ url: URL) async throws {
         steamNote = nil
         if let loadFailure { throw loadFailure }
         guard wine_process_is_running() == 0 else { throw LibraryError.message(L("Close the running game before adding a drive.")) }
         guard url.startAccessingSecurityScopedResource() else { throw LibraryError.message(L("Madeira could not open that folder.")) }
         let bookmark: Data
-        do { bookmark = try url.bookmarkData() } catch { url.stopAccessingSecurityScopedResource(); throw error }
+        let writable: Bool
+        do {
+            (bookmark, writable) = try await Task.detached(priority: .userInitiated) {
+                let values = try url.resourceValues(forKeys: [.isDirectoryKey, .isUbiquitousItemKey, .volumeIsLocalKey, .volumeIsReadOnlyKey])
+                guard values.isDirectory == true, values.isUbiquitousItem != true, values.volumeIsLocal == true else {
+                    throw LibraryError.message(L("Choose a folder on a local USB or SSD drive."))
+                }
+                return (try url.bookmarkData(), values.volumeIsReadOnly != true)
+            }.value
+            try Task.checkCancellation()
+            guard wine_process_is_running() == 0, wineserver_is_running() == 0 else {
+                throw LibraryError.message(L("Close the running game before adding a drive."))
+            }
+        } catch {
+            url.stopAccessingSecurityScopedResource()
+            throw error
+        }
         let used = Set(folders.map(\.letter))
         guard let letter = "defghijklmnopqrstuvwxy".map(String.init).first(where: {
             !used.contains($0) && (try? FileManager.default.attributesOfItem(atPath: Self.dosdevices.appendingPathComponent($0 + ":").path)) == nil
@@ -550,11 +630,7 @@ final class ExternalDrives: ObservableObject {
             guard !mounted.values.contains(where: { $0.resolvingSymlinksInPath() == url.resolvingSymlinksInPath() }) else {
                 throw LibraryError.message(L("That folder is already registered."))
             }
-            let values = try url.resourceValues(forKeys: [.isDirectoryKey, .isUbiquitousItemKey, .volumeIsLocalKey, .volumeIsReadOnlyKey])
-            guard values.isDirectory == true, values.isUbiquitousItem != true, values.volumeIsLocal == true else {
-                throw LibraryError.message(L("Choose a folder on a local USB or SSD drive."))
-            }
-            if values.volumeIsReadOnly != true { folder.libraryID = try ExternalStorageIdentity.register(root: url) }
+            if writable { folder.libraryID = try ExternalStorageIdentity.register(root: url) }
             try Self.validate(folders + [folder])
             try link(folder, to: url, owned: false)
             do { try save(folders + [folder]) } catch { unlink(folder); throw error }
@@ -734,6 +810,7 @@ struct ExternalDrivesSection: View {
     @ObservedObject private var drives = ExternalDrives.shared
     @State private var picking = false
     @State private var error: String?
+    @State private var adding: Task<Void, Never>?
     @State private var scanning: ExternalFolder?
     @State private var removing: ExternalFolder?
 
@@ -752,6 +829,8 @@ struct ExternalDrivesSection: View {
                 }
             }
             Button("Add drive or folder") { picking = true }
+                .disabled(adding != nil)
+            if adding != nil { ProgressView("Opening drive…") }
             if let note = drives.steamNote {
                 Text(note).font(.footnote).foregroundStyle(.secondary)
             }
@@ -768,12 +847,28 @@ struct ExternalDrivesSection: View {
             Text("Pick a folder on a USB or SSD drive, or a whole drive that already has games on it. Windows sees it as a drive letter and as C:\\External\\<name>. Find games adds the games on it to the library; Steam libraries on it (steamapps or SteamLibrary) show up in the Steam section. Install Steam games on picks where new Steam downloads go by default (each install can still pick another place); on a drive they go into <name>\\SteamLibrary. Unplugging the drive while a game runs will close it. Restart Madeira after adding a folder for Windows to list the new drive.")
         }
         .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
-            do {
-                try drives.add(try result.get()); error = nil
-                SteamGamesModel.shared.refresh()
-                // Offer the games already on it.
-                scanning = drives.folders.last
-            } catch { self.error = error.localizedDescription }
+            guard adding == nil else { return }
+            error = nil
+            let request = Task { @MainActor in
+                do {
+                    try await drives.add(try result.get())
+                    if Task.isCancelled { return }
+                    SteamGamesModel.shared.refresh()
+                    scanning = drives.folders.last
+                } catch {
+                    if Task.isCancelled { return }
+                    self.error = error.localizedDescription
+                }
+                adding = nil
+            }
+            adding = request
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 20_000_000_000)
+                guard adding == request else { return }
+                request.cancel()
+                adding = nil
+                error = L("The drive did not answer in time. Check the drive and try again.")
+            }
         }
         .confirmationDialog(LF("Remove %@?", String(describing: (removing?.name ?? ""))), isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
                             titleVisibility: .visible, presenting: removing) { folder in
@@ -876,7 +971,7 @@ enum StoreFiles {
 
     /// Where a library entry is now (a drive name, or "This iPhone").
     static func place(_ relativePath: String) -> String {
-        ExternalDrives.driveName(library: relativePath) ?? "This iPhone"
+        ExternalDrives.driveName(library: relativePath) ?? ExternalDrives.thisDevice
     }
 
     static var storeBusy: Bool {

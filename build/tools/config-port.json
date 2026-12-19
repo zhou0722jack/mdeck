@@ -3052,6 +3052,42 @@
         "app/Madeira/StikJITHelper.swift"
       ],
       "choices": []
+    },
+    "env.MADEIRA_PAD_EARLY_SLOT": {
+      "key": "env.MADEIRA_PAD_EARLY_SLOT",
+      "title": "Reserve player one at launch",
+      "category": "Controllers",
+      "kind": "text",
+      "default": "",
+      "note": "By default a paired pad can reserve player one. Set 1 to include touch controls or 0 to disable early reservation.",
+      "choices": [],
+      "sources": [
+        "app/Madeira/GamepadInput.swift"
+      ]
+    },
+    "env.MADEIRA_EXTERNAL_MOUNT_WAIT": {
+      "key": "env.MADEIRA_EXTERNAL_MOUNT_WAIT",
+      "title": "Limit external drive wait",
+      "category": "App & front end",
+      "kind": "bool",
+      "default": "1",
+      "note": "Wait up to ten seconds for external storage before starting Wine. A game that needs an unavailable drive will not start.",
+      "choices": [],
+      "sources": [
+        "app/Madeira/ExternalDrives.swift"
+      ]
+    },
+    "env.MADEIRA_MOVE_CHECK_WALK": {
+      "key": "env.MADEIRA_MOVE_CHECK_WALK",
+      "title": "Check relative paths during moves",
+      "category": "App & front end",
+      "kind": "bool",
+      "default": "1",
+      "note": "Verify the list and size of copied files using paths relative to the original folder. Links and unreadable folders stop the move.",
+      "choices": [],
+      "sources": [
+        "app/Madeira/ExternalDrives.swift"
+      ]
     }
   }
 }

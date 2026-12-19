@@ -3748,6 +3748,13 @@ struct ContentView: View {
             JITNetworkShortcut.restoreBlocking()
 
             // Step 2: Start wineserver
+            guard ExternalDrives.prepareForWine(relativePath: profile?.relativePath) else {
+                wine_steam_launcher_session_clear()
+                logStore.uiPaused = false
+                let name = profile.flatMap { ExternalDrives.driveName(library: $0.relativePath) } ?? L("External drives")
+                DispatchQueue.main.async { LibraryModel.shared.launchFailed(LF("%@ is not connected.", name)) }
+                return
+            }
             self.startWineserver()
             winios_phase("wineserver-up")
 
@@ -4122,8 +4129,6 @@ struct ContentView: View {
 
         logStore.log("Wine prefix: \(winePrefixPath)")
 
-        // Link external drives before the server lists dosdevices.
-        ExternalDrives.shared.mountAll()
         let result = wineserver_start(winePrefixPath)
         if result == 0 {
             logStore.log("Wineserver thread launched successfully", level: .success)

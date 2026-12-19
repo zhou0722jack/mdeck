@@ -204,8 +204,19 @@ with tempfile.TemporaryDirectory() as tmp:
     """ + deep.replace('nonisolated private static func deepSearch', 'static func deepSearch').replace('nativeURL("External/', 'nativeURL("')
     assert 'cached: cached && !write' in drives
     assert 'Self.verifiedAt.removeAll()' in drives and 'guard generation == mountGeneration' in drives
+    gate = drives[drives.index('    final class MountRequest:'):drives.index('    @MainActor func mountAllAtLaunch(')]
+    validate += gate
+    assert 'request?.pending != false' in drives and 'timeout: bounded ? .now() + 10' in drives
+    assert 'try Task.checkCancellation()' in drives
     # A nested library, a backup, an outside link and an incomplete library.
     main = main.replace('exit(failures == 0 ? 0 : 1)', r"""
+let timedOut = RegistrationFixture.MountRequest()
+check(!timedOut.wait(timeout: .now()), "timeout fails closed for required drive")
+timedOut.complete(true)
+check(!timedOut.pending, "late completion cannot reopen a cancelled request")
+let available = RegistrationFixture.MountRequest()
+available.complete(true)
+check(available.wait(timeout: .now()), "early mount is accepted")
 let disk = tmp.appendingPathComponent("probe-disk")
 for name in ["Second/SteamLib", "backup/SteamLib", "Partial", "Outside"] {
     let base = disk.appendingPathComponent(name + "/steamapps")
