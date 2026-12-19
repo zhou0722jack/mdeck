@@ -32,11 +32,13 @@ fi
 scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
 git -C "$scratch" init -q
+# Patch headers separate timestamps with a tab. BSD sed treats \t in a
+# bracket expression as a literal t, truncating paths such as context.cpp.
 while IFS= read -r f; do
     [ -f "$S/$f" ] || continue
     mkdir -p "$scratch/$(dirname "$f")"
     cp "$S/$f" "$scratch/$f"
-done < <(sed -n 's#^+++ b/\([^\t]*\).*#\1#p' "${patches[@]}" | sort -u)
+done < <(awk -F '\t' 'substr($1,1,6) == "+++ b/" { print substr($1,7) }' "${patches[@]}" | sort -u)
 applied=()
 for ((i = ${#patches[@]} - 1; i >= 0; i--)); do
     applied[$i]=0

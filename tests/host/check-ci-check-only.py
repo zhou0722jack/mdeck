@@ -70,6 +70,7 @@ assert 'check-d3d12-fences.py' in groups['runtime']
 # check-cs2-graphics.py archives the pinned DXMT tree before applying patches.
 runtime_fetch = checks.split("matrix.group == 'runtime'", 1)[1].split('      - ', 1)[0]
 assert re.search(r'git submodule update .*\bdxmt\b', runtime_fetch)
+assert checks.index('git submodule update --init --depth 1 wine FEX dxmt') < checks.index('python3 tests/host/check-dircache.py')
 for name in names:
     assert (root / 'tests/host' / name).is_file(), name
 
@@ -103,6 +104,11 @@ with tempfile.TemporaryDirectory(prefix='mdeck-check-groups-') as tmp:
     saved = json.loads(receipt.read_text());saved['checks'].pop()
     receipt.write_text(json.dumps(saved))
     assert run(['--verify']).returncode != 0
+    first = repo / 'tests/host/first.py'
+    first.write_text('raise SystemExit(41)\n')
+    failed = run()
+    assert failed.returncode != 0 and 'second passed' in failed.stdout and not receipt.exists()
+    first.write_text('print("first passed")\n')
     second.write_text('raise SystemExit(42)\n')
     assert run().returncode != 0 and not receipt.exists()
     assert run(['--verify']).returncode != 0

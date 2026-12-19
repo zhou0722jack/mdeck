@@ -274,6 +274,11 @@ int main(void) { for (unsigned i=0;i<sizeof(required)/sizeof(required[0]);i++) a
         print('PASS Wine 11.22 exports follow guest TEB and native tid changes across threads; ALPC/input build inputs are present')
 
     if 'static NSString *madeira_vulkan_library(' in bridge:
+        win32u = root / 'build/win32u-unix'
+        build = (win32u / 'build.sh').read_text()
+        for unit, hook in [('vk_bc_emul', 'madeira_vkbc_wrap_sym'), ('vk_gpu_card_ios', 'madeira_vkgpu_wrap_sym')]:
+            assert 'compile_one "$BUILD_DIR/' + unit + '.c" "' + unit + '"' in build
+            assert 'void *' + hook + '(' in (win32u / (unit + '.c')).read_text()
         vulkan = '''
     #import <Foundation/Foundation.h>
     #include <assert.h>
@@ -295,6 +300,15 @@ int main(void) { for (unsigned i=0;i<sizeof(required)/sizeof(required[0]);i++) a
     #if MADEIRA_MOLTENVK
     void *madeira_vulkan_symbol(const char *name) { assert(!strcmp(name, "probe")); return (void *)42; }
     #endif
+    /* A non-Vulkan symbol passes through the BC wrapper and then the
+     * adapter wrapper, including a NULL result with the static route off. */
+    static int wrapped;
+    static void *madeira_vkbc_wrap_sym(const char *name, void *ptr) {
+        assert(!strcmp(name, "probe") && !wrapped); wrapped = 1; return ptr;
+    }
+    static void *madeira_vkgpu_wrap_sym(const char *name, void *ptr) {
+        assert(!strcmp(name, "probe") && wrapped == 1); wrapped = 2; return ptr;
+    }
     static char ios_vulkan_token;
     ''' + '\n'.join(function(adapter, head) for head in [
             'int madeira_vulkan_static_available(', 'static void *ios_vulkan_open(',
@@ -315,6 +329,7 @@ int main(void) { for (unsigned i=0;i<sizeof(required)/sizeof(required[0]);i++) a
                 assert(!library && !ios_vulkan_open("madeira-static-moltenvk", RTLD_NOW));
                 assert(!ios_vulkan_sym(&ios_vulkan_token, "probe"));
     #endif
+                assert(wrapped == 2); wrapped = 0;
                 assert(ios_vulkan_close(&ios_vulkan_token) == 0);
             }
             wants_d3d = YES;

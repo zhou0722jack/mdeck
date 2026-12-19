@@ -33,6 +33,9 @@ assert 'SessionSummary.shared.begin(title: entry.title)' in lib
 
 swift = r'''
 import Foundation
+#if canImport(CoreGraphics)
+import CoreGraphics
+#endif
 var native = [String]()
 func winios_post_key(_ v: Int32, _ down: Int32) { native.append("key") }
 func winios_pointer(_ x: Int32, _ y: Int32, _ flags: UInt32, _ data: UInt32) { native.append("pointer") }

@@ -28,16 +28,25 @@ if args.verify:
     sys.exit(0)
 receipt.unlink(missing_ok=True)
 results = []
+failures = []
 for name in groups[args.group]:
     path = root / 'tests/host' / name
     print(f'::group::{name}', flush=True)
     started = time.monotonic()
     try:
         subprocess.run([sys.executable, '-u', str(path)], cwd=root, check=True)
+    except subprocess.CalledProcessError as error:
+        # Collect independent failures in a single hosted run. Only a fully
+        # successful group may issue a pass receipt or advance the build.
+        failures.append(f'{name} (exit {error.returncode})')
+        print(f'::error::{failures[-1]}', flush=True)
     finally:
         elapsed = time.monotonic() - started
         print(f'{name}: {elapsed:.2f}s\n::endgroup::', flush=True)
     results.append({'check': name, 'seconds': round(elapsed, 3)})
+
+if failures:
+    raise SystemExit('Failed checks: ' + ', '.join(failures))
 
 receipt.parent.mkdir(parents=True, exist_ok=True)
 receipt.write_text(json.dumps({

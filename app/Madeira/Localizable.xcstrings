@@ -86409,6 +86409,17 @@
           }
         }
       }
+    },
+    "Wine refreshes cached names after a change through Wine or when this interval expires, even if the directory timestamp is unchanged. At 0, each lookup checks the name on disk or reads the directory again. Read once per app run.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wine 内的文件变更或缓存到期后，即使目录时间戳未变，也会刷新目录中的文件名。设为 0 时，每次查找会核对磁盘上的文件名或重新读取目录。每次应用启动时读取一次。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

@@ -1517,9 +1517,9 @@ OVERLAY = {
                         "thousands of absent paths while loading and during play. 0: as before. Read once per app run."},
     "env.MADEIRA_DIRCACHE_TTL_MS": {"category": "Wine core (ntdll)", "title": "Directory listing trust window (ms)",
                 "kind": "int", "default": "1000",
-                "note": "How long a remembered listing is used without checking the directory, while no file was "
-                        "created, renamed, linked or deleted through Wine. After that one stat of the directory "
-                        "decides whether it is read again. 0 checks it on every lookup. Read once per app run."},
+                "note": "Wine refreshes cached names after a change through Wine or when this interval expires, even if "
+                        "the directory timestamp is unchanged. At 0, each lookup checks the name on disk or reads the "
+                        "directory again. Read once per app run."},
     "env.MADEIRA_SRV_LOG_ALL": {"category": "Wine server", "title": "Every per-descriptor server log line",
                 "kind": "bool", "default": "0",
                 "sources": ["build/wineserver/fd_ios.c", "build/wineserver/request_ios.c"],

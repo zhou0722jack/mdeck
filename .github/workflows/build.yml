@@ -100,6 +100,9 @@ jobs:
       - name: Fetch pinned sources for runtime and frontend checks
         if: steps.checked.outputs.cache-hit != 'true' && (matrix.group == 'runtime' || matrix.group == 'frontend')
         run: git submodule update --init --depth 1 wine FEX dxmt
+      - name: Verify directory cache refresh and spelling on macOS
+        if: steps.checked.outputs.cache-hit != 'true' && matrix.group == 'runtime'
+        run: python3 tests/host/check-dircache.py
       - name: Exercise ARM64 JIT alias handling on the native Mac
         if: matrix.group == 'runtime'
         run: |
