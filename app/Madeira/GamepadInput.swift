@@ -99,6 +99,11 @@ final class GamepadInput: @unchecked Sendable {
     /// the first Wine process read MADEIRA_HIDPAD to create the device and its
     /// registry entries. In XInput mode it only unsets that and logs.
     @MainActor func beginPadSession() {
+        if ObeliskLinuxSession.shared.isGameSession {
+            queue.async { [self] in hidActive = false; hidKeepsXInput = false }
+            beginPadOutput(xinput: false, hid: false, value: "linux")
+            return
+        }
         let mode = Self.configuredPadMode()
         let output = Self.configuredPadOutput()
         unsetenv("MADEIRA_HIDPAD"); unsetenv("MADEIRA_HIDPAD_NAME")
@@ -448,7 +453,7 @@ final class GamepadInput: @unchecked Sendable {
                     controllers[j] = nil; profiles[j] = nil; joinedAt[j] = 0
                     winios_gamepad_set_vibration(Int32(j), 0, 0)
                     winios_gamepad_set_vibration(0, 0, 0)
-                    winios_gamepad_set_state(Int32(j), nil)
+                    publish(Int32(j), nil)
                     clearBattery(j)
                     batteryNextRead[0] = 0
                     LogStore.shared.log("[xinput] ml2172 slot=\(j) moved to slot 0: player 1 reconnected as a new controller")
@@ -505,6 +510,20 @@ final class GamepadInput: @unchecked Sendable {
         return UInt8((max(0, min(1, value)) * 255).rounded())
     }
 
+    private var linuxOutput: ((Int32, winios_gamepad?) -> Void)?
+    @MainActor func setLinuxOutput(_ output: ((Int32, winios_gamepad?) -> Void)?) {
+        queue.async { [self] in
+            if output == nil, let old = linuxOutput { for i in 0..<4 { old(Int32(i), nil) } }
+            linuxOutput = output
+            if output != nil { hidActive = false; hidKeepsXInput = false }
+            sample()
+        }
+    }
+    private func publish(_ slot: Int32, _ state: UnsafePointer<winios_gamepad>?) {
+        if let linuxOutput { linuxOutput(slot, state?.pointee) }
+        else { winios_gamepad_set_state(slot, state) }
+    }
+
     private func sample() {
         for i in profiles.indices {
             let pad = profiles[i]
@@ -521,7 +540,7 @@ final class GamepadInput: @unchecked Sendable {
                 if i == 0, active, let assist, gyroMouse(physical: false, touch: false) {
                     gyroToMouse(assist, held: assist.when == .always)
                 }
-                winios_gamepad_set_state(Int32(i), nil)
+                publish(Int32(i), nil)
                 clearBattery(i)
                 if hid { winios_hidpad_set_state(nil) }
                 continue
@@ -589,7 +608,7 @@ final class GamepadInput: @unchecked Sendable {
                                                      bindings: kbm, focused: HardwareInput.shared.baseFocused)
                         hidLive = nil
                         guard touchConnected else {
-                            winios_gamepad_set_state(Int32(i), nil)
+                            publish(Int32(i), nil)
                             if hid { winios_hidpad_set_state(nil) }
                             continue
                         }
@@ -615,7 +634,7 @@ final class GamepadInput: @unchecked Sendable {
                 // One controller, one API: player 1 is not also an XInput pad,
                 // as a DualSense on Windows is not (MADEIRA_HIDPAD_XINPUT=1 keeps both).
                 if !hidKeepsXInput {
-                    winios_gamepad_set_state(Int32(i), nil)
+                    publish(Int32(i), nil)
                     continue
                 }
             }
@@ -635,7 +654,7 @@ final class GamepadInput: @unchecked Sendable {
                 }
             }
             publishBattery(i, pad: pad)
-            winios_gamepad_set_state(Int32(i), &state)
+            publish(Int32(i), &state)
         }
     }
 

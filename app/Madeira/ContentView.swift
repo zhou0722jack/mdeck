@@ -365,6 +365,7 @@ final class MetalBackedView: UIView {
     /// from MADEIRA_SCREEN_W/H once; a mode change re-lays-out through
     /// `observeModeChanges`. It is 1024x768 unless a session chose otherwise.
     func guestSize() -> CGSize {
+        if ObeliskLinuxSession.shared.isGameSession { return ObeliskLinuxSession.shared.desktopSize }
         Self.observeModeChanges()
         var w: Int32 = 0, h: Int32 = 0
         winios_screen_size(&w, &h)
@@ -375,6 +376,7 @@ final class MetalBackedView: UIView {
     /// Windows screen coordinates represented by the fullscreen game layer.
     /// A windowed game's client can be smaller than its rendered backbuffer.
     func pointerRect() -> CGRect {
+        if ObeliskLinuxSession.shared.isGameSession { return CGRect(origin: .zero, size: guestSize()) }
         var x: Int32 = 0, y: Int32 = 0, w: Int32 = 0, h: Int32 = 0
         if winios_game_client_rect(&x, &y, &w, &h) != 0 {
             return CGRect(x: Int(x), y: Int(y), width: Int(w), height: Int(h))
@@ -394,6 +396,7 @@ final class MetalBackedView: UIView {
     /// presented into it (before that it is the 800x600 seed or the last
     /// session's size, and Aspect would letterbox against the wrong shape).
     private func drawableAspect() -> CGSize {
+        if ObeliskLinuxSession.shared.isGameSession { return ObeliskLinuxSession.shared.desktopSize }
         guard madeira_frame_count() != Self.presentCountAtLaunch else { return .zero }
         let d = MetalHostView.shared.metalLayer.drawableSize
         return (d.width > 0 && d.height > 0) ? d : .zero
@@ -424,7 +427,18 @@ final class MetalBackedView: UIView {
     private func applyDisplayMode(reason: String) {
         guard let w = window else { return }
         let r = gameRect()
-        MetalHostView.shared.frame = convert(r, to: w)
+        let host = MetalHostView.shared
+        host.frame = convert(r, to: w)
+        if ObeliskLinuxSession.shared.isGameSession, let desktop = ObeliskLinuxSession.shared.desktopLayer() {
+            // The process-lifetime raw window host owns the presenting WSD layer.
+            // SwiftUI placeholders may disappear without detaching a new owner's layer.
+            if desktop.superlayer !== host.layer { host.layer.addSublayer(desktop) }
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            desktop.frame = host.bounds
+            desktop.contentsScale = w.screen.scale
+            CATransaction.commit()
+            return
+        }
         // The desktop compositor lays the guest display out in the same rect,
         // so Aspect / Fill / Stretch / Fit / Integer apply to desktop sessions as well.
         winios_set_desktop_rect(r.minX - bounds.minX, r.minY - bounds.minY, r.width, r.height, 1)
@@ -505,7 +519,7 @@ final class MetalBackedView: UIView {
         // the games' Metal layer — never over the whole phone screen.
         let full = convert(bounds, to: w)
         winios_set_compositor_frame(full.minX, full.minY, full.width, full.height)
-        if !Self.layerRegistered {
+        if !Self.layerRegistered && !ObeliskLinuxSession.shared.isGameSession {
             Self.layerRegistered = true
             madeira_display_set_layer(host.metalLayer)
             // DXMT writes drawableSize off the main thread; Aspect and Fill
@@ -760,14 +774,14 @@ final class MetalBackedView: UIView {
 
     private func postSurfacePointer(_ x: Int32, _ y: Int32, _ flags: UInt32, data: UInt32 = 0) {
         guard let event = HardwareInput.shared.surfacePointerEvent(x: x, y: y, flags: flags, data: data) else { return }
-        winios_pointer(event.x, event.y, event.flags, event.data)
+        SessionInput.pointer(event.x, event.y, event.flags, event.data)
     }
 
     private func postSurfaceTouchDown(_ x: Int32, _ y: Int32) {
         if HardwareInput.shared.hardwareOwnsRelativeMotion {
             postSurfacePointer(x, y, F_MOVE | F_LDOWN | F_ABS)
         } else {
-            winios_post_touch_down(x, y)
+            SessionInput.touchDown(x, y)
         }
     }
 
@@ -775,7 +789,7 @@ final class MetalBackedView: UIView {
         if HardwareInput.shared.hardwareOwnsRelativeMotion {
             postSurfacePointer(x, y, F_MOVE | F_ABS)
         } else {
-            winios_post_touch_move(x, y)
+            SessionInput.touchMove(x, y)
         }
     }
 
@@ -783,7 +797,7 @@ final class MetalBackedView: UIView {
         if HardwareInput.shared.hardwareOwnsRelativeMotion {
             postSurfacePointer(x, y, F_LUP | F_ABS)
         } else {
-            winios_post_touch_up(x, y)
+            SessionInput.touchUp(x, y)
         }
     }
     private func avgPoint(_ touches: [UITouch]) -> CGPoint {
@@ -803,7 +817,7 @@ final class MetalBackedView: UIView {
     private var surfaceFingers = Set<ObjectIdentifier>()
 
     func resetLookGesture() {
-        if tmDragTouch != nil || dragActive { winios_pointer(0, 0, F_LUP, 0) }
+        if tmDragTouch != nil || dragActive { SessionInput.pointer(0, 0, F_LUP, 0) }
         tmResetGesture()
         touchGeneration += 1
         dragActive = false
@@ -1073,12 +1087,12 @@ struct HoldKeyView: View {
                     .onChanged { _ in
                         if !isDown {
                             isDown = true
-                            winios_post_key(vk, 1)
+                            SessionInput.key(vk, 1)
                         }
                     }
                     .onEnded { _ in
                         isDown = false
-                        winios_post_key(vk, 0)
+                        SessionInput.key(vk, 0)
                     }
             )
     }
@@ -1313,8 +1327,8 @@ struct JoystickKeyView: View {
     private func apply(_ next: Int) {
         guard next != dir else { return }
         let old = Set(keys(for: dir)), new = Set(keys(for: next))
-        for vk in old.subtracting(new) { winios_post_key(vk, 0) }
-        for vk in new.subtracting(old) { winios_post_key(vk, 1) }
+        for vk in old.subtracting(new) { SessionInput.key(vk, 0) }
+        for vk in new.subtracting(old) { SessionInput.key(vk, 1) }
         dir = next
         JoystickPadState.shared.dir = next
     }
@@ -1403,18 +1417,18 @@ extension MetalBackedView: UIKeyInput {
         HardwareInput.shared.cancelPaste()
         for ch in text {
             guard let (vk, shift) = MetalBackedView.vkForChar(ch) else { continue }
-            if shift { winios_post_key(0x10, 1) }   // VK_SHIFT down
-            winios_post_key(vk, 1)
-            winios_post_key(vk, 0)
-            if shift { winios_post_key(0x10, 0) }    // VK_SHIFT up
+            if shift { SessionInput.key(0x10, 1) }   // VK_SHIFT down
+            SessionInput.key(vk, 1)
+            SessionInput.key(vk, 0)
+            if shift { SessionInput.key(0x10, 0) }    // VK_SHIFT up
         }
     }
 
     func deleteBackward() {
         if HardwareInput.shared.handlesTyping { return }
         HardwareInput.shared.cancelPaste()
-        winios_post_key(0x08, 1)   // VK_BACK down
-        winios_post_key(0x08, 0)
+        SessionInput.key(0x08, 1)   // VK_BACK down
+        SessionInput.key(0x08, 0)
     }
 
     // Traits: keep iOS from rewriting path characters.
@@ -2381,6 +2395,7 @@ struct ContentView: View {
     }
 
     private func runFEXTest() {
+        guard !ObeliskLinuxSession.shared.requiresRestart else { library.restartNotice = "Restart Madeira before using Wine iOS."; return }
         logStore.log("Starting FEX-Emu integration test...")
         jitStatus = .testing
 
@@ -2594,7 +2609,117 @@ struct ContentView: View {
     /// Play in the library (Library.swift): checks that a session can start,
     /// applies the entry's launch profile and runs the same full sequence as the
     /// developer interface's buttons.
+    private func startWineLinuxEntry(_ entry: LibraryEntry) {
+        if entry.isAddedByHand { startWineLinuxCustomEntry(entry); return }
+        if entry.eaOfferID != nil { startWineLinuxEAEntry(entry); return }
+        guard let app = entry.epicAppName, let record = EpicLibrary.shared.installed[app] else {
+            library.error = "Wine Linux starts Epic games only for now."; return
+        }
+        guard !record.requiresOwnershipToken else {
+            library.error = "This Epic game needs an ownership token, which Wine Linux does not pass yet."; return
+        }
+        let size = entry.resolution.split(separator: "x").compactMap { Int($0) }
+        var game = ObeliskLinuxGame(
+            key: app, title: entry.title,
+            folder: LibraryModel.drive.appendingPathComponent(record.folder, isDirectory: true),
+            program: LibraryEntry.wineLinuxEpicProgram[app] ?? record.launchExe,
+            arguments: [], width: size.count == 2 ? size[0] : 1280, height: size.count == 2 ? size[1] : 720,
+            arenaMB: 768)
+        if let problem = ObeliskLinuxSession.missing(for: game) { library.error = problem; return }
+        logStore.log("[obelisk-linux] play \(app) program=\(game.program)")
+        Task { @MainActor in
+            do {
+                game.arguments = try await EpicLibrary.shared.launchArgumentList(appName: app)
+            } catch {
+                library.error = "Epic sign-in arguments failed: \(error.localizedDescription)"; return
+            }
+            ObeliskLinuxSession.shared.startGame(game, entry: entry)
+            game.arguments = []
+            if !ObeliskLinuxSession.shared.running { library.error = ObeliskLinuxSession.shared.status }
+        }
+    }
+
+    /// Local test build: a game added by hand under Wine Linux. Its top folder under drive_c is
+    /// mounted read-only at /opt/game, it gets its own Linux prefix (made by Wine on the first
+    /// start) and its Launch arguments, split on spaces with "double quotes" kept together.
+    private func startWineLinuxCustomEntry(_ entry: LibraryEntry) {
+        guard let split = entry.wineLinuxCustomFolderAndProgram else {
+            library.error = "Wine Linux needs the program inside a folder of C:\\ (not at its root)."; return
+        }
+        let size = entry.resolution.split(separator: "x").compactMap { Int($0) }
+        let game = ObeliskLinuxGame(
+            key: entry.wineLinuxCustomKey, title: entry.title,
+            folder: LibraryModel.drive.appendingPathComponent(split.folder, isDirectory: true),
+            program: split.program,
+            arguments: Self.splitLinuxArguments(entry.arguments),
+            width: size.count == 2 ? size[0] : 1280, height: size.count == 2 ? size[1] : 720,
+            arenaMB: 768)
+        if let problem = ObeliskLinuxSession.missing(for: game) { library.error = problem; return }
+        logStore.log("[obelisk-linux] play custom \(entry.title) folder=\(split.folder) program=\(split.program) args=\(game.arguments.count)")
+        ObeliskLinuxSession.shared.startGame(game, entry: entry)
+        if !ObeliskLinuxSession.shared.running { library.error = ObeliskLinuxSession.shared.status }
+    }
+
+    /// Local test build: an EA game under Wine Linux. EALibrary.prepareLaunch does what it does for
+    /// Wine iOS (licence for this machine, sign-in, the EA app's environment, the local service on
+    /// 127.0.0.1, which the guest's loopback reaches); the guest then gets that environment, the
+    /// licences, the EA registry keys and its install folder linked at its drive_c path.
+    /// Unverified: the licence is bound to the hardware Madeira's Wine iOS reports.
+    private func startWineLinuxEAEntry(_ entry: LibraryEntry) {
+        guard let id = entry.eaOfferID, let record = EALibrary.shared.installed[id] else {
+            library.error = "This EA game is not installed."; return
+        }
+        Task { @MainActor in
+            do { try await EALibrary.shared.prepareLaunch(entry) } catch {
+                library.error = "This EA game could not be prepared: \(error.localizedDescription)"; return
+            }
+            var environment: [String: String] = [:]
+            for name in EALibrary.environmentNames { if let value = getenv(name) { environment[name] = String(cString: value) } }
+            let installPath = record.windowsInstallPath.replacingOccurrences(of: "\\", with: "\\\\") + "\\\\"
+            var registry = "REGEDIT4\r\n\r\n"
+            registry += "[HKEY_LOCAL_MACHINE\\Software\\Electronic Arts\\EA Desktop]\r\n\"InstallSuccessful\"=\"true\"\r\n\r\n"
+            registry += "[HKEY_LOCAL_MACHINE\\Software\\Electronic Arts\\Origin]\r\n\"InstallSuccessful\"=\"true\"\r\n"
+            registry += "\"ClientPath\"=\"C:\\\\Windows\\\\System32\\\\conhost.exe\"\r\n\r\n"
+            if let key = record.registryKey, let name = record.registryValue, !key.isEmpty {
+                registry += "[HKEY_LOCAL_MACHINE\\\(key)]\r\n\"\(name)\"=\"\(installPath)\"\r\n\r\n"
+                registry += "[HKEY_LOCAL_MACHINE\\Software\\WOW6432Node\\\(key.lowercased().hasPrefix("software\\") ? String(key.dropFirst(9)) : key)]\r\n\"\(name)\"=\"\(installPath)\"\r\n\r\n"
+            }
+            let size = entry.resolution.split(separator: "x").compactMap { Int($0) }
+            var game = ObeliskLinuxGame(
+                key: "ea-" + EALibrary.safeName(id), title: entry.title,
+                folder: LibraryModel.drive.appendingPathComponent(record.folder, isDirectory: true),
+                program: record.launchExe,
+                arguments: Self.splitLinuxArguments(record.arguments + " " + entry.arguments),
+                width: size.count == 2 ? size[0] : 1280, height: size.count == 2 ? size[1] : 720,
+                arenaMB: 768)
+            game.environment = environment
+            game.registry = registry
+            game.licenseFolder = LibraryModel.drive.appendingPathComponent(EALicense.relativeFolder, isDirectory: true)
+            game.driveCLink = record.folder
+            if let problem = ObeliskLinuxSession.missing(for: game) { library.error = problem; return }
+            logStore.log("[obelisk-linux] play EA \(id) folder=\(record.folder) program=\(record.launchExe) env=\(environment.count)")
+            ObeliskLinuxSession.shared.startGame(game, entry: entry)
+            game.environment = [:]
+            if !ObeliskLinuxSession.shared.running { library.error = ObeliskLinuxSession.shared.status }
+        }
+    }
+
+    private static func splitLinuxArguments(_ line: String) -> [String] {
+        var out: [String] = [], current = "", quoted = false, started = false
+        for c in line {
+            if c == "\"" { quoted.toggle(); started = true }
+            else if c.isWhitespace && !quoted { if started { out.append(current); current = ""; started = false } }
+            else { current.append(c); started = true }
+        }
+        if started { out.append(current) }
+        return out
+    }
+
     private func launchLibraryEntry(_ entry: LibraryEntry) {
+        guard !ObeliskLinuxSession.shared.requiresRestart else {
+            library.restartNotice = "Restart Madeira before launching another engine."
+            return
+        }
         guard SteamOwnedLibrary.shared.deleting.isEmpty else {
             library.error = L("Wait for the file operation to finish."); return
         }
@@ -2676,6 +2801,20 @@ struct ContentView: View {
         var entry = entry
         if !SteamClient.owns(entry), entry.settingsBase != nil, let fresh = try? entry.reloaded() { entry = fresh }
         SteamClient.normalizeLaunch(&entry)
+        guard !ObeliskLinuxSession.shared.requiresRestart else {
+            library.restartNotice = "Restart Madeira before launching another engine."
+            return
+        }
+        if entry.runsOnWineLinux {
+            guard !EpicCloud.shared.isBusy, !LinuxRuntimeModel.shared.busy else {
+                library.error = "Wait for saves or the runtime installation to finish."
+                return
+            }
+            let target = entry
+            guard jitReadyForLaunch(inLibrary: true, entry: entry.id, then: { startWineLinuxEntry(target) }) else { return }
+            startWineLinuxEntry(target)
+            return
+        }
         // A resumed/retried game request must pass the same component and
         // interactive-client route as the initial library button.
         if entry.steamAppID != nil, !entry.startsSteamGameDirectly {
@@ -2855,6 +2994,7 @@ struct ContentView: View {
     /// to prepare code pages. Detach happens after Wine finishes + recovery.
     /// `profile` is a library entry whose launch profile applies to this run.
     private func runWineFullSequence(profile: LibraryEntry? = nil) {
+        guard !ObeliskLinuxSession.shared.requiresRestart else { library.restartNotice = "Restart Madeira before using Wine iOS."; return }
         guard jit_check_debugged() else {
             wine_steam_launcher_session_clear()
             logStore.log("JIT not enabled. Press 'Enable JIT' first.", level: .error)
@@ -3655,6 +3795,7 @@ struct ContentView: View {
     /// `profile` is a Steam game's library entry (its Game details page): the
     /// session then takes that entry's display, performance and on-screen settings.
     private func startDock(_ game: DockGame, compactPool: Bool, profile: LibraryEntry? = nil) {
+        guard !ObeliskLinuxSession.shared.requiresRestart else { library.restartNotice = "Restart Madeira before using Wine iOS."; return }
         let inLibrary = library.enabled
         guard jitReadyForLaunch(inLibrary: inLibrary, entry: profile?.id,
                                 then: { startDock(game, compactPool: compactPool, profile: profile) }) else { return }
@@ -3894,6 +4035,7 @@ struct ContentView: View {
     }
 
     private func startWineserver() {
+        guard !ObeliskLinuxSession.shared.requiresRestart else { library.restartNotice = "Restart Madeira before using Wine iOS."; return }
         logStore.log("Starting wineserver...")
 
         let documentsPath = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
@@ -4989,8 +5131,8 @@ struct TouchControlButton: View {
     private func applyStick(_ next: Int, _ q: [Int32]) {
         guard next != stickDir else { return }
         let old = Set(stickKeys(stickDir, q)), new = Set(stickKeys(next, q))
-        for vk in old.subtracting(new) { winios_post_key(vk, 0) }
-        for vk in new.subtracting(old) { winios_post_key(vk, 1) }
+        for vk in old.subtracting(new) { SessionInput.key(vk, 0) }
+        for vk in new.subtracting(old) { SessionInput.key(vk, 1) }
         if stickDir == -1, next != -1, TouchControlsModel.shared.hapticsEnabled {
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
         }
@@ -5005,11 +5147,11 @@ struct TouchControlButton: View {
         }
         switch control.action {
         case .key(let vk):
-            winios_post_key(vk, down ? 1 : 0)
+            SessionInput.key(vk, down ? 1 : 0)
         case .mouseLeft:
-            winios_pointer(0, 0, down ? 0x0002 : 0x0004, 0)   // LEFTDOWN / LEFTUP
+            SessionInput.pointer(0, 0, down ? 0x0002 : 0x0004, 0)   // LEFTDOWN / LEFTUP
         case .mouseRight:
-            winios_pointer(0, 0, down ? 0x0008 : 0x0010, 0)   // RIGHTDOWN / RIGHTUP
+            SessionInput.pointer(0, 0, down ? 0x0008 : 0x0010, 0)   // RIGHTDOWN / RIGHTUP
         case .keyboardToggle:
             if down { MetalBackedView.toggleKeyboard() }
         case .none, .joystickWASD, .joystickArrows:

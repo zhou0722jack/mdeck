@@ -336,6 +336,70 @@ struct LibraryEntry: Codable, Identifiable {
     /// licence, the EA app's environment and Madeira's stand-in for the EA app's
     /// local service (EALibrary.prepareLaunch).
     var eaOfferID: String?
+    /// The engine this game runs on (ADR-0036 in obelisk-ios): nil or "ios" is Wine iOS,
+    /// "linux" is Wine Linux (ObeliskLinux.swift: LKD + FEX + Linux Wine, wsd, DXMT native),
+    /// offered only in builds that bundle it. One engine per app run. Optional, so older files decode.
+    var engine: String?
+    /// Only in a build that bundles the engine: a game set to Wine Linux, opened in a build without it,
+    /// runs on Wine iOS (the Engine picker that could set it back is hidden there). The setting is kept.
+    var runsOnWineLinux: Bool { engine == "linux" && supportsLinux && ObeliskLinuxSession.gameUnavailable == nil }
+    /// (eac-linux-toggle) Easy Anti-Cheat files in the game's folder: the Engine choice is offered only
+    /// for such games (and for one already set to Wine Linux, or Rocket League), off by default.
+    /// Proton does the same: its EAC runtime is switched on only for games that ship EAC files.
+    /// env.MADEIRA_EAC_LINUX_SUGGEST = 0: the Engine choice is offered for every game, as before.
+    static let eacMarkers: Set<String> = ["easyanticheat", "easyanticheat_x64.dll", "easyanticheat_x86.dll", "easyanticheat_eos.dll",
+                                          "easyanticheat_launcher.exe", "easyanticheat_eos_setup.exe", "easyanticheat_setup.exe"]
+    private nonisolated(unsafe) static var eacScanCache: [String: Bool] = [:]
+    var hasEasyAntiCheatFiles: Bool {
+        guard let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return false }
+        var folder = documents.appendingPathComponent("wine/drive_c").appendingPathComponent(relativePath)
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDirectory) else { return false }
+        if !isDirectory.boolValue { folder.deleteLastPathComponent() }
+        if let known = Self.eacScanCache[folder.path] { return known }
+        // The folder and the next one down (Unreal keeps EAC beside Binaries/Win64 or in the game root).
+        func scan(_ url: URL, depth: Int) -> Bool {
+            guard let names = try? FileManager.default.contentsOfDirectory(atPath: url.path) else { return false }
+            if names.contains(where: { Self.eacMarkers.contains($0.lowercased()) }) { return true }
+            guard depth > 0 else { return false }
+            return names.prefix(200).contains { scan(url.appendingPathComponent($0), depth: depth - 1) }
+        }
+        let found = scan(folder, depth: 2)
+        Self.eacScanCache[folder.path] = found
+        return found
+    }
+    /// Whether this game's page offers the Engine choice (a build that bundles Wine Linux only).
+    var supportsLinux: Bool { epicAppName != nil || eaOfferID != nil || (isAddedByHand && steamClientAppID == nil) }
+    var showsEngineChoice: Bool {
+        guard supportsLinux else { return false }
+        if engine == "linux" { return true }
+        guard ObeliskLinuxSession.bundled else { return false }
+        guard MadeiraConfig.flag("MADEIRA_EAC_LINUX_SUGGEST", fallback: true) else { return true }
+        if engine == "linux" { return true }
+        if let app = epicAppName, Self.wineLinuxEpicProgram[app] != nil { return true }
+        return hasEasyAntiCheatFiles
+    }
+    /// Wine Linux starts the game with its anti-cheat: the program that starts Easy Anti-Cheat
+    /// (validated on iPhone by ObeliskHello, 16 Nov 2026), never epicAntiCheatOffProgram.
+    /// Other Epic games start the program Epic names.
+    static let wineLinuxEpicProgram: [String: String] = ["Sugar": "Binaries/Win64/RocketLeague_EAC.exe"]
+    /// A game added by hand (no store): it may run under Wine Linux too (local test build).
+    var isAddedByHand: Bool {
+        desktop != true && steamAppID == nil && epicAppName == nil && gogProductID == nil
+            && itchGameID == nil && eaOfferID == nil && !isBatch
+    }
+    /// The Linux prefix key of a game added by hand (ObeliskLinuxSession.gameHome).
+    var wineLinuxCustomKey: String { "custom-" + id.uuidString }
+    /// A game added by hand, split for Wine Linux: the game's top folder under drive_c
+    /// (mounted read-only at /opt/game) and the program inside it. The top folder is the
+    /// first folder under C:\, or the second one under Program Files, Games or users.
+    var wineLinuxCustomFolderAndProgram: (folder: String, program: String)? {
+        let parts = relativePath.split(separator: "/").map(String.init)
+        guard parts.count >= 2, !parts.contains(".."), !parts.contains(".") else { return nil }
+        let nested = ["program files", "program files (x86)", "games", "users"].contains(parts[0].lowercased())
+        let depth = nested && parts.count >= 3 ? 2 : 1
+        return (parts[..<depth].joined(separator: "/"), parts[depth...].joined(separator: "/"))
+    }
     /// An Epic game with an official way to start without anti-cheat
     /// (epicAntiCheatOffProgram): nil or true starts that program.
     /// The anti-cheat cannot run in Wine on iOS, so on is the default.
@@ -2036,6 +2100,14 @@ final class LibraryModel: ObservableObject {
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.poll() }
     }
     private func poll() {
+        if activeEntry?.runsOnWineLinux == true {
+            let linux = ObeliskLinuxSession.shared
+            if launching && linux.gameReady {
+                linux.confirmFirstFrame()
+                showGameView(reason: "linux-confirmed-present")
+            }
+            return
+        }
         if csExitWatch != nil { winios_cs2_diag_tick() }
         if csExitWatch != nil, let request = launchRequest, csReportRequest == nil, !quitRequested {
             csReportRequest = request
@@ -2208,6 +2280,7 @@ final class LibraryModel: ObservableObject {
     private var controlsSink: AnyCancellable?
 
     func setFPS(_ mode: Int) {
+        if activeEntry?.runsOnWineLinux == true { sessionMessage = "Wine Linux does not support live pacing."; return }
         fpsMode = mode
         ThermalPacing.shared.userChose()
         let applied = ProMotionIntent.supportedMode(mode)
@@ -2221,6 +2294,12 @@ final class LibraryModel: ObservableObject {
         menu = true
     }
     func requestQuit() {
+        if activeEntry?.runsOnWineLinux == true {
+            quitRequested = true
+            ObeliskLinuxSession.shared.requestGameStop()
+            sessionMessage = "Waiting for Wine Linux…"
+            return
+        }
         LibraryKeyboard.hide()
         winios_cs2_diag_end(0, 0)
         HardwareInput.shared.cs2Session(false)
@@ -2229,9 +2308,9 @@ final class LibraryModel: ObservableObject {
         // Steam follows the ordinary session exit path.
         // Ask the application to close (Alt+F4) through the normal input queue,
         // so it can save; the surface stays up until the native session ends.
-        winios_post_key(0x12, 1); winios_post_key(0x73, 1)
+        SessionInput.key(0x12, 1); SessionInput.key(0x73, 1)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-            winios_post_key(0x73, 0); winios_post_key(0x12, 0)
+            SessionInput.key(0x73, 0); SessionInput.key(0x12, 0)
         }
         sessionMessage = L("Close requested. Confirm any in-game exit dialog.")
         menu = false
@@ -2289,6 +2368,11 @@ final class LibraryModel: ObservableObject {
         sessionSettingsBase = baseline
         save(entry)
         sessionSettingsBase = try? entry.fields()
+    }
+    func finishLinuxSession() {
+        guard activeEntry?.runsOnWineLinux == true else { return }
+        finish()
+        restartNotice = ObeliskLinuxSession.shared.status
     }
     private func finish() {
         HardwareInput.shared.cs2Session(false)
@@ -6665,6 +6749,18 @@ struct LibraryDetail: View {
                 }
             }
         }
+        if !isSteamGlobal, entry.showsEngineChoice {
+            Section("Engine") {
+                Picker("Engine", selection: Binding(get: { entry.engine ?? "ios" }, set: { entry.engine = $0 })) {
+                    Text("Wine iOS").tag("ios")
+                    Text("Wine Linux").tag("linux").disabled(ObeliskLinuxSession.gameUnavailable != nil)
+                }
+                if let reason = ObeliskLinuxSession.gameUnavailable { Text(reason).font(.caption) }
+                else if entry.runsOnWineLinux {
+                    LinuxPrefixResetRow(key: entry.epicAppName ?? entry.eaOfferID.map { "ea-" + EALibrary.safeName($0) } ?? entry.wineLinuxCustomKey)
+                }
+            }
+        }
         // A Steam game starts with Steam's own launch option through Madeira Dock.
         if entry.desktop != true {
             Section {
@@ -8594,6 +8690,7 @@ struct LibraryHUD: View {
     }
     /// What the start is doing before the Dock reports (or for a game without Dock).
     private var launchIdleStatus: String {
+        if model.activeEntry?.runsOnWineLinux == true { return ObeliskLinuxSession.shared.loadingDescription }
         if let entry = model.preparing { return model.startingJIT == entry.id ? L("Enabling JIT…") : L("Getting ready…") }
         return model.launchSlow ? L("Still starting…") : L("Starting your game…")
     }
@@ -9703,7 +9800,7 @@ struct LibraryMetrics: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(parts.joined(separator: ", "))
             .onAppear {
-                lastCount = madeira_shown_frame_count()
+                lastCount = ObeliskLinuxSession.sessionShownFrames()
                 var fg = MadeiraFGHUDStats()
                 madeira_fg_hud_stats(&fg)
                 lastFGHijacked = fg.hijacked_raw
@@ -9721,7 +9818,7 @@ struct LibraryMetrics: View {
             .onReceive(ticks) { now in
                 tick += 1
                 guard tick % max(1, Int((refresh / 0.5).rounded())) == 0 else { return }
-                let count = madeira_shown_frame_count(); let dt = max(0.001, now.timeIntervalSince(lastTime))
+                let count = ObeliskLinuxSession.sessionShownFrames(); let dt = max(0.001, now.timeIntervalSince(lastTime))
                 let frames = count >= lastCount ? count - lastCount : 0
                 var fg = MadeiraFGHUDStats()
                 madeira_fg_hud_stats(&fg)
@@ -9961,8 +10058,8 @@ final class LibraryKeyInput: UIView, UIKeyInput {
                 let vk = Int32(key)
                 if key == 0 { LibraryKeyboard.hide() }
                 else if [0x10, 0x11, 0x12].contains(key) {
-                    if self.held.contains(vk) { self.held.remove(vk); winios_post_key(vk, 0) }
-                    else { self.held.insert(vk); winios_post_key(vk, 1) }
+                    if self.held.contains(vk) { self.held.remove(vk); SessionInput.key(vk, 0) }
+                    else { self.held.insert(vk); SessionInput.key(vk, 1) }
                     button?.isSelected = self.held.contains(vk)
                 } else { self.press(vk) }
             }, for: .touchUpInside)
@@ -9972,21 +10069,21 @@ final class LibraryKeyInput: UIView, UIKeyInput {
         NSLayoutConstraint.activate([row.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor, constant: 8), row.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor, constant: -8), row.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor, constant: 4), row.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor, constant: -4), row.heightAnchor.constraint(equalToConstant: 44)])
         return scroll
     }
-    private func press(_ vk: Int32) { winios_post_key(vk, 1); winios_post_key(vk, 0) }
+    private func press(_ vk: Int32) { SessionInput.key(vk, 1); SessionInput.key(vk, 0) }
     func insertText(_ text: String) {
         if HardwareInput.shared.handlesTyping { return }
         HardwareInput.shared.cancelPaste()
         for ch in text {
             guard let (vk, shift) = MetalBackedView.vkForChar(ch) else { continue }
             let temporary = shift && !held.contains(0x10)
-            if temporary { winios_post_key(0x10, 1) }; press(vk); if temporary { winios_post_key(0x10, 0) }
+            if temporary { SessionInput.key(0x10, 1) }; press(vk); if temporary { SessionInput.key(0x10, 0) }
         }
     }
     func deleteBackward() {
         if !HardwareInput.shared.handlesTyping { HardwareInput.shared.cancelPaste(); press(0x08) }
     }
     func releaseModifiers() {
-        for key in held { winios_post_key(key, 0) }
+        for key in held { SessionInput.key(key, 0) }
         held.removeAll()
         for case let button as UIButton in accessoryRow?.arrangedSubviews ?? [] { button.isSelected = false }
     }

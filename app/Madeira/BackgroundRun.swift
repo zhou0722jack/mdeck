@@ -99,6 +99,7 @@ import UserNotifications
         started = true
         // No command buffer leaves a game thread while Madeira is away (Winios/MetalBackgroundGate.m).
         if MadeiraConfig.get("background-gpu-gate") != "0" {
+            madeira_metal_gate_skip_system(MadeiraConfig.flag("MADEIRA_METAL_GATE_SKIP_SYSTEM") ? 1 : 0)
             log("Metal background gate: \(madeira_metal_gate_install()) command buffer class(es)")
         }
         let nc = NotificationCenter.default
@@ -336,7 +337,7 @@ import UserNotifications
             try? session.setCategory(.playback, options: [])
             changedCategory = false
         }
-        if activatedSession, !gameRunning {
+        if activatedSession, !gameRunning, !ObeliskLinuxSession.shared.running {
             try? session.setActive(false, options: [.notifyOthersOnDeactivation])
         }
         activatedSession = false

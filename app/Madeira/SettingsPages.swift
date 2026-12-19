@@ -178,6 +178,7 @@ struct SettingsPageView: View {
         case .ea: EASettingsSection(open: { sheet = $0 })
         case .runtimes:
             WineMonoSettingsSection()
+            ObeliskLinuxSettingsSection()
             if VCRedistModel.enabled { VCRedistSettingsSection() }
             WineGeckoSettingsSection()
         case .graphics: GraphicsSettings(refresh: refresh)

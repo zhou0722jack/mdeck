@@ -183,8 +183,8 @@ final class PadKeyboardMouse {
         for (_, a) in pressedWith { act(a, down: false) }
         pressedWith.removeAll()
         held.removeAll()
-        for vk in leftKeys { winios_post_key(vk, 0) }
-        for vk in rightKeys { winios_post_key(vk, 0) }
+        for vk in leftKeys { SessionInput.key(vk, 0) }
+        for vk in rightKeys { SessionInput.key(vk, 0) }
         leftKeys.removeAll(); rightKeys.removeAll()
         leftDir = -1; rightDir = -1
         lastSample = 0
@@ -199,11 +199,11 @@ final class PadKeyboardMouse {
     private func act(_ action: ControlAction, down: Bool) {
         switch action {
         case .key(let vk):
-            winios_post_key(vk, down ? 1 : 0)
+            SessionInput.key(vk, down ? 1 : 0)
         case .mouseLeft:
-            winios_pointer(0, 0, down ? 0x0002 : 0x0004, 0)   // LEFTDOWN / LEFTUP
+            SessionInput.pointer(0, 0, down ? 0x0002 : 0x0004, 0)   // LEFTDOWN / LEFTUP
         case .mouseRight:
-            winios_pointer(0, 0, down ? 0x0008 : 0x0010, 0)   // RIGHTDOWN / RIGHTUP
+            SessionInput.pointer(0, 0, down ? 0x0008 : 0x0010, 0)   // RIGHTDOWN / RIGHTUP
         case .keyboardToggle:
             if down { DispatchQueue.main.async { MetalBackedView.toggleKeyboard() } }
         case .none, .joystickWASD, .joystickArrows, .pad:
@@ -241,8 +241,8 @@ final class PadKeyboardMouse {
     private static func applyStick(from: Int, to: Int, keys q: [Int32], heldKeys: inout [Int32]) -> Int {
         guard to != from else { return from }
         let old = Set(heldKeys), new = Set(sectorKeys(to, q))
-        for vk in old.subtracting(new) { winios_post_key(vk, 0) }
-        for vk in new.subtracting(old) { winios_post_key(vk, 1) }
+        for vk in old.subtracting(new) { SessionInput.key(vk, 0) }
+        for vk in new.subtracting(old) { SessionInput.key(vk, 1) }
         heldKeys = Array(new)
         return to
     }

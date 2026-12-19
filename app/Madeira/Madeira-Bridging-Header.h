@@ -41,6 +41,8 @@ void madeira_bg_cpu_stats(double *cpu_s, double *wall_s, double *held_s);
 // Metal command buffers off the main thread wait while Madeira is inactive
 // (Winios/MetalBackgroundGate.m). Returns the number of classes wrapped.
 int madeira_metal_gate_install(void);
+void madeira_metal_gate_skip_system(int on);
+unsigned long long ObeliskLinuxDonorStart(long megabytes, unsigned long long *base);
 
 // DXMT present counter (winemetal_unix.c) — for SwiftUI FPS overlay
 #include <stdint.h>

@@ -36,6 +36,7 @@ xcodebuild \
   -sdk iphoneos \
   -destination 'generic/platform=iOS' \
   -derivedDataPath "$DERIVED" \
+  "MADEIRA_OBELISK_PAYLOAD=${MADEIRA_OBELISK_PAYLOAD:-}" \
   IPHONEOS_DEPLOYMENT_TARGET=18.0 \
   CODE_SIGNING_ALLOWED=NO \
   CODE_SIGNING_REQUIRED=NO \

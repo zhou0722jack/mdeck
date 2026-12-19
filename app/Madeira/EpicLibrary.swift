@@ -522,6 +522,12 @@ struct EpicInstalledGame: Codable, Sendable {
     /// the account, the app and the account's name and id. Without a connection,
     /// a game Epic marks as playable offline starts without the code.
     func launchArguments(appName app: String) async throws -> String {
+        try await launchArgumentList(appName: app, quote: true).joined(separator: " ")
+    }
+
+    /// The same arguments, one per element. `quote` keeps the Windows command-line quoting
+    /// launchArguments has always used; the Wine Linux route passes plain argv elements.
+    func launchArgumentList(appName app: String, quote: Bool = false) async throws -> [String] {
         guard let record = installed[app] else { throw EpicAPIError.invalid("not-installed") }
         var code = ""
         var ownershipFile: String?
@@ -542,16 +548,17 @@ struct EpicInstalledGame: Codable, Sendable {
             throw EpicAPIError.signedOut
         }
         let account = await api.account()
-        func quoted(_ s: String) -> String { s.contains(" ") ? "\"\(s)\"" : s }
+        func quoted(_ s: String) -> String { quote && s.contains(" ") ? "\"\(s)\"" : s }
         let name = (account?.name ?? "").replacingOccurrences(of: "\"", with: "")
         var args: [String] = []
-        if !record.launchCommand.isEmpty { args.append(record.launchCommand) }
-        if let extra = record.additionalCommandLine, !extra.isEmpty { args.append(extra) }
+        func split(_ line: String) -> [String] { quote ? [line] : line.split(separator: " ").map(String.init) }
+        if !record.launchCommand.isEmpty { args += split(record.launchCommand) }
+        if let extra = record.additionalCommandLine, !extra.isEmpty { args += split(extra) }
         args += ["-AUTH_LOGIN=unused", "-AUTH_PASSWORD=\(code)", "-AUTH_TYPE=exchangecode", "-epicapp=\(app)", "-epicenv=Prod"]
         if let ownershipFile { args.append(quoted("-epicovt=\(ownershipFile)")) }
         args += ["-EpicPortal", quoted("-epicusername=\(name)"), "-epicuserid=\(account?.id ?? "")", "-epiclocale=en",
                  "-epicsandboxid=\(record.namespace)"]
         EpicLog.event("[epic-launch] app=\(app) online=\(code.isEmpty ? 0 : 1) ovt=\(ownershipFile == nil ? 0 : 1)")
-        return args.joined(separator: " ")
+        return args
     }
 }

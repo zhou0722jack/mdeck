@@ -7,6 +7,14 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		019023E7D085CAC8BEE64FDB /* LinuxRuntimeStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = FCD24C05452758798949C111 /* LinuxRuntimeStore.swift */; };
+		5F396AFC9062D8C023AB7FCC /* DesktopKeys.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9B6B45AC20BC2909AA6484AB /* DesktopKeys.swift */; };
+		A4DE554C20728A8558822B7B /* SessionInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = 28CB0760B6C6930035269C24 /* SessionInput.swift */; };
+		C52EDF2BE340F2CAD8A5E81A /* ObeliskLinuxDisplay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 76CFB139DB7CD9D58D387FFB /* ObeliskLinuxDisplay.swift */; };
+		F52B48F184D1DFE2D29E626F /* ObeliskLinux.swift in Sources */ = {isa = PBXBuildFile; fileRef = EAA8A38A9B6446A7D464B589 /* ObeliskLinux.swift */; };
+		4AF84D156BCC454E457030E0 /* LinuxSwap.swift in Sources */ = {isa = PBXBuildFile; fileRef = 478B07A378BC97392297D98D /* LinuxSwap.swift */; };
+		922F3D074A1A9517427EBFA5 /* LinuxRuntimeInstaller.swift in Sources */ = {isa = PBXBuildFile; fileRef = 831A4DB95867716904205D43 /* LinuxRuntimeInstaller.swift */; };
+		DF6AB5208EE1D1EBE7FEF5AE /* LinuxLaunchProgress.swift in Sources */ = {isa = PBXBuildFile; fileRef = 41C94D2FB948CFC56CC6E078 /* LinuxLaunchProgress.swift */; };
 		AD8600010000000000000001 /* AddressSpaceScan.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD8600020000000000000001 /* AddressSpaceScan.swift */; };
 		AD8600010000000000000002 /* AddressSpaceScan.c in Sources */ = {isa = PBXBuildFile; fileRef = AD8600020000000000000002 /* AddressSpaceScan.c */; };
 		D3C000000000000000000102 /* DeckStartup.swift in Sources */ = {isa = PBXBuildFile; fileRef = D3C000000000000000000202 /* DeckStartup.swift */; };
@@ -317,6 +325,14 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		FCD24C05452758798949C111 /* LinuxRuntimeStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "LinuxRuntimeStore.swift"; sourceTree = "<group>"; };
+		9B6B45AC20BC2909AA6484AB /* DesktopKeys.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopKeys.swift"; sourceTree = "<group>"; };
+		28CB0760B6C6930035269C24 /* SessionInput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SessionInput.swift"; sourceTree = "<group>"; };
+		76CFB139DB7CD9D58D387FFB /* ObeliskLinuxDisplay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ObeliskLinuxDisplay.swift"; sourceTree = "<group>"; };
+		EAA8A38A9B6446A7D464B589 /* ObeliskLinux.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ObeliskLinux.swift"; sourceTree = "<group>"; };
+		478B07A378BC97392297D98D /* LinuxSwap.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "LinuxSwap.swift"; sourceTree = "<group>"; };
+		831A4DB95867716904205D43 /* LinuxRuntimeInstaller.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "LinuxRuntimeInstaller.swift"; sourceTree = "<group>"; };
+		41C94D2FB948CFC56CC6E078 /* LinuxLaunchProgress.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "LinuxLaunchProgress.swift"; sourceTree = "<group>"; };
 		AD8600020000000000000001 /* AddressSpaceScan.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AddressSpaceScan.swift; sourceTree = "<group>"; };
 		AD8600020000000000000002 /* AddressSpaceScan.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = AddressSpaceScan.c; sourceTree = "<group>"; };
 		AD8600020000000000000003 /* AddressSpaceScan.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = AddressSpaceScan.h; sourceTree = "<group>"; };
@@ -828,6 +844,14 @@
 				A2000911 /* GameRecommendations.swift */,
 				A2000912 /* GameRecommendationsApply.swift */,
 				A2000400 /* Library.swift */,
+				FCD24C05452758798949C111 /* LinuxRuntimeStore.swift */,
+				9B6B45AC20BC2909AA6484AB /* DesktopKeys.swift */,
+				28CB0760B6C6930035269C24 /* SessionInput.swift */,
+				76CFB139DB7CD9D58D387FFB /* ObeliskLinuxDisplay.swift */,
+				EAA8A38A9B6446A7D464B589 /* ObeliskLinux.swift */,
+				478B07A378BC97392297D98D /* LinuxSwap.swift */,
+				831A4DB95867716904205D43 /* LinuxRuntimeInstaller.swift */,
+				41C94D2FB948CFC56CC6E078 /* LinuxLaunchProgress.swift */,
 				D9A20001 /* Localization.swift */,
 				A2000977 /* LibraryCoverSpot.swift */,
 				A2000976 /* LibraryGridZoomStart.swift */,
@@ -1018,6 +1042,7 @@
 				A3000001 /* Frameworks */,
 				A3000003 /* Resources */,
 				A30000E2 /* Bundle Wine Mono */,
+				A300F001 /* Bundle optional Obelisk core */,
 				B3000003 /* Embed JIT Helper */,
 				B3000007 /* Embed StikJIT */,
 				A30000D1 /* Sign bundled dylibs */,
@@ -1140,6 +1165,18 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXShellScriptBuildPhase section */
+		A300F001 /* Bundle optional Obelisk core */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = ();
+			inputPaths = ();
+			outputPaths = ();
+			name = "Bundle optional Obelisk core";
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -e\nbash \"$SRCROOT/../tools/obelisk/bundle-core.sh\"\n";
+		};
 		A30000D1 /* Sign bundled dylibs */ = {
 			isa = PBXShellScriptBuildPhase;
 			alwaysOutOfDate = 1;
@@ -1332,6 +1369,14 @@
 				A1000911 /* GameRecommendations.swift in Sources */,
 				A1000912 /* GameRecommendationsApply.swift in Sources */,
 				A1000400 /* Library.swift in Sources */,
+				019023E7D085CAC8BEE64FDB /* LinuxRuntimeStore.swift in Sources */,
+				5F396AFC9062D8C023AB7FCC /* DesktopKeys.swift in Sources */,
+				A4DE554C20728A8558822B7B /* SessionInput.swift in Sources */,
+				C52EDF2BE340F2CAD8A5E81A /* ObeliskLinuxDisplay.swift in Sources */,
+				F52B48F184D1DFE2D29E626F /* ObeliskLinux.swift in Sources */,
+				4AF84D156BCC454E457030E0 /* LinuxSwap.swift in Sources */,
+				922F3D074A1A9517427EBFA5 /* LinuxRuntimeInstaller.swift in Sources */,
+				DF6AB5208EE1D1EBE7FEF5AE /* LinuxLaunchProgress.swift in Sources */,
 				D9A10001 /* Localization.swift in Sources */,
 				A1000977 /* LibraryCoverSpot.swift in Sources */,
 				A1000976 /* LibraryGridZoomStart.swift in Sources */,
@@ -1483,7 +1528,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
-				"OTHER_LDFLAGS[sdk=iphoneos*]" = ("$(inherited)", "$(MADEIRA_VULKAN_LDFLAGS)");
+				"OTHER_LDFLAGS[sdk=iphoneos*]" = ("$(inherited)", "$(MADEIRA_VULKAN_LDFLAGS)", "-Wl,-export_dynamic");
 				CODE_SIGN_ENTITLEMENTS = Madeira/Madeira.entitlements;
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
@@ -1504,6 +1549,8 @@
 					"$(SRCROOT)/../FEX",
 				);
 				INFOPLIST_FILE = Madeira/Info.plist;
+				ENABLE_DEBUG_DYLIB = NO;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -1536,7 +1583,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
-				"OTHER_LDFLAGS[sdk=iphoneos*]" = ("$(inherited)", "$(MADEIRA_VULKAN_LDFLAGS)");
+				"OTHER_LDFLAGS[sdk=iphoneos*]" = ("$(inherited)", "$(MADEIRA_VULKAN_LDFLAGS)", "-Wl,-export_dynamic");
 				CODE_SIGN_ENTITLEMENTS = Madeira/Madeira.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 154;
@@ -1556,6 +1603,8 @@
 					"$(SRCROOT)/../FEX",
 				);
 				INFOPLIST_FILE = Madeira/Info.plist;
+				ENABLE_DEBUG_DYLIB = NO;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				LD_RUNPATH_SEARCH_PATHS = (

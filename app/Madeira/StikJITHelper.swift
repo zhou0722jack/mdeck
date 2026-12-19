@@ -124,6 +124,7 @@ enum StikJITHelper {
 
     /// This app run's pool exists. It remains usable if the debugger leaves
     /// Home; the normal explicit detach happens before Wine starts.
+    static var contiguousOnly = false
     private(set) static var poolTaken = false
 
     // The entry request and a fast Play tap can reach the allocator together.
@@ -669,7 +670,7 @@ enum StikJITHelper {
         // next allocation of this size is the debugger's.
         var plugs: [(vm_address_t, vm_size_t)] = []
         // madeira-bcd split pool switch (see SPLIT POOL below); the census reads it too.
-        let splitValue = (configurationValue("pool-split") ?? "")
+        let splitValue = contiguousOnly ? "0" : (configurationValue("pool-split") ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         // Opt-in: keep page-sized remainders in A/B instead of discarding up to
         // 16MB from each free run. The requested A+B budget and region C stay unchanged.
@@ -722,7 +723,7 @@ enum StikJITHelper {
         // Release B only at the pool census. C remains protected through A/B's
         // debugger requests, unless this launch has disabled it.
         _ = releaseEarlyRegion(MADEIRA_EARLY_REGION_B, reason: "A/B allocation begins")
-        let wantsLow = ["1", "on", "true", "yes"].contains((configurationValue("pool-low") ?? "")
+        let wantsLow = !contiguousOnly && ["1", "on", "true", "yes"].contains((configurationValue("pool-low") ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
         if !wantsLow || !windowHeld {
             _ = releaseEarlyRegion(MADEIRA_EARLY_REGION_C, reason: "C disabled or executable window not held")

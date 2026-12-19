@@ -230,3 +230,7 @@ app/Madeira/BundledInstallers/SteamBootstrap.exe
 # Local build outputs and experiment artifacts (IPAs, repack dirs, extracted DLLs)
 /dist/
 /outputs/
+
+# Optional, privately supplied Wine Linux payloads
+/.local/obelisk/
+/app/Madeira/obelisk-guestfiles*/

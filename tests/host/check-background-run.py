@@ -129,6 +129,7 @@ check('UIApplicationWillResignActiveNotification' in gate and 'UIApplicationDidB
       and 'while (mbg_inactive) pthread_cond_wait' in gate, 'Metal gate: waits from WillResignActive until DidBecomeActive')
 check('class_addMethod(cls, @selector(commit), (IMP)mbg_commit' in gate and 'method_setImplementation(m, (IMP)mbg_commit)' in gate,
       'Metal gate: an inherited commit is overridden on the class, its own replaced')
+check('madeira_metal_gate_skip_system(MadeiraConfig.flag("MADEIRA_METAL_GATE_SKIP_SYSTEM")' in run_src, 'system gate switch')
 check('int madeira_metal_gate_install(void);' in bridging and 'MadeiraConfig.get("background-gpu-gate") != "0"' in run_src,
       'Metal gate: installed at start unless background-gpu-gate = 0')
 
@@ -201,6 +202,9 @@ func madeira_audio_background(_ k: Int32, _ m: Int32, _ h: Int32) -> Int32 {
     audioCalls.append([k, m, h]); return (k == 1 && endpointStarts) ? 1 : 0
 }
 func madeira_metal_gate_install() -> Int32 { 1 }
+func madeira_metal_gate_skip_system(_ on: Int32) {}
+struct ObeliskLinuxSession { static let shared = Self(); var running = false }
+extension MadeiraConfig { static func flag(_ key: String) -> Bool { get(key) == "1" } }
 nonisolated(unsafe) var capCalls: [Int32] = []
 func madeira_bg_cpu_cap(_ p: Int32) { capCalls.append(p) }
 func madeira_bg_cpu_stats(_ c: UnsafeMutablePointer<Double>, _ w: UnsafeMutablePointer<Double>, _ h: UnsafeMutablePointer<Double>) {

@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import Foundation
+
+enum LinuxCompatibility {
+    static let guestID = "79ca95e5fd4ca6f833fb9368118ba5302c7fb31048c34d25e744cad353082c2f"
+
+    static func unavailable(core: Bool, guest: String?, renderer: Bool, os: OperatingSystemVersion) -> String? {
+        guard core else { return "ObeliskCore is missing. Wine iOS is available." }
+        guard guest == guestID else { return "The bundled Wine Linux guest is missing or incompatible. Use Wine iOS." }
+        guard renderer else { return "DXMTNative is missing. Only Linux diagnostics and Wine iOS are available." }
+        guard os.majorVersion > 27 || (os.majorVersion == 27 && os.minorVersion >= 2) else {
+            return "DXMTNative requires iOS 27.2 or later. Use Wine iOS on this device."
+        }
+        return nil
+    }
+}
+
+/// The marker and its tree move together. Only an installation of the exact pinned archive
+/// may be activated. A guest for diagnostics is never accepted as a game runtime.
+struct LinuxRuntimeStore {
+    let support: URL
+    private let fm = FileManager.default
+    var runtime: URL { support.appendingPathComponent("runtime") }
+    var staging: URL { support.appendingPathComponent("runtime.partial") }
+    var previous: URL { support.appendingPathComponent("runtime.previous") }
+
+    static func hasGameWine(in root: URL) -> Bool {
+        let base = root.appendingPathComponent("opt/wine")
+        return ["bin/wine", "bin/wineserver", "lib/wine/x86_64-unix/ntdll.so", "lib/wine/x86_64-unix/nptunix.so"].allSatisfy {
+            let file = base.appendingPathComponent($0).resolvingSymlinksInPath()
+            return file.path.hasPrefix(root.resolvingSymlinksInPath().path + "/") &&
+                ((try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) > 0
+        }
+    }
+
+    private func valid(_ tree: URL, stamped: Bool = true) -> Bool {
+        let pin = LinuxRuntimeRelease.pinned
+        if stamped {
+            guard let stamp = try? String(contentsOf: tree.appendingPathComponent("root.etat"), encoding: .utf8),
+                  stamp.hasPrefix("complète \(pin.sha256) \(LinuxCompatibility.guestID) ") else { return false }
+        }
+        guard let data = try? Data(contentsOf: tree.appendingPathComponent("runtime.json")),
+              let manifest = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let version = manifest["version"] as? String,
+              version == pin.version || "v" + version == pin.version else { return false }
+        for name in ["root/usr/bin/dash", "windows/dxgi.dll", "windows/d3d11.dll", "windows/d3d12.dll"] {
+            let file = tree.appendingPathComponent(name)
+            guard let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  values.isRegularFile == true, (values.fileSize ?? 0) > 0 else { return false }
+        }
+        return Self.hasGameWine(in: tree.appendingPathComponent("root"))
+    }
+
+    @discardableResult func recover() throws -> Bool {
+        if valid(runtime) { return true }
+        guard valid(previous) else { return false }
+        if fm.fileExists(atPath: runtime.path) { try fm.removeItem(at: runtime) }
+        try fm.moveItem(at: previous, to: runtime)
+        return true
+    }
+
+    func activate(_ release: LinuxRuntimeRelease) throws {
+        guard release == .pinned, valid(staging, stamped: false) else {
+            throw LinuxRuntimeError.message("The Voile version, root filesystem or Neptune DLLs do not match this engine.")
+        }
+        try "complète \(release.sha256) \(LinuxCompatibility.guestID) \(release.version)\n"
+            .write(to: staging.appendingPathComponent("root.etat"), atomically: true, encoding: .utf8)
+        try recover()
+        if fm.fileExists(atPath: previous.path) { try fm.removeItem(at: previous) }
+        if fm.fileExists(atPath: runtime.path) { try fm.moveItem(at: runtime, to: previous) }
+        do {
+            try fm.moveItem(at: staging, to: runtime)
+        } catch {
+            _ = try? recover()
+            throw error
+        }
+        try? fm.removeItem(at: previous)
+    }
+}
