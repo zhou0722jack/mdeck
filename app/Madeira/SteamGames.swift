@@ -1601,6 +1601,7 @@ struct SteamEntrySection: View {
     @State private var freeSpace: Int64?
     /// "The game": the install folder's programs (the Program picker) and whether
     /// Steam's launch configuration is being read.
+    @ObservedObject private var dock = MadeiraDockModel.shared
     @State private var dockProgram: String?
     @State private var programs: [String] = []
     @State private var resolving = false
@@ -1645,6 +1646,16 @@ struct SteamEntrySection: View {
                 Text("Steam starts this game by App ID using the global Steam settings. The Steam client handles sign-in, ownership and first-run dependencies.")
                     .font(.caption).foregroundStyle(.secondary)
                 if MadeiraDock.enabled, installed?.installed == true, appID > 0 {
+                    // The game's One-time installs choice (Madeira Dock, DockInstallers).
+                    if DockInstallers.choiceEnabled, dock.installPrograms[appID] != nil {
+                        let runInstalls = Binding(get: { dock.installRunNext[appID] ?? true },
+                                                  set: { dock.setRunsInstallers(appID, $0) })
+                        Picker("One-time installs", selection: runInstalls) {
+                            Text("Run at next start").tag(true)
+                            Text("Skip").tag(false)
+                        }.pickerStyle(.menu)
+                        DockInstallRequestRows(dock: dock, appID: appID, name: entry.title)
+                    }
                     let steamStarts = Binding(get: { dockProgram ?? "" }, set: { pickDockProgram($0) })
                     Picker("Steam starts", selection: steamStarts) {
                         Text("Steam's choice").tag("")
@@ -1745,7 +1756,11 @@ struct SteamEntrySection: View {
                 Text("Starts through Valve's Steam client, signed in as you.")
             }
         }
-        .onAppear { games.refresh(); dockProgram = DockStartProgram.chosen(appID) }
+        .onAppear {
+            games.refresh()
+            if MadeiraDock.enabled { dock.refresh() }
+            dockProgram = DockStartProgram.chosen(appID)
+        }
         .task(id: "\(String(describing: download?.state)) \(installed?.library ?? "")") {
             freeSpace = SteamOwnedLibrary.drive.appendingPathComponent(installed?.library ?? steam.library(for: appID)).freeSpace
         }

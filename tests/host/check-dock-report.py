@@ -68,7 +68,7 @@ print("PASS: Dock report completion, CRLF, fingerprints, adapter version, callba
 with tempfile.TemporaryDirectory(prefix='madeira-dock-report-') as directory:
     source = Path(directory) / 'main.swift'; binary = Path(directory) / 'check'
     source.write_text('import Foundation\nenum MadeiraDock {\n' + parser + '\n}\n' + checks)
-    subprocess.run([SWIFTC, str(source), '-o', str(binary)], check=True)
+    subprocess.run([SWIFTC, str(source), str(root / 'app/Madeira/Localization.swift'), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
 
 # The rounds the parser accepts are the ones the pinned host writes.
