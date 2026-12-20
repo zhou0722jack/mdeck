@@ -11,13 +11,21 @@ import sys
 import tarfile
 import tempfile
 
+def sha256(stream):
+    # The Xcode command line Python on some runner images predates file_digest.
+    digest = hashlib.sha256()
+    for block in iter(lambda: stream.read(1 << 20), b""):
+        digest.update(block)
+    return digest.hexdigest()
+
+
 root = Path(__file__).resolve().parents[2]
 app = root / "app/Madeira"
 pin = json.loads((root / "runtime/linux-runtime.json").read_text())
 archive = Path(sys.argv[1] if len(sys.argv) > 1 else root / f".local/obelisk/voile-{pin['version']}.tar.xz").resolve()
 assert archive.stat().st_size == pin["size"]
 with archive.open("rb") as f:
-    assert hashlib.file_digest(f, "sha256").hexdigest() == pin["sha256"]
+    assert sha256(f) == pin["sha256"]
 with tempfile.TemporaryDirectory() as tmp:
     tmp = Path(tmp)
     main = tmp / "main.swift"
@@ -84,6 +92,6 @@ precondition(ready)
             else:
                 with p.open("rb") as f:
                     actual[rel] = ("f", p.stat().st_size, p.stat().st_mode & 0o777,
-                                   hashlib.file_digest(f, "sha256").hexdigest())
+                                   sha256(f))
     assert expected == actual, [k for k in expected.keys() | actual.keys() if expected.get(k) != actual.get(k)][:20]
     print(f"PASS: Voile {pin['version']} activation, {len(actual)} files and links, modes, hashes and targets")

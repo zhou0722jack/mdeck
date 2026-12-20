@@ -55,6 +55,10 @@ for event in ['push', 'pull_request', 'workflow_dispatch']:
 assert 'tests/host/' not in jobs['plan'] and 'submodule update' not in jobs['plan']
 assert 'needs: plan' in jobs['checks']
 assert 'group: [frontend, runtime, build]' in jobs['checks']
+assert "verify_voile:" in workflow and 'default: false' in workflow.split('verify_voile:', 1)[1].split('rerun_checks:', 1)[0]
+assert "if: github.event_name == 'workflow_dispatch' && inputs.verify_voile && matrix.group == 'runtime'" in jobs['checks']
+assert 'python3 tests/host/check-linux-runtime.py "$archive"' in jobs['checks']
+assert 'MADEIRA_TEST_IPA' not in workflow and 'MADEIRA_OBELISK_PAYLOAD' not in workflow
 assert 'fail-fast: false' in jobs['checks']
 for name in ['app', 'reuse']:
     needs = re.search(r'^    needs: \[([^\]]+)\]', jobs[name], re.M)

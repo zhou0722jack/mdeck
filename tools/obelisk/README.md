@@ -41,12 +41,15 @@ MADEIRA_TEST_IPA="$PRIVATE_IPA" python3 tests/host/check-obelisk.py
 python3 tests/host/check-linux-runtime.py .local/obelisk/voile-v26.3.0-25.tar.xz
 ```
 
-The Voile check requires Python 3.11+ and Swift. It validates the
+The Voile check requires Python 3.9+ and Swift. It validates the
 [archive pin](../../runtime/linux-runtime.json), runs the Swift tar reader
 and activation transaction, and compares file digests, modes and link targets.
 The diagnostic guest ships Wine -24. Games use -25, with sibling trees
 `linux/root`, `linux/wine` and `linux/windows`. Only `linux/wine` is bound
 at `/opt/wine` for games. These checks do not execute any guest code.
+The optional `verify_voile` check downloads only the public pinned release to
+the temporary directory on a macOS runner. It never uploads or caches that
+archive. It runs independently of IPA packaging and private app inputs.
 
 With the normal iOS build prerequisites in place, verify a local signed
 Debug app without generating an IPA.

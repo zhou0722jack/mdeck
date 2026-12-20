@@ -16,6 +16,11 @@ on:
         type: boolean
         required: false
         default: false
+      verify_voile:
+        description: 'Verify the public Voile archive with the Swift installer without running the guest'
+        type: boolean
+        required: false
+        default: false
       rerun_checks:
         description: 'Run all checks even when this exact source and environment already passed'
         type: boolean
@@ -120,6 +125,13 @@ jobs:
           test "$(uname -m)" = arm64
           CC=clang python3 tests/host/check-jit-alias-write-fault.py
           echo 'Native ARM64 CASPAL and alias checks exited 0'
+      - name: Exercise the Swift installer on the pinned public Voile archive
+        if: github.event_name == 'workflow_dispatch' && inputs.verify_voile && matrix.group == 'runtime'
+        run: |
+          url="$(python3 -c 'import json; print(json.load(open("runtime/linux-runtime.json"))["url"])')"
+          archive="$RUNNER_TEMP/voile.tar.xz"
+          curl --fail --silent --show-error --location --retry 3 --max-time 450 --proto '=https' --proto-redir '=https' -o "$archive" "$url"
+          python3 tests/host/check-linux-runtime.py "$archive"
       - name: Validate cached check receipt
         if: steps.checked.outputs.cache-hit == 'true'
         run: python3 tools/build/ci-checks.py '${{ matrix.group }}' --verify
