@@ -4873,11 +4873,13 @@ private extension LibraryView {
                     }
                 }
             }
-            .background {
-                palette.background
-                if palette.isStarry { DeckNightSky().ignoresSafeArea() }
-            }
             .foregroundStyle(palette.text)
+        }
+        // Paint behind the status bar and home indicator without moving the dock
+        // or changing the safe-area dimensions used for the layout above.
+        .background {
+            palette.background.ignoresSafeArea(.container)
+            if palette.isStarry { DeckNightSky().ignoresSafeArea(.container) }
         }
     }
 

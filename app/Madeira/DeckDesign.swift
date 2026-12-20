@@ -564,9 +564,9 @@ struct DeckFormSkin: ViewModifier {
             .scrollContentBackground(.hidden)
             .background {
                 if palette.isStarry {
-                    if !overDeck { DeckNightSky(still: true).ignoresSafeArea() }
+                    if !overDeck { DeckNightSky(still: true).ignoresSafeArea(.container) }
                 } else {
-                    palette.background
+                    palette.background.ignoresSafeArea(.container)
                 }
             }
             .tint(palette.accent)
