@@ -77,6 +77,15 @@ def safe_path(path):
     return path
 
 
+# DXMT src/d3d9/d3d9.def. Games can import exports by ordinal alone.
+D3D9_EXPORTS = {
+    'Direct3DCreate9': 16, 'Direct3DCreate9Ex': 20, 'D3DPERF_BeginEvent': 23,
+    'D3DPERF_EndEvent': 24, 'D3DPERF_GetStatus': 25, 'D3DPERF_QueryRepeatFrame': 26,
+    'D3DPERF_SetMarker': 27, 'D3DPERF_SetOptions': 28, 'D3DPERF_SetRegion': 29,
+    'DebugSetLevel': 30, 'DebugSetMute': 31, 'Direct3DShaderValidatorCreate9': 32,
+}
+
+
 def check_binary(path, data):
     if not data:
         raise ValueError(f'empty runtime file: {path}')
@@ -98,11 +107,19 @@ def check_binary(path, data):
             expected = {0x8664}
         if machine not in expected:
             raise ValueError(f'wrong PE architecture 0x{machine:x}: {path}')
-        if path.startswith(('arm64ec-windows/', 'aarch64-windows/')) and PurePosixPath(path).name in {'ucrtbase.dll', 'msvcrt.dll'}:
+        if path in ('aarch64-windows/d3d9.dll', 'arm64ec-windows/ucrtbase.dll',
+                    'arm64ec-windows/msvcrt.dll', 'aarch64-windows/ucrtbase.dll', 'aarch64-windows/msvcrt.dll'):
             spec = importlib.util.spec_from_file_location('wine_pe', ROOT / 'tools/check-wine-media-dlls.py')
             reader = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(reader)
-            eager = reader.PE(data, machines=tuple(expected)).imports() & {'advapi32.dll', 'user32.dll'}
+            module = reader.PE(data, machines=tuple(expected))
+            if path == 'aarch64-windows/d3d9.dll':
+                imports = module.imports()
+                if ('winemetal.dll' not in imports or 'wined3d.dll' in imports | module.imports(delayed=True)
+                        or b'MADEIRA_D3D9_DESKTOP_MODE' not in data or module.exports(ordinals=True) != D3D9_EXPORTS):
+                    raise ValueError(f'{path}: expected DXMT D3D9 imports, desktop mode and export ordinals')
+                return
+            eager = module.imports() & {'advapi32.dll', 'user32.dll'}
             if eager:
                 raise ValueError(f'{path}: CRT startup dependency must stay delayed: {sorted(eager)}')
     elif path.endswith('.dylib'):

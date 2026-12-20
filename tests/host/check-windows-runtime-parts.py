@@ -88,6 +88,11 @@ class PartTests(unittest.TestCase):
     def keys(self, sdk=None):
         return {name: parts.input_key(name, sdk or self.sdk) for name in parts.PARTS}
 
+    def test_native_d3d9_owner(self):
+        for dll in ('d3d9.dll', 'winemetal.dll'):
+            self.assertEqual(parts.owner('aarch64-windows/' + dll), 'dxmt')
+        self.assertEqual(parts.owner('arm64ec-windows/d3d9-wined3d.dll'), 'wine')
+
     def snapshots(self):
         return {name: parts.snapshot(name, self.sdk) for name in parts.PARTS}
 

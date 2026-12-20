@@ -57,7 +57,25 @@ def macho(platform=2, filetype=6, dependency=None):
                        len(commands), 0, 0) + commands
 
 
+def dxmt_d3d9():
+    data = bytearray(pe(0xaa64, ['winemetal.dll'])) + bytearray(1024)
+    struct.pack_into('<IIII', data, 88 + 240 + 8, 1536, 0x1000, 1536, 512)
+    struct.pack_into('<II', data, 88 + 112, 0x1200, 768)
+    exports = runtime.D3D9_EXPORTS
+    struct.pack_into('<6I', data, 1024 + 16, 1, 32, len(exports), 0x1240, 0x12c0, 0x1300)
+    pos = 1320
+    for j, (name, ordinal) in enumerate(exports.items()):
+        struct.pack_into('<I', data, 1088 + 4 * (ordinal - 1), 0x1100)
+        struct.pack_into('<I', data, 1216 + 4 * j, pos - 512 + 0x1000)
+        struct.pack_into('<H', data, 1280 + 2 * j, ordinal - 1)
+        data[pos:pos + len(name)] = name.encode()
+        pos += len(name) + 1
+    return bytes(data) + b'MADEIRA_D3D9_DESKTOP_MODE\0'
+
+
 def fixture(path):
+    if path == 'aarch64-windows/d3d9.dll':
+        return dxmt_d3d9()
     if path.endswith('.dylib'):
         return macho()
     if path.endswith(('.dll', '.exe', '.com', '.drv')):
@@ -134,6 +152,19 @@ class RuntimeTests(unittest.TestCase):
                     archive.write(path, 'Payload/Madeira.app/' + path.relative_to(bundle).as_posix())
         return ipa
 
+    def test_d3d9_native_dxmt_contract(self):
+        path = 'aarch64-windows/d3d9.dll'
+        data = fixture(path)
+        runtime.check_binary(path, data)
+        bad_ordinals = bytearray(data)
+        struct.pack_into('<I', bad_ordinals, 1024 + 16, 2)
+        for bad in (pe(0xaa64, ['wined3d.dll']), data.replace(b'DESKTOP_MODE', b'OLD_MODE'),
+                    bytes(bad_ordinals), data.replace(b'winemetal.dll', b'wined3d.dll')):
+            with self.assertRaisesRegex(ValueError, 'DXMT D3D9'):
+                runtime.check_binary(path, bad)
+        self.assertEqual(runtime.missing_imports({'d3d9.dll': data}), {'winemetal.dll'})
+        self.assertIn('aarch64-windows/winemetal.dll', runtime.CONTRACT['windows']['required'])
+
     def test_urlmon_native_import(self):
         parts = json.loads((ROOT / 'build/windows-runtime/parts.json').read_text())
         files = {'urlmon.dll': pe(0xaa64, ['iertutil.dll'])}
@@ -202,6 +233,11 @@ class RuntimeTests(unittest.TestCase):
                     if p.startswith('arm64ec-windows/') and p.endswith('.dll')}
         for name in sorted(required | {'ntdll', 'kernelbase', 'explorerframe', 'wow64', 'wow64win', 'dbgcore'}):
             self.write(f'wine/dlls/{name}/Makefile.in', f'MODULE = {name}.dll\n'.encode())
+        self.write('wine/dlls/d3d9/Makefile.in', b'MODULE = d3d9.dll\n')
+        for arch in ['arm64ec', 'aarch64']:
+            selected = targets.targets(arch, {'d3d9.dll', 'kernelbase.dll', 'winemetal.dll'})
+            self.assertEqual([name for _, name, _ in selected], ['kernelbase.dll'])
+        self.assertEqual(targets.targets('arm64ec', {'d3d9-wined3d.dll'})[0][2], 'd3d9')
         (self.root / 'app/Madeira/arm64ec-windows/explorerframe.dll').unlink()
         self.assertIn(('dlls/explorerframe/arm64ec-windows/explorerframe.dll',
                        'explorerframe.dll', 'explorerframe'), targets.targets('arm64ec'))

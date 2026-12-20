@@ -40,7 +40,7 @@ def targets(arch, names=None, *, extended=False):
                 raise ValueError(f'Missing versioned Wine input: {dest.name}')
             continue
         name = dest.name.lower()
-        dxmt = DXMT if arch == 'arm64ec' else {'d3d11.dll', 'dxgi.dll', 'winemetal.dll'}
+        dxmt = DXMT if arch == 'arm64ec' else {'d3d9.dll', 'd3d11.dll', 'dxgi.dll', 'winemetal.dll'}
         if name.endswith('-optin.dll') and name != 'dbgcore-optin.dll':
             continue  # built in isolation by build-optin-dlls.sh
         if not extended and (name in dxmt | CUSTOM or (arch == 'arm64ec' and name in {'d3d12.dll', 'd3d12core.dll'})):
