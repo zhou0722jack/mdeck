@@ -133,7 +133,7 @@ struct DeckSteamCatalog: View {
                 grid.transition(.opacity)
             }
         }
-        .background(palette.background).foregroundStyle(palette.text)
+        .background(palette.isStarry ? Color.clear : palette.background).foregroundStyle(palette.text)
         .sheet(isPresented: $showSignIn) { SteamSignInView() }
         .sheet(isPresented: $showAccountSettings) { SteamAccountSettingsView() }
         .sheet(item: $downloadOptions) { selection in

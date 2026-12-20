@@ -72,6 +72,7 @@ final class DeckSteamLaunchPreparation {
     func recordLaunchOrigin(_ rect: CGRect) {}
 }
 struct Palette {
+    var isStarry = false
     var background = Color.black, text = Color.white, muted = Color.gray, accent = Color.green
     var surface = Color.gray.opacity(0.1), line = Color.gray.opacity(0.3)
 }

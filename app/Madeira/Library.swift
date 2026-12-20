@@ -4873,7 +4873,10 @@ private extension LibraryView {
                     }
                 }
             }
-            .background(palette.background)
+            .background {
+                palette.background
+                if palette.isStarry { DeckNightSky().ignoresSafeArea() }
+            }
             .foregroundStyle(palette.text)
         }
     }
@@ -4970,7 +4973,7 @@ private extension LibraryView {
                 }
             }
         }
-        .background(palette.background)
+        .background(palette.isStarry ? Color.clear : palette.background)
         .task {
             if deckHomeCovers.isEmpty { deckHomeCovers = await DeckSteamLocalCovers.loadImages() }
         }
@@ -5398,7 +5401,7 @@ private extension LibraryView {
 
                 Group {
                     if !SettingsPages.enabled || searching {
-                        settings.modifier(DeckFormSkin())
+                        settings.modifier(DeckFormSkin(overDeck: true))
                     } else if wide {
                         HStack(alignment: .top, spacing: 8) {
                             DeckSetupTabs(selected: $deckSetupTab)
@@ -5525,7 +5528,7 @@ private extension LibraryView {
                 }.listRowBackground(palette.surface)
             }
             .tint(palette.accent)
-            .modifier(DeckFormSkin())
+            .modifier(DeckFormSkin(overDeck: true))
         case .storage:
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 18) {
@@ -5571,7 +5574,7 @@ private extension LibraryView {
             }.listRowBackground(palette.surface)
         }
         .tint(palette.accent)
-        .modifier(DeckFormSkin())
+        .modifier(DeckFormSkin(overDeck: true))
     }
 
     var deckApps: some View {
@@ -5630,7 +5633,7 @@ private extension LibraryView {
                     Text("Open a game's details to update, repair, or manage its downloads.")
                 }
             }.listRowBackground(palette.surface)
-        }.modifier(DeckFormSkin())
+        }.modifier(DeckFormSkin(overDeck: true))
     }
 }
 

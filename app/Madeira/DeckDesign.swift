@@ -13,6 +13,7 @@ struct DeckPalette {
     var second = Color(red: 58 / 255, green: 48 / 255, blue: 38 / 255)
     var onAccent = Color(red: 255 / 255, green: 253 / 255, blue: 248 / 255)
     var isLight = true
+    var isStarry = false
     var warmShadow: Color { Color(red: 58 / 255, green: 42 / 255, blue: 24 / 255) }
 
     static var graphite: DeckPalette {
@@ -109,6 +110,17 @@ extension EnvironmentValues {
             p.surface = Color(red: 0.075, green: 0.055, blue: 0.11)
             p.accent = gradientPrimary
             p.second = gradientSecondary; p.onAccent = .white
+        case "starryNight":
+            p.isStarry = true
+            p.background = Color(red: 0.015, green: 0.045, blue: 0.11)
+            p.surface = Color(red: 0.018, green: 0.072, blue: 0.17).opacity(0.69)
+            p.raised = Color(red: 0.10, green: 0.20, blue: 0.34).opacity(0.85)
+            p.line = Color(red: 0.69, green: 0.89, blue: 1).opacity(0.39)
+            p.text = .white
+            p.muted = Color(red: 0.81, green: 0.90, blue: 1)
+            p.accent = Color(red: 0.49, green: 0.87, blue: 1)
+            p.second = Color(red: 0.40, green: 0.72, blue: 1)
+            p.onAccent = Color(red: 0.016, green: 0.056, blue: 0.14)
         case "innerGamer":
             let hue = animations ? (date.timeIntervalSinceReferenceDate * rgbSpeed / 30).truncatingRemainder(dividingBy: 1) : 0.3
             p.accent = Color(hue: hue, saturation: 0.85, brightness: 1)
@@ -311,6 +323,11 @@ struct DeckNavigation: View {
                 .frame(maxHeight: .infinity)
             }
         }
+        .background {
+            if palette.isStarry {
+                DeckNightRail().padding(horizontal ? 3 : 5)
+            }
+        }
         .coordinateSpace(name: "deck-nav")
         .simultaneousGesture(
             DragGesture(minimumDistance: 10, coordinateSpace: .named("deck-nav"))
@@ -321,7 +338,7 @@ struct DeckNavigation: View {
         )
         .overlay(alignment: horizontal ? .top : .trailing) {
             Rectangle()
-                .fill(palette.line)
+                .fill(palette.isStarry ? Color.clear : palette.line)
                 .frame(width: horizontal ? nil : 1, height: horizontal ? 1 : nil)
                 .ignoresSafeArea(edges: horizontal ? .horizontal : .vertical)
         }
@@ -400,6 +417,12 @@ struct DeckTopBar: View {
             .buttonStyle(.plain)
 
             Spacer(minLength: 8)
+            if palette.isStarry {
+                Label("Starry Night", systemImage: "sparkles")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color(red: 1, green: 0.91, blue: 0.63))
+                    .shadow(color: .black.opacity(0.65), radius: 3)
+            }
         }
         .padding(.horizontal, 20)
         .padding(.top, 10)
@@ -534,11 +557,18 @@ struct DeckPageHeading<Trailing: View>: View {
 }
 
 struct DeckFormSkin: ViewModifier {
+    var overDeck = false
     @Environment(\.deckPalette) private var palette
     func body(content: Content) -> some View {
         content
             .scrollContentBackground(.hidden)
-            .background(palette.background)
+            .background {
+                if palette.isStarry {
+                    if !overDeck { DeckNightSky(still: true).ignoresSafeArea() }
+                } else {
+                    palette.background
+                }
+            }
             .tint(palette.accent)
             .toggleStyle(DeckLiquidGlassToggleStyle())
     }
@@ -780,8 +810,12 @@ struct DeckAppearanceControls: View {
                 Text("Electric").tag("electric")
                 Text("Gradient").tag("gradient")
                 Text("Inner Gamer").tag("innerGamer")
+                Text("Starry Night").tag("starryNight")
             }
             Toggle("Animations", isOn: $appearance.animations)
+            if appearance.theme == "starryNight" {
+                DeckNightControls()
+            }
             Toggle("Sidebar labels", isOn: $appearance.railLabels)
             LabeledContent("Interface scale") { DeckLiquidGlassSlider(value: $appearance.scale, in: 0.8...1.3, step: 0.05) }
             if appearance.theme == "innerGamer" { LabeledContent("RGB speed") { DeckLiquidGlassSlider(value: $appearance.rgbSpeed, in: 1...10, step: 1) } }

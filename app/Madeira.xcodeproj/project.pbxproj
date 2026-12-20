@@ -102,10 +102,13 @@
 		A1000900 /* LiquidMetal.metal in Sources */ = {isa = PBXBuildFile; fileRef = A2000900 /* LiquidMetal.metal */; };
 		A1000910 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A2000910 /* Assets.xcassets */; };
 		A1009C03 /* Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = A2009C03 /* Localizable.xcstrings */; };
+		A100093C /* DeckStarryNight.jpg in Resources */ = {isa = PBXBuildFile; fileRef = A200093C /* DeckStarryNight.jpg */; };
 		A10006CE /* SteamDownloadRegions.json in Resources */ = {isa = PBXBuildFile; fileRef = A20006CE /* SteamDownloadRegions.json */; };
 		A1000902 /* GlassSkin.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000902 /* GlassSkin.swift */; };
 		A1000903 /* LiquidMetalSkin.metal in Sources */ = {isa = PBXBuildFile; fileRef = A2000903 /* LiquidMetalSkin.metal */; };
 		A1000904 /* AmbientGlow.metal in Sources */ = {isa = PBXBuildFile; fileRef = A2000904 /* AmbientGlow.metal */; };
+		A100093B /* DeckNight.metal in Sources */ = {isa = PBXBuildFile; fileRef = A200093B /* DeckNight.metal */; };
+		A100093A /* DeckNight.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200093A /* DeckNight.swift */; };
 		A1000601 /* SteamOwnedLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000601 /* SteamOwnedLibrary.swift */; };
 		A1000700 /* SteamCloud.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000700 /* SteamCloud.swift */; };
 		A1000920 /* ExternalDrives.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000920 /* ExternalDrives.swift */; };
@@ -470,10 +473,13 @@
 		A2000900 /* LiquidMetal.metal */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.metal; path = "LiquidMetal.metal"; sourceTree = "<group>"; };
 		A2000910 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		A2009C03 /* Localizable.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localizable.xcstrings; sourceTree = "<group>"; };
+		A200093C /* DeckStarryNight.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = DeckStarryNight.jpg; sourceTree = "<group>"; };
 		A20006CE /* SteamDownloadRegions.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = SteamDownloadRegions.json; sourceTree = "<group>"; };
 		A2000902 /* GlassSkin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "GlassSkin.swift"; sourceTree = "<group>"; };
 		A2000903 /* LiquidMetalSkin.metal */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.metal; path = "LiquidMetalSkin.metal"; sourceTree = "<group>"; };
 		A2000904 /* AmbientGlow.metal */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.metal; path = "AmbientGlow.metal"; sourceTree = "<group>"; };
+		A200093B /* DeckNight.metal */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.metal; path = "DeckNight.metal"; sourceTree = "<group>"; };
+		A200093A /* DeckNight.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DeckNight.swift"; sourceTree = "<group>"; };
 		A2000601 /* SteamOwnedLibrary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SteamOwnedLibrary.swift"; sourceTree = "<group>"; };
 		A2000700 /* SteamCloud.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SteamCloud.swift"; sourceTree = "<group>"; };
 		A2000920 /* ExternalDrives.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ExternalDrives.swift"; sourceTree = "<group>"; };
@@ -834,11 +840,14 @@
 				A2006B07 /* EAService.swift */,
 				A2000900 /* LiquidMetal.metal */,
 				A2009C03 /* Localizable.xcstrings */,
+				A200093C /* DeckStarryNight.jpg */,
 				A20006CE /* SteamDownloadRegions.json */,
 				A2000910 /* Assets.xcassets */,
 				A2000902 /* GlassSkin.swift */,
 				A2000903 /* LiquidMetalSkin.metal */,
 				A2000904 /* AmbientGlow.metal */,
+				A200093B /* DeckNight.metal */,
+				A200093A /* DeckNight.swift */,
 				A2000601 /* SteamOwnedLibrary.swift */,
 				A2000700 /* SteamCloud.swift */,
 				A2000920 /* ExternalDrives.swift */,
@@ -1292,6 +1301,7 @@
 				A1000094 /* cacert.pem in Resources */,
 				D3C000000000000000000103 /* BootAnimation in Resources */,
 				A1009C03 /* Localizable.xcstrings in Resources */,
+				A100093C /* DeckStarryNight.jpg in Resources */,
 				2E3DF9EEE2393E365ACF3020 /* run-status.json in Resources */,
 				B06588BBBC2FAC29D2AFC0EF /* game-config-folders.txt in Resources */,
 				A10006CE /* SteamDownloadRegions.json in Resources */,
@@ -1420,6 +1430,8 @@
 				A1000902 /* GlassSkin.swift in Sources */,
 				A1000903 /* LiquidMetalSkin.metal in Sources */,
 				A1000904 /* AmbientGlow.metal in Sources */,
+				A100093B /* DeckNight.metal in Sources */,
+				A100093A /* DeckNight.swift in Sources */,
 				A1000601 /* SteamOwnedLibrary.swift in Sources */,
 				A1000700 /* SteamCloud.swift in Sources */,
 				A1000920 /* ExternalDrives.swift in Sources */,
