@@ -18070,6 +18070,39 @@
         }
       }
     },
+    "KosmicKrisp 26.2.4 is missing. Choose another Vulkan driver.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此版本未包含 KosmicKrisp 26.2.4，请选择其他 Vulkan 驱动。"
+          }
+        }
+      }
+    },
+    "Metal Shader Converter": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Metal 着色器转换器"
+          }
+        }
+      }
+    },
+    "Metal Shader Converter 4.0.3 is missing. The default converter will be used.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此版本未包含 Metal 着色器转换器 4.0.3，将使用默认版本。"
+          }
+        }
+      }
+    },
     "Verifying and unpacking Steam…": {
       "extractionState": "manual",
       "localizations": {

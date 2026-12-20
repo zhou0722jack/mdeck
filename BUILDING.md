@@ -2,6 +2,30 @@
 
 Madeira is intended to be buildable from a clean clone with one command.
 
+## Optional graphics from a local 0.2.216 public-id IPA
+
+For a local build with the two additional graphics libraries, supply a copy
+you are entitled to use. The first command verifies the four pinned members
+without extracting or running the app. The second builds and signs a local IPA.
+
+```sh
+ipa="/path/to/Madeira 0.2.216 public-id.ipa"
+python3 tools/build/graphics-216.py verify "$ipa"
+MADEIRA_GRAPHICS_216_IPA="$ipa" bash tools/build-ipa.sh
+```
+
+The build checks sizes, SHA-256 digests and iOS arm64 dependencies. It stages
+only Metal Shader Converter 4.0.3, KosmicKrisp 26.2.4 and their notices in the
+built app after Xcode finishes. Both libraries are signed again. The runtime
+manifest records the final hashes. These builds are excluded from shared IPA
+caching. Omitting the variable keeps both libraries out of the build.
+
+Use Graphics in Settings to select the converter or Vulkan driver. For one
+game use `env.MADEIRA_MSC_403 = 1` or
+`vulkan = gl/libvulkan_kosmickrisp-26.2.4.dylib`. An unavailable converter
+falls back to the default version. For Vulkan, `vulkan = kosmickrisp` selects
+the current 26.3.1 build. A missing explicit library path leaves Vulkan off.
+
 ## Prerequisites
 
 - macOS with a current Xcode installation and the iOS SDK

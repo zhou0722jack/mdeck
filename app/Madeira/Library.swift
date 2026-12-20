@@ -4345,7 +4345,7 @@ struct LibraryView: View {
                 Section("Pointer") { LibraryPointerSettings() }
             }
             if GraphicsSettings.shown, settingsShow("graphics", "Direct3D", "D3D9", "D3D10", "D3D11", "D3D12", "DXMT", "wined3d",
-                                                    "vkd3d", "DXVK", "Vulkan", "MoltenVK", "KosmicKrisp") {
+                                                    "vkd3d", "DXVK", "Vulkan", "MoltenVK", "KosmicKrisp", "Metal Shader Converter", "MSC") {
                 GraphicsSettings(refresh: settingsRefresh)
             }
             if MadeiraConfig.flag("MADEIRA_RUNTIME_SETTINGS") {
@@ -8307,7 +8307,11 @@ struct LibraryPointerSettings: View {
 /// hides the section and puts them back in All settings.
 struct GraphicsSettings: View {
     static let shown = MadeiraConfig.flag("MADEIRA_GRAPHICS_SETTINGS")   // 0: no Settings › Graphics section; d3d9, d3d11, d3d12 and vulkan are back in All settings
-    static let keys: Set<String> = ["d3d9", "d3d11", "d3d12", "vulkan"]
+    static let converterKey = "env.MADEIRA_MSC_403"
+    static let oldKrisp = "gl/libvulkan_kosmickrisp-26.2.4.dylib"
+    static let hasOldKrisp = bundled(oldKrisp)
+    static let hasMSC403 = bundled("d3d12/libmetalirconverter-4.0.3.dylib")
+    static let keys: Set<String> = ["d3d9", "d3d11", "d3d12", "vulkan", converterKey]
     static let glBackendKey = "gl-backend"
     /// The keys All settings and the Settings search leave to this section.
     static var featuredKeys: Set<String> { shown ? (glPickerShown ? keys.union([glBackendKey]) : keys) : [] }
@@ -8322,7 +8326,12 @@ struct GraphicsSettings: View {
     ]
     static let d3d11Choices: [(String, String)] = [("", L("DXMT (default)")), ("dxvk", L("DXVK on Vulkan (experimental)"))]
     static let d3d12Choices: [(String, String)] = [("", L("madeira-d3d12 (default)")), ("vkd3d", "vkd3d-proton on Vulkan")]
-    static let vulkanChoices: [(String, String)] = [("", L("Automatic")), ("moltenvk", "MoltenVK"), ("kosmickrisp", "KosmicKrisp")]
+    private var vulkanChoices: [(String, String)] {
+        var choices = [("", L("Automatic")), ("moltenvk", "MoltenVK")]
+        if Self.hasKosmicKrisp || vulkan == "kosmickrisp" { choices.append(("kosmickrisp", "KosmicKrisp")) }
+        if Self.hasOldKrisp || vulkan == Self.oldKrisp { choices.append((Self.oldKrisp, "KosmicKrisp 26.2.4")) }
+        return choices
+    }
     /// gl-backend: only the backends this build has are offered, and OpenGL ES always.
     static var glChoices: [(String, String)] {
         var choices: [(String, String)] = [("", L("Automatic"))]
@@ -8358,6 +8367,7 @@ struct GraphicsSettings: View {
     /// The stored value, trimmed and lowercased, "" when unset; d3d9 "emulated" is the default.
     static func current(_ key: String) -> String {
         let v = (MadeiraConfig.get(key) ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+        if key == converterKey && v == "0" { return "" }
         return key == "d3d9" && v == "emulated" ? "" : v
     }
     static var resetKeys: Set<String> { glPickerShown ? keys.union([glBackendKey]) : keys }
@@ -8366,12 +8376,14 @@ struct GraphicsSettings: View {
     @State private var d3d9 = Self.current("d3d9")
     @State private var d3d11 = Self.current("d3d11")
     @State private var d3d12 = Self.current("d3d12")
+    @State private var converter = Self.current(Self.converterKey)
     @State private var vulkan = Self.current("vulkan")
     @State private var gl = Self.current(Self.glBackendKey)
     @State private var anySet = Self.anySet
 
     private func reload() {
         d3d9 = Self.current("d3d9"); d3d11 = Self.current("d3d11"); d3d12 = Self.current("d3d12")
+        converter = Self.current(Self.converterKey)
         vulkan = Self.current("vulkan")
         gl = Self.current(Self.glBackendKey)
         anySet = Self.anySet
@@ -8427,7 +8439,7 @@ struct GraphicsSettings: View {
         switch vulkan {
         case "": return L("Off, so games find no Vulkan, unless DXVK or vkd3d-proton is chosen above, which turns on MoltenVK.")
         case "moltenvk": return L("64-bit games get Vulkan through MoltenVK, the driver the Zink OpenGL backend also uses.")
-        case "kosmickrisp": return L("Experimental: 64-bit games get Vulkan through Mesa's KosmicKrisp driver. Needs iOS 26 and an A14 chip or newer.")
+        case "kosmickrisp", Self.oldKrisp: return L("Experimental: 64-bit games get Vulkan through Mesa's KosmicKrisp driver. Needs iOS 26 and an A14 chip or newer.")
         case "off", "0": return L("Off: games find no Vulkan, and DXVK and vkd3d-proton are not used even when chosen above.")
         default: return L("A Vulkan library named by path in madeira.cfg.")
         }
@@ -8471,14 +8483,23 @@ struct GraphicsSettings: View {
             note(d3d12Note)
             if !Self.hasVkd3d { note(L("vkd3d-proton is not in this build."), warning: d3d12 == "vkd3d") }
 
-            choicePicker(L("Vulkan driver"), key: "vulkan", value: $vulkan,
-                         choices: Self.hasKosmicKrisp || vulkan == "kosmickrisp" ? Self.vulkanChoices : Array(Self.vulkanChoices.prefix(2)),
+            if Self.hasMSC403 || !converter.isEmpty {
+                choicePicker(L("Metal Shader Converter"), key: Self.converterKey, value: $converter,
+                             choices: [("", L("Automatic")), ("1", "4.0.3")])
+                if !Self.hasMSC403 && converter == "1" {
+                    note(L("Metal Shader Converter 4.0.3 is missing. The default converter will be used."), warning: true)
+                }
+            }
+
+            choicePicker(L("Vulkan driver"), key: "vulkan", value: $vulkan, choices: vulkanChoices,
                          other: { $0 == "off" || $0 == "0" ? L("Off") : L("Custom library") })
             note(vulkanNote)
-            if !Self.hasKosmicKrisp {
+            if vulkan == Self.oldKrisp && !Self.hasOldKrisp {
+                note(L("KosmicKrisp 26.2.4 is missing. Choose another Vulkan driver."), warning: true)
+            } else if !Self.hasKosmicKrisp && vulkan != Self.oldKrisp {
                 note(L("KosmicKrisp is not in this build (no gl/libvulkan_kosmickrisp.dylib)."), warning: vulkan == "kosmickrisp")
             } else if !Self.metal4 {
-                note(L("This device has no Metal 4 GPU, so KosmicKrisp cannot start on it."), warning: vulkan == "kosmickrisp")
+                note(L("This device has no Metal 4 GPU, so KosmicKrisp cannot start on it."), warning: vulkan == "kosmickrisp" || vulkan == Self.oldKrisp)
             }
 
             if Self.glPickerShown {
@@ -8493,8 +8514,7 @@ struct GraphicsSettings: View {
 
             Button("Reset to defaults") {
                 for key in Self.resetKeys.sorted() { MadeiraConfig.set(key, nil) }
-                LogStore.shared.log(Self.glPickerShown ? "[graphics-settings] reset: d3d9, d3d11, d3d12, vulkan and gl-backend removed"
-                                                       : "[graphics-settings] reset: d3d9, d3d11, d3d12 and vulkan removed")
+                LogStore.shared.log("[graphics-settings] reset: \(Self.resetKeys.sorted().joined(separator: ", "))")
                 reload()
             }
             .disabled(!anySet)

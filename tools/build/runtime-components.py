@@ -18,13 +18,17 @@ CONTRACT = json.loads((ROOT / 'tools/build/runtime-components.json').read_text()
 MANIFEST = 'runtime-build.json'
 
 
-def load_vcruntime():
-    # Standalone component builders use a minimal snapshot. Only a complete
-    # package has (and needs) the separate redistributable verifier.
-    spec = importlib.util.spec_from_file_location('vcruntime', Path(__file__).with_name('vcruntime.py'))
+def load_packaging_tool(name):
+    # Standalone component builders use a minimal snapshot. Only complete
+    # packages need the companion tools for additional app resources.
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(name + '.py'))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def load_vcruntime():
+    return load_packaging_tool('vcruntime')
 
 
 def digest(data):
@@ -319,6 +323,7 @@ def bundle_manifest(bundle, sdk):
         components[name] = final
     (bundle / MANIFEST).write_text(json.dumps({
         'schema': 1, 'tree': git('rev-parse', 'HEAD^{tree}'), 'components': components,
+        'graphics216': load_packaging_tool('graphics-216').stage(bundle, check_binary),
     }, sort_keys=True, indent=2) + '\n')
 
 
@@ -367,6 +372,7 @@ def validate_ipa(ipa, sdk):
             raise ValueError('IPA is missing runtime components')
         for name in CONTRACT:
             validate_manifest(name, manifest['components'][name], lambda p: archive.read(prefix + p), sdk)
+        cacheable = load_packaging_tool('graphics-216').validate(archive, manifest.get('graphics216', {}), check_binary) and cacheable
         validate_app_executable(archive, prefix)
         for path in ['prefix-template.tar.gz', 'i386-windows/ntdll.dll']:
             if not archive.read(prefix + path):

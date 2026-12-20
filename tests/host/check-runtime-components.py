@@ -88,7 +88,7 @@ def fixture(path):
 
 class RuntimeTests(unittest.TestCase):
     def setUp(self):
-        env = patch.dict(os.environ, MADEIRA_OBELISK_PAYLOAD='')
+        env = patch.dict(os.environ, MADEIRA_OBELISK_PAYLOAD='', MADEIRA_GRAPHICS_216_IPA='')
         env.start()
         self.addCleanup(env.stop)
         self.tmp = tempfile.TemporaryDirectory(prefix='madeira-runtime-')

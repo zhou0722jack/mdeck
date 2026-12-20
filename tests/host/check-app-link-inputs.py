@@ -340,6 +340,8 @@ int main(void) { for (unsigned i=0;i<sizeof(required)/sizeof(required[0]);i++) a
             assert([madeira_vulkan_library(bundle) isEqualToString:@"/bundle/gl/libMoltenVK.dylib"]);
             setting = "kosmickrisp";
             assert([madeira_vulkan_library(bundle) isEqualToString:@"/bundle/gl/libvulkan_kosmickrisp.dylib"]);
+            setting = "gl/libvulkan_kosmickrisp-26.2.4.dylib";
+            assert([madeira_vulkan_library(bundle) isEqualToString:@"/bundle/gl/libvulkan_kosmickrisp-26.2.4.dylib"]);
             setting = "gl/custom.dylib";
             assert([madeira_vulkan_library(bundle) isEqualToString:@"/bundle/gl/custom.dylib"]);
             setting = "/custom.dylib";
