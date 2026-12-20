@@ -5,6 +5,107 @@ import UIKit
 /// then allocates JIT memory and detaches the debugger.
 enum StikJITHelper {
 
+    // Called by the allocator under allocationLock. A snapshot supplied at
+    // entry supersedes any game that happens to be staged while JIT attaches.
+    private static func poolFlag(_ name: String, default fallback: Bool = true) -> Bool {
+        (configurationValue("env." + name) ?? ProcessInfo.processInfo.environment[name])
+            .map { $0 != "0" } ?? fallback
+    }
+
+    /// Read-only, bounded walks. Return false on an incomplete scan so the
+    /// final unexamined range cannot be counted as a free gap.
+    private static func mappings(_ lo: vm_address_t, _ hi: vm_address_t,
+                                 visit: (vm_address_t, vm_size_t, vm_region_submap_info_data_64_t) -> Bool) -> Bool {
+        var cursor = lo
+        for _ in 0..<20_000 {
+            if cursor >= hi { return true }
+            var address = cursor
+            var size: vm_size_t = 0
+            var depth: natural_t = 0
+            var info = vm_region_submap_info_data_64_t()
+            var count = mach_msg_type_number_t(MemoryLayout.size(ofValue: info) / MemoryLayout<Int32>.size)
+            let result = withUnsafeMutablePointer(to: &info) {
+                $0.withMemoryRebound(to: Int32.self, capacity: Int(count)) {
+                    vm_region_recurse_64(mach_task_self_, &address, &size, &depth, $0, &count)
+                }
+            }
+            if result == KERN_INVALID_ADDRESS { return true }
+            guard result == KERN_SUCCESS, size > 0, size <= vm_address_t.max - address,
+                  address + size > cursor else { return false }
+            if address >= hi { return true }
+            guard visit(address, size, info) else { return false }
+            cursor = address + size
+        }
+        return cursor >= hi
+    }
+
+    private static func logMappings(_ label: String, from low: vm_address_t, minimumMB: Int, limit: Int) {
+        var count = 0
+        _ = mappings(low, 0x180000000) { addr, size, info in
+            guard size >> 20 >= minimumMB else { return true }
+            LogStore.shared.log(String(format: "%@ 0x%lx+%luMB tag=%u prot=%d/%d share=%d resident=%u pages obj=0x%llx",
+                                       label, addr, size >> 20, info.user_tag, info.protection, info.max_protection,
+                                       Int32(info.share_mode), info.pages_resident, UInt64(info.object_id)))
+            count += 1
+            return count < limit
+        }
+    }
+
+    static func logBigMappings(_ when: String, atRequest: Bool = false) {
+        func enabled(_ key: String) -> Bool { atRequest ? poolFlag(key) : MadeiraConfig.flag(key) }
+        if enabled("MADEIRA_BIG_MAP") {
+            logMappings("[big-map] \(when):", from: 0x100000000, minimumMB: 64, limit: 16)
+        }
+        guard enabled("MADEIRA_MID_MAP") else { return }
+        let low: vm_address_t = 0x300000000, high: vm_address_t = 0x1000000000
+        var cursor = low, largest: vm_size_t = 0, largestAt: vm_address_t = 0
+        var mapped: vm_size_t = 0, free: vm_size_t = 0
+        var emitted = 0, regions = 0, runs = 0
+        var runStart = low, attributes = "", pages: UInt64 = 0, parts = 0
+        func emit(_ text: String) {
+            guard emitted < 40 else { return }
+            LogStore.shared.log("[mid-map] \(when): " + text)
+            emitted += 1
+        }
+        func flush() {
+            guard parts > 0 else { return }
+            runs += 1
+            if cursor - runStart >= 64 << 20 {
+                emit(String(format: "0x%lx+%luMB %@ regions=%ld resident=%llu pages", runStart,
+                            (cursor - runStart) >> 20, attributes, parts, pages))
+            }
+            parts = 0
+            pages = 0
+        }
+        func gap(to end: vm_address_t) {
+            guard end > cursor else { return }
+            let size = end - cursor
+            free += size
+            if size > largest { largest = size; largestAt = cursor }
+            if size >= 64 << 20 { emit(String(format: "FREE 0x%lx+%luMB", cursor, size >> 20)) }
+        }
+        let complete = mappings(low, high) { addr, size, info in
+            let start = max(addr, cursor), end = min(addr + size, high)
+            let description = "tag=\(info.user_tag) prot=\(info.protection)/\(info.max_protection) share=\(info.share_mode)"
+            if cursor != start || attributes != description {
+                flush()
+                gap(to: start)
+                attributes = description
+                runStart = start
+            }
+            regions += 1
+            mapped += end - start
+            pages += UInt64(info.pages_resident)
+            parts += 1
+            cursor = end
+            return true
+        }
+        flush()
+        if complete { gap(to: high) }
+        LogStore.shared.log(String(format: "[mid-map] %@: summary 12-64GB mapped=%luMB free=%luMB largest-free=0x%lx+%luMB regions=%ld runs=%ld%@",
+                                   when, mapped >> 20, free >> 20, largestAt, largest >> 20, regions, runs, complete ? "" : " TRUNCATED"))
+    }
+
     // madeira-jit.js in Copy Bundle Resources is the only script source.
 
     enum RequestError: LocalizedError {
@@ -134,6 +235,7 @@ enum StikJITHelper {
     private static var preparedRequest = 0
     private static var preparedValues: [String: String] = [:]
     private static var preparedWindowMB = 128
+    private static var preparedWindowGuard = false
     private static var terminalPoolFailure: String?
     private static var allocationValues: [String: String]?
     private static var probeBBase: vm_address_t?
@@ -467,14 +569,19 @@ enum StikJITHelper {
             let text = (configurationValue("exe-window-mb") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let wanted = text.isEmpty ? exeWindowAutoMB : (Int(text) ?? 0)
             exeWindowAutoMB = 0
-            let skipsWindow = ProcessInfo.processInfo.environment["MADEIRA_NO_EXE_WINDOW"].map { $0 != "0" } ?? false
-            guard (skipsWindow ? 0 : min(max(wanted, 128), 960)) <= preparedWindowMB else {
+            let skipsWindow = poolFlag("MADEIRA_NO_EXE_WINDOW", default: false)
+            // A guarded fallback excludes the default window from the pool
+            // without owning the mappings there. Never advertise it as held,
+            // or use it to satisfy an explicit fixed-image requirement.
+            let guardedFallback = preparedWindowGuard && text.isEmpty && wanted == 0
+            guard guardedFallback || (skipsWindow ? 0 : min(max(wanted, 128), 960)) <= preparedWindowMB else {
                 poolFailure = LF("The JIT pool was prepared at app entry with a %@ MB executable window. Set the required exe-window-mb in Steam runtime config and reopen mdeck before starting this program.", String(preparedWindowMB))
                 return nil
             }
             let keys = ["pool-split", "pool-page-fit", "pool-pair", "pool-mid", "pool-low", "pool-low-margin",
                     "pool-pair-below", "pool-pair-below-wins", "env.MADEIRA_SC_PA_POOLS", "env.MADEIRA_EXE_WINDOW_CARVE",
-                    "env.MADEIRA_SHORT_MAP_ALIAS", "env.MADEIRA_SHORT_MAP_WOW_SLOT"]
+                    "env.MADEIRA_SHORT_MAP_ALIAS", "env.MADEIRA_SHORT_MAP_WOW_SLOT",
+                    "env.MADEIRA_POOL_SPLIT_AUTO", "env.MADEIRA_POOL_WINDOW_GUARD", "env.MADEIRA_NO_EXE_WINDOW"]
             let changed = keys.filter { (configurationValue($0) ?? "") != (preparedValues[$0] ?? "") }
             if requestedPoolSize != preparedRequest || !changed.isEmpty {
                 LogStore.shared.log("[jit-entry-pool] using the existing process pool; pool/layout changes apply after reopening mdeck (\(changed.joined(separator: ", ")))")
@@ -492,7 +599,8 @@ enum StikJITHelper {
         }
         let keys = ["pool-split", "pool-page-fit", "pool-pair", "pool-mid", "pool-low", "pool-low-margin",
                     "pool-pair-below", "pool-pair-below-wins", "env.MADEIRA_SC_PA_POOLS", "env.MADEIRA_EXE_WINDOW_CARVE",
-                    "env.MADEIRA_SHORT_MAP_ALIAS", "env.MADEIRA_SHORT_MAP_WOW_SLOT"]
+                    "env.MADEIRA_SHORT_MAP_ALIAS", "env.MADEIRA_SHORT_MAP_WOW_SLOT",
+                    "env.MADEIRA_POOL_SPLIT_AUTO", "env.MADEIRA_POOL_WINDOW_GUARD", "env.MADEIRA_NO_EXE_WINDOW"]
         let values = Dictionary(uniqueKeysWithValues: keys.compactMap { key in configurationValue(key).map { (key, $0) } })
         let pool = allocateFreshPool(poolSize: requestedPoolSize)
         if let pool {
@@ -511,6 +619,7 @@ enum StikJITHelper {
         var poolSize = requestedPoolSize      // ml1036: may shrink to fit, see the hole census below
         poolFailure = nil
         probeBBase = nil
+        logBigMappings("before pool request", atRequest: true)
         logEarlyRegions()
         defer {
             _ = releaseEarlyRegion(MADEIRA_EARLY_REGION_B, reason: "pool preparation ended")
@@ -672,7 +781,7 @@ enum StikJITHelper {
         func overlapsExeWindow(_ base: vm_address_t, _ len: vm_address_t) -> Bool {
             return base < exeWinBase + exeWinSize && base + len > exeWinBase
         }
-        let skipWindow = (ProcessInfo.processInfo.environment["MADEIRA_NO_EXE_WINDOW"].map { $0 != "0" } ?? false)
+        let skipWindow = poolFlag("MADEIRA_NO_EXE_WINDOW", default: false)
         var windowHeld = false
         if !skipWindow && madeira_early_window_base == UInt(exeWinBase) && madeira_early_window_size == UInt(exeWinSize) {
             // ml1040: already held since image load (JITAllocator.c constructor).
@@ -706,6 +815,7 @@ enum StikJITHelper {
                         vm_region_64(mach_task_self_, &pa, &ps, VM_REGION_BASIC_INFO_64, $0, &pcnt, &pobj)
                     }
                 }
+                if pobj != 0 { mach_port_deallocate(mach_task_self_, pobj) }
                 var depth: natural_t = 0
                 var sinfo = vm_region_submap_info_data_64_t()
                 var scnt = mach_msg_type_number_t(MemoryLayout<vm_region_submap_info_data_64_t>.size / MemoryLayout<Int32>.size)
@@ -747,8 +857,12 @@ enum StikJITHelper {
         // next allocation of this size is the debugger's.
         var plugs: [(vm_address_t, vm_size_t)] = []
         // madeira-bcd split pool switch (see SPLIT POOL below); the census reads it too.
-        let splitValue = contiguousOnly ? "0" : (configurationValue("pool-split") ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let split = splitPolicy(contiguousOnly: contiguousOnly, setting: configurationValue("pool-split"),
+                                automatic: poolFlag("MADEIRA_POOL_SPLIT_AUTO"))
+        let splitValue = split.value
+        if split.automatic {
+            LogStore.shared.log("[pool-split-auto] no pool-split setting, allowing a split if needed")
+        }
         // Opt-in: keep page-sized remainders in A/B instead of discarding up to
         // 16MB from each free run. The requested A+B budget and region C stay unchanged.
         let pageFit = ["1", "on", "true", "yes"].contains(splitValue)
@@ -870,6 +984,12 @@ enum StikJITHelper {
             LogStore.shared.log("[exe-window] exe-window-mb = \(exeWinWantedMB) ignored: the executable window is not held", level: .error)
         }
         preparedWindowMB = windowHeld ? Int(exeWinSize >> 20) : 0
+        let windowGuard = !windowHeld && !skipWindow && poolFlag("MADEIRA_POOL_WINDOW_GUARD")
+        preparedWindowGuard = windowGuard
+        let window = exeWinBase..<(exeWinBase + exeWinSize)
+        if windowGuard {
+            LogStore.shared.log("[pool-window-guard] excluding the partially occupied executable window")
+        }
         do {
             func scanPoolHoles() -> [(base: vm_address_t, size: vm_address_t)] {
                 var found: [(base: vm_address_t, size: vm_address_t)] = []
@@ -885,9 +1005,15 @@ enum StikJITHelper {
                             vm_region_64(mach_task_self_, &addr, &rsize, VM_REGION_BASIC_INFO_64, $0, &cnt, &obj)
                         }
                     }
+                    if obj != 0 { mach_port_deallocate(mach_task_self_, obj) }
                     if kr != KERN_SUCCESS { break }
                     let start = min(addr, vm_address_t(guestLo))
-                    if start > prevEnd && start - prevEnd >= 64 << 20 { found.append((prevEnd, start - prevEnd)) }
+                    if start > prevEnd {
+                        for part in poolRanges(prevEnd..<start, excluding: windowGuard ? window : nil)
+                            where part.upperBound - part.lowerBound >= 64 << 20 {
+                            found.append((part.lowerBound, part.upperBound - part.lowerBound))
+                        }
+                    }
                     prevEnd = max(prevEnd, addr + vm_address_t(rsize))
                     addr = prevEnd
                 }
@@ -897,6 +1023,9 @@ enum StikJITHelper {
             let desc = holes.map { String(format: "0x%lx+%luMB", Int($0.base), Int($0.size >> 20)) }.joined(separator: " ")
             LogStore.shared.log("ml1036: free holes >=64MB in [0x119000000,0x7000000000) with the window held: "
                 + (desc.isEmpty ? "NONE" : desc))
+            if poolFlag("MADEIRA_POOL_OCCUPANTS") {
+                logMappings("[pool-occupants]", from: vm_address_t(goodLow), minimumMB: 8, limit: 24)
+            }
             var largest = holes.map { $0.size }.max() ?? 0
             // madeira-bcd pool-pair (pool-split only): two runs ABOVE the window, split
             // only by the main thread's stack, can beat the largest single run when that
@@ -1095,6 +1224,24 @@ enum StikJITHelper {
             }
         }
 
+        // Ordinary steering plugs can be dropped and rebuilt on retries.
+        // Keep these reservations separate through all A/B/C attempts.
+        var windowPlugs: [(vm_address_t, vm_size_t)] = []
+        defer {
+            for (base, size) in windowPlugs { vm_deallocate(mach_task_self_, base, size) }
+        }
+        if windowGuard {
+            for run in freeRuns(window.lowerBound, window.upperBound, minSize: 0x4000) {
+                var addr = run.base
+                guard vm_allocate(mach_task_self_, &addr, run.size, 0 /* VM_FLAGS_FIXED */) == KERN_SUCCESS else { continue }
+                guard addr == run.base else {
+                    vm_deallocate(mach_task_self_, addr, run.size)
+                    continue
+                }
+                windowPlugs.append((addr, run.size))
+                LogStore.shared.log(String(format: "[pool-window-guard] plugged 0x%lx+%luKB", addr, run.size >> 10))
+            }
+        }
         var rxPtrOpt: UnsafeMutableRawPointer? = nil
         var requestUnanswered = false
         for attempt in 0..<3 {
@@ -1693,6 +1840,21 @@ enum StikJITHelper {
         return min(available & ~(granule - 1), request)
     }
 
+    private static func splitPolicy(contiguousOnly: Bool, setting: String?, automatic: Bool) -> (value: String, automatic: Bool) {
+        if contiguousOnly { return ("0", false) }
+        let explicit = (setting ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !explicit.isEmpty { return (explicit, false) }
+        return (automatic ? "1" : "0", automatic)
+    }
+
+    private static func poolRanges(_ gap: Range<vm_address_t>, excluding window: Range<vm_address_t>?) -> [Range<vm_address_t>] {
+        guard let window, window.overlaps(gap) else { return [gap] }
+        var parts: [Range<vm_address_t>] = []
+        if gap.lowerBound < window.lowerBound { parts.append(gap.lowerBound..<window.lowerBound) }
+        if window.upperBound < gap.upperBound { parts.append(window.upperBound..<gap.upperBound) }
+        return parts
+    }
+
     /// madeira-bcd split pool: the free runs of at least `minSize` in [lo, hi).
     private static func freeRuns(_ lo: vm_address_t, _ hi: vm_address_t,
                                  minSize: vm_address_t) -> [(base: vm_address_t, size: vm_address_t)] {
@@ -1709,6 +1871,7 @@ enum StikJITHelper {
                     vm_region_64(mach_task_self_, &addr, &rsize, VM_REGION_BASIC_INFO_64, $0, &cnt, &obj)
                 }
             }
+            if obj != 0 { mach_port_deallocate(mach_task_self_, obj) }
             let start = kr == KERN_SUCCESS ? min(addr, hi) : hi
             if start > prevEnd && start - prevEnd >= minSize { runs.append((prevEnd, start - prevEnd)) }
             if kr != KERN_SUCCESS || addr >= hi || rsize == 0 { break }

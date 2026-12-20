@@ -1366,7 +1366,10 @@ struct DeckSteamPreparationView: View {
                 }
                 if launch.phase == .failed {
                     let failedActions = HStack(spacing: 14) {
-                        if launch.canRetry && library.current == nil && !preparation.running {
+                        if let note = library.poolRestartNote, launch.error?.contains(note) == true, !launch.closing {
+                            Button("Close and retry on reopen") { library.closeForPoolRestart() }
+                                .buttonStyle(DeckButtonStyle(primary: true))
+                        } else if launch.canRetry && library.current == nil && !preparation.running {
                             Button((launch.skipComponents || preparation.complete) ? L("Try again") : L("Retry downloads")) {
                                 clearLaunchAlerts(); launch.retry()
                             }.buttonStyle(DeckButtonStyle(primary: true))

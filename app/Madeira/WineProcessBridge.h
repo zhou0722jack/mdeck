@@ -70,6 +70,8 @@ int wine_crash_exit_status(uint32_t *status);
 int wine_launched_exit_code(uint32_t *status);
 // Forget the recorded status (and the Steam request below); called when a session begins.
 void wine_exit_status_reset(void);
+void madeira_respawn_guard_reset(void);
+int madeira_respawn_guard_image(char *buf, int len);
 // A game in a Madeira Dock session asked Steam to start another game
 // (steam://run/<App ID>). ntdll calls wine_steam_run_requested(); returns 1
 // and fills *appid when one was asked since the last reset.

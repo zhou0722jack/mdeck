@@ -2639,9 +2639,16 @@ struct ContentView: View {
         if let exe = ShortcutRouter.shared.pendingExe {
             ShortcutRouter.shared.pendingExe = nil
             _ = NextSteamApp.take()
+            _ = JITPoolAuto.takeRetry()
             launchShortcut(exe); return
         }
-        guard LibraryModel.sessionsThisRun == 0, let appID = NextSteamApp.take() else { return }
+        guard LibraryModel.sessionsThisRun == 0 else { return }
+        if let retry = JITPoolAuto.takeRetry(), let game = library.entries.first(where: { $0.id == retry }) {
+            _ = NextSteamApp.take()
+            launchLibraryEntry(game)
+            return
+        }
+        guard let appID = NextSteamApp.take() else { return }
         guard let entry = library.entries.first(where: { $0.steamAppID == appID }) else {
             LogStore.shared.log("[dock-steam-run] app \(appID) is not in the library: not started", level: .error); return
         }

@@ -3088,6 +3088,102 @@
       "sources": [
         "app/Madeira/ExternalDrives.swift"
       ]
+    },
+    "env.MADEIRA_POOL_SPLIT_AUTO": {
+      "key": "env.MADEIRA_POOL_SPLIT_AUTO",
+      "title": "Allow automatic JIT pool splitting",
+      "category": "Memory & JIT pool",
+      "kind": "bool",
+      "default": "1",
+      "note": "Allow a split when pool-split is unset and the full pool cannot fit in one region. Explicit choices take priority.",
+      "choices": [],
+      "sources": [
+        "app/Madeira/StikJITHelper.swift"
+      ]
+    },
+    "pool-split": {
+      "key": "pool-split",
+      "title": "Split JIT pool around the main thread's stack",
+      "category": "Memory & JIT pool",
+      "kind": "bool",
+      "default": "1",
+      "note": "Allow a second JIT region if needed. Unset follows MADEIRA_POOL_SPLIT_AUTO. A pool prepared at app entry uses Steam and global settings until mdeck reopens.",
+      "choices": [],
+      "sources": [
+        "app/Madeira/StikJITHelper.swift"
+      ]
+    },
+    "env.MADEIRA_POOL_WINDOW_GUARD": {
+      "key": "env.MADEIRA_POOL_WINDOW_GUARD",
+      "title": "Protect the executable address window",
+      "category": "Memory & JIT pool",
+      "kind": "bool",
+      "default": "1",
+      "note": "If the executable window is partly occupied, exclude it from JIT pool selection and temporarily reserve its free ranges during allocation.",
+      "choices": [],
+      "sources": [
+        "app/Madeira/StikJITHelper.swift"
+      ]
+    },
+    "env.MADEIRA_JIT_POOL_AUTO": {
+      "key": "env.MADEIRA_JIT_POOL_AUTO",
+      "title": "Adjust JIT settings after pool exhaustion",
+      "category": "Memory & JIT pool",
+      "kind": "bool",
+      "default": "1",
+      "note": "Fill missing pool-split and MADEIRA_X64_IMAGE_NOCOPY settings in this game only. Shared Steam settings and existing choices are preserved. Reopen mdeck to try the changes.",
+      "choices": [],
+      "sources": [
+        "app/Madeira/LocalAutoTune.swift"
+      ]
+    },
+    "env.MADEIRA_JIT_POOL_AUTO_RECORD": {
+      "key": "env.MADEIRA_JIT_POOL_AUTO_RECORD",
+      "title": "Track automatic JIT changes for undo",
+      "category": "Memory & JIT pool",
+      "kind": "bool",
+      "default": "1",
+      "note": "Record only newly added lines as a local trial. Undo in game settings or roll back after another failure. Turn off to write without a trial.",
+      "choices": [],
+      "sources": [
+        "app/Madeira/LocalAutoTune.swift"
+      ]
+    },
+    "env.MADEIRA_JIT_POOL_NOTICE_NOW": {
+      "key": "env.MADEIRA_JIT_POOL_NOTICE_NOW",
+      "title": "Show JIT exhaustion during startup",
+      "category": "Memory & JIT pool",
+      "kind": "bool",
+      "default": "1",
+      "note": "Offer to close mdeck and retry the game on reopen when the pool runs out during startup. Turn off to wait until the session ends.",
+      "choices": [],
+      "sources": [
+        "app/Madeira/Library.swift"
+      ]
+    },
+    "env.MADEIRA_SHORT_MAP_NOTICE": {
+      "key": "env.MADEIRA_SHORT_MAP_NOTICE",
+      "title": "Warn about a smaller address space",
+      "category": "Memory & JIT pool",
+      "kind": "bool",
+      "default": "1",
+      "note": "After a failed start, warn if iOS provided more than 448 GB but less than 512 GB of address space.",
+      "choices": [],
+      "sources": [
+        "app/Madeira/Library.swift"
+      ]
+    },
+    "env.MADEIRA_BIG_MAP": {
+      "key": "env.MADEIRA_BIG_MAP",
+      "title": "Log large mappings near the JIT pool",
+      "category": "Memory & JIT pool",
+      "kind": "bool",
+      "default": "1",
+      "note": "At startup and before allocating the JIT pool, log up to 16 mappings of at least 64 MB in the 4–6 GB address range.",
+      "choices": [],
+      "sources": [
+        "app/Madeira/StikJITHelper.swift"
+      ]
     }
   }
 }

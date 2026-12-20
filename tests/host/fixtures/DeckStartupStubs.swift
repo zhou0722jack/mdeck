@@ -45,6 +45,8 @@ struct DeckLocalCoverEntry { var coverFile: String? }
     static var documents: URL { URL(fileURLWithPath: "/tmp") }
     var error: String?
     var restartNotice: String?
+    var poolRestartNote: String?
+    func closeForPoolRestart() {}
     var jitNotice: String?
     func revealSession(request: UUID, session: UUID, manual: Bool) -> Bool { current == session }
     func requestQuit() {}
