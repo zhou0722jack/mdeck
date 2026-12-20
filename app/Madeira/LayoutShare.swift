@@ -10,7 +10,7 @@
 //
 //  A layout = the library entry fields GameSetup.controlKeys names (touchControls,
 //  controls, zones, controlOpacity, controlSize, controllerMode, controllerBinds,
-//  padMouseVertical, padAssist). Control positions are fractions of the screen, so a
+//  padMouseVertical, padAssist and mouse settings). Control positions are fractions of the screen, so a
 //  layout made on an iPhone opens on an iPad too; the list shows same-device ones first.
 //
 //  Community layouts live on the Get Help server under their own addresses
@@ -40,6 +40,7 @@ struct ControlLayout {
     static let keys: Set<String> = [
         "touchControls", "controls", "zones", "controlOpacity", "controlSize", "controllerMode",
         "controllerBinds", "padMouseVertical", "padAssist",
+        "mouseSpeed", "stickMouseSpeed", "mouseInvertY", "mouseSwapButtons",
     ]
 
     var title: String
@@ -79,6 +80,8 @@ struct ControlLayout {
     var zones: Int { (fields["zones"] as? [Any])?.count ?? 0 }
     var hasController: Bool {
         fields["controllerMode"] != nil || !((fields["controllerBinds"] as? [String: Any])?.isEmpty ?? true) || fields["padAssist"] != nil
+            || fields["mouseSpeed"] != nil || fields["stickMouseSpeed"] != nil
+            || fields["mouseInvertY"] != nil || fields["mouseSwapButtons"] != nil
     }
     var isEmpty: Bool { buttons == 0 && zones == 0 && !hasController }
     static func describe(buttons: Int, zones: Int, controller: Bool) -> String {

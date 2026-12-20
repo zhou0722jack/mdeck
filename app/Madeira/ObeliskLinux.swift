@@ -430,9 +430,11 @@ final class ObeliskLinuxSession: ObservableObject {
         }
     }
     @MainActor private func endSessionInput() {
+        GamepadInput.endSessionInput()
         releaseKeys(); linuxKeys.removeAll()
         SessionInput.install(key: nil, pointer: nil, text: nil, cancel: nil)
         GamepadInput.shared.setLinuxOutput(nil)
+        MouseTuning.useLinuxProfile(nil)
     }
     private func routeKey(_ vk: Int32, down: Bool) {
         guard let code = Self.macKey(vk) else { return }
@@ -821,6 +823,14 @@ extension ObeliskLinuxSession {
         do {
             guard loaded.hostMode() == 0 else { throw Failure.message("The Linux input server was already initialized. Restart Madeira.") }
             installSessionInput(loaded)
+            let inputProfile = GameProfile(windowsPath: entry.settingsWindowsPath)
+            var inputSettings = MadeiraConfig.all()
+            if entry.steamAppID != nil, inputProfile.scope != "steam" {
+                inputSettings.merge(MadeiraConfig.parse(SettingsFile.shared.text("steam"))) { $1 }
+            }
+            inputSettings.merge(MadeiraConfig.parse(entry.gameConfigText ?? "")) { $1 }
+            inputSettings.merge(inputProfile.values) { $1 }
+            MouseTuning.useLinuxProfile(inputSettings)
             LibraryModel.shared.begin(entry)
             markLoading(.preparing)
             GamepadInput.shared.beginPadSession()
@@ -963,6 +973,7 @@ extension ObeliskLinuxSession {
             guard self.running else { return }
             Self.removeGameArguments()
             LogStore.shared.log("[obelisk-linux] the game did not exit 20 s after the stop request: exiting Madeira")
+            GamepadInput.endSessionInput()
             exit(0)
         }
     }

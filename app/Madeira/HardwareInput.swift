@@ -810,7 +810,39 @@ struct MouseTuning: Equatable {
 // MARK: - Device glue
 
 extension MouseTuning {
-    static var current: MouseTuning { MouseTuning { getenv($0).map { String(cString: $0) } } }
+    // Wine Linux has a guest environment of its own. Keep the host-side
+    // input settings in memory instead of exporting them to the process.
+    private final class LinuxProfile: @unchecked Sendable {
+        let lock = NSLock()
+        var values: [String: String]?
+        var tuning: MouseTuning?
+    }
+    private static let linux = LinuxProfile()
+
+    static func useLinuxProfile(_ values: [String: String]?) {
+        let tuning = values.map { profile in
+            MouseTuning { name in profile["env." + name] ?? getenv(name).map { String(cString: $0) } }
+        }
+        linux.lock.lock(); defer { linux.lock.unlock() }
+        linux.values = values?.filter { key, _ in
+            key == "pencil-mouse" || key.hasPrefix("env.MADEIRA_TAP_") || key.hasPrefix("env.MADEIRA_TOUCH_KEY_")
+                || key == "env.MADEIRA_DIRECT_RELATIVE_TOUCH" || key == "env.MADEIRA_POINTER_PREMOVE"
+                || key == "env.MADEIRA_DRAG_PREMOVE_MS" || key == "env.MADEIRA_RAW_ABS_DELTA"
+                || key == "env.MADEIRA_TRACKPAD_CLICK_SYNC"
+        }
+        linux.tuning = tuning
+    }
+
+    static func gameValue(_ key: String) -> String? {
+        linux.lock.lock(); let values = linux.values; linux.lock.unlock()
+        if let values { return values[key] }
+        return MadeiraConfig.gameValue(key)
+    }
+
+    static var current: MouseTuning {
+        linux.lock.lock(); let tuning = linux.tuning; linux.lock.unlock()
+        return tuning ?? MouseTuning { getenv($0).map { String(cString: $0) } }
+    }
 }
 
 final class HardwareInput: ObservableObject {

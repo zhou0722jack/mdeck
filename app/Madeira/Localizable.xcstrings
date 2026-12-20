@@ -87773,6 +87773,237 @@
           }
         }
       }
+    },
+    "Latch (tap on, tap off)": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "锁定按键（轻点按住，再点松开）"
+          }
+        }
+      }
+    },
+    "Also press": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同时按下"
+          }
+        }
+      }
+    },
+    "Mouse speed": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "鼠标速度"
+          }
+        }
+      }
+    },
+    "Invert X": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "反转 X 轴"
+          }
+        }
+      }
+    },
+    "Invert Y": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "反转 Y 轴"
+          }
+        }
+      }
+    },
+    "Swap left and right buttons": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "交换鼠标左右键"
+          }
+        }
+      }
+    },
+    "Mouse speed affects trackpad, look zone and pointer motion. Changes apply the next time the game starts.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "鼠标速度会影响触控板、视角区和指针的移动。更改将在下次启动游戏时生效。"
+          }
+        }
+      }
+    },
+    "Stick speed": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "摇杆速度"
+          }
+        }
+      }
+    },
+    "Stick as mouse": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "摇杆模拟鼠标"
+          }
+        }
+      }
+    },
+    "Applies to both controller sticks and touch sticks that move the mouse.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "适用于控制鼠标移动的手柄摇杆和触控摇杆。"
+          }
+        }
+      }
+    },
+    "Stick acts as": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "摇杆功能"
+          }
+        }
+      }
+    },
+    "Moves the pointer or camera like a mouse. Push further to go faster.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "像使用鼠标一样移动指针或转动视角。摇杆推得越远，移动越快。"
+          }
+        }
+      }
+    },
+    "When pushed far": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "推至阈值时按下"
+          }
+        }
+      }
+    },
+    "Also presses this when the stick is pushed all the way. For example Shift to sprint.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "摇杆推至设定阈值时会同时按住这个键，例如按住 Shift 冲刺。"
+          }
+        }
+      }
+    },
+    "Push point": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "触发阈值"
+          }
+        }
+      }
+    },
+    "Stick": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "摇杆"
+          }
+        }
+      }
+    },
+    "Swipe": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "滑动"
+          }
+        }
+      }
+    },
+    "Left/Right": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "左右"
+          }
+        }
+      }
+    },
+    "Up/Down": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上下"
+          }
+        }
+      }
+    },
+    "L click": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "鼠标左键"
+          }
+        }
+      }
+    },
+    "R click": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "鼠标右键"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

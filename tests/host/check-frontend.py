@@ -399,6 +399,17 @@ expect(decodedOld?.x87Precision == .automatic, "a saved reducedX87 = false is Au
 expect(decodedOld != nil && decodedOld?.controllerMode == nil && decodedOld?.controllerBinds == nil && decodedOld?.padMouseVertical == nil
        && decodedOld?.launchMode == nil, "an entry without controller or ml1163 keys decodes")
 
+expect(decodedOld?.hasMouseSettings == false, "older profiles inherit the global mouse settings")
+var mouseProfile = game
+mouseProfile.mouseSpeed = 1.5; mouseProfile.stickMouseSpeed = 0.75
+mouseProfile.mouseInvertY = true; mouseProfile.mouseSwapButtons = true
+mouseProfile.config = "env.MADEIRA_MOUSE_SPEED = 2"
+let mouseConfig = mouseProfile.gameConfigText ?? ""
+expect(mouseConfig.contains("env.MADEIRA_MOUSE_SPEED = 1.5") && mouseConfig.hasSuffix("env.MADEIRA_MOUSE_SPEED = 2")
+       && mouseConfig.contains("env.MADEIRA_STICK_MOUSE_SPEED = 0.75")
+       && mouseConfig.contains("env.MADEIRA_MOUSE_INVERT_Y = 1")
+       && mouseConfig.contains("env.MADEIRA_MOUSE_SWAP_BUTTONS = 1"), "explicit config follows mouse settings")
+
 // Validation.
 expect((try? game.validate()) != nil, "a normal profile validates")
 var bad = game; bad.arguments = "\"unbalanced"

@@ -250,6 +250,8 @@ struct LibraryEntry: Codable, Identifiable {
         overlayFields = source.overlayFields; controlOpacity = source.controlOpacity; controlSize = source.controlSize
         controllerMode = source.controllerMode; controllerBinds = source.controllerBinds
         padMouseVertical = source.padMouseVertical; padAssist = source.padAssist
+        mouseSpeed = source.mouseSpeed; stickMouseSpeed = source.stickMouseSpeed
+        mouseInvertY = source.mouseInvertY; mouseSwapButtons = source.mouseSwapButtons
         cpuCount = source.cpuCount; anisotropyLimit = source.anisotropyLimit
         fastSync = source.fastSync; semaphoreFastPath = source.semaphoreFastPath
         config = source.config; avx = source.avx; reportNVIDIA = source.reportNVIDIA
@@ -513,6 +515,15 @@ struct LibraryEntry: Codable, Identifiable {
     /// is served with a real 16 GB part (ntdll's ios_oversize_reserve), passed on
     /// as this game's `oversize-reserve` line; nil = off, such a reservation fails.
     var largeReservations: Bool?
+    /// Controls › Mouse (MouseTuning), passed on as this game's env lines; nil = as before.
+    /// Speed multipliers (0.1...4) for touch-pad, look-zone and pointer motion, and for a
+    /// stick that moves the mouse; Invert Y; swapped left and right buttons.
+    var mouseSpeed: Double?
+    var stickMouseSpeed: Double?
+    var mouseInvertY: Bool?
+    var mouseSwapButtons: Bool?
+    /// Whether any Controls › Mouse setting is set.
+    var hasMouseSettings: Bool { mouseSpeed != nil || stickMouseSpeed != nil || mouseInvertY == true || mouseSwapButtons == true }
 
     /// What MadeiraConfig.applyGame writes for this game: the lines its pickers
     /// stand for, then its own config, which wins where both set a key.
@@ -520,6 +531,10 @@ struct LibraryEntry: Codable, Identifiable {
         var lines: [String] = []
         if let metalFXUpscale, metalFXUpscale >= 1.1 { lines.append("metalfx-upscale = \(metalFXUpscale)") }
         if largeReservations == true { lines.append("oversize-reserve = 1") }
+        if let mouseSpeed { lines.append("env.MADEIRA_MOUSE_SPEED = \(mouseSpeed)") }
+        if let stickMouseSpeed { lines.append("env.MADEIRA_STICK_MOUSE_SPEED = \(stickMouseSpeed)") }
+        if mouseInvertY == true { lines.append("env.MADEIRA_MOUSE_INVERT_Y = 1") }
+        if mouseSwapButtons == true { lines.append("env.MADEIRA_MOUSE_SWAP_BUTTONS = 1") }
         if let config, !config.isEmpty { lines.append(config) }
         return lines.isEmpty ? nil : lines.joined(separator: "\n")
     }
@@ -1133,6 +1148,7 @@ extension LibraryEntry {
         "arguments", "resolution", "display", "fpsMode", "reducedX87", "fullX87", "liveLogs", "performance",
         "touchControls", "controls", "controlLayout", "zones", "overlayFields", "steamUseGlobalSettings",
         "controlOpacity", "controlSize", "launchMode", "workingDirectory", "startServices", "controllerMode",
+        "mouseSpeed", "stickMouseSpeed", "mouseInvertY", "mouseSwapButtons",
         "controllerBinds", "padMouseVertical", "padAssist", "cpuCount", "anisotropyLimit", "steamStart",
         "steamProgram", "steamProgramArguments", "steamProgramFolder", "steamProgramSource", "epicAntiCheatOff",
         "fastSync", "semaphoreFastPath", "frameGeneration", "frameGenerationMode", "vrrMode", "autoCompanionEco",
@@ -2349,6 +2365,7 @@ final class LibraryModel: ObservableObject {
         if !gameStillDrawing, current != nil, dockGameEndedAt == nil, !launching, DockStartScreen.shared.active,
            MainActor.assumeIsolated({ MadeiraDock.pollReport().result }) == 0 {
             dockGameEndedAt = Date()
+            GamepadInput.endSessionInput()
             sessionMessage = L("The game has closed. Returning to the library…")
             winios_close_desktop()
             fputs("[frontend] the Dock game ended and Steam shut down; closing the desktop\n", stderr)
@@ -2530,6 +2547,7 @@ final class LibraryModel: ObservableObject {
         restartNotice = ObeliskLinuxSession.shared.status
     }
     private func finish() {
+        GamepadInput.endSessionInput()
         SessionSummary.shared.end()
         if sawProcess { recordDirectX() }
         dxLogStart = nil
@@ -6886,6 +6904,21 @@ struct LibraryDetail: View {
                     }
                 }
             }
+            NavigationLink("Mouse") {
+                Form {
+                    MouseSettingsPage(speed: $entry.mouseSpeed, stickSpeed: $entry.stickMouseSpeed,
+                                      invertY: $entry.mouseInvertY, swapButtons: $entry.mouseSwapButtons)
+                        .listRowBackground(deckPalette.surface)
+                }
+                .modifier(DeckFormSkin())
+                .navigationTitle("Mouse")
+                .toolbar {
+                    Button("Reset") {
+                        entry.mouseSpeed = nil; entry.stickMouseSpeed = nil
+                        entry.mouseInvertY = nil; entry.mouseSwapButtons = nil
+                    }.disabled(!entry.hasMouseSettings)
+                }
+            }
             if GamepadInput.enabled {
                 NavigationLink("Gyro aim & turbo") {
                     Form { PadAssistPage(settings: $entry.padAssist).listRowBackground(deckPalette.surface) }
@@ -7665,6 +7698,43 @@ struct SteamSearchView: View {
                 catch is CancellationError { return }
                 catch { self.error = error.localizedDescription }
                 loading = false
+            }
+        }
+    }
+}
+
+/// Game details › Controls › Mouse. Each setting is one of the game's env lines
+/// (MouseTuning); a row left at its default is not stored, so the game behaves as before.
+struct MouseSettingsPage: View {
+    @Binding var speed: Double?
+    @Binding var stickSpeed: Double?
+    @Binding var invertY: Bool?
+    @Binding var swapButtons: Bool?
+
+    var body: some View {
+        Section {
+            speedRow("Mouse speed", $speed)
+            let invert = Binding(get: { invertY ?? false }, set: { invertY = $0 ? true : nil })
+            Toggle("Invert Y", isOn: invert)
+            let swap = Binding(get: { swapButtons ?? false }, set: { swapButtons = $0 ? true : nil })
+            Toggle("Swap left and right buttons", isOn: swap)
+        } footer: {
+            Text("Mouse speed affects trackpad, look zone and pointer motion. Changes apply the next time the game starts.")
+        }
+        Section {
+            speedRow("Stick speed", $stickSpeed)
+        } header: { Text("Stick as mouse") } footer: {
+            Text("Applies to both controller sticks and touch sticks that move the mouse.")
+        }
+    }
+
+    private func speedRow(_ title: String, _ value: Binding<Double?>) -> some View {
+        let slider = Binding(get: { value.wrappedValue ?? 1 }, set: { value.wrappedValue = abs($0 - 1) < 0.01 ? nil : $0 })
+        return LabeledContent(L(title)) {
+            HStack {
+                DeckLiquidGlassSlider(value: slider, in: 0.25...3, step: 0.05)
+                Text("\(Int((min(4, max(0.1, value.wrappedValue ?? 1)) * 100).rounded()))%")
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width: 44, alignment: .trailing)
             }
         }
     }
@@ -9223,6 +9293,7 @@ struct LibraryHUD: View {
                 if model.dockGameEnded {
                     Button {
                         LogStore.shared.log("[frontend] closing Madeira after the Dock game ended")
+                        GamepadInput.endSessionInput()
                         exit(0)
                     } label: {
                         Label("Close Madeira", systemImage: "checkmark.circle")
@@ -9232,6 +9303,7 @@ struct LibraryHUD: View {
                 } else if model.forceCloseOffered {
                     Button(role: .destructive) {
                         LogStore.shared.log("[frontend] force close: the program ignored the close request; closing Madeira", level: .error)
+                        GamepadInput.endSessionInput()
                         exit(0)
                     } label: {
                         Label("Force close Madeira", systemImage: "xmark.octagon").foregroundStyle(.red)

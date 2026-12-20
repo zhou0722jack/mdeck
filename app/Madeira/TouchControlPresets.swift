@@ -41,12 +41,12 @@ struct ControlPreset: Codable, Identifiable, Equatable {
 
 enum GestureZoneKind: String, Codable, CaseIterable {
     case stick, swipe, look
-    var title: String { switch self { case .stick: "Stick"; case .swipe: "Swipe"; case .look: L("Look") } }
+    var title: String { switch self { case .stick: L("Stick"); case .swipe: L("Swipe"); case .look: L("Look") } }
 }
 
 enum SwipeDirections: String, Codable, CaseIterable {
     case four, horizontal, vertical
-    var title: String { switch self { case .four: L("All"); case .horizontal: "Left/Right"; case .vertical: "Up/Down" } }
+    var title: String { switch self { case .four: L("All"); case .horizontal: L("Left/Right"); case .vertical: L("Up/Down") } }
 }
 
 struct GestureZone: Codable, Identifiable, Equatable {
@@ -58,6 +58,19 @@ struct GestureZone: Codable, Identifiable, Equatable {
     var kind: GestureZoneKind = .stick
     /// Stick zones: .pad("LS"), .pad("RS"), .joystickWASD or .joystickArrows.
     var stick: ControlAction = .pad("LS")
+    /// Stick zones: true sends relative mouse motion scaled by how far the stick is
+    /// pushed, instead of `stick` (GestureZones.swift). nil = off; old layouts decode.
+    var mouseStick: Bool?
+    /// Mouse stick: speed multiplier, 0.25...3 (nil = 1).
+    var mouseStickSpeed: Double?
+    /// Mouse stick: invert an axis. nil = Y follows the game's Invert Y setting, X is not inverted.
+    var mouseInvertX: Bool?
+    var mouseInvertY: Bool?
+    /// Stick zones: an extra action held while the stick is pushed past `thresholdAt`
+    /// (e.g. Shift for auto-sprint). nil/.none = off; old layouts decode.
+    var thresholdAction: ControlAction?
+    /// Fraction of full deflection where it fires, 0.5...1 (nil = 0.9).
+    var thresholdAt: Double?
     /// Swipe zones: what each direction presses.
     var swipe: [String: ControlAction] = ["up": .pad("D↑"), "down": .pad("D↓"),
                                           "left": .pad("D←"), "right": .pad("D→")]
@@ -74,9 +87,10 @@ struct GestureZone: Codable, Identifiable, Equatable {
     func rect(in size: CGSize) -> CGRect {
         CGRect(x: x * size.width, y: y * size.height, width: w * size.width, height: h * size.height)
     }
-    var feedsPad: Bool {
+    func feedsPad(thresholdEnabled: Bool) -> Bool {
         switch kind {
-        case .stick: return stick.isPad
+        case .stick:
+            return (mouseStick != true && stick.isPad) || (thresholdEnabled && thresholdAction?.isPad == true)
         case .swipe: return tap.isPad || swipe.values.contains { $0.isPad }
         case .look: return false
         }
