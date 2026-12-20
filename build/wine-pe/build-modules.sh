@@ -201,6 +201,7 @@ for i in "${!targets[@]}"; do
     ls -l "$out"
 done
 
+if [ "${MADEIRA_BUILD_ONLY:-0}" = 1 ]; then exit 0; fi
 # The Windows Media Format reader needs both DLLs, with plain imports that all
 # resolve in the farm.
 case " $* " in

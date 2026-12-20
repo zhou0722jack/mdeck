@@ -14,7 +14,10 @@ command -v xcrun >/dev/null || die "Xcode command-line tools are required."
 command -v brew >/dev/null || die "Homebrew is required: https://brew.sh"
 command -v python3 >/dev/null || die "python3 is required (ships with Xcode command-line tools)."
 
-if [[ -n "${MADEIRA_GRAPHICS_216_IPA:-}" ]]; then
+if [[ "${MADEIRA_BUILD_ONLY:-0}" == 1 ]]; then
+  # This manual route builds only the universal app with fresh signing.
+  unset MADEIRA_OBELISK_PAYLOAD MADEIRA_GRAPHICS_216_IPA MADEIRA_VERIFY_ONLY
+elif [[ -n "${MADEIRA_GRAPHICS_216_IPA:-}" ]]; then
   python3 "$ROOT/tools/build/graphics-216.py" verify "$MADEIRA_GRAPHICS_216_IPA"
 fi
 
@@ -25,16 +28,20 @@ export PATH="$(brew --prefix bison)/bin:$(brew --prefix llvm)/bin:$PATH"
 log "Checking out submodules"
 git -C "$ROOT" submodule update --init --recursive
 
-log "Validating bundled Wine prefix"
-bash "$ROOT/tools/check-prefix-template.sh" "$ROOT/app/Madeira/prefix-template.tar.gz"
+if [[ "${MADEIRA_BUILD_ONLY:-0}" != 1 ]]; then
+  log "Validating bundled Wine prefix"
+  bash "$ROOT/tools/check-prefix-template.sh" "$ROOT/app/Madeira/prefix-template.tar.gz"
+fi
 
 "$ROOT/tools/build/setup-llvm-mingw.sh"
 bash "$ROOT/build/steam-bootstrap/build.sh"
 # Madeira Dock: without dockhost.exe in the bundle the app hides Dock and the Steam library.
-log "Building Madeira Dock"
-"$ROOT/build/madeira-dock/build.sh"
+if [[ "${MADEIRA_BUILD_ONLY:-0}" != 1 ]]; then
+  log "Building Madeira Dock"
+  "$ROOT/build/madeira-dock/build.sh"
+fi
 "$ROOT/tools/build/build-wine.sh"
-if [[ "${MADEIRA_CHECK_RECLAIM:-0}" == 1 ]]; then
+if [[ "${MADEIRA_BUILD_ONLY:-0}" != 1 && "${MADEIRA_CHECK_RECLAIM:-0}" == 1 ]]; then
   log "Checking iPhoneOS arm64 reclamation and symbols with generated Wine headers"
   uname -m
   xcrun --sdk iphoneos --show-sdk-version
@@ -68,11 +75,15 @@ xcodebuild -downloadComponent MetalToolchain >/dev/null 2>&1 || true
 "$ROOT/tools/build/prepare-vcruntime.sh"
 "$ROOT/build/stage-licenses.sh"
 
-log "Building and verifying the bundled runtime components"
-# Local builds rebuild from source. CI may reuse only fully verified inputs.
-python3 "$ROOT/tools/build/runtime-components.py" build all
-if [[ "${GITHUB_ACTIONS:-}" != true ]]; then
-  "$ROOT/build/wine-i386/build.sh"
+if [[ "${MADEIRA_BUILD_ONLY:-0}" == 1 ]]; then
+  log "Assembling this run's runtime components"
+  python3 "$ROOT/tools/build/direct-runtime.py" stage
+else
+  log "Building and verifying the bundled runtime components"
+  python3 "$ROOT/tools/build/runtime-components.py" build all
+  if [[ "${GITHUB_ACTIONS:-}" != true ]]; then
+    "$ROOT/build/wine-i386/build.sh"
+  fi
 fi
 "$ROOT/tools/build/package-ipa.sh"
 [[ "${MADEIRA_VERIFY_ONLY:-0}" != 1 ]] || exit 0

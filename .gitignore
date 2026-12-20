@@ -223,6 +223,7 @@ __pycache__/
 
 # Verified runtime component caches
 .runtime-cache/
+/.direct-runtime/
 # Exact-source GitHub Actions host-check pass receipts
 .ci-checks/
 app/Madeira/BundledInstallers/SteamBootstrap.exe

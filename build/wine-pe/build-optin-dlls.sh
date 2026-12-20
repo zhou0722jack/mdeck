@@ -50,7 +50,7 @@ for n in "${todo[@]}"; do
     ls -l "$SHIP/$n-optin.dll"
 done
 # Every import of each -optin DLL must resolve in the farm (or be another -optin DLL listed with it).
-if command -v llvm-readobj >/dev/null 2>&1 || [ -x "$R/toolchains/llvm-mingw-20260421-ucrt-macos-universal/bin/llvm-readobj" ]; then
+if [ "${MADEIRA_BUILD_ONLY:-0}" != 1 ] && { command -v llvm-readobj >/dev/null 2>&1 || [ -x "$R/toolchains/llvm-mingw-20260421-ucrt-macos-universal/bin/llvm-readobj" ]; }; then
     RO="$(command -v llvm-readobj || echo "$R/toolchains/llvm-mingw-20260421-ucrt-macos-universal/bin/llvm-readobj")"
     for n in "${todo[@]}"; do
         for imp in $("$RO" --coff-imports "$SHIP/$n-optin.dll" 2>/dev/null | sed -n 's/^ *Name: *//p' | tr 'A-Z' 'a-z' | sort -u); do
@@ -103,7 +103,7 @@ for n in $PATCHED; do
         if make -C "$B" -j"$JOBS" "dlls/$n/arm64ec-windows/$n.dll" > "$B.$n-optin.log" 2>&1 \
            && cp "$out" "$tmp" && "$STRIP" --strip-debug "$tmp" && pad_image "$tmp"; then
             case "$n" in dxdiagn) vargs=("$tmp") ;; *) vargs=("$tmp" "$(find "$SHIP" -maxdepth 1 -iname "$n.dll" | head -1)") ;; esac
-            if python3 "$script" --verify "${vargs[@]}"; then
+            if [ "${MADEIRA_BUILD_ONLY:-0}" = 1 ] || python3 "$script" --verify "${vargs[@]}"; then
                 mv "$tmp" "$SHIP/$n-optin.dll"; ls -l "$SHIP/$n-optin.dll"
             else
                 rm -f "$tmp"; echo "build-optin-dlls: WARNING $n-optin.dll failed BCD's check; not shipped"

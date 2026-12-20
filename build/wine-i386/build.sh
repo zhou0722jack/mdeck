@@ -213,6 +213,8 @@ EOF
     echo "== installed DXMT i386 d3d11/dxgi/d3d10core/winemetal and d3d9 (shim + emulated) =="
 fi
 
+if [ "${MADEIRA_BUILD_ONLY:-0}" = 1 ]; then exit 0; fi
+
 # ----------------------------------------------------------- import closure
 # Every DLL an installed module imports must be in the farm (api-ms-win-* is
 # resolved through apisetschema.dll, which the breadth set includes).

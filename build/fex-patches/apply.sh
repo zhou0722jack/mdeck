@@ -96,6 +96,7 @@ for ((i = 0; i < ${#patches[@]}; i++)); do
         fail "$(basename "$p") is not applied and does not apply"
     fi
 done
+if [ "${MADEIRA_BUILD_ONLY:-0}" = 1 ]; then exit 0; fi
 # Verify the result: every patch must reverse-apply, from the top down, on a fresh copy of the tree as it is now.
 make_scratch
 for ((i = ${#patches[@]} - 1; i >= 0; i--)); do

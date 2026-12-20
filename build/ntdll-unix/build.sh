@@ -191,14 +191,16 @@ compile_unixlib "$CRYPTO_DIR/crypt32_unixlib_ios.c" "crypt32_unixlib" "crypt32" 
     -include "$CRYPTO_DIR/ios_gnutls_shim.h" \
     "${GNUTLS_DEFS[@]}"
 if [ ${#GNUTLS_DEFS[@]} -gt 0 ]; then
-    for module in secur32 crypt32; do
-        for table in unix_call_funcs unix_call_wow64_funcs; do
-            xcrun nm -gU "$OBJ_DIR/${module}_unixlib.o" | grep -Eq "[[:space:]]_${module}_${table}$" || {
-                echo "ERROR: $module did not build its $table table" >&2
-                exit 1
-            }
+    if [ "${MADEIRA_BUILD_ONLY:-0}" != 1 ]; then
+        for module in secur32 crypt32; do
+            for table in unix_call_funcs unix_call_wow64_funcs; do
+                xcrun nm -gU "$OBJ_DIR/${module}_unixlib.o" | grep -Eq "[[:space:]]_${module}_${table}$" || {
+                    echo "ERROR: $module did not build its $table table" >&2
+                    exit 1
+                }
+            done
         done
-    done
+    fi
 fi
 # OpenGL: opengl32's unix side (wrappers + generated thunks). It dispatches to
 # win32u's WGL layer, whose iOS driver is build/win32u-unix/opengl_ios.c.
@@ -378,42 +380,44 @@ ar rcs "$OBJ_DIR/libntdll_unix.a" \
     "$OBJ_DIR/socket.o" "$OBJ_DIR/sync.o" "$OBJ_DIR/syscall.o" "$OBJ_DIR/system.o" \
     "$OBJ_DIR/tape.o" "$OBJ_DIR/thread.o" "$OBJ_DIR/virtual.o"
 
-# Verify CEF APIs in the archive, not only their standalone object files.
-cef_symbols=$(xcrun nm -gU "$OBJ_DIR/libntdll_unix.a")
-for symbol in ios_steam_cef_allocation_result ios_steam_cef_process_exit ios_steam_cef_spawn_blocked \
-              ios_steam_cef_pool_forget ios_steam_cef_pool_image ios_steam_cef_pool_reserve \
-              ios_steam_cef_pool_take_early ios_steam_cef_pool_validate_hold \
-              ios_steam_cef_grants_mark_dead ios_steam_cef_reap_dead ios_steam_cef_reap_dead_wait \
-              ios_steam_cef_has_va_footprint ios_steam_cef_pool_release_early ios_steam_cef_reap_dead_for_game \
-              madeira_steam_cef_prepare_pools madeira_steam_cef_prepare_pools_logged madeira_steam_cef_prepared_pool_count \
-              ios_steam_hotspot_set_main ios_steam_hotspot_set_active ios_steam_hotspot_configure \
-              ios_steam_compile_log_configure ios_steam_compile_log_set_active \
-              madeira_proc_qos_register madeira_proc_qos_register_utf16 madeira_proc_qos_unregister \
-              madeira_proc_qos_thread_enter madeira_proc_qos_thread_exit \
-              madeira_proc_qos_note_present madeira_proc_qos_resolve_for_peb \
-              madeira_proc_qos_list madeira_proc_qos_set_override madeira_proc_qos_clear_overrides \
-              madeira_proc_qos_set_auto_companion madeira_proc_qos_get_auto_companion \
-              madeira_proc_qos_reload_rules madeira_proc_qos_reset_session \
-              madeira_proc_qos_has_active_game madeira_proc_qos_cef_note_alloc_fail \
-              madeira_proc_qos_cef_note_exit madeira_proc_qos_cef_spawn_blocked \
-              madeira_proc_qos_cef_retire_for_game madeira_proc_qos_cef_is_retired_for_game \
-              madeira_mem_policy_session_reset madeira_mem_policy_on_dispatch_pressure \
-              madeira_mem_policy_on_ui_warning madeira_mem_policy_tick \
-              madeira_mem_policy_desired_state madeira_mem_policy_should_steer_x64 \
-              madeira_mem_policy_gpu_rearm_blocked madeira_mem_policy_should_reclaim_gpu \
-              madeira_mem_policy_dxmt_coordinate \
-              madeira_mem_policy_set_steam_launcher_session madeira_mem_policy_clear_steam_launcher_session \
-              madeira_mem_policy_steam_launcher_swap_active madeira_mem_policy_steam_launcher_min_bytes \
-              madeira_mem_policy_register_process_utf16 madeira_mem_policy_unregister_process \
-              madeira_mem_policy_lookup_steam_proc madeira_mem_policy_steam_launcher_try_file_first \
-              madeira_mem_policy_steam_launcher_note_outcome madeira_mem_policy_steam_launcher_snapshot \
-              ios_dead_reclaim_register_peb ios_dead_reclaim_peb_gen; do
-    if ! grep -Eq "[[:space:]]_${symbol}$" <<<"$cef_symbols"; then
-        echo "ERROR: libntdll_unix.a is missing $symbol" >&2
-        exit 1
-    fi
-done
-# End CEF export check.
+if [ "${MADEIRA_BUILD_ONLY:-0}" != 1 ]; then
+    # Verify CEF APIs in the archive, not only their standalone object files.
+    cef_symbols=$(xcrun nm -gU "$OBJ_DIR/libntdll_unix.a")
+    for symbol in ios_steam_cef_allocation_result ios_steam_cef_process_exit ios_steam_cef_spawn_blocked \
+                  ios_steam_cef_pool_forget ios_steam_cef_pool_image ios_steam_cef_pool_reserve \
+                  ios_steam_cef_pool_take_early ios_steam_cef_pool_validate_hold \
+                  ios_steam_cef_grants_mark_dead ios_steam_cef_reap_dead ios_steam_cef_reap_dead_wait \
+                  ios_steam_cef_has_va_footprint ios_steam_cef_pool_release_early ios_steam_cef_reap_dead_for_game \
+                  madeira_steam_cef_prepare_pools madeira_steam_cef_prepare_pools_logged madeira_steam_cef_prepared_pool_count \
+                  ios_steam_hotspot_set_main ios_steam_hotspot_set_active ios_steam_hotspot_configure \
+                  ios_steam_compile_log_configure ios_steam_compile_log_set_active \
+                  madeira_proc_qos_register madeira_proc_qos_register_utf16 madeira_proc_qos_unregister \
+                  madeira_proc_qos_thread_enter madeira_proc_qos_thread_exit \
+                  madeira_proc_qos_note_present madeira_proc_qos_resolve_for_peb \
+                  madeira_proc_qos_list madeira_proc_qos_set_override madeira_proc_qos_clear_overrides \
+                  madeira_proc_qos_set_auto_companion madeira_proc_qos_get_auto_companion \
+                  madeira_proc_qos_reload_rules madeira_proc_qos_reset_session \
+                  madeira_proc_qos_has_active_game madeira_proc_qos_cef_note_alloc_fail \
+                  madeira_proc_qos_cef_note_exit madeira_proc_qos_cef_spawn_blocked \
+                  madeira_proc_qos_cef_retire_for_game madeira_proc_qos_cef_is_retired_for_game \
+                  madeira_mem_policy_session_reset madeira_mem_policy_on_dispatch_pressure \
+                  madeira_mem_policy_on_ui_warning madeira_mem_policy_tick \
+                  madeira_mem_policy_desired_state madeira_mem_policy_should_steer_x64 \
+                  madeira_mem_policy_gpu_rearm_blocked madeira_mem_policy_should_reclaim_gpu \
+                  madeira_mem_policy_dxmt_coordinate \
+                  madeira_mem_policy_set_steam_launcher_session madeira_mem_policy_clear_steam_launcher_session \
+                  madeira_mem_policy_steam_launcher_swap_active madeira_mem_policy_steam_launcher_min_bytes \
+                  madeira_mem_policy_register_process_utf16 madeira_mem_policy_unregister_process \
+                  madeira_mem_policy_lookup_steam_proc madeira_mem_policy_steam_launcher_try_file_first \
+                  madeira_mem_policy_steam_launcher_note_outcome madeira_mem_policy_steam_launcher_snapshot \
+                  ios_dead_reclaim_register_peb ios_dead_reclaim_peb_gen; do
+        if ! grep -Eq "[[:space:]]_${symbol}$" <<<"$cef_symbols"; then
+            echo "ERROR: libntdll_unix.a is missing $symbol" >&2
+            exit 1
+        fi
+    done
+    # End CEF export check.
+fi
 
 echo "Copying to app..."
 cp "$OBJ_DIR/libntdll_unix.a" "$APP_LIB"

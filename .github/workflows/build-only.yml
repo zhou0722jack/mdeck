@@ -1,0 +1,236 @@
+name: Build IPA Only
+run-name: "Pure IPA · ${{ github.ref == 'refs/heads/main' && 'codex/port-0.2.216' || github.ref_name }} · Xcode 27"
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  MADEIRA_BUILD_ONLY: '1'
+  MADEIRA_RPMALLOC_MIRROR: ${{ vars.MADEIRA_RPMALLOC_MIRROR || '1' }}
+  GIT_CONFIG_COUNT: ${{ vars.MADEIRA_RPMALLOC_MIRROR == '0' && '0' || '1' }}
+  GIT_CONFIG_KEY_0: url.https://github.com/camhoc/Madeira.git.insteadOf
+  GIT_CONFIG_VALUE_0: https://github.com/willfaust/rpmalloc.git
+  HOMEBREW_NO_INSTALL_CLEANUP: '1'
+
+# main registers the button. Resolve the 216 tip once, then use that commit
+# for every parallel checkout even if the branch moves during compilation.
+jobs:
+  native:
+    name: LLVM for iOS
+    runs-on: xcode-27
+    timeout-minutes: 360
+    outputs:
+      source: ${{ steps.source.outputs.sha }}
+      sdk: ${{ steps.sdk.outputs.key }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref == 'refs/heads/main' && 'codex/port-0.2.216' || github.sha }}
+          persist-credentials: false
+      - id: source
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - id: sdk
+        run: bash tools/build/ci-input-key.sh
+      - id: llvm
+        uses: actions/cache@v4
+        with:
+          key: plan19-${{ runner.os }}-${{ runner.arch }}-${{ steps.sdk.outputs.key }}-llvm-ios-15.0.7-${{ hashFiles('tools/build/build-llvm-ios.sh') }}
+          path: |
+            toolchains/llvm-ios-build/.madeira-cache.sha256
+            toolchains/llvm-ios-build/lib/*.a
+            toolchains/llvm-ios-build/include
+            toolchains/llvm-project/llvm/include
+      - name: Compile LLVM
+        if: steps.llvm.outputs.cache-hit != 'true'
+        run: |
+          brew install ninja
+          bash tools/build/build-llvm-ios.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: direct-llvm
+          path: |
+            toolchains/llvm-ios-build/.madeira-cache.sha256
+            toolchains/llvm-ios-build/lib/*.a
+            toolchains/llvm-ios-build/include
+            toolchains/llvm-project/llvm/include
+          include-hidden-files: true
+          retention-days: 1
+          overwrite: true
+          if-no-files-found: error
+
+  runtime:
+    name: Compile ${{ matrix.component }}
+    needs: native
+    runs-on: xcode-27
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        component: [windows, i386, kosmickrisp, zink, mesa-d3d12, moltenvk, vulkan-pe, dock]
+    env:
+      MADEIRA_RUNTIME_SDK: ${{ needs.native.outputs.sdk }}
+      PART: ${{ matrix.component }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.native.outputs.source }}
+          persist-credentials: false
+      - id: recipe
+        name: Select compiler inputs
+        run: |
+          if [[ "$PART" == i386 ]]; then
+            echo "key=i386-$MADEIRA_RUNTIME_SDK-$(git rev-parse HEAD:wine)-$(git rev-parse HEAD:dxmt)-${{ hashFiles('build/wine-i386/**', 'build/dxmt-patches/**', 'build/windows-runtime/apply-patches.sh', 'build/windows-runtime/patches/**', 'tools/build/setup-llvm-mingw.sh', 'tools/build/build-shader-headers.sh') }}" >> "$GITHUB_OUTPUT"
+          else
+            python3 tools/build/runtime-components.py key "$PART" >> "$GITHUB_OUTPUT"
+          fi
+      - id: direct
+        uses: actions/cache@v4
+        with:
+          key: direct-v1-${{ steps.recipe.outputs.key }}-${{ hashFiles('tools/build/direct-runtime.py') }}
+          path: .direct-runtime/${{ matrix.component }}
+      - id: shared
+        if: steps.direct.outputs.cache-hit != 'true' && matrix.component != 'i386'
+        uses: actions/cache/restore@v4
+        with:
+          key: ${{ steps.recipe.outputs.key }}
+          path: .runtime-cache/${{ matrix.component }}
+      - if: steps.direct.outputs.cache-hit != 'true' && steps.shared.outputs.cache-hit != 'true' && contains(fromJSON('["windows","i386","dock","mesa-d3d12","vulkan-pe"]'), matrix.component)
+        uses: actions/cache@v4
+        with:
+          key: mingw-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/build/setup-llvm-mingw.sh') }}
+          path: toolchains/llvm-mingw-*
+      - if: steps.direct.outputs.cache-hit != 'true' && steps.shared.outputs.cache-hit != 'true' && matrix.component == 'windows'
+        uses: actions/download-artifact@v4
+        with:
+          name: direct-llvm
+          path: toolchains
+      - name: Build runtime files
+        if: steps.direct.outputs.cache-hit != 'true'
+        run: |
+          if [[ "$PART" == i386 ]]; then
+            brew install meson ninja bison
+            export PATH="$(brew --prefix bison)/bin:$PATH"
+            git submodule update --init --depth 1 wine
+            git submodule update --init --recursive --depth 1 dxmt
+            bash tools/build/setup-llvm-mingw.sh
+            xcodebuild -downloadComponent MetalToolchain
+            bash tools/build/build-shader-headers.sh
+            bash build/wine-i386/build.sh
+            mkdir -p .direct-runtime/i386
+            cp -R app/Madeira/i386-windows .direct-runtime/i386/
+          else
+            python3 tools/build/direct-runtime.py collect "$PART"
+          fi
+      - name: Transfer runtime files
+        run: tar -C .direct-runtime -cf "$RUNNER_TEMP/$PART.tar" "$PART"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: direct-part-${{ matrix.component }}
+          path: ${{ runner.temp }}/${{ matrix.component }}.tar
+          retention-days: 1
+          overwrite: true
+          if-no-files-found: error
+
+  ipa:
+    name: Compile and package Madeira
+    needs: [native, runtime]
+    runs-on: xcode-27
+    timeout-minutes: 360
+    env:
+      MADEIRA_RUNTIME_SDK: ${{ needs.native.outputs.sdk }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.native.outputs.source }}
+          submodules: recursive
+          persist-credentials: false
+      - id: sdk
+        run: bash tools/build/ci-input-key.sh
+      - id: pins
+        run: |
+          echo "wine=$(git rev-parse HEAD:wine)" >> "$GITHUB_OUTPUT"
+          echo "dxmt=$(git rev-parse HEAD:dxmt)" >> "$GITHUB_OUTPUT"
+          echo "fex=$(git rev-parse HEAD:FEX)" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        with:
+          name: direct-llvm
+          path: toolchains
+      - uses: actions/cache@v4
+        with:
+          key: plan19-${{ steps.sdk.outputs.key }}-fex-ios-${{ steps.pins.outputs.fex }}-${{ hashFiles('tools/build/build-fex-ios.sh', 'build/fex-ios/build.sh', 'build/fex-patches/**') }}
+          path: |
+            FEX/build-ios
+            !FEX/build-ios/**/*.o
+      - id: cache-mingw
+        uses: actions/cache@v4
+        with:
+          key: mingw-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/build/setup-llvm-mingw.sh') }}
+          path: toolchains/llvm-mingw-*
+      - id: cache-gnutls
+        uses: actions/cache@v4
+        with:
+          key: plan19-${{ steps.sdk.outputs.key }}-gnutls-${{ hashFiles('build/gnutls-ios/build.sh', 'build/gnutls-ios/src/**', 'tools/build/sync-gnutls-libs.sh') }}
+          path: |
+            toolchains/gnutls-ios
+            build/gnutls-ios/obj/*.done
+      - id: cache-ffmpeg
+        uses: actions/cache@v4
+        with:
+          key: plan19-${{ steps.sdk.outputs.key }}-ffmpeg-${{ hashFiles('build/ffmpeg/build.sh', 'build/ffmpeg/src/**') }}
+          path: |
+            toolchains/ffmpeg-ios
+            build/ffmpeg/obj
+      - id: cache-freetype
+        uses: actions/cache@v4
+        with:
+          key: plan19-${{ steps.sdk.outputs.key }}-freetype-${{ hashFiles('build/freetype-ios/build.sh', 'tools/build/build-freetype-ios.sh') }}
+          path: |
+            build/freetype-ios/build
+            research/freetype
+      - id: cache-rppairing
+        uses: actions/cache@v4
+        with:
+          key: plan19-${{ steps.sdk.outputs.rust }}-rppairing-${{ hashFiles('build/rppairing-ios/**', '.cargo/**', 'rust-toolchain', 'rust-toolchain.toml') }}
+          path: |
+            app/Madeira/libmadeira_rppairing.a
+            app/Madeira/legal/LICENSES-rppairing-crates.txt
+      - uses: actions/cache@v4
+        with:
+          key: plan19-${{ steps.sdk.outputs.key }}-wine-host-${{ steps.pins.outputs.wine }}-${{ hashFiles('tools/build/build-wine.sh', 'tools/build/setup-llvm-mingw.sh', 'build/windows-runtime/apply-patches.sh', 'build/windows-runtime/patches/**') }}
+          path: |
+            wine/build-macos
+            wine/build-arm64ec
+      - uses: actions/cache@v4
+        with:
+          key: plan19-${{ steps.sdk.outputs.graphics }}-dxmt-ios-${{ steps.pins.outputs.dxmt }}-${{ steps.pins.outputs.wine }}-${{ hashFiles('build/dxmt-ios/build.sh', 'build/dxmt-patches/**', 'research/remote-metal/**/*.h', 'research/remote-metal/*.h', 'tools/build/build-dxmt-ios.sh', 'tools/build/build-shader-headers.sh', 'tools/build/build-llvm-ios.sh', 'build/madeira-d3d12/deps.sh', 'madeira-d3d12/src/**', 'madeira-d3d12/tests/native/**', 'madeira-d3d12/third_party/**', 'app/Madeira/d3d12/**') }}
+          path: |
+            app/Madeira/libdxmt_combined.a
+            build/dxmt-ios/shader-headers
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: direct-part-*
+          path: ${{ runner.temp }}/direct-parts
+          merge-multiple: true
+      - name: Assemble runtime files
+        run: |
+          mkdir -p .direct-runtime
+          for part in "$RUNNER_TEMP"/direct-parts/*.tar; do
+            tar -C .direct-runtime -xf "$part"
+          done
+      - name: Build and sign the universal IPA
+        run: bash tools/build-ipa.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Madeira-ipa
+          path: dist/Madeira.ipa
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+      - name: Record source revision
+        env:
+          SOURCE_SHA: ${{ needs.native.outputs.source }}
+        run: echo "Madeira.ipa · source [$SOURCE_SHA]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$SOURCE_SHA)" >> "$GITHUB_STEP_SUMMARY"

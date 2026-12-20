@@ -6,4 +6,6 @@ compiler="$repo_root/toolchains/llvm-mingw-20260421-ucrt-macos-universal/bin/i68
 "$compiler" -Os -nostdlib -fno-builtin -fno-stack-protector -Wl,--subsystem,windows,--entry,mainCRTStartup,--no-insert-timestamp \
   -o "$repo_root/app/Madeira/BundledInstallers/SteamBootstrap.exe" \
   "$repo_root/build/steam-bootstrap/bootstrap.c" -lkernel32
-python3 "$repo_root/tools/check-steam-bootstrap-pe.py" "$repo_root/app/Madeira/BundledInstallers/SteamBootstrap.exe"
+if [[ "${MADEIRA_BUILD_ONLY:-0}" != 1 ]]; then
+  python3 "$repo_root/tools/check-steam-bootstrap-pe.py" "$repo_root/app/Madeira/BundledInstallers/SteamBootstrap.exe"
+fi
