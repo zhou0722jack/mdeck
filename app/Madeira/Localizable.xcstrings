@@ -7862,6 +7862,46 @@
         }
       }
     },
+    "Use Wine Linux automatically for Rocket League on Epic": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Epic 的《火箭联盟》自动使用 Wine Linux"
+          }
+        }
+      }
+    },
+    "Requires a compatible build and an installed runtime. A manual engine choice for the game always takes priority.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "需要兼容的应用版本并安装运行时。手动为游戏选择的引擎始终优先。"
+          }
+        }
+      }
+    },
+    "Wait up to 60 seconds for the Rockstar Launcher service": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rockstar 启动器服务最多等待 60 秒"
+          }
+        }
+      }
+    },
+    "Applies during installation and launch. A game setting overrides this global choice. The next session without the override restores the previous timeout.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "安装和启动时均生效。游戏设置优先于全局设置。下次未启用此选项时会恢复原来的超时时间。"
+          }
+        }
+      }
+    },
     "Automatic": {
       "localizations": {
         "de": {

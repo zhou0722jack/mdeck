@@ -516,7 +516,7 @@ enum GameRecommendations {
     /// browser's address-space layout (MADEIRA_SC_PA_POOLS = 2) was already here.
     /// Version 4 (2026-11-26, from the Sikarugir #258 and gta4-macos / highball-db #1400 reports, not device-tested):
     /// ServicesPipeTimeout = 60000 for the launcher's service (env.MADEIRA_ROCKSTAR_PIPE_TIMEOUT). Off switch: set the line
-    /// to 0 (deleting it only stops new writes; a value already written stays in the Dock prefix's system.reg).
+    /// to 0 to restore the previous timeout on the next launch.
     static let gta4Steam = GameRecommendation(
         id: "gta4-steam", title: "Grand Theft Auto IV (Steam)", version: 4,
         config: """
@@ -3116,7 +3116,7 @@ extension GameRecommendations {
         """,
         // Unreal's "Transient allocator failed" FATAL (RHICoreTransientResourceAllocator) comes whenever Engine.ini is
         // missing at start. -dpcvars did nothing (shipping build: 0.2.180 log has the argument but no Set CVar line);
-        // the cvars now go into Engine.ini through env.MADEIRA_UE_INI_SEED, which Madeira rewrites before every
+        // the cvars now go into Engine.ini through env.MADEIRA_UE_INI_SEED, which Madeira fills in before every
         // start because the game deletes the file while it runs (0 turns that off). Proof the file works: 0.2.101 iPad runs
         // with Engine.ini present ("Set CVar [[RHI.TransientAllocator.MinimumHeapSize:256]]", 499 s, no FATAL).
         programArguments: "")

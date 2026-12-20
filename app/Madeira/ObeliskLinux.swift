@@ -26,6 +26,7 @@ final class ObeliskLinuxSession: ObservableObject {
     static let gameUnavailable = LinuxCompatibility.unavailable(core: present("ObeliskCore"), guest: guestID,
         renderer: present("DXMTNative"), os: ProcessInfo.processInfo.operatingSystemVersion)
     static let runtimeStore = LinuxRuntimeStore(support: linuxSupport)
+    static var gameRuntimeReady: Bool { runtimeStore.ready }
     static var installed: Bool { (try? runtimeStore.recover()) == true }
     @Published private(set) var status = "Not started"
     @Published private(set) var output = ""

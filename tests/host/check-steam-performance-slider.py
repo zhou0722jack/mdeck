@@ -56,8 +56,8 @@ check("MadeiraConfig.stage()" in bcd_src
       and "SteamClient.settingsWindowsExecutable" in bcd_src
       and 'MadeiraConfig.stage(profile: profile.text, steam: SettingsFile.shared.text("steam"))' in bcd_src,
       "BCDLaunch.applyLibrary layers Steam client base profile beneath customized Steam games")
-check("MadeiraConfig.stage()\n                _ = try? MadeiraConfig.applyGame(nil)" in content_src,
-      "ContentView clears Steam base profile URL on non-library launch")
+check("if dockConfig == nil { MadeiraConfig.stage() }\n                _ = try? MadeiraConfig.applyGame(nil)" in content_src,
+      "ContentView clears the Steam base on a launch without a library or Dock profile")
 check("static func resolvedGPU(for entry: LibraryEntry) -> ResolvedGPU" in bcd_src
       and "entry.steamUseGlobalSettings == false" in bcd_src
       and "LibraryPrefs.nvidiaExplicit(path)" in bcd_src,

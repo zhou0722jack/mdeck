@@ -140,6 +140,10 @@ OVERLAY = {
     # (eac-linux-toggle) app/Madeira/Library.swift.
     "env.MADEIRA_EAC_LINUX_SUGGEST": {"category": "App & front end", "title": "Wine Linux: offer the Engine choice only for games with Easy Anti-Cheat files", "kind": "bool", "default": "1",
                 "note": "Default on, only in a build that bundles Wine Linux. The Engine picker (Wine iOS / Wine Linux, off = Wine iOS) appears on a game's page only when its folder holds Easy Anti-Cheat files (EasyAntiCheat folder, EasyAntiCheat_x64.dll and the like), or the game is already set to Wine Linux, or is Rocket League. 0: the picker is offered for every Epic, EA and hand-added game."},
+    "env.MADEIRA_LINUX_DEFAULT": {"category": "App & front end", "title": "Use Wine Linux automatically for Rocket League on Epic", "kind": "bool", "default": "1",
+                "note": "Requires a compatible build and an installed runtime. A manual engine choice for the game always takes priority."},
+    "env.MADEIRA_ROCKSTAR_PIPE_TIMEOUT": {"category": "Steam & Dock", "title": "Wait up to 60 seconds for the Rockstar Launcher service", "kind": "bool", "default": "0",
+                "note": "Applies during installation and launch. A game setting overrides this global choice. The next session without the override restores the previous timeout."},
     # (rocket-league-recommended) app/Madeira/GameRecommendations.swift.
     "env.MADEIRA_REC_ROCKET_LEAGUE": {"category": "App & front end", "title": "Rocket League: the players' recommended list (Wine desktop + Windows services first)", "kind": "bool", "default": "1",
                 "note": "Default on. Rocket League (rocketleague.exe / rocketleague_eac.exe) gets the list players reported working (sen, MrBouza, Discord, Dec 2-4): start in the Wine desktop with Windows services first. Player-reported, unproven by Madeira. 0: no recommended list for Rocket League."},

@@ -2925,6 +2925,7 @@ struct ContentView: View {
             library.restartNotice = "Restart Madeira before launching another engine."
             return
         }
+        if entry.hasAutomaticLinuxChoice, entry.engine == nil { entry.sessionEngine = entry.defaultEngine }
         if entry.runsOnWineLinux {
             guard !EpicCloud.shared.isBusy, !LinuxRuntimeModel.shared.busy else {
                 library.error = "Wait for saves or the runtime installation to finish."
@@ -3129,7 +3130,7 @@ struct ContentView: View {
     /// Debugger stays attached during PE loading so mprotect_exec can use BRK
     /// to prepare code pages. Detach happens after Wine finishes + recovery.
     /// `profile` is a library entry whose launch profile applies to this run.
-    private func runWineFullSequence(profile: LibraryEntry? = nil) {
+    private func runWineFullSequence(profile: LibraryEntry? = nil, dockConfig: String? = nil) {
         guard !ObeliskLinuxSession.shared.requiresRestart else { library.restartNotice = "Restart Madeira before using Wine iOS."; return }
         guard jit_check_debugged() else {
             wine_steam_launcher_session_clear()
@@ -3137,12 +3138,12 @@ struct ContentView: View {
             if profile != nil { LibraryModel.shared.launchFailed() }
             return
         }
-        if AppEntryJIT.shared.deferLaunchUntilProbeFinishes({ runWineFullSequence(profile: profile) },
+        if AppEntryJIT.shared.deferLaunchUntilProbeFinishes({ runWineFullSequence(profile: profile, dockConfig: dockConfig) },
                                                           failed: { LibraryModel.shared.launchFailed($0) }) { return }
         let selectedSession = LibraryModel.shared.current
         if SteamClientSignInSync.shared.deferWindowsLaunch({
             guard LibraryModel.shared.current == selectedSession else { return }
-            runWineFullSequence(profile: profile)
+            runWineFullSequence(profile: profile, dockConfig: dockConfig)
         }) { return }
         // Steam downloads wait for the session, and the app's own Steam connection closes
         // before Valve's client signs in with the same account (SteamOwnedLibrary).
@@ -3187,6 +3188,10 @@ struct ContentView: View {
         DispatchQueue.global(qos: .userInitiated).async {
             // A library entry's launch profile (executable, arguments, x87
             // precision, frame limit).
+            if let dockConfig {
+                // The Dock sheet can start a game without a library launch profile.
+                MadeiraConfig.stage(profile: dockConfig, steam: SettingsFile.shared.text("steam"))
+            }
             if let profile {
                 profile.applyEnvironment()
                 // madeira-bcd: applyEnvironment sets or unsets AVX and "Report an NVIDIA
@@ -3199,6 +3204,11 @@ struct ContentView: View {
                     DispatchQueue.main.async { SteamClientSignInSync.shared.beginSteamSession() }
                 }
                 logStore.log("[launch-route] library profile applied")
+            } else {
+                if dockConfig == nil { MadeiraConfig.stage() }
+                _ = try? MadeiraConfig.applyGame(nil)
+            }
+            if dockConfig != nil {
                 // madeira-bcd: a Dock session of one-time installs runs without the game's
                 // address-space holds, which leave its 32-bit setups no room.
                 let dropped = DockInstallers.applyInstallSessionConfig()
@@ -3206,9 +3216,6 @@ struct ContentView: View {
                     logStore.log("[dock-installers] this session of one-time installs leaves out the game's " +
                                  dropped.sorted().joined(separator: ", ") + " (MADEIRA_DOCK_INSTALL_LAYOUT=0 keeps them)")
                 }
-            } else {
-                MadeiraConfig.stage()
-                _ = try? MadeiraConfig.applyGame(nil)   // no library game: no game's own lines
             }
             // Build 153: pass explicit typed Steam library-wrapper route state before Wine starts.
             if let steamSwap = SteamClient.launcherSwapSession(for: profile) {
@@ -4036,9 +4043,10 @@ struct ContentView: View {
             // The game's one-time installs (its Steam install script) run first, in the same
             // session. No session runs yet, so the registry files can be read and written.
             // A game with conflicting address-space reservations gets a separate install session.
+            let dockEntry = profile ?? library.steamEntry(game)
+            let dockConfig = GameProfile(windowsPath: dockEntry.settingsWindowsPath).text
             DockInstallers.prepare(game, drive: MadeiraDock.drive, prefix: MadeiraDock.prefix,
-                                   others: MadeiraDock.games(drive: MadeiraDock.drive),
-                                   gameConfig: GameProfile(windowsPath: (profile ?? library.steamEntry(game)).settingsWindowsPath).text)
+                                   others: MadeiraDock.games(drive: MadeiraDock.drive), gameConfig: dockConfig)
             if DockInstallers.installsOnly {
                 // No host runs in this session: nothing will take the sign-in transfer.
                 MadeiraDock.cleanup()
@@ -4053,7 +4061,7 @@ struct ContentView: View {
             // MADEIRA_DOCK_GAME_SCM, else the prefix's system.reg decides). Decided here, before
             // the session, because such a session must also leave madsync (below).
             let scm = DockGameSession.decide(prefix: MadeiraDock.prefix,
-                                             gameConfig: profile.map { GameProfile(windowsPath: $0.windowsPath).text },
+                                             gameConfig: dockConfig,
                                              thirdPartyInstalls: DockInstallers.thirdPartyInstalls)
             setenv("MADEIRA_DOCK_GAME_SCM", scm.exported, 1)
             logStore.log(scm.logLine)
@@ -4150,7 +4158,7 @@ struct ContentView: View {
                 if let profile { library.begin(profile, dock: game) }
                 else { library.begin(.dockSession(title: game.name, width: width, height: height), remember: false, dock: game) }
             }
-            runWineFullSequence(profile: profile)
+            runWineFullSequence(profile: profile, dockConfig: dockConfig)
         }
     }
 
@@ -4206,6 +4214,9 @@ struct ContentView: View {
         // The desktop and Start menu can also run steam.exe. Pin only the Dock
         // folders with a matching client build. The interactive clients are separate.
         if wineserver_is_running() == 0, wine_process_is_running() == 0 {
+            // Library, transient Steam client, Dock (including installs only) and
+            // developer launches all reach this point with the session config applied.
+            GamePrefixSettings.prepare(prefix: URL(fileURLWithPath: winePrefixPath)) { self.logStore.log($0) }
             SteamRuntimeFiles.syncPinCfg(prefix: winePrefixPath,
                                          enabled: MadeiraConfig.flag("MADEIRA_STEAM_PIN_CLIENT"),
                                          log: { self.logStore.log($0) })
