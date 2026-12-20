@@ -220,7 +220,9 @@ require('if model.startingJIT == entry.id {' in library and 'Text("Starting JIT"
 enable_jit = function(content, "private func enableJIT()")
 require(enable_jit.count("launchAfterJITEnded(started: false)") == 2 and enable_jit.count("launchAfterJITEnded(started: true)") == 1,
         "every way Enable JIT ends settles the waiting game")
-component_gate = function(content, "private func launchLibraryEntry(")
+wrapper = function(content, "private func launchLibraryEntry(_ entry: LibraryEntry)")
+require("launchLibraryEntry(entry, checkedSteam: nil)" in wrapper, "new Play requests start with Steam preflight enabled")
+component_gate = function(content, "private func launchLibraryEntry(_ entry: LibraryEntry, checkedSteam:")
 require('SteamClient.owns(entry)' in component_gate
         and 'steamPreparation.request(target: SteamClient.windowsExecutable' in component_gate
         and 'launchPreparedLibraryEntry(resolved, steamRequest: request)' in component_gate,

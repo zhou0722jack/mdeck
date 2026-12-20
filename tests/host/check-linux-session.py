@@ -50,7 +50,13 @@ func winios_cancel_text() { native.append("cancel") }
 func captureGamepad(_ slot: Int32, _ pad: UnsafePointer<winios_gamepad>?) { native.append("pad") }
 enum ObeliskKeyMap {
 ''' + keymap + r'''
+enum MouseTuning {
+    static var cleared = false
+    static func useLinuxProfile(_ values: [String: String]?) { cleared = values == nil }
+}
 final class GamepadInput {
+    static var resets = 0
+    static func endSessionInput() { resets += 1 }
     static let shared = GamepadInput()
     let queue = DispatchQueue(label: "pad")
     var hidActive = true, hidKeepsXInput = true
@@ -191,6 +197,7 @@ final class EA {
         SessionInput.key(66,1); SessionInput.touchDown(15,15); SessionInput.cancelText()
         _ = SessionInput.text(99,67,0,1)
         session.end()
+        precondition(GamepadInput.resets == 1 && MouseTuning.cleared)
         await drain()
         standard()
         precondition(core.pointerEvents.count == 5 && session.text.count == 1 && session.keys.count == 5)

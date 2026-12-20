@@ -493,7 +493,15 @@ final class MetalBackedView: UIView {
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        guard let w = window else { return }   // detach: leave the host be
+        let center = NotificationCenter.default
+        for name in [UIApplication.willResignActiveNotification, GamepadInput.sessionEnding] {
+            center.removeObserver(self, name: name, object: nil)
+            if window != nil {
+                center.addObserver(self, selector: #selector(cancelSurfaceInput), name: name, object: nil)
+            }
+        }
+        guard let w = window else { cancelSurfaceInput(); return }
+        installPencilMouse()
         MetalBackedView.keyboardTarget = self  // keyboard button targets the live view
         // SwiftUI ancestors attach gesture recognizers that can delay or
         // cancel raw touch delivery (double-tap timing is exactly what
@@ -622,7 +630,7 @@ final class MetalBackedView: UIView {
     private var dragPremoveToken = 0
     private static var dragPremoveLogged = 0
     private static func dragPremove() -> Double {
-        let raw = MadeiraConfig.gameValue("env.MADEIRA_DRAG_PREMOVE_MS") ?? MadeiraConfig.get("env.MADEIRA_DRAG_PREMOVE_MS")
+        let raw = MouseTuning.gameValue("env.MADEIRA_DRAG_PREMOVE_MS") ?? MadeiraConfig.get("env.MADEIRA_DRAG_PREMOVE_MS")
         let ms = raw.flatMap(Double.init) ?? 0
         return ms.isFinite ? max(0, min(ms, 300)) / 1000 : 0
     }
@@ -641,6 +649,7 @@ final class MetalBackedView: UIView {
         tmResolved = true
         tmDragTouch = t
         let (x, y) = mapPoint(tmGestureDownPoint)
+        flushTapUp()
         postSurfaceTouchDown(x, y)
     }
 
@@ -648,8 +657,169 @@ final class MetalBackedView: UIView {
     /// left-button only, so these go through winios_pointer with ABSOLUTE.
     private func tmAbsoluteClick(down: UInt32, up: UInt32, at p: CGPoint) {
         let (x, y) = mapPoint(p)
-        postSurfacePointer(x, y, down | F_ABS)
-        postSurfacePointer(x, y, up | F_ABS)
+        let tuning = MouseTuning.current
+        tapClick(pre: premoveAt(x, y),
+                 down: { $0.postSurfacePointer(x, y, tuning.swapped(down) | $0.F_ABS) },
+                 up: { $0.postSurfacePointer(x, y, tuning.swapped(up) | $0.F_ABS) })
+    }
+
+    // Keep a tap visible across input drains. A second tap finishes the
+    // preceding pair first. Cancellation discards a press still waiting for
+    // its pre-move and always releases a press that already reached the guest.
+    private var pendingTapDown: ((MetalBackedView) -> Void)?
+    private var pendingTapUp: ((MetalBackedView) -> Void)?
+    private var tapUpToken = 0
+    private static var tapHoldLogged = 0
+
+    private static func tapClickHold() -> Double {
+        let on = MouseTuning.gameValue("env.MADEIRA_TAP_CLICK_HOLD").map { $0 != "0" }
+            ?? MadeiraConfig.flag("MADEIRA_TAP_CLICK_HOLD")
+        return on ? TouchControlButton.minimumHold : 0
+    }
+
+    /// Pre-move if requested, then hold for the configured minimum. Finish
+    /// an earlier tap first so down and up events never interleave.
+    private func tapClick(pre: ((MetalBackedView) -> Void)? = nil,
+                          down: @escaping (MetalBackedView) -> Void, up: @escaping (MetalBackedView) -> Void) {
+        flushTapUp()
+        let lead = pre == nil ? 0 : Self.tapPremove()
+        guard lead > 0, let pre else { pressAndRelease(down: down, up: up); return }
+        // tap-premove: the pointer arrives first, the press follows after `lead` seconds.
+        pre(self)
+        pendingTapDown = down
+        pendingTapUp = up
+        tapUpToken &+= 1
+        let token = tapUpToken
+        if Self.tapPremoveLogged < 5 {
+            Self.tapPremoveLogged += 1
+            fputs("[tap-premove] move first, press after \(Int(lead * 1000)) ms\n", stderr)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + lead) { [weak self] in
+            guard let self, self.tapUpToken == token, let dn = self.pendingTapDown, let release = self.pendingTapUp else { return }
+            pendingTapDown = nil
+            pendingTapUp = nil
+            tapUpToken &+= 1
+            pressAndRelease(down: dn, up: release)
+        }
+    }
+
+    private static var tapPremoveLogged = 0
+
+    /// pointer-premove (R-W1): trackpad taps, two-finger right click and Touch-mode
+    /// right/middle taps (tmAbsoluteClick) sent the pointer jump and the press back
+    /// to back; only the Touch-mode left tap moved first. Off: `env.MADEIRA_POINTER_PREMOVE = 0`
+    /// (game config or madeira.cfg). Lead time is the same env.MADEIRA_TAP_PREMOVE_MS.
+    private static func pointerPremoveOn() -> Bool {
+        MouseTuning.gameValue("env.MADEIRA_POINTER_PREMOVE").map { $0 != "0" }
+            ?? MadeiraConfig.flag("MADEIRA_POINTER_PREMOVE")
+    }
+    private func premoveAt(_ x: Int32, _ y: Int32) -> ((MetalBackedView) -> Void)? {
+        guard Self.pointerPremoveOn() else { return nil }
+        return { $0.postSurfacePointer(x, y, $0.F_MOVE | $0.F_ABS) }
+    }
+    private static func tapPremove() -> Double {
+        let raw = MouseTuning.gameValue("env.MADEIRA_TAP_PREMOVE_MS") ?? MadeiraConfig.get("env.MADEIRA_TAP_PREMOVE_MS")
+        let ms = raw.flatMap(Double.init) ?? 80
+        return ms.isFinite ? max(0, min(ms, 500)) / 1000 : 0.08
+    }
+
+    private func pressAndRelease(down: (MetalBackedView) -> Void, up: @escaping (MetalBackedView) -> Void) {
+        down(self)
+        let hold = Self.tapClickHold()
+        if Self.tapHoldLogged < 5 {
+            Self.tapHoldLogged += 1
+            fputs("[tap-click-hold] release after \(Int(hold * 1000)) ms\n", stderr)
+        }
+        guard hold > 0 else { up(self); return }
+        pendingTapUp = up
+        tapUpToken &+= 1
+        let token = tapUpToken
+        // On detach cancelSurfaceInput sends any outstanding release.
+        DispatchQueue.main.asyncAfter(deadline: .now() + hold) { [weak self] in
+            guard let self, self.tapUpToken == token else { return }
+            flushTapUp()
+        }
+    }
+
+    private func flushTapUp(cancel: Bool = false) {
+        let down = pendingTapDown
+        pendingTapDown = nil
+        guard let up = pendingTapUp else { return }
+        pendingTapUp = nil
+        tapUpToken &+= 1
+        if let down {
+            guard !cancel else { return }
+            down(self)
+        }
+        up(self)
+    }
+
+    // ==================================================================
+    // Apple Pencil as a mouse (madeira.cfg or a game's own config:
+    // `pencil-mouse = 1`). Off by default.
+    //   Pencil touching the glass — already a left press/drag/release through
+    //                               the touch paths above, unchanged
+    //   Pencil hovering above it  — moves the pointer, no button pressed
+    //   Pencil Pro squeeze        — right click where the Pencil is
+    // A hovering Pencil is told apart from a mouse or trackpad by its height
+    // (UIHoverGestureRecognizer.zOffset > 0), the same test HardwareInput's
+    // pointer hover uses to ignore it. Skipped in mouse-look (relative) mode,
+    // where the pointer position is not what the program reads.
+    // ==================================================================
+    private var pencilMouseOn = false
+    private var pencilHover: UIHoverGestureRecognizer?
+    private var pencilInteraction: UIPencilInteraction?
+    private var pencilLastPoint: CGPoint?
+
+    /// Read at every attach, so a game's own `pencil-mouse` line applies to that game.
+    private static func pencilMouseWanted() -> Bool {
+        let v = MouseTuning.gameValue("pencil-mouse") ?? MadeiraConfig.get("pencil-mouse")
+        return ["1", "on", "true", "yes"].contains(v ?? "")
+    }
+
+    private func installPencilMouse() {
+        pencilMouseOn = Self.pencilMouseWanted()
+        pencilLastPoint = nil
+        pencilHover?.isEnabled = pencilMouseOn
+        pencilInteraction?.isEnabled = pencilMouseOn
+        guard pencilMouseOn else { return }
+        if pencilHover == nil {
+            let hover = UIHoverGestureRecognizer(target: self, action: #selector(pencilHovered(_:)))
+            addGestureRecognizer(hover)
+            pencilHover = hover
+            let interaction = UIPencilInteraction()
+            interaction.delegate = self
+            addInteraction(interaction)
+            pencilInteraction = interaction
+        }
+        LogStore.shared.log("[pencil] Apple Pencil mouse enabled")
+    }
+
+    @objc private func pencilHovered(_ g: UIHoverGestureRecognizer) {
+        guard pencilMouseOn, !HardwareInput.shared.surfaceRelative else { return }
+        // Pencil only: mouse and trackpad hover have no height.
+        guard #available(iOS 16.1, *), g.zOffset > 0 else { return }
+        guard g.state == .began || g.state == .changed else { return }
+        let p = g.location(in: self)
+        pencilLastPoint = p
+        movePencilPointer(to: p)
+    }
+
+    private func movePencilPointer(to p: CGPoint) {
+        let (x, y) = mapPoint(p)
+        if touchPointerMode { winios_cursor_move(x, y) }   // the drawn cursor follows the Pencil
+        if desktopMode {
+            postPointer(F_MOVE | F_ABS)                     // mapPoint left the cursor at (x, y)
+        } else {
+            postSurfacePointer(x, y, F_MOVE | F_ABS)
+        }
+    }
+
+    fileprivate func pencilSqueezed(at hover: CGPoint?) {
+        guard pencilMouseOn, !HardwareInput.shared.surfaceRelative,
+              let p = hover ?? pencilLastPoint else { return }
+        pencilLastPoint = p
+        tmAbsoluteClick(down: F_RDOWN, up: F_RUP, at: p)
     }
 
     private func touchModeBegan(_ touches: Set<UITouch>) {
@@ -729,8 +899,8 @@ final class MetalBackedView: UIView {
         switch peak {
         case 1:
             let (x, y) = mapPoint(mid)
-            postSurfaceTouchDown(x, y)
-            postSurfaceTouchUp(x, y)
+            tapClick(pre: { $0.postSurfaceTouchMove(x, y) },
+                     down: { $0.postSurfaceTouchDown(x, y) }, up: { $0.postSurfaceTouchUp(x, y) })
         case 2: tmAbsoluteClick(down: F_RDOWN, up: F_RUP, at: mid)
         case 3: tmAbsoluteClick(down: F_MDOWN, up: F_MUP, at: mid)
         default: break
@@ -796,8 +966,43 @@ final class MetalBackedView: UIView {
         guard let v = getenv(name), let i = Int(String(cString: v)) else { return def }
         return i
     }
+    /// Sync even the first press to the drawn trackpad cursor. A program
+    /// with a separate raw-input cursor may also need the two relative moves.
+    private static func trackpadClickSync() -> Bool {
+        MouseTuning.gameValue("env.MADEIRA_TRACKPAD_CLICK_SYNC").map { $0 != "0" }
+            ?? MadeiraConfig.flag("MADEIRA_TRACKPAD_CLICK_SYNC")
+    }
+    private static var trackpadClickSyncLogged = 0
+    /// raw-abs-delta: see postPointer. Default OFF (a raw-mouse 3D game would see its camera jump on a touch-pad
+    /// tap); `env.MADEIRA_RAW_ABS_DELTA = 1` in the game's config (Batman: Arkham Asylum) or madeira.cfg turns it on.
+    /// Even then it only acts while the program has raw mouse input registered.
+    private static func rawAbsDelta() -> Bool {
+        MouseTuning.gameValue("env.MADEIRA_RAW_ABS_DELTA").map { $0 == "1" }
+            ?? MadeiraConfig.flag("MADEIRA_RAW_ABS_DELTA", fallback: false)
+    }
+    private static var rawAbsDeltaLogged = 0
+
     private func postPointer(_ flags: UInt32, data: Int32 = 0) {
-        postSurfacePointer(Int32(Self.cursor.x), Int32(Self.cursor.y), flags, data: UInt32(bitPattern: data))
+        if flags & (F_LDOWN | F_RDOWN) != 0, Self.trackpadClickSync() {
+            if Self.trackpadClickSyncLogged < 5 {
+                Self.trackpadClickSyncLogged += 1
+                fputs("[trackpad-click-sync] synced before press\n", stderr)
+            }
+            postSurfacePointer(Int32(Self.cursor.x), Int32(Self.cursor.y), F_MOVE | F_ABS)
+            if Self.rawAbsDelta(), HardwareInput.shared.readsRawMouse,
+               !HardwareInput.shared.hardwareOwnsRelativeMotion {
+                let x = Int32(Self.cursor.x), y = Int32(Self.cursor.y)
+                if Self.rawAbsDeltaLogged < 5 {
+                    Self.rawAbsDeltaLogged += 1
+                    fputs("[raw-abs-delta] resynced before press\n", stderr)
+                }
+                postSurfacePointer(-30000, -30000, F_MOVE)
+                postSurfacePointer(x, y, F_MOVE)
+                postSurfacePointer(x, y, F_MOVE | F_ABS) // put Wine's own cursor back
+            }
+        }
+        // The touch pad's clicks follow the game's "swap left and right buttons".
+        postSurfacePointer(Int32(Self.cursor.x), Int32(Self.cursor.y), MouseTuning.current.swapped(flags), data: UInt32(bitPattern: data))
     }
 
     private func postSurfacePointer(_ x: Int32, _ y: Int32, _ flags: UInt32, data: UInt32 = 0) {
@@ -805,8 +1010,47 @@ final class MetalBackedView: UIView {
         SessionInput.pointer(event.x, event.y, event.flags, event.data)
     }
 
+    /// direct-relative-touch: a direct (non-Dock) session with "Relative" pointer mode on
+    /// sends finger motion as scaled deltas (sensRel * speed), like the Dock path, instead of
+    /// absolute positions. Absolute positions against a game that locks the cursor become huge,
+    /// position-dependent deltas that ignore sensRel (player report: finger camera far too
+    /// sensitive, sensRel 0.01 no effect). Off: env.MADEIRA_DIRECT_RELATIVE_TOUCH = 0.
+    private func directRelativeTouch() -> Bool {
+        guard HardwareInput.shared.surfaceRelative else { return false }
+        return MouseTuning.gameValue("env.MADEIRA_DIRECT_RELATIVE_TOUCH").map { $0 != "0" }
+            ?? MadeiraConfig.flag("MADEIRA_DIRECT_RELATIVE_TOUCH")
+    }
+    private var directRelLast: CGPoint = .zero
+    /// The one finger driving a relative camera; decided at touch-down so a mode change mid-touch cannot strand a button.
+    private weak var directRelTouch: UITouch?
+    private func directRelativeMove(_ t: UITouch) {
+        let p = t.location(in: self)
+        let dx = p.x - directRelLast.x, dy = p.y - directRelLast.y
+        directRelLast = p
+        relativeMove(dx: dx, dy: dy)
+    }
+
+    private func relativeMove(dx: CGFloat, dy: CGFloat) {
+        let tuning = MouseTuning.current
+        let sens = CGFloat(InputSettings.shared.sensRel * tuning.speed)
+        relCarryX += dx * sens
+        relCarryY += dy * sens * CGFloat(tuning.yFactor)
+        let ix = Int32(max(-30000, min(30000, relCarryX)))
+        let iy = Int32(max(-30000, min(30000, relCarryY)))
+        relCarryX -= CGFloat(ix)
+        relCarryY -= CGFloat(iy)
+        if ix != 0 || iy != 0 { postSurfacePointer(ix, iy, F_MOVE) }
+    }
+
+    // A cancelled absolute drag can lose its UIKit touch before an up
+    // callback. Remember the actual button, including a game's swap.
+    private var surfaceButtonUp: UInt32?
     private func postSurfaceTouchDown(_ x: Int32, _ y: Int32) {
-        if HardwareInput.shared.hardwareOwnsRelativeMotion {
+        let tuning = MouseTuning.current
+        surfaceButtonUp = tuning.swapped(F_LUP)
+        if tuning.swapButtons {
+            postSurfacePointer(x, y, F_MOVE | F_RDOWN | F_ABS)
+        } else if HardwareInput.shared.hardwareOwnsRelativeMotion {
             postSurfacePointer(x, y, F_MOVE | F_LDOWN | F_ABS)
         } else {
             SessionInput.touchDown(x, y)
@@ -822,7 +1066,10 @@ final class MetalBackedView: UIView {
     }
 
     private func postSurfaceTouchUp(_ x: Int32, _ y: Int32) {
-        if HardwareInput.shared.hardwareOwnsRelativeMotion {
+        defer { surfaceButtonUp = nil }
+        if surfaceButtonUp == F_RUP {
+            postSurfacePointer(x, y, F_RUP | F_ABS)
+        } else if HardwareInput.shared.hardwareOwnsRelativeMotion {
             postSurfacePointer(x, y, F_LUP | F_ABS)
         } else {
             SessionInput.touchUp(x, y)
@@ -844,8 +1091,23 @@ final class MetalBackedView: UIView {
     private var lookSwipe = CS2Swipe<ObjectIdentifier>()
     private var surfaceFingers = Set<ObjectIdentifier>()
 
+    @objc private func cancelSurfaceInput() {
+        pencilLastPoint = nil
+        resetLookGesture()
+    }
+
     func resetLookGesture() {
-        if tmDragTouch != nil || dragActive { SessionInput.pointer(0, 0, F_LUP, 0) }
+        flushTapUp(cancel: true)
+        dragPremoveToken &+= 1
+        dragPremoveDown = nil
+        dragPremoveLast = nil
+        directRelTouch = nil
+        relCarryX = 0; relCarryY = 0
+        if let up = surfaceButtonUp {
+            surfaceButtonUp = nil
+            SessionInput.pointer(0, 0, up, 0)
+        }
+        if dragActive { postPointer(F_LUP) }
         tmResetGesture()
         touchGeneration += 1
         dragActive = false
@@ -903,9 +1165,28 @@ final class MetalBackedView: UIView {
         if HardwareInput.shared.interceptTouches(touches, event, .began) { return }
         guard let touches = tmgFilter(touches, .began) else { return }
         if routeLook(touches, .began) { return }
+        if directRelTouch != nil {
+            let ignored = touches.map { ObjectIdentifier($0) }
+            surfaceFingers.subtract(ignored)
+            tmgSwallowed.formUnion(ignored)
+            return
+        }
         if touchPointerMode { touchModeBegan(touches); return }
         guard desktopMode else {
             guard let t = touches.first else { return }
+            flushTapUp()
+            if t.type == .direct, surfaceButtonUp == nil, dragPremoveDown == nil, directRelativeTouch() {
+                directRelTouch = t
+                directRelLast = t.location(in: self)
+                relCarryX = 0; relCarryY = 0
+                // A second finger that outlives the camera finger cannot
+                // become an absolute pointer or release its mouse button.
+                for other in touches where other !== t {
+                    surfaceFingers.remove(ObjectIdentifier(other))
+                    tmgSwallowed.insert(ObjectIdentifier(other))
+                }
+                return
+            }
             let (x, y) = mapTouch(t)
             flushDragPremove()
             let lead = Self.dragPremove()
@@ -929,6 +1210,7 @@ final class MetalBackedView: UIView {
         let now = Date().timeIntervalSinceReferenceDate
         let active = activeTouches(event)
         touchGeneration += 1
+        if dragActive { return }
         if active.count >= 2 {
             twoFingerActive = true
             twoFingerMoved = false
@@ -955,6 +1237,7 @@ final class MetalBackedView: UIView {
                   // ml643: in mouse-look the finger is the CAMERA, not a pointer.
                   // Holding still to line up a shot must not press the mouse.
                   !HardwareInput.shared.surfaceRelative else { return }
+            self.flushTapUp()
             self.dragActive = true
             self.dragTouch = t
             self.postPointer(self.F_LDOWN)
@@ -967,6 +1250,10 @@ final class MetalBackedView: UIView {
         if HardwareInput.shared.interceptTouches(touches, event, .moved) { return }
         guard let touches = tmgFilter(touches, .moved) else { return }
         if routeLook(touches, .moved) { return }
+        if let d = directRelTouch {
+            if touches.contains(d) { directRelativeMove(d) }
+            return
+        }
         if touchPointerMode { touchModeMoved(touches, event); return }
         guard desktopMode else {
             guard let t = touches.first else { return }
@@ -1025,18 +1312,11 @@ final class MetalBackedView: UIView {
          * by dragging RIGHT. That is the same sign as a mouse. Negate both terms
          * for content-drag (finger-follows-world) feel. */
         if HardwareInput.shared.surfaceRelative {
-            let sens = CGFloat(InputSettings.shared.sensRel)
-            relCarryX += dx * sens
-            relCarryY += dy * sens
-            let ix = Int32(max(-30000, min(30000, relCarryX)))
-            let iy = Int32(max(-30000, min(30000, relCarryY)))
-            relCarryX -= CGFloat(ix)
-            relCarryY -= CGFloat(iy)
-            if ix != 0 || iy != 0 { postSurfacePointer(ix, iy, F_MOVE) }
+            relativeMove(dx: dx, dy: dy)
             return
         }
 
-        let sens = CGFloat(InputSettings.shared.sensAbs)   // desktop px per view pt
+        let sens = CGFloat(InputSettings.shared.sensAbs * MouseTuning.current.speed)   // desktop px per view pt
         // The live desktop size: a program's display-mode change resizes it.
         var deskW: Int32 = 0, deskH: Int32 = 0
         winios_screen_size(&deskW, &deskH)
@@ -1051,6 +1331,14 @@ final class MetalBackedView: UIView {
         if HardwareInput.shared.interceptTouches(touches, event, .ended) { return }
         guard let touches = tmgFilter(touches, .ended) else { return }
         if routeLook(touches, .ended) { return }
+        if let d = directRelTouch {
+            if touches.contains(d) {
+                directRelativeMove(d)
+                directRelTouch = nil
+                relCarryX = 0; relCarryY = 0
+            }
+            return
+        }
         if touchPointerMode { touchModeEnded(touches, event); return }
         guard desktopMode else {
             guard let t = touches.first else { return }
@@ -1064,8 +1352,8 @@ final class MetalBackedView: UIView {
             if activeTouches(event).isEmpty {
                 if !twoFingerMoved && now - twoFingerStartTime < 0.40
                     && !HardwareInput.shared.surfaceRelative {   // ml643: see touchesBegan
-                    postPointer(F_RDOWN)
-                    postPointer(F_RUP)
+                    tapClick(pre: premoveAt(Int32(Self.cursor.x), Int32(Self.cursor.y)),
+                             down: { $0.postPointer($0.F_RDOWN) }, up: { $0.postPointer($0.F_RUP) })
                 }
                 twoFingerActive = false
             }
@@ -1088,8 +1376,8 @@ final class MetalBackedView: UIView {
         // weapon. Left/right click are on-screen buttons there instead.
         if !movedBeyondSlop && now - touchStartTime < 0.5 && !HardwareInput.shared.surfaceRelative {
             fputs("[trackpad] ended: click\n", stderr)
-            postPointer(F_LDOWN)
-            postPointer(F_LUP)
+            tapClick(pre: premoveAt(Int32(Self.cursor.x), Int32(Self.cursor.y)),
+                     down: { $0.postPointer($0.F_LDOWN) }, up: { $0.postPointer($0.F_LUP) })
         }
     }
 
@@ -1097,6 +1385,13 @@ final class MetalBackedView: UIView {
         if HardwareInput.shared.interceptTouches(touches, event, .cancelled) { return }
         guard let touches = tmgFilter(touches, .cancelled) else { return }
         if routeLook(touches, .cancelled) { return }
+        if let d = directRelTouch {
+            if touches.contains(d) {
+                directRelTouch = nil
+                relCarryX = 0; relCarryY = 0
+            }
+            return
+        }
         if touchPointerMode { touchModeCancelled(touches); return }
         guard desktopMode else {
             guard let t = touches.first else { return }
@@ -1115,6 +1410,16 @@ final class MetalBackedView: UIView {
         if dragActive { postPointer(F_LUP); dragActive = false }
         dragTouch = nil
         twoFingerActive = false
+    }
+}
+
+/// Apple Pencil Pro squeeze (see "Apple Pencil as a mouse" in MetalBackedView).
+extension MetalBackedView: UIPencilInteractionDelegate {
+    @available(iOS 17.5, *)
+    func pencilInteraction(_ interaction: UIPencilInteraction, didReceiveSqueeze squeeze: UIPencilInteraction.Squeeze) {
+        // One right click per squeeze, on release.
+        guard squeeze.phase == .ended else { return }
+        pencilSqueezed(at: squeeze.hoverPose?.location)
     }
 }
 
@@ -1647,6 +1952,7 @@ struct ContentView: View {
                                                             set: { if !$0 { library.restartNotice = nil } })) {
                 Button("Close Madeira") {
                     LogStore.shared.log("[session-once] closed by the user for a restart")
+                    GamepadInput.endSessionInput()
                     exit(0)
                 }
                 Button("Later", role: .cancel) { library.restartNotice = nil }
@@ -4438,6 +4744,14 @@ enum ControlAction: Codable, Equatable, Hashable {
         default:              return nil
         }
     }
+    var canLatch: Bool {
+        switch self {
+        case .key, .mouseLeft, .mouseRight, .mouseMiddle: return true
+        default: return false
+        }
+    }
+    var wheelDelta: UInt32 { self == .scrollUp ? 120 : UInt32(bitPattern: -120) }
+
     var isPad: Bool { if case .pad = self { return true }; return false }
     var padName: String? { if case .pad(let name) = self { return name }; return nil }
     var isPadStick: Bool { padName == "LS" || padName == "RS" }
@@ -4546,6 +4860,12 @@ struct TouchControl: Codable, Identifiable, Equatable {
     /// Optional, so layouts saved before it existed still decode.
     var padBinding: String?
     var gyroHold: Bool?
+    /// Latch: a tap holds the key or mouse button down, the next tap lets go
+    /// (sprint, crouch, aim). nil = off; old layouts decode.
+    var latch: Bool?
+    /// A second key or mouse button pressed and released together with `action`
+    /// (Shift+Click, Ctrl+Space). nil = none.
+    var extra: ControlAction?
     /// Locked in place: the editor selects it but will not move or resize it.
     var locked: Bool?
 }
@@ -4914,7 +5234,7 @@ struct TouchControlsOverlay: View {
     private func configureGamepad(landscape: Bool) {
         let ids = landscape && m.visible
             ? m.controls.filter { $0.action.padName.map(TouchPadAction.supported) ?? false }.map(\.id)
-                + (GestureZonesModel.enabled ? zones.zones.filter(\.feedsPad).map(\.id) : []) : []
+                + (GestureZonesModel.enabled ? Array(zones.padZoneIDs) : []) : []
         // Menus and the control editor keep the pad connected but take no input (#204);
         // a touch that misses the controls is no mouse only while they do (#150).
         let accepting = !m.editing && !library.blocksGameplayTouch
@@ -5116,6 +5436,12 @@ struct TouchControlButton: View {
     @State private var dragBase: CGPoint?
     @State private var stickDir: Int = -1
     @State private var padVector = CGSize.zero
+    @State private var heldActions: [ControlAction] = []
+    @State private var downAt: CFTimeInterval = 0
+    @State private var holdToken = 0
+    @State private var scrollToken = 0
+    @State private var latched = false
+    static var latchEnabled: Bool { MadeiraConfig.flag("MADEIRA_BUTTON_LATCH") }
 
     private var solid: Bool { TouchControlStyle.isSolid(style) }
     private var diameter: CGFloat { TouchControlsModel.diameter(control) }
@@ -5208,8 +5534,9 @@ struct TouchControlButton: View {
                 Text(L(control.action.label))
                     .font(.system(size: diameter * (control.action.label.count > 2 ? 0.22 : 0.34),
                                   weight: .medium))
-                    .foregroundStyle(.white.opacity(isDown ? 1.0 : 0.85))
+                    .foregroundStyle(.white.opacity(isDown || latched ? 1.0 : 0.85))
                     .frame(width: size.width, height: size.height)
+                    .overlay(Circle().stroke(.white.opacity(latched ? 0.9 : 0), lineWidth: 2.5))
                     .glassFace(GlassShape(circle: true, solid: solid))
             }
         }
@@ -5249,17 +5576,14 @@ struct TouchControlButton: View {
                 }
             }
         }
-        .onDisappear {
-            GyroTouchGate.shared.set(control.id, false)
-            if control.action.isPad { padVector = .zero; isDown = false }
-        }
-        .onChange(of: m.editing) { _, _ in GyroTouchGate.shared.set(control.id, false) }
-        .onChange(of: control.action) { _, _ in GyroTouchGate.shared.set(control.id, false) }
-        .onChange(of: m.editing) { _, _ in if control.action.isPad { padVector = .zero; isDown = false } }
-        .onChange(of: screen) { _, _ in if control.action.isPad { padVector = .zero; isDown = false } }
-        .onChange(of: control.action) { old, new in
-            if old.isPad || new.isPad { padVector = .zero; isDown = false }
-        }
+        .onDisappear { cancelPress() }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in cancelPress() }
+        .onReceive(NotificationCenter.default.publisher(for: GamepadInput.sessionEnding)) { _ in cancelPress() }
+        .onChange(of: m.editing) { _, _ in cancelPress() }
+        .onChange(of: screen) { _, _ in cancelPress() }
+        .onChange(of: control.action) { old, _ in cancelPress(previous: old) }
+        .onChange(of: control.extra) { _, _ in cancelPress() }
+        .onChange(of: control.latch) { _, _ in cancelPress() }
         .position(x: CGFloat(control.nx) * screen.width,
                   y: CGFloat(control.ny) * screen.height)
         .gesture(
@@ -5350,16 +5674,38 @@ struct TouchControlButton: View {
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
         }
         switch control.action {
-        case .key(let vk):
-            SessionInput.key(vk, down ? 1 : 0)
-        case .mouseLeft:
-            SessionInput.pointer(0, 0, down ? 0x0002 : 0x0004, 0)   // LEFTDOWN / LEFTUP
-        case .mouseRight:
-            SessionInput.pointer(0, 0, down ? 0x0008 : 0x0010, 0)   // RIGHTDOWN / RIGHTUP
-        case .mouseMiddle:
-            SessionInput.pointer(0, 0, down ? 0x0020 : 0x0040, 0)
         case .scrollUp, .scrollDown:
-            if down { SessionInput.pointer(0, 0, 0x0800, control.action == .scrollUp ? 120 : UInt32(bitPattern: -120)) }
+            scrollToken &+= 1
+            if down {
+                send(control.action, down: true)      // one notch a tap
+                scrollRepeat(scrollToken, after: 0.4)
+            }
+        case .key, .mouseLeft, .mouseRight, .mouseMiddle:
+            if down {
+                let options = Self.latchEnabled
+                let toggle = options && control.latch == true
+                let turnOff = toggle && latched
+                releaseHeldNow()
+                if turnOff { return }
+                latched = toggle
+                downAt = CACurrentMediaTime()
+                // Snapshot both actions. Modifiers precede the primary button
+                // and are released last, even after a live remap.
+                var actions = [control.action]
+                if options, let extra = control.extra, extra.canLatch, extra != control.action {
+                    actions.insert(extra, at: 0)
+                }
+                heldActions = actions
+                for action in actions { send(action, down: true) }
+                return
+            }
+            guard !latched, !heldActions.isEmpty else { return }
+            let left = Self.minimumHold - (CACurrentMediaTime() - downAt)
+            guard left > 0 else { releaseHeldNow(); return }
+            let token = holdToken
+            DispatchQueue.main.asyncAfter(deadline: .now() + left) {
+                if holdToken == token { releaseHeldNow() }
+            }
         case .keyboardToggle:
             if down { MetalBackedView.toggleKeyboard() }
         case .none, .joystickWASD, .joystickArrows:
@@ -5367,6 +5713,61 @@ struct TouchControlButton: View {
         case .pad:
             break     // TouchPadSurface owns pad presses and cancellation.
         }
+    }
+
+    private func send(_ action: ControlAction, down: Bool) {
+        switch action {
+        case .key(let vk):
+            SessionInput.key(vk, down ? 1 : 0)
+        case .mouseLeft:
+            SessionInput.pointer(0, 0, MouseTuning.current.swapped(down ? 0x0002 : 0x0004), 0)   // LEFTDOWN / LEFTUP
+        case .mouseRight:
+            SessionInput.pointer(0, 0, MouseTuning.current.swapped(down ? 0x0008 : 0x0010), 0)   // RIGHTDOWN / RIGHTUP
+        case .mouseMiddle:
+            SessionInput.pointer(0, 0, down ? 0x0020 : 0x0040, 0)   // MIDDLEDOWN / MIDDLEUP
+        case .scrollUp, .scrollDown:
+            if down { SessionInput.pointer(0, 0, 0x0800, action.wheelDelta) }   // one WHEEL notch
+        default:
+            break
+        }
+    }
+
+    /// While a scroll button stays down, another notch every 0.1 s after `delay`.
+    private func scrollRepeat(_ token: Int, after delay: Double) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            guard scrollToken == token else { return }
+            send(control.action, down: true)
+            scrollRepeat(token, after: 0.1)
+        }
+    }
+
+    private func releaseHeldNow() {
+        holdToken &+= 1
+        latched = false
+        for action in heldActions.reversed() { send(action, down: false) }
+        heldActions = []
+    }
+
+    private func cancelPress(previous: ControlAction? = nil) {
+        scrollToken &+= 1
+        releaseHeldNow()
+        if let keys = (previous ?? control.action).stickKeys { applyStick(-1, keys) }
+        GyroTouchGate.shared.set(control.id, false)
+        padVector = .zero
+        isDown = false
+    }
+
+    /// The shortest press a touch key or mouse button sends:
+    /// `env.MADEIRA_TOUCH_KEY_MIN_HOLD_MS` in milliseconds (0 to 500; a game's
+    /// own config can set it), 60 ms by default, about two frames at 30 fps.
+    /// 0: a release is sent the moment the finger lifts, as before. Returned in
+    /// seconds. The per-game override also works without a Wine environment.
+    static var minimumHold: Double {
+        let raw = MouseTuning.gameValue("env.MADEIRA_TOUCH_KEY_MIN_HOLD_MS")
+            ?? getenv("MADEIRA_TOUCH_KEY_MIN_HOLD_MS").map { String(cString: $0) }
+            ?? MadeiraConfig.get("env.MADEIRA_TOUCH_KEY_MIN_HOLD_MS")
+        let ms = raw.flatMap { Int($0.trimmingCharacters(in: .whitespaces)) } ?? 60
+        return Double(min(max(ms, 0), 500)) / 1000
     }
 }
 
@@ -5512,8 +5913,37 @@ struct MappingPanel: View {
            ("N.", .key(0x6E)), ("N/", .key(0x6F))]
     }
 
+    private var secondaryActions: [(String, ControlAction)] {
+        [("Shift", .key(0x10)), ("Ctrl", .key(0x11)), ("Alt", .key(0x12)),
+         ("Space", .key(0x20)), ("L click", .mouseLeft), ("R click", .mouseRight)]
+    }
+
+    private var latchOptions: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle("Latch (tap on, tap off)", isOn: Binding(get: { control.latch == true }, set: { on in
+                if let i = m.index(of: control.id) { m.controls[i].latch = on ? true : nil }
+            }))
+            HStack {
+                Text("Also press")
+                Spacer()
+                Menu {
+                    Button("None") { if let i = m.index(of: control.id) { m.controls[i].extra = nil } }
+                    ForEach(secondaryActions, id: \.0) { item in
+                        Button(L(item.0)) {
+                            if let i = m.index(of: control.id) { m.controls[i].extra = item.1 }
+                        }.disabled(item.1 == control.action)
+                    }
+                } label: {
+                    let name = secondaryActions.first { $0.1 == control.extra }?.0
+                    Text(L(name ?? control.extra?.label ?? "None")).fontWeight(.semibold)
+                }
+            }
+        }.font(.subheadline)
+    }
+
     private var keyboardTab: some View {
         VStack(alignment: .leading, spacing: 12) {
+            if TouchControlButton.latchEnabled && control.action.canLatch { latchOptions }
             if GamepadInput.keyboardMouseAvailable, !control.action.isPad, control.action != .none, control.action != .keyboardToggle {
                 bindingSection
             }

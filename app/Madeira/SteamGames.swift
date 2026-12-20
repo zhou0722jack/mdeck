@@ -1424,6 +1424,7 @@ struct SteamCloudQuitRow: View {
             try? await Task.sleep(nanoseconds: 1_200_000_000)   // long enough to read the result
             guard !Task.isCancelled, steam.cloudQuit == .done(count), steam.signedIn,
                   SteamOwnedLibrary.cloudQuitEnabled else { return }
+            GamepadInput.endSessionInput()
             exit(0)
         }
     }

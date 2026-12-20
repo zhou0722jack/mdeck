@@ -135,6 +135,25 @@ require(ControlAction.joystickWASD.stickKeys == [0x57, 0x44, 0x53, 0x41]
 
 // --- Encode / decode round trip.
 var store = ControlPresetStore()
+var optionalActions = TouchControl()
+optionalActions.action = .mouseLeft
+optionalActions.latch = true
+optionalActions.extra = .key(0x10)
+var mouseZone = GestureZone()
+mouseZone.mouseStick = true
+mouseZone.mouseInvertX = true
+mouseZone.mouseStickSpeed = 2
+mouseZone.thresholdAt = 0.75
+require(!mouseZone.feedsPad(thresholdEnabled: true), "mouse stick replaces the default pad stick")
+mouseZone.thresholdAction = .pad("RT")
+require(mouseZone.feedsPad(thresholdEnabled: true) && !mouseZone.feedsPad(thresholdEnabled: false), "threshold alone can own a pad")
+let mouseLayout = ControlPreset(id: "test", name: "test", controls: [optionalActions], zones: [mouseZone])
+let decodedMouse = try! JSONDecoder().decode(ControlPreset.self, from: JSONEncoder().encode(mouseLayout))
+require(mouseLayout == decodedMouse, "mouse stick, threshold, latch and chord survive sharing")
+let oldButtonData = try! JSONEncoder().encode(TouchControl())
+let oldButton = try! JSONDecoder().decode(TouchControl.self, from: oldButtonData)
+require(oldButton.latch == nil && oldButton.extra == nil, "old button layouts remain momentary")
+
 var custom = TouchControl()
 custom.nx = 0.2; custom.ny = 0.7; custom.scale = 1.4; custom.action = .key(0x20)
 var stick = TouchControl(); stick.action = .pad("LS")

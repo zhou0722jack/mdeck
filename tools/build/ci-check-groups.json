@@ -41,7 +41,9 @@
     "check-dock-contract.py",
     "check-optional-runtimes.py",
     "check-vcredist.py",
-    "check-wine-mono.py"
+    "check-wine-mono.py",
+    "check-jit-method.py",
+    "check-touch-input-216.py"
   ],
   "runtime": [
     "check-address-space-scan.py",

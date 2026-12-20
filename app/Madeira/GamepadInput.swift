@@ -10,6 +10,15 @@ import SwiftUI
 /// C snapshot lock; no Swift objects cross into Wine.
 final class GamepadInput: @unchecked Sendable {
     static let shared = GamepadInput()
+
+    // Run from the main-thread finish/close paths while the session still
+    // owns the input routes. The notification also cancels delayed touches.
+    static let sessionEnding = Notification.Name("MadeiraSessionInputEnding")
+    static func endSessionInput() {
+        NotificationCenter.default.post(name: sessionEnding, object: nil)
+        if MadeiraConfig.flag("MADEIRA_PAD_OUTPUT_END") { madeira_pad_output_session_end() }
+    }
+
     @MainActor static let enabled: Bool = {
         let value = MadeiraConfig.get("env.MADEIRA_XINPUT")
             ?? ProcessInfo.processInfo.environment["MADEIRA_XINPUT"]

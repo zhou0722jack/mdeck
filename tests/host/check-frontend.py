@@ -405,6 +405,17 @@ expect(decodedOld?.x87Precision == .automatic, "a saved reducedX87 = false is Au
 expect(decodedOld != nil && decodedOld?.controllerMode == nil && decodedOld?.controllerBinds == nil && decodedOld?.padMouseVertical == nil
        && decodedOld?.launchMode == nil, "an entry without controller or ml1163 keys decodes")
 
+expect(decodedOld?.hasMouseSettings == false, "older profiles inherit the global mouse settings")
+var mouseProfile = game
+mouseProfile.mouseSpeed = 1.5; mouseProfile.stickMouseSpeed = 0.75
+mouseProfile.mouseInvertY = true; mouseProfile.mouseSwapButtons = true
+mouseProfile.config = "env.MADEIRA_MOUSE_SPEED = 2"
+let mouseConfig = mouseProfile.gameConfigText ?? ""
+expect(mouseConfig.contains("env.MADEIRA_MOUSE_SPEED = 1.5") && mouseConfig.hasSuffix("env.MADEIRA_MOUSE_SPEED = 2")
+       && mouseConfig.contains("env.MADEIRA_STICK_MOUSE_SPEED = 0.75")
+       && mouseConfig.contains("env.MADEIRA_MOUSE_INVERT_Y = 1")
+       && mouseConfig.contains("env.MADEIRA_MOUSE_SWAP_BUTTONS = 1"), "explicit config follows mouse settings")
+
 // Validation.
 expect((try? game.validate()) != nil, "a normal profile validates")
 var bad = game; bad.arguments = "\"unbalanced"
@@ -710,7 +721,9 @@ check('__attribute__((weak)) int madeira_dxmt_has_40_cap(void) {\n    return 0;'
       and 'madeira_dxmt_has_40_cap() != 0 && panelMaxFPS >= 120' in fps
       and 'ProMotionIntent.has40Cap || mode == 4' in lib, 'the 40 FPS cap is offered only with DXMT support and a 120 Hz panel')
 check('LibraryView(play: launchLibraryEntry' in content, 'ContentView shows the library when it is the chosen interface')
-component_gate = block(content, 'private func launchLibraryEntry(')
+wrapper = block(content, 'private func launchLibraryEntry(_ entry: LibraryEntry)')
+check('launchLibraryEntry(entry, checkedSteam: nil)' in wrapper, 'a new library Play runs its Steam preflight')
+component_gate = block(content, 'private func launchLibraryEntry(_ entry: LibraryEntry, checkedSteam:')
 check('SteamClient.owns(entry)' in component_gate and 'steamPreparation.request' in component_gate,
       'interactive Steam starts prepare components before the shared launch checks')
 launch_entry = block(content, 'private func launchPreparedLibraryEntry(')
