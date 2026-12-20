@@ -19,8 +19,11 @@ rust=$( { printf '%s\n' "$key" "$rustc"; flags '^(RUSTFLAGS|CARGO_ENCODED_RUSTFL
 graphics=$( { printf '%s\n' "$key"; flags '^(DXMT_METAL_STD|MADEIRA_ONLY|MADEIRA_MSC_ROOT)$'; } | fingerprint)
 # The shared IPA cache is universal-only. Never emit the private input path.
 ipa_cacheable=true
-if [[ -n "${MADEIRA_OBELISK_PAYLOAD:-}" ]]; then ipa_cacheable=false; fi
-ipa=$( { printf '%s\n' "$key" "$rust" "$graphics" "cacheable=$ipa_cacheable"; flags '^(CONFIGURATION|MADEIRA_MOLTENVK)$'; } | fingerprint)
+linux_payload=0
+graphics_payload=0
+if [[ -n "${MADEIRA_OBELISK_PAYLOAD:-}" ]]; then linux_payload=1; ipa_cacheable=false; fi
+if [[ -n "${MADEIRA_GRAPHICS_216_IPA:-}" ]]; then graphics_payload=1; ipa_cacheable=false; fi
+ipa=$( { printf '%s\n' "$key" "$rust" "$graphics" "linux=$linux_payload" "graphics216=$graphics_payload"; flags '^(CONFIGURATION|MADEIRA_MOLTENVK)$'; } | fingerprint)
 if [[ -n "${MADEIRA_PLANNED_SDK:-}" && "$key" != "$MADEIRA_PLANNED_SDK" ]]; then
   printf '%s\n' "$xcode" "iOS SDK: $sdk ($sdk_build)" "macOS SDK: $macos_sdk ($macos_sdk_build)" "$compiler" >&2
   echo "ERROR: this runner's build inputs differ from the planned IPA key" >&2

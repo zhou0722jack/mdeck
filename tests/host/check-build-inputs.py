@@ -65,7 +65,8 @@ with tempfile.TemporaryDirectory(prefix='madeira-build-inputs-') as folder:
     rust_flags = ('RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'RUSTUP_TOOLCHAIN')
     graphics_flags = ('DXMT_METAL_STD', 'MADEIRA_ONLY', 'MADEIRA_MSC_ROOT')
     app_flags = ('CONFIGURATION', 'MADEIRA_MOLTENVK')
-    for key in (*native_flags, *rust_flags, *graphics_flags, *app_flags, 'MADEIRA_PLANNED_SDK', 'MADEIRA_PLANNED_IPA', 'MADEIRA_OBELISK_PAYLOAD'):
+    for key in (*native_flags, *rust_flags, *graphics_flags, *app_flags, 'MADEIRA_PLANNED_SDK', 'MADEIRA_PLANNED_IPA',
+                'MADEIRA_OBELISK_PAYLOAD', 'MADEIRA_GRAPHICS_216_IPA'):
         env.pop(key, None)
     def fingerprint(extra=None):
         output.unlink(missing_ok=True)
@@ -80,6 +81,13 @@ with tempfile.TemporaryDirectory(prefix='madeira-build-inputs-') as folder:
     assert first['ipa_cacheable'] == 'true' and optional['ipa_cacheable'] == 'false'
     assert optional == fingerprint({'MADEIRA_OBELISK_PAYLOAD': '/different-local-input'})
     assert '/synthetic-input' not in str(optional)
+    local_graphics = fingerprint({'MADEIRA_GRAPHICS_216_IPA': '/private/reference.ipa'})
+    both = fingerprint({'MADEIRA_GRAPHICS_216_IPA': '/private/reference.ipa', 'MADEIRA_OBELISK_PAYLOAD': '/private/core'})
+    assert len({f['ipa'] for f in (first, optional, local_graphics, both)}) == 4
+    assert first == fingerprint({'MADEIRA_GRAPHICS_216_IPA': ''})
+    for variant in (local_graphics, both):
+        assert variant['ipa_cacheable'] == 'false' and '/private/' not in str(variant)
+        assert all(variant[k] == first[k] for k in ('key', 'rust', 'graphics'))
     for planned, path in [(first, '/synthetic-input'), (optional, '')]:
         run = subprocess.run(['bash', '-euo', 'pipefail', '-c', script], cwd=root, capture_output=True,
                              env=dict(env, MADEIRA_PLANNED_IPA=planned['ipa'], MADEIRA_OBELISK_PAYLOAD=path))

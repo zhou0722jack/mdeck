@@ -1591,7 +1591,7 @@
       "key": "env.MADEIRA_D3D12_DEV_LEAK_ON_HANG",
       "title": "",
       "category": "Direct3D 12",
-      "note": "1/unset: keep (leak) a device whose worker did not stop; 0: free it anyway, as before",
+      "note": "Report D3D12 workers still draining after 10 seconds. Set 0 to disable this warning. The device stays alive until both workers finish.",
       "kind": "text",
       "default": "",
       "sources": [

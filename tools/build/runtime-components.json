@@ -102,6 +102,8 @@
       "arm64ec-windows/winemetal.dll",
       "arm64ec-windows/d3d12.dll",
       "aarch64-windows/ntdll.dll",
+      "aarch64-windows/d3d9.dll",
+      "aarch64-windows/winemetal.dll",
       "aarch64-windows/wow64.dll",
       "aarch64-windows/wow64win.dll",
       "aarch64-windows/xtajit.dll",

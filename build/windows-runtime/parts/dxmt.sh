@@ -34,14 +34,12 @@ for arch in arm64ec aarch64; do
     fi
     SDKROOT="$(xcrun --sdk macosx --show-sdk-path)" meson compile -C "$B" -j "${JOBS:-8}"
     DEST="$R/app/Madeira/$arch-windows"
-    for m in d3d11/d3d11.dll dxgi/dxgi.dll d3d10/d3d10core.dll winemetal/winemetal.dll; do
+    for m in d3d9/d3d9.dll d3d11/d3d11.dll dxgi/dxgi.dll d3d10/d3d10core.dll winemetal/winemetal.dll; do
         [ "$arch:$m" != aarch64:d3d10/d3d10core.dll ] || continue
         "$TC/$arch-w64-mingw32-strip" --strip-debug -o "$DEST/$(basename "$m")" "$B/src/$m"
     done
     if [ "$arch" = arm64ec ]; then
-        for pair in 'd3d9/d3d9.dll:d3d9.dll' 'nvapi/nvapi64.dll:nvapi64.dll'; do
-            "$TC/$arch-w64-mingw32-strip" --strip-debug -o "$DEST/${pair#*:}" "$B/src/${pair%:*}"
-        done
+        "$TC/$arch-w64-mingw32-strip" --strip-debug -o "$DEST/nvapi64.dll" "$B/src/nvapi/nvapi64.dll"
     fi
 done
 # Retain the actual import library used by madeira_d3d12's -lwinemetal.
