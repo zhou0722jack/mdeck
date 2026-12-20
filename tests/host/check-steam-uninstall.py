@@ -33,7 +33,7 @@ assert 'steam.uninstall(game) {' in catalog and 'ProgressView("Deleting game…"
 settings = (APP / 'SteamGames.swift').read_text()
 assert 'steam.uninstall(installed, onRemoved: uninstalled)' in settings
 content = (APP / 'ContentView.swift').read_text()
-for header in ('private func launchLibraryEntry(', 'private func startLibraryEntry('):
+for header in ('private func launchLibraryEntry(_ entry: LibraryEntry, checkedSteam:', 'private func startLibraryEntry('):
     assert 'guard SteamOwnedLibrary.shared.deleting.isEmpty' in block(content, header)
 
 stubs = r'''

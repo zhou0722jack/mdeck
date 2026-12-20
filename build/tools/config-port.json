@@ -733,18 +733,6 @@
       ],
       "choices": []
     },
-    "env.MADEIRA_PAD_OUTPUT_END": {
-      "key": "env.MADEIRA_PAD_OUTPUT_END",
-      "title": "",
-      "category": "App & front end",
-      "note": "ml2108: a crashed game leaves the pad rumbling",
-      "kind": "bool",
-      "default": "1",
-      "sources": [
-        "app/Madeira/Library.swift"
-      ],
-      "choices": []
-    },
     "env.MADEIRA_PAD_POP_KEEP": {
       "key": "env.MADEIRA_PAD_POP_KEEP",
       "title": "",
@@ -3173,6 +3161,24 @@
       "sources": [
         "app/Madeira/StikJITHelper.swift"
       ]
+    },
+    "env.MADEIRA_PAD_OUTPUT_END": {
+      "key": "env.MADEIRA_PAD_OUTPUT_END",
+      "title": "Stop controller effects at session end",
+      "category": "App & front end",
+      "note": "Clear vibration and adaptive trigger effects when a game closes, including after a failed launch.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/GamepadInput.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_XINPUT": {
+      "note": "Forward connected controllers to games through XInput.",
+      "title": "Physical controllers (XInput)",
+      "kind": "bool",
+      "default": "1"
     }
   }
 }

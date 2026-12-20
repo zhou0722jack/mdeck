@@ -88752,6 +88752,39 @@
           }
         }
       }
+    },
+    "Stop controller effects at session end": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "游戏退出时停止手柄反馈"
+          }
+        }
+      }
+    },
+    "Clear vibration and adaptive trigger effects when a game closes, including after a failed launch.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "游戏结束或启动失败时停止手柄振动并复位自适应扳机。"
+          }
+        }
+      }
+    },
+    "Forward connected controllers to games through XInput.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通过 XInput 将已连接的手柄输入传递给游戏。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"
