@@ -159,10 +159,37 @@ enum PrivacyScrub {
         text.split(separator: "\n", omittingEmptySubsequences: false).map { line(String($0)) }.joined(separator: "\n")
     }
 
+    // An exported diagnostic archive can contain older builds' unfiltered log
+    // headers and native command lines. Drop those records as a unit: splitting
+    // on spaces or quotes can leave the rest of a password or a signed URL.
+    struct ArchiveFilter {
+        private var inPrivateBlock = false
+        private static let sensitive = try! NSRegularExpression(
+            pattern: #"(?i)password|passwd|auth(?:orization|code|entication|[_-]|\b)|bearer\s|cookie|token|api[_-]?key|x-madeira-key|secret|ticket|session[_-]?(?:id|key)|access[_-]?key|exchange[_-]?code|signature|sign[_-]?in[=:]|pairing|mobiledevice|private[ _-]?key|x-[a-z0-9-]{1,32}-key|steamlogin|steamguard|refresh[_-]?key|(?:^|\W)(?:key|pin|otp|passcode|login|credentials?|account|user(?:name)?|argv|args|arguments|cmdline|command[ _-]?line|env(?:ironment)?|clipboard|pasteboard)["']?\s*(?:=|:|\s)|://|madeira\.cfg:|its config:|\[debug-log\]|[a-z0-9+/_=-]{64,}"#)
+        mutating func clean(_ raw: String) -> String {
+            if raw.contains("-----BEGIN ") { inPrivateBlock = true }
+            if inPrivateBlock {
+                if raw.contains("-----END ") { inPrivateBlock = false }
+                return "<redacted>"
+            }
+            if raw.utf8.count > 16_384 ||
+                Self.sensitive.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)) != nil {
+                return "<redacted>"
+            }
+            return PrivacyScrub.line(raw)
+        }
+    }
+
+    static func archiveText(_ text: String) -> String {
+        var filter = ArchiveFilter()
+        return text.components(separatedBy: "\n").map { filter.clean($0) }.joined(separator: "\n")
+    }
+
     /// Writes a scrubbed copy of `source` to `target`, line by line (a log can be tens of MB).
     /// `fromByte` skips the start of the file: the copy then begins at the next whole line.
     @discardableResult
-    static func copy(from source: URL, to target: URL, fromByte: UInt64 = 0, slim: Bool = false, observe: ((String) -> Void)? = nil) throws -> Int {
+    static func copy(from source: URL, to target: URL, fromByte: UInt64 = 0, slim: Bool = false,
+                     archive: Bool = false, observe: ((String) -> Void)? = nil) throws -> Int {
         let fm = FileManager.default
         guard source != target, fm.isReadableFile(atPath: source.path) else { throw CocoaError(.fileReadUnknown) }
         try? fm.removeItem(at: target)
@@ -174,19 +201,21 @@ enum PrivacyScrub {
         var buffer = Data()
         var changed = 0
         let compressor = slim ? LogSlim() : nil
-        func append(_ clean: String) {
+        var filter = ArchiveFilter()
+        func append(_ clean: String) throws {
             buffer.append(contentsOf: clean.utf8)
             buffer.append(0x0A)
-            if buffer.count >= 1 << 20 { out.write(buffer); buffer.removeAll(keepingCapacity: true) }
+            if buffer.count >= 1 << 20 { try out.write(contentsOf: buffer); buffer.removeAll(keepingCapacity: true) }
         }
-        LogLines.forEach(in: source, fromByte: fromByte) { raw in
-            let clean = line(raw)
+        try LogLines.read(in: source, fromByte: fromByte) { raw in
+            let clean = archive ? filter.clean(raw) : line(raw)
             observe?(clean)
             if clean != raw { changed += 1 }
-            for row in compressor?.take(clean) ?? [clean] { append(row) }
+            for row in compressor?.take(clean) ?? [clean] { try append(row) }
+            return true
         }
-        for row in compressor?.finish() ?? [] { append(row) }
-        if !buffer.isEmpty { out.write(buffer) }
+        for row in compressor?.finish() ?? [] { try append(row) }
+        if !buffer.isEmpty { try out.write(contentsOf: buffer) }
         return changed
     }
 }
@@ -210,16 +239,26 @@ enum LogLines {
 
     /// Calls `body` for each line until it returns false.
     static func scan(in url: URL, fromByte: UInt64 = 0, _ body: (String) -> Bool) {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return }
+        try? read(in: url, fromByte: fromByte, body)
+    }
+
+    // Snapshot the end first, so even a busy game can finish exporting its log.
+    // Errors propagate to archive writers rather than yielding a partial ZIP.
+    static func read(in url: URL, fromByte: UInt64, _ body: (String) throws -> Bool) throws {
+        let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
-        var skipPartial = false
-        if fromByte > 0 {
-            if (try? handle.seek(toOffset: fromByte)) == nil { return }
-            skipPartial = true
-        }
+        let end = try handle.seekToEnd()
+        guard end >= fromByte else { throw CocoaError(.fileReadCorruptFile) }
+        try handle.seek(toOffset: fromByte)
+        var remaining = end - fromByte
+        var skipPartial = fromByte > 0
         var carry = Data()
         var droppingLongLine = false
-        while let chunk = try? handle.read(upToCount: 1 << 20), !chunk.isEmpty {
+        while remaining > 0 {
+            guard let chunk = try handle.read(upToCount: Int(min(remaining, 1 << 20))), !chunk.isEmpty else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            remaining -= UInt64(chunk.count)
             carry.append(chunk)
             var start = carry.startIndex
             while let nl = carry[start...].firstIndex(of: 0x0A) {
@@ -228,7 +267,7 @@ enum LogLines {
                 } else if !droppingLongLine {
                     var line = String(decoding: carry[start..<nl], as: UTF8.self)
                     if line.hasSuffix("\r") { line.removeLast() }
-                    if !body(line) { return }
+                    guard try body(line) else { return }
                 }
                 droppingLongLine = false
                 start = carry.index(after: nl)
@@ -236,6 +275,6 @@ enum LogLines {
             carry = Data(carry[start...])
             if carry.count > 1 << 20 { carry.removeAll(keepingCapacity: true); droppingLongLine = true; skipPartial = false }
         }
-        if !skipPartial, !droppingLongLine, !carry.isEmpty { _ = body(String(decoding: carry, as: UTF8.self)) }
+        if !skipPartial, !droppingLongLine, !carry.isEmpty { _ = try body(String(decoding: carry, as: UTF8.self)) }
     }
 }

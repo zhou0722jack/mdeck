@@ -83,6 +83,7 @@ struct MadeiraApp: App {
         AppEntryJIT.shared.requestAtAppEntry()
         // Pool setup is queued on the next main turn, after this baseline.
         StikJITHelper.logBigMappings("app start")
+        LogTrail.install()
         // Opt-in iPhone pointer experiments (PhonePointer.m): before any scene exists.
         madeira_phone_pointer_setup()
         winios_hotspot_prepare()

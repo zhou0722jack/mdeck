@@ -973,6 +973,7 @@ extension ObeliskLinuxSession {
             guard self.running else { return }
             Self.removeGameArguments()
             LogStore.shared.log("[obelisk-linux] the game did not exit 20 s after the stop request: exiting Madeira")
+            LogTrail.userClosing()
             GamepadInput.endSessionInput()
             exit(0)
         }

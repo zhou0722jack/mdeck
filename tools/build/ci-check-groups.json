@@ -43,7 +43,8 @@
     "check-vcredist.py",
     "check-wine-mono.py",
     "check-jit-method.py",
-    "check-touch-input-216.py"
+    "check-touch-input-216.py",
+    "check-216-diagnostics.py"
   ],
   "runtime": [
     "check-address-space-scan.py",

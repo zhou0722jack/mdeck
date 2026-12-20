@@ -88,11 +88,12 @@ final class LogStore: ObservableObject {
             try? FileManager.default.removeItem(at: prevLogURL)
             try? FileManager.default.moveItem(at: logFileURL, to: prevLogURL)
         }
+        let recovering = LogTrail.recover(previous: prevLogURL)
         try? LogRuns.initialHeader().write(to: logFileURL, atomically: true, encoding: .utf8)   // madeira-log-summary: the block at the top
         // A session that never returned to the library (a crash, Force close) wrote
         // no madeira-summary.txt; summarize it now. A launch without a session
         // leaves the last summary in place (LogSummary.write).
-        if FileManager.default.fileExists(atPath: prevLogURL.path) {
+        if !recovering, FileManager.default.fileExists(atPath: prevLogURL.path) {
             LogSummary.writeLater(from: prevLogURL, source: "madeira-log.prev.txt (the previous run)")
         }
         // Madeira swiped away from the app switcher ends without returning to the
@@ -403,6 +404,7 @@ final class LogStore: ObservableObject {
                 let handle = try FileHandle(forWritingTo: logFileURL)
                 defer { try? handle.close() }
                 try handle.truncate(atOffset: 0)
+                LogTrail.logCleared()
                 stateLock.lock()
                 pending.removeAll()
                 pendingIndex.removeAll()

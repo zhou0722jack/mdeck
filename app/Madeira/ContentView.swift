@@ -1952,6 +1952,7 @@ struct ContentView: View {
                                                             set: { if !$0 { library.restartNotice = nil } })) {
                 Button("Close Madeira") {
                     LogStore.shared.log("[session-once] closed by the user for a restart")
+                    LogTrail.userClosing()
                     GamepadInput.endSessionInput()
                     exit(0)
                 }
