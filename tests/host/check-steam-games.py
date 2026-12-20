@@ -113,15 +113,15 @@ require('await library.refreshSteamMetadata(game, title: item.name)' in cell and
 steam_meta = library[library.index('    func refreshSteamMetadata('):]
 steam_meta = steam_meta[:steam_meta.index('\n    }\n')]
 require(steam_meta.index('SteamInstallFiles.buildID(') <
-        steam_meta.index('let install = "\\(folder)#\\(record.build ?? 0)#\\(picked ?? "")#\\(known ? 1 : 0)"') <
+        steam_meta.index('let install = "\\(folder)#\\(record.build ?? 0)#\\(picked ?? "")#\\(known ? 1 : 0)#\\(branch ?? "")"') <
         steam_meta.index('stored.steamMetadataInstall == install') < steam_meta.index('launchOptions(appID: game.id)'),
-        "the format is read again only for another install folder, build or picked program, once Steam's launch "
+        "the format is read again only for another install folder, build, installed branch or picked program, once Steam's launch "
         "configuration is cached, or a day later while no program is known")
 require('\\(steam.game(item.id)?.launches != nil)' in cell,
         "the card reads again when Steam's launch configuration arrives")
 require('stored?.steamProgramSource == "choice" ? stored?.steamProgram : nil' in steam_meta and
         'let options = kept == nil ? await SteamOwnedLibrary.shared.launchOptions(appID: game.id) : nil' in steam_meta and
-        'SteamDirectStart.program(picked: kept, options: options, installFolder: root)' in steam_meta and
+        'SteamDirectStart.program(picked: kept, options: options, installFolder: root, branch: branch)' in steam_meta and
         'LibraryModel.inspect(root.appendingPathComponent(path))' in steam_meta and
         'LibraryMetadataScanner.shared.scan(program.url, drive: drive, countBytes: false)' in steam_meta,
         'the program is the one "The game" starts; bits from its PE header, the API as for any library game')
@@ -449,7 +449,30 @@ func record(_ appID: Int, _ name: String, _ folder: String, flags: Int) -> Strin
         }
         try write(drive.appendingPathComponent("Program Files (x86)/Steam/steamapps/common/escape.exe"), "x")
         try fm.createSymbolicLink(at: install.appendingPathComponent("loop"), withDestinationURL: install)
+        let fallback = SteamLaunchOption.parse([
+            "0": ["executable": "beta/game.exe", "type": "default", "config": ["betakey": "beta"]],
+            "2": ["executable": "server/srv.exe", "type": "server"],
+            "9": ["executable": "launch.bat", "type": "default"],
+        ])
+        require(D.dockFallbackIndex(fallback) == 9 && D.dockFallbackIndex(Array(fallback.prefix(2))) == nil,
+                "Dock can ask Steam for a batch file by key without selecting beta or server entries")
         let options = directInfo.launches
+        setenv("MADEIRA_STEAM_BRANCH_LAUNCH", "0", 1)
+        require(D.choose(options, installFolder: install, branch: "public-beta")?.launchIndex == 3, "public launch by default")
+        setenv("MADEIRA_STEAM_BRANCH_LAUNCH", "1", 1)
+        var beta = options
+        beta[4].betaKey = "old, Public-Beta"
+        require(D.choose(beta, installFolder: install, branch: " PUBLIC-BETA ")?.launchIndex == 4 &&
+                D.choose(beta, installFolder: install, branch: "beta")?.launchIndex == 3 &&
+                D.program(picked: "bin32/game.exe", options: beta, installFolder: install, branch: "public-beta") == "bin32/game.exe",
+                "only an exact installed branch token takes priority, while manual picks win")
+        unsetenv("MADEIRA_STEAM_BRANCH_LAUNCH")
+        let library = drive.appendingPathComponent("Check/steamapps")
+        try write(library.appendingPathComponent("appmanifest_4242.acf"), #""AppState" { "appid" "4242" "SizeOnDisk" "4000000000" }"#)
+        require(SteamInstallFiles.installCheck(appID: 4242, installDir: "Missing", steamApps: library) ==
+                .short(.init(recorded: 4000000000, found: 0)), "a large missing game warns before launch")
+        require(SteamInstallFiles.installCheck(appID: 4243, installDir: "Missing", steamApps: library) == .fine,
+                "no record means no false shortfall warning")
         let sparse = SteamLaunchOption.parse([
             "1": ["executable": "tools/launcher.exe", "type": "default"],
             "7": ["executable": "tools/launcher.exe", "config": ["ownsdlc": "17"]],

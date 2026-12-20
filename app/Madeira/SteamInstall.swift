@@ -314,10 +314,13 @@ enum SteamInstallFiles {
                 }
                 guard let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
                       values.isRegularFile == true, let size = values.fileSize else { continue }
+                if Int64(size) >= recorded - found { return .fine }
                 found += Int64(size)
             }
         }
-        guard found < recorded * 7 / 10, recorded - found >= 1 << 30 else { return .fine }
+        // SizeOnDisk comes from the manifest. Avoid overflowing on a damaged record.
+        let threshold = (recorded / 10) * 7 + (recorded % 10) * 7 / 10
+        guard found < threshold, recorded - found >= 1 << 30 else { return .fine }
         return .short(InstallShortfall(recorded: recorded, found: found))
     }
 
