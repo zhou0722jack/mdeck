@@ -77,12 +77,33 @@ if [[ "${MADEIRA_VERIFY_ONLY:-0}" == 1 && -z "${MADEIRA_OBELISK_PAYLOAD:-}" ]]; 
   exit 0
 fi
 
-# Preserve Madeira's requested JIT/debug entitlements in the IPA. SideStore will
-# replace this ad-hoc signature with the user's development signature while
-# retaining the supported entitlements.
-codesign --force --sign - \
-  --entitlements "$ROOT/app/Madeira/Madeira.entitlements" \
-  "$APP"
+# Xcode signing is disabled above. Seal the nested code from the inside out
+# before signing its container. A sideloader still supplies the device identity.
+stik="$APP/Frameworks/StikJIT.framework"
+jit="$APP/PlugIns/MadeiraJITHelper.appex"
+memory="$APP/PlugIns/MadeiraMemoryHost.appex"
+sign_adhoc() {
+  codesign --force --sign - --timestamp=none "$@"
+}
+signed_code=()
+# Debug builds may split the JIT helper into a launcher and two dylibs.
+for lib in "$jit"/*.dylib "$memory"/*.dylib; do
+  [[ -f "$lib" ]] || continue
+  sign_adhoc "$lib"
+  signed_code+=("$lib")
+done
+sign_adhoc "$stik"
+sign_adhoc "$jit"
+sign_adhoc --entitlements "$ROOT/app/MadeiraMemoryHost/MemoryHost.entitlements" "$memory"
+sign_adhoc --entitlements "$ROOT/app/Madeira/Madeira.entitlements" "$APP"
+
+# Verify the final nested signatures even on the build-only path. Never apply
+# the host's JIT or memory entitlements recursively to helpers or frameworks.
+signed_code+=("$stik" "$jit" "$memory" "$APP")
+for item in "${signed_code[@]}"; do
+  codesign --verify --strict "$item"
+  echo "Verified signature: ${item#"$DERIVED/Build/Products/$CONFIGURATION-iphoneos/"}"
+done
 
 if [[ "${MADEIRA_BUILD_ONLY:-0}" != 1 ]]; then
   bundle_required=(
