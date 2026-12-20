@@ -2781,7 +2781,55 @@ struct ContentView: View {
         return out
     }
 
+    @State private var installChecked: Set<Int> = []
+    @State private var steamPreflightRunning = false
+
+    /// Run the bounded size check once per game in this app run. A second Play
+    /// after a warning skips it. Workshop files can change between starts.
+    private func steamPreflight(_ game: DockGame, dock: Bool, resume: @escaping () -> Void) -> Bool {
+        guard !steamPreflightRunning else { return false }
+        let appID = game.id
+        let check = MadeiraConfig.flag("MADEIRA_INSTALL_CHECK") && !installChecked.contains(appID)
+        let workshop = appID == 550 && MadeiraConfig.flag("MADEIRA_L4D2_WORKSHOP_SYNC")
+        guard check || workshop else { return true }
+        let steamApps = MadeiraDock.drive.appendingPathComponent(game.library, isDirectory: true)
+        steamPreflightRunning = true
+        Task { @MainActor in
+            if check {
+                let answer = await Task.detached(priority: .userInitiated) {
+                    SteamInstallFiles.installCheck(appID: appID, installDir: game.installDir, steamApps: steamApps)
+                }.value
+                installChecked.insert(appID)
+                switch answer {
+                case .short(let gap):
+                    let gb = { (size: Int64) in String(format: "%.1f", Double(size) / 1_000_000_000) }
+                    let warning = LF("%@ may be missing files. Steam lists %@ GB installed, but the folder contains %@ GB. Verify the game files in Steam, or press Play again to start anyway.", game.name, gb(gap.recorded), gb(gap.found))
+                    logStore.log("[install-check] app=\(appID) recorded=\(gap.recorded) found=\(gap.found)")
+                    if dock { MadeiraDockModel.shared.status = warning }
+                    if !dock || library.enabled { library.error = warning }
+                    steamPreflightRunning = false
+                    return
+                case .notChecked(let why): logStore.log("[install-check] app=\(appID) skipped: \(why)")
+                case .fine: break
+                }
+            }
+            if workshop {
+                let result = await Task.detached(priority: .userInitiated) {
+                    L4D2Workshop.sync(steamApps: steamApps, gameFolder: steamApps.appendingPathComponent("common/" + game.installDir))
+                }.value
+                logStore.log("[l4d2-workshop-sync] copied=\(result.copied) present=\(result.present) failed=\(result.failed)")
+            }
+            steamPreflightRunning = false
+            resume()
+        }
+        return false
+    }
+
     private func launchLibraryEntry(_ entry: LibraryEntry) {
+        launchLibraryEntry(entry, checkedSteam: nil)
+    }
+
+    private func launchLibraryEntry(_ entry: LibraryEntry, checkedSteam: DockGame?) {
         guard !ObeliskLinuxSession.shared.requiresRestart else {
             library.restartNotice = "Restart Madeira before launching another engine."
             return
@@ -2790,6 +2838,12 @@ struct ContentView: View {
             library.error = L("Wait for the file operation to finish."); return
         }
         guard !steamPreparation.presented else { return }
+        guard !steamPreflightRunning else { return }
+        if let appID = entry.steamAppID, SteamOwnedLibrary.shared.downloads[appID] == nil,
+           let game = SteamGamesModel.shared.games.first(where: { $0.id == appID && $0.installed }),
+           game != checkedSteam {
+            guard steamPreflight(game, dock: false, resume: { launchLibraryEntry(entry, checkedSteam: game) }) else { return }
+        }
         if let appID = entry.steamAppID, !entry.startsSteamGameDirectly {
             guard MadeiraDock.validAppID(appID),
                   let game = SteamGamesModel.shared.games.first(where: { $0.id == appID }), game.installed else {
@@ -2972,9 +3026,20 @@ struct ContentView: View {
             LibraryEntry.setGOGSetup(GOGLibrary.shared.setupBatch(for: entry), for: entry.id)
             GOGGalaxy.shared.prepare(entry)
         }
+        // A manually added Dock steam.exe can also start through the library.
+        // Apply the bootstrap flag only to this launch, never to saved arguments.
+        let savedArguments = entry.arguments
+        var entry = entry
         do {
             try SteamClient.prepare(entry)
             if entry.desktop != true { _ = try LibraryModel.executable(entry.launchRelativePath) }
+            if ["program files (x86)/steam/steam.exe", "program files/steam/steam.exe"].contains(entry.launchRelativePath.lowercased()),
+               MadeiraConfig.flag("MADEIRA_STEAM_PIN_CLIENT"),
+               !entry.arguments.lowercased().split(whereSeparator: { $0.isWhitespace }).contains("-nobootstrapperupdate"),
+               let exe = LibraryEntry.hostURL(ofWindowsPath: entry.launchWindowsPath),
+               SteamRuntimeFiles.isPinnedClient(atPath: exe.deletingLastPathComponent().appendingPathComponent("steamclient64.dll").path) {
+                entry.arguments = "-nobootstrapperupdate " + savedArguments
+            }
             try entry.validate()
         }
         catch {
@@ -2992,6 +3057,7 @@ struct ContentView: View {
             library.error = L("The executable path or launch arguments are too long."); return
         }
         entry.configureLaunch()
+        entry.arguments = savedArguments
         // madeira-bcd: the game's own options (LibraryBCD.swift).
         BCDLaunch.applyLibrary(entry)
         exportBCDDesktopProfile(entry)
@@ -3874,7 +3940,7 @@ struct ContentView: View {
     /// show in the library, and the session gets the full-screen game view.
     /// `profile` is a Steam game's library entry (its Game details page): the
     /// session then takes that entry's display, performance and on-screen settings.
-    private func startDock(_ game: DockGame, compactPool: Bool, profile: LibraryEntry? = nil) {
+    private func startDock(_ game: DockGame, compactPool: Bool, profile: LibraryEntry? = nil, preflightComplete: Bool = false) {
         guard !ObeliskLinuxSession.shared.requiresRestart else { library.restartNotice = "Restart Madeira before using Wine iOS."; return }
         let inLibrary = library.enabled
         guard jitReadyForLaunch(inLibrary: inLibrary, entry: profile?.id,
@@ -3896,6 +3962,11 @@ struct ContentView: View {
             library.restartNotice = LibraryModel.restartMessage
             return
         }
+        if !preflightComplete {
+            guard steamPreflight(game, dock: true, resume: {
+                startDock(game, compactPool: compactPool, profile: profile, preflightComplete: true)
+            }) else { return }
+        }
         func fail(_ error: Error) {
             MadeiraDock.cleanup()
             SteamOwnedLibrary.shared.dockEnded()
@@ -3915,13 +3986,14 @@ struct ContentView: View {
         Task { @MainActor in
             // Resolve the original config.launch key before closing the native connection.
             // A filtered launch array can start at 1 (or have gaps); its offset is not the key.
-            // Without a choice (no configuration to be had, or no entry whose .exe is on disk:
-            // a launcher started through a .bat, say) it is key 0, which every Dock start
-            // used before; Dock stops at once if Steam names that entry missing.
             let options = await SteamOwnedLibrary.shared.launchOptions(appID: game.id, allowNetwork: true)
             let installFolder = MadeiraDock.drive.appendingPathComponent(game.library + "/common/" + game.installDir)
-            let steamEntry = options.flatMap { SteamDirectStart.choose($0, installFolder: installFolder) }
-            let chosen = steamEntry?.launchIndex
+            let branch = SteamInstallFiles.betaKey(appID: game.id, steamApps: MadeiraDock.drive.appendingPathComponent(game.library))
+            let steamEntry = options.flatMap { SteamDirectStart.choose($0, installFolder: installFolder, branch: branch) }
+            var chosen = steamEntry?.launchIndex
+            if chosen == nil, MadeiraConfig.flag("MADEIRA_DOCK_LAUNCH_FALLBACK"), let options {
+                chosen = SteamDirectStart.dockFallbackIndex(options)
+            }
             // madeira-bcd exe-window-mb: measure the game's own fixed-base exe now, so the
             // JIT pool is placed above it (StikJITHelper.allocatePool reads this once).
             if let need = StikJITHelper.fixedBaseWindowMB(in: installFolder) {
@@ -3950,7 +4022,9 @@ struct ContentView: View {
             // one Steam's launch entry names, or the kept launcher goes back. No session runs.
             let program = DockStartProgram.chosen(game.id)
             if let launcher = steamEntry?.program {
-                let outcome = DockStartProgram.apply(launcher: launcher, program: program, folder: installFolder)
+                let outcome = DockStartProgram.apply(launcher: launcher, program: program, folder: installFolder,
+                                                     dllLinks: MadeiraConfig.flag("MADEIRA_DOCK_START_DLL_LINKS"),
+                                                     unityData: MadeiraConfig.flag("MADEIRA_DOCK_START_UNITY_DATA"))
                 if case .failed(let why) = outcome {
                     logStore.log("[dock-start-program] app=\(game.id) launcher=\(launcher) program=\(program ?? "steam") failed: \(why)", level: .error)
                 } else if outcome != .unchanged || program != nil {
@@ -3961,10 +4035,10 @@ struct ContentView: View {
             }
             // The game's one-time installs (its Steam install script) run first, in the same
             // session. No session runs yet, so the registry files can be read and written.
-            // madeira-bcd: they run in a session of their own (DockInstallers.installsOnly), and
-            // a Reset takes out what they installed; the other games share those installs.
+            // A game with conflicting address-space reservations gets a separate install session.
             DockInstallers.prepare(game, drive: MadeiraDock.drive, prefix: MadeiraDock.prefix,
-                                   others: MadeiraDock.games(drive: MadeiraDock.drive))
+                                   others: MadeiraDock.games(drive: MadeiraDock.drive),
+                                   gameConfig: GameProfile(windowsPath: (profile ?? library.steamEntry(game)).settingsWindowsPath).text)
             if DockInstallers.installsOnly {
                 // No host runs in this session: nothing will take the sign-in transfer.
                 MadeiraDock.cleanup()
@@ -4129,6 +4203,16 @@ struct ContentView: View {
 
         logStore.log("Wine prefix: \(winePrefixPath)")
 
+        // The desktop and Start menu can also run steam.exe. Pin only the Dock
+        // folders with a matching client build. The interactive clients are separate.
+        if wineserver_is_running() == 0, wine_process_is_running() == 0 {
+            SteamRuntimeFiles.syncPinCfg(prefix: winePrefixPath,
+                                         enabled: MadeiraConfig.flag("MADEIRA_STEAM_PIN_CLIENT"),
+                                         log: { self.logStore.log($0) })
+            MadeiraDock.syncUpdateHold(drive: MadeiraDock.drive,
+                                       enabled: MadeiraConfig.flag("MADEIRA_STEAM_UPDATE_HOLD", fallback: false),
+                                       log: { self.logStore.log($0) })
+        }
         let result = wineserver_start(winePrefixPath)
         if result == 0 {
             logStore.log("Wineserver thread launched successfully", level: .success)

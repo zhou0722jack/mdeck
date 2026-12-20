@@ -547,7 +547,14 @@ struct LibraryEntry: Codable, Identifiable {
     /// else the entry's Launch arguments; an Epic game's sign-in arguments come first
     /// while its launch is being prepared.
     var programArguments: String {
-        let own = startsSteamGameDirectly ? (steamProgramArguments ?? "") : arguments
+        var own = startsSteamGameDirectly ? (steamProgramArguments ?? "") : arguments
+        // (steam-direct-user-args) "The game" ignored the Launch arguments field, so a program
+        // that needs its own arguments (tModLoader: dotnet.exe tModLoader.dll -nosteam) started
+        // with none. The field's text now follows Steam's. Off: env.MADEIRA_STEAM_DIRECT_USER_ARGS = 0.
+        if startsSteamGameDirectly, MadeiraConfig.flag("MADEIRA_STEAM_DIRECT_USER_ARGS") {
+            let mine = arguments.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !mine.isEmpty { own = own.isEmpty ? mine : own + " " + mine }
+        }
         guard epicAppName != nil, let transient = Self.transientArguments(for: id), !transient.isEmpty else { return own }
         return own.isEmpty ? transient : transient + " " + own
     }
@@ -1901,14 +1908,15 @@ final class LibraryModel: ObservableObject {
         let stored = steamMetadataWaiting[game.id] ?? entries.first { $0.steamAppID == game.id }
         let picked = stored?.steamProgramSource == "choice" ? stored?.steamProgram : nil
         let known = SteamOwnedLibrary.shared.game(game.id)?.launches != nil
-        let install = "\(folder)#\(record.build ?? 0)#\(picked ?? "")#\(known ? 1 : 0)"
+        let branch = MadeiraConfig.flag("MADEIRA_STEAM_BRANCH_LAUNCH", fallback: false) ? SteamGamesModel.shared.branches[game.id] : nil
+        let install = "\(folder)#\(record.build ?? 0)#\(picked ?? "")#\(known ? 1 : 0)#\(branch ?? "")"
         if let stored, stored.steamMetadataInstall == install, stored.metadataRevision == revision,
            stored.bits != 0 || Date().timeIntervalSince(stored.metadataChecked ?? .distantPast) < 86400 { return }
         // Steam's launch configuration is asked for only when no picked program is installed.
         let kept = await Task.detached(priority: .utility) { picked.flatMap { SteamDirectStart.onDisk($0, in: root, directory: false) } }.value
         let options = kept == nil ? await SteamOwnedLibrary.shared.launchOptions(appID: game.id) : nil
         let program = await Task.detached(priority: .utility) { () -> (url: URL, bits: Int, api: String?)? in
-            guard let path = SteamDirectStart.program(picked: kept, options: options, installFolder: root),
+            guard let path = SteamDirectStart.program(picked: kept, options: options, installFolder: root, branch: branch),
                   let inspected = try? LibraryModel.inspect(root.appendingPathComponent(path)) else { return nil }
             return (root.appendingPathComponent(path), inspected.bits, inspected.graphicsAPI)
         }.value

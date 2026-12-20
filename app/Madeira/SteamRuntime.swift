@@ -173,13 +173,19 @@ enum SteamRuntimeFiles {
     static let pinCfgText = "BootStrapperInhibitAll=Enable\nBootStrapperForceSelfUpdate=False\n"
     static func syncPinCfg(prefix: String, enabled: Bool, log: (String) -> Void) {
         let fm = FileManager.default
-        for dir in ["\(prefix)/drive_c/Program Files (x86)/Steam", "\(prefix)/drive_c/Program Files/Steam"] {
+        let drive = URL(fileURLWithPath: prefix).appendingPathComponent("drive_c").resolvingSymlinksInPath()
+        for relative in [relativeRoot, "Program Files/Steam"] {
+            let folder = drive.appendingPathComponent(relative)
+            guard folder.resolvingSymlinksInPath().path == folder.path else { continue }
+            let dir = folder.path
             let cfg = "\(dir)/steam.cfg"
-            let mine = (try? String(contentsOfFile: cfg, encoding: .utf8)) == pinCfgText
-            guard fm.fileExists(atPath: "\(dir)/steamclient64.dll") else { continue }
+            let attrs = try? fm.attributesOfItem(atPath: cfg)
+            guard attrs == nil || attrs?[.type] as? FileAttributeType == .typeRegular else { continue }
+            let mine = (attrs?[.size] as? NSNumber)?.intValue == pinCfgText.utf8.count
+                && (try? String(contentsOfFile: cfg, encoding: .utf8)) == pinCfgText
             if enabled && isPinnedClient(atPath: "\(dir)/steamclient64.dll") {
                 if !fm.fileExists(atPath: cfg) {
-                    do { try pinCfgText.write(toFile: cfg, atomically: true, encoding: .utf8)
+                    do { try Data(pinCfgText.utf8).write(to: URL(fileURLWithPath: cfg), options: .withoutOverwriting)
                          log("[steam-pin-cfg] wrote steam.cfg: the pinned Steam client is kept, whichever way steam.exe is started") }
                     catch { log("[steam-pin-cfg] could not write steam.cfg: \(error.localizedDescription)") }
                 }

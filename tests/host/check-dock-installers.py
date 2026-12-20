@@ -51,14 +51,14 @@ madsync = (root / 'build/madsync/madsync.c').read_text(encoding='utf-8')
 
 # ------------------------------------------------------------------ static rules
 lower = installers.lower()
-# One documented exception: .NET Framework setups (isDotNetFramework, env.MADEIRA_INSTALL_SKIP_DOTNET),
-# which do not finish under Wine's own .NET. Outside that function no name decides anything.
-named = re.sub(r'nonisolated static func isdotnetframework.*?\n    \}\n', '', lower, flags=re.S)
-require('func isdotnetframework' in lower and 'dotnetfx' not in named and
-        not any(n in lower for n in ('dxsetup', 'vcredist', 'vc_redist', 'dxwebsetup', 'physx', 'ndp4')),
-        'no redistributable names: nothing is decided by program name, except the .NET Framework setups')
-require('SteamSignIn.flag(name, default: true)' in installers, 'every installer switch defaults on and reads env.NAME')
+# Only the documented .NET Framework and DirectX classifiers use executable names.
+named = re.sub(r'nonisolated static func is(?:dotnetframework|directxredist).*?\n    \}\n', '', lower, flags=re.S)
+require('func isdotnetframework' in lower and 'func isdirectxredist' in lower and
+        not any(n in named for n in ('dotnetfx', 'dxsetup', 'vcredist', 'vc_redist', 'dxwebsetup', 'physx', 'ndp4')),
+        'only Wine-provided .NET and DirectX setups are classified by program name')
+require('SteamSignIn.flag(name, default: true)' in installers, 'installer switches read env.NAME')
 for switch in ('MADEIRA_DOCK_INSTALLERS', 'MADEIRA_INSTALL_DEFAULT_KEY', 'MADEIRA_DOCK_INSTALL_CHOICE',
+               'MADEIRA_INSTALL_ALL_LIBRARIES', 'MADEIRA_INSTALL_DRIVE_LINKS', 'MADEIRA_INSTALL_SKIP_DIRECTX',
                'MADEIRA_DOCK_INSTALL_SCM', 'MADEIRA_DOCK_INSTALL_SERVER_SYNC', 'MADEIRA_DOTNET_FUSION',
                'MADEIRA_INSTALL_SKIP_DOTNET', 'MADEIRA_DOCK_INSTALL_REGISTRY'):
     require(f'flag("{switch}")' in installers, f'switch {switch} is read')
@@ -107,6 +107,7 @@ enum MadeiraConfig {
     nonisolated(unsafe) static var values: [String: String] = [:]
     static func get(_ key: String) -> String? { values[key] }
     static var gameURL: URL? { nil }
+    static func gameValue(_ key: String) -> String? { nil }
     // DockGameSession.swift (compiled with the production installers for isMicrosoftKey)
     static func flag(_ name: String, fallback: Bool = true) -> Bool { getenv(name).map { String(cString: $0) != "0" } ?? fallback }
     static func parse(_ text: String) -> [String: String] { [:] }
@@ -117,7 +118,17 @@ struct LogEntry { enum Level { case info, success, error, debug } }
     var lines: [String] = []
     func log(_ message: String, level: LogEntry.Level = .info) { lines.append(message) }
 }
-enum MadeiraDock { static let executable = "C:\\windows\\system32\\dockhost.exe" }
+enum MadeiraDock {
+    static let executable = "C:\\windows\\system32\\dockhost.exe"
+    static func steamLibraries(drive: URL) -> [String] { [] }
+}
+enum ExternalDrives {
+    nonisolated(unsafe) static var mounted: URL?
+    static func externalRoot(for relative: String) throws -> (root: URL, identity: String?)? {
+        guard let mounted, relative == "External/Test" || relative.hasPrefix("External/Test/") else { return nil }
+        return (mounted, nil)
+    }
+}
 ''' + game_src
 
 checks = r'''
@@ -366,6 +377,35 @@ func pe(_ url: URL, machine: UInt16) throws {
         require(!DockInstallers.isDotNetFramework(setup("C:\\x\\windowsdesktop-runtime-8.0.11-win-x64.exe")) &&
                 !DockInstallers.isDotNetFramework(setup("C:\\x\\DXSETUP.exe", key: "Software\\Valve\\Steam\\Apps\\CommonRedist\\DirectX\\Jun2010")) &&
                 !DockInstallers.isDotNetFramework(tool), "  newer .NET, DirectX and other programs still run")
+        let directX = setup("C:\\redist\\DXSETUP.EXE")
+        require(DockInstallers.runnable(directX, drive: drive, has32Bit: true, hasMsiexec: true, skipDirectX: true) == "Wine's own DirectX is used" &&
+                DockInstallers.runnable(directX, drive: drive, has32Bit: true, hasMsiexec: true) == nil &&
+                DockInstallers.isDirectXRedist(setup("C:\\x\\setup.exe", key: "Software\\Valve\\Steam\\Apps\\CommonRedist\\DirectX\\Jun2010")) &&
+                !DockInstallers.isDirectXRedist(tool), "only the selected DirectX redist is suppressed")
+        let external = base.appendingPathComponent("USB")
+        let extraRoot = external.appendingPathComponent("steamapps/common/Steamworks Shared/_CommonRedist")
+        let sharedVDF = common.appendingPathComponent("Steamworks Shared/_CommonRedist/Shared/2015/installscript.vdf")
+        let sharedText = try String(contentsOf: sharedVDF, encoding: .utf8)
+        try write(extraRoot.appendingPathComponent("duplicate.vdf"), sharedText)
+        try write(extraRoot.appendingPathComponent("other.vdf"), sharedText.replacingOccurrences(of: "Shared Runtime", with: "Other Runtime"))
+        try pe(extraRoot.appendingPathComponent("Shared/2015/setup.exe"), machine: 0x8664)
+        try FileManager.default.createDirectory(at: drive.appendingPathComponent("External"), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: drive.appendingPathComponent("External/Test"), withDestinationURL: external)
+        let libraries = ["External/Test/steamapps", "External/Test/steamapps"]
+        func discovered() -> [SteamInstallProcess] {
+            DockInstallers.found(game, drive: drive, defaultKey: true, extraLibraries: libraries).processes
+        }
+        require(discovered().count == 5, "an unopened drive link is not trusted")
+        ExternalDrives.mounted = external
+        let cross = discovered()
+        require(cross.count == 6 && cross.last?.run.name == "other runtime" &&
+                DockInstallers.resolve(cross.last!.executable, drive: drive) != nil, "include each distinct dependency once from the mounted drive")
+        setenv("MADEIRA_INSTALL_DRIVE_LINKS", "0", 1)
+        require(discovered().count == 5, "drive links can be disabled")
+        unsetenv("MADEIRA_INSTALL_DRIVE_LINKS")
+        require(DockInstallers.found(game, drive: drive, otherLibraries: false, extraLibraries: libraries).processes.count == 5,
+                "other libraries can be disabled independently")
+        ExternalDrives.mounted = nil
         let (found, scripts) = DockInstallers.found(game, drive: drive, defaultKey: true)
         require(scripts == 2 && found.map(\.run.name) == ["runtime a", "tool", "package", "gone", "shared runtime"], "game and shared scripts (\(found.map(\.run.name)))")
         require(found[4].executable == "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Steamworks Shared\\_CommonRedist\\Shared\\2015\\setup.exe",
@@ -471,9 +511,17 @@ func pe(_ url: URL, machine: UInt16) throws {
         require(!DockInstallers.serverSync && ((try? String(contentsOf: drive.appendingPathComponent("madeira-dock-installers.cmd"), encoding: .utf8)) ?? "").contains("--start-services")
                 && !(DockInstallers.note ?? "").contains("standard synchronization"),
                 "no inproc-sync (fastsync, the default engine): the service step runs, no madsync note")
-        require((DockInstallers.note ?? "").contains("This start runs only them; afterwards restart Madeira and start the game again.")
-                && logged("this session runs only the one-time installs"),
-                "MADEIRA_DOCK_INSTALL_SEPARATE (on by default): a start that runs installers runs only them")
+        require(!DockInstallers.installsOnly, "ordinary installs continue to the game in the same session")
+        require(DockInstallers.separateSession(game: { $0 == "env.MADEIRA_RDR2_VA_HOLD" ? "1" : nil }) &&
+                DockInstallers.separateSession(game: { $0 == "env.MADEIRA_SC_PA_POOLS" ? "2" : nil }) &&
+                !DockInstallers.separateSession(game: { _ in "0" }, global: { _ in "1" }),
+                "only games with address-space holds default to separate sessions, per-game choice wins")
+        MadeiraConfig.values["env.MADEIRA_DOCK_INSTALL_SEPARATE"] = "1"
+        DockInstallers.setRunsNext(7000, true, prefix: prefix)
+        DockInstallers.prepare(game, drive: drive, prefix: prefix, has32Bit: true, hasMsiexec: false, fusionSource: nil)
+        require(DockInstallers.installsOnly && (DockInstallers.note ?? "").contains("This start runs only them; afterwards restart Madeira and start the game again.")
+                && logged("this session runs only the one-time installs"), "forcing a dedicated session retains the restart notice")
+        MadeiraConfig.values = [:]
         unsetenv("MADEIRA_DOCK_INSTALL_SERVER_SYNC")
         setenv("MADEIRA_DOCK_INSTALL_SCM", "0", 1)
         DockInstallers.setRunsNext(7000, true, prefix: prefix)

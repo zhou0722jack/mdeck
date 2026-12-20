@@ -45,10 +45,10 @@ project = (app.parent / 'Madeira.xcodeproj/project.pbxproj').read_text(encoding=
 # ------------------------------------------------------------------ source checks
 start = content[content.index('    private func startDock('):]
 start = start[:start.index('MadeiraDock.requestLaunch(')]
-check('let steamEntry = options.flatMap { SteamDirectStart.choose($0, installFolder: installFolder) }' in start and
-      'let chosen = steamEntry?.launchIndex' in start, "the Dock start keeps Steam's launch entry, not only its index")
+check('let steamEntry = options.flatMap { SteamDirectStart.choose($0, installFolder: installFolder, branch: branch) }' in start and
+      'var chosen = steamEntry?.launchIndex' in start, "the Dock start keeps Steam's launch entry, not only its index")
 check(start.index('guard StikJITHelper.ready, wine_process_is_running() == 0') <
-      start.index('DockStartProgram.apply(launcher: launcher, program: program, folder: installFolder)') <
+      start.index('DockStartProgram.apply(launcher: launcher, program: program, folder: installFolder,') <
       start.index('DockInstallers.prepare('),
       'the swap runs after the check that no session runs, before the session starts')
 check('let program = DockStartProgram.chosen(game.id)' in start, "the choice is read by the game's App ID")
@@ -94,6 +94,31 @@ say("missing", DockStartProgram.apply(launcher: launcher, program: "Nope.exe", f
 say("outside", DockStartProgram.apply(launcher: launcher, program: "../Other Game/game.exe", folder: folder))
 say("steam", DockStartProgram.apply(launcher: launcher, program: nil, folder: folder))
 say("after", DockStartProgram.apply(launcher: launcher, program: nil, folder: folder))
+
+func link(_ name: String) -> String? {
+    try? files.destinationOfSymbolicLink(atPath: folder.appendingPathComponent(name).path)
+}
+let data = "FalloutNVLauncher_Data"
+try files.createDirectory(at: folder.appendingPathComponent("bin/Other_Data"), withIntermediateDirectories: true)
+for name in ["bin/Other.DLL", "bin/Keep.dll", "bin/Replaced.dll", "Keep.dll"] {
+    try name.write(to: folder.appendingPathComponent(name), atomically: true, encoding: .utf8)
+}
+func swap(_ enabled: Bool) {
+    _ = DockStartProgram.apply(launcher: launcher, program: "bin/Other.exe", folder: folder, dllLinks: enabled, unityData: enabled)
+}
+swap(true)
+precondition(link(data) == "bin/Other_Data" && link("Other.DLL") == "bin/Other.DLL" && text("Keep.dll") == "Keep.dll")
+swap(false)
+precondition(link(data) == nil && link("Other.DLL") == nil)
+swap(true)
+try files.removeItem(at: folder.appendingPathComponent("Replaced.dll"))
+try files.createSymbolicLink(atPath: folder.appendingPathComponent("Replaced.dll").path, withDestinationPath: "Keep.dll")
+_ = DockStartProgram.apply(launcher: launcher, program: nil, folder: folder)
+precondition(link(data) == nil && link("Other.DLL") == nil && link("Replaced.dll") == "Keep.dll")
+try files.createSymbolicLink(atPath: folder.appendingPathComponent(data).path, withDestinationPath: "bin")
+swap(true)
+_ = DockStartProgram.apply(launcher: launcher, program: nil, folder: folder)
+precondition(link(data) == "bin" && text(launcher) == "launcher")
 
 let defaults = ConfigPreferences.standard
 DockStartProgram.setChosen(22380, "FalloutNV.exe", defaults: defaults)

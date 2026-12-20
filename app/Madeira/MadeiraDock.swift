@@ -359,22 +359,35 @@ enum MadeiraDock {
         return true
     }
 
-    static func syncUpdateHold(drive: URL, enabled: Bool, log: (String) -> Void) {
+    static func syncUpdateHold(drive: URL, enabled: Bool, documents: URL? = nil, log: (String) -> Void) {
         let fm = FileManager.default
-        guard let documents = fm.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
+        guard let documents = documents ?? fm.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
         let listURL = documents.appendingPathComponent(updateHoldListName)
         let before = Set((try? String(contentsOf: listURL, encoding: .utf8))?
             .split(separator: "\n").map(String.init).filter { !$0.isEmpty } ?? [])
         if !enabled && before.isEmpty { return }   // off and nothing to undo: no file is read
+        let libraries = Array(steamLibraries(drive: drive).prefix(32))
+        let external = ExternalDrives.steamLibraries
+        func record(_ library: String, _ name: String) -> URL? {
+            guard libraries.contains(library), name.hasPrefix("appmanifest_"), name.hasSuffix(".acf"),
+                  let id = Int(name.dropFirst("appmanifest_".count).dropLast(4)), validAppID(id) else { return nil }
+            let folder = drive.appendingPathComponent(library)
+            let url = folder.appendingPathComponent(name)
+            guard external.contains(library) || folder.resolvingSymlinksInPath().path.hasPrefix(drive.resolvingSymlinksInPath().path + "/"),
+                  let attrs = try? fm.attributesOfItem(atPath: url.path),
+                  attrs[.type] as? FileAttributeType == .typeRegular,
+                  let size = attrs[.size] as? NSNumber, size.intValue <= 1 << 20 else { return nil }
+            return url
+        }
         var held = before
         var changed = 0, left = 0
         if enabled {
-            for library in steamLibraries(drive: drive).prefix(32) {
+            for library in libraries {
                 let folder = drive.appendingPathComponent(library, isDirectory: true)
                 guard let names = try? fm.contentsOfDirectory(atPath: folder.path) else { continue }
                 for file in names.sorted().prefix(2000) where file.hasPrefix("appmanifest_") && file.hasSuffix(".acf") {
-                    let url = folder.appendingPathComponent(file)
-                    guard let data = try? Data(contentsOf: url), game(manifest: data, library: library) != nil,
+                    guard let url = record(library, file),
+                          let data = try? Data(contentsOf: url), game(manifest: data, library: library) != nil,
                           let at = updateHoldOffset(in: data, value: UInt8(ascii: "0")) else { left += 1; continue }
                     if updateHoldFlip(url.path, at: at, from: UInt8(ascii: "0"), to: UInt8(ascii: "1")) {
                         held.insert(library + "/" + file); changed += 1
@@ -384,9 +397,12 @@ enum MadeiraDock {
             log("[steam-update-hold] on: \(changed) install record(s) set to update only at launch, \(left) left as they are, \(held.count) held in all")
         } else {
             for relative in before.sorted() {
-                let url = drive.appendingPathComponent(relative)
-                // Not readable now (drive unplugged): stays listed for the next start.
-                guard let data = try? Data(contentsOf: url) else { left += 1; continue }
+                // Unavailable drives stay listed until they are mounted again. The
+                // saved list is never used to write outside known library records.
+                let path = relative as NSString
+                let library = path.deletingLastPathComponent
+                guard let url = record(library, path.lastPathComponent),
+                      let data = try? Data(contentsOf: url), game(manifest: data, library: library) != nil else { left += 1; continue }
                 if let at = updateHoldOffset(in: data, value: UInt8(ascii: "1")) {
                     guard updateHoldFlip(url.path, at: at, from: UInt8(ascii: "1"), to: UInt8(ascii: "0")) else { left += 1; continue }
                     changed += 1

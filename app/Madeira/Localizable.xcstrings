@@ -1,6 +1,28 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "Wine's own DirectX is used": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用 Wine 自带的 DirectX"
+          }
+        }
+      }
+    },
+    "%@ may be missing files. Steam lists %@ GB installed, but the folder contains %@ GB. Verify the game files in Steam, or press Play again to start anyway.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 可能缺少文件。Steam 记录的安装大小为 %@ GB，游戏文件夹中只有 %@ GB。请在 Steam 中验证游戏文件完整性，或再次点击「开始游戏」继续启动。"
+          }
+        }
+      }
+    },
     "\nClose Madeira and open it again to play the game.": {
       "extractionState": "manual",
       "localizations": {

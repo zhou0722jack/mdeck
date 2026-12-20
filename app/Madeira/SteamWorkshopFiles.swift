@@ -322,3 +322,62 @@ struct SteamWorkshopRecord: Equatable, Sendable {
         return name == "app" || name.isEmpty ? "\(item.id)_legacy.bin" : name
     }
 }
+
+/// Left 4 Dead 2 lists Workshop add-ons under its own install directory. Steam
+/// downloads them to steamapps/workshop instead. Copy only complete regular files.
+enum L4D2Workshop {
+    struct Report: Sendable {
+        var copied = 0, present = 0, failed = 0
+    }
+
+    static func sync(steamApps: URL, gameFolder: URL, files: FileManager = .default) -> Report {
+        var result = Report()
+        let content = steamApps.appendingPathComponent("workshop/content/550", isDirectory: true)
+        let root = steamApps.resolvingSymlinksInPath().standardizedFileURL.path + "/"
+        guard content.resolvingSymlinksInPath().path.hasPrefix(root),
+              gameFolder.resolvingSymlinksInPath().path.hasPrefix(root + "common/"),
+              let ids = try? files.contentsOfDirectory(atPath: content.path) else { return result }
+
+        func type(_ url: URL) -> FileAttributeType? {
+            (try? files.attributesOfItem(atPath: url.path))?[.type] as? FileAttributeType
+        }
+        func size(_ url: URL) -> Int64? {
+            ((try? files.attributesOfItem(atPath: url.path))?[.size] as? NSNumber)?.int64Value
+        }
+        // Do not create a missing installation or follow add-on directory symlinks.
+        guard type(gameFolder) == .typeDirectory else { return result }
+        var target = gameFolder
+        for component in ["left4dead2", "addons", "workshop"] {
+            target.appendPathComponent(component, isDirectory: true)
+            if type(target) == nil { try? files.createDirectory(at: target, withIntermediateDirectories: false) }
+            guard type(target) == .typeDirectory else { result.failed += 1; return result }
+        }
+        for id in ids where !id.isEmpty && id.allSatisfy({ $0.isASCII && $0.isNumber }) {
+            let folder = content.appendingPathComponent(id)
+            guard type(folder) == .typeDirectory,
+                  let names = try? files.contentsOfDirectory(atPath: folder.path) else { continue }
+            for (i, name) in names.filter({ $0.lowercased().hasSuffix(".vpk") }).sorted().enumerated() {
+                let source = folder.appendingPathComponent(name)
+                let dest = target.appendingPathComponent(i == 0 ? "\(id).vpk" : "\(id)_\(i).vpk")
+                guard type(source) == .typeRegular, let bytes = size(source), bytes > 0,
+                      type(dest) == nil || type(dest) == .typeRegular else { result.failed += 1; continue }
+                if size(dest) == bytes { result.present += 1; continue }
+                let tmp = target.appendingPathComponent(".\(UUID().uuidString).madeira-tmp")
+                do {
+                    try files.copyItem(at: source, to: tmp)
+                    // Keep the previous file until the new one can be published atomically.
+                    guard size(tmp) == bytes, rename(tmp.path, dest.path) == 0 else {
+                        try? files.removeItem(at: tmp)
+                        result.failed += 1
+                        continue
+                    }
+                    result.copied += 1
+                } catch {
+                    try? files.removeItem(at: tmp)
+                    result.failed += 1
+                }
+            }
+        }
+        return result
+    }
+}

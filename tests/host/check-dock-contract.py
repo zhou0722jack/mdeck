@@ -39,8 +39,8 @@ for name, text in [('MadeiraDock.swift', dock), ('MadeiraDockView.swift', view),
     literals = set(re.findall(r'"([^"\n]*?\.exe)\\?"', text)) | set(re.findall(r'\\"([^"\n]*?\.exe)\\"', text))
     names = {l.replace('/', '\\').split('\\')[-1].lower() for l in literals}
     # DockInstallers.swift checks the ".exe" suffix of install-script programs and whether the
-    # bundle has Windows Installer (msiexec.exe); it keys nothing on a program's name.
-    require(names <= {'dockhost.exe', 'explorer.exe', 'steam.exe', '.exe', 'msiexec.exe'}, f'{name}: no program-name list ({sorted(names)})')
+    # bundle has Windows Installer (msiexec.exe); the DirectX redist is skipped where Wine provides it.
+    require(names <= {'dockhost.exe', 'explorer.exe', 'steam.exe', '.exe', 'msiexec.exe'} | ({'dxsetup.exe'} if name == 'DockInstallers.swift' else set()), f'{name}: no program-name list ({sorted(names)})')
     for line in text.splitlines():
         if re.search(r'SteamLog\.(event|trace)|LogStore|print\(|NSLog', line):
             require(re.search(r'\\\((account|token|signIn|secret|data|url|name)\b', line) is None,
@@ -184,6 +184,21 @@ func jwt(_ claims: String) -> String {
         try write(apps.appendingPathComponent("appmanifest_11.acf"), "\"AppState\" { \"appid\" \"11\" \"installdir\" \"../escape\" }")
         try write(apps.appendingPathComponent("libraryfolders.vdf"),
                   "\"libraryfolders\" { \"0\" { \"path\" \"C:\\\\Program Files (x86)\\\\Steam\" } \"1\" { \"path\" \"C:\\\\Other\\\\Lib\" } \"2\" { \"path\" \"D:\\\\Games\" } }")
+        let docs = drive.deletingLastPathComponent()
+        let held = apps.appendingPathComponent("appmanifest_6789.acf")
+        let original = "\"AppState\"\n{\n\"appid\" \"6789\"\n\"installdir\" \"Test\"\n\"AutoUpdateBehavior\"\t\t\"0\"\n}\n"
+        try write(held, original)
+        let edited = original.replacingOccurrences(of: "\t\t\"0\"", with: "\t\t\"1\"")
+        let unrelated = apps.appendingPathComponent("appmanifest_6790.acf")
+        try write(unrelated, edited.replacingOccurrences(of: "6789", with: "6790"))
+        MadeiraDock.syncUpdateHold(drive: drive, enabled: true, documents: docs, log: { _ in })
+        require((try? Data(contentsOf: held)) == Data(edited.utf8), "only update behavior changes")
+        MadeiraDock.syncUpdateHold(drive: drive, enabled: false, documents: docs, log: { _ in })
+        require((try? Data(contentsOf: held)) == Data(original.utf8) &&
+                (try? Data(contentsOf: unrelated)) == Data(edited.replacingOccurrences(of: "6789", with: "6790").utf8),
+                "only the manifest changed by the app is restored")
+        try FileManager.default.removeItem(at: held)
+        try FileManager.default.removeItem(at: unrelated)
         let other = drive.appendingPathComponent("Other/Lib/steamapps")
         try write(other.appendingPathComponent("appmanifest_30.acf"), "\"AppState\" { \"appid\" \"30\" \"name\" \"Mid\" \"installdir\" \"M\" \"StateFlags\" \"4\" }")
         try write(other.appendingPathComponent("appmanifest_10.acf"), "\"AppState\" { \"appid\" \"10\" \"name\" \"dup\" \"installdir\" \"A\" \"StateFlags\" \"4\" }")

@@ -267,33 +267,41 @@ enum SteamDirectStart {
         return spelled.joined(separator: "/")
     }
 
-    /// The launch entry "The game" starts. Candidates are the Windows entries (no
-    /// platform list, or one naming Windows) outside beta branches and of a kind that is
-    /// the game itself; Steam's default comes first ("default", then no type or "none",
-    /// then the other options), each in Steam's order with a 64-bit entry before one
-    /// for any architecture before a 32-bit one. The first candidate whose program is a
-    /// Windows program (.exe) inside the install folder, and whose working folder (when
-    /// it names one) exists there, is taken.
-    static func choose(_ options: [SteamLaunchOption], installFolder root: URL) -> Choice? {
+    /// Windows game entries in Steam's order within each type and architecture.
+    /// Only an installed BetaKey can promote matching beta entries before public ones.
+    private static func ranked(_ options: [SteamLaunchOption], branch: String?) -> [SteamLaunchOption] {
+        let active = branch?.lowercased().trimmingCharacters(in: .whitespaces)
+        func onBranch(_ option: SteamLaunchOption) -> Bool {
+            guard let active, !active.isEmpty, active != "public" else { return false }
+            return option.betaKey.lowercased().split(separator: ",").contains { $0.trimmingCharacters(in: .whitespaces) == active }
+        }
         func rank(_ option: SteamLaunchOption) -> Int? {
             let type = option.type.lowercased()
-            guard option.betaKey.isEmpty, !otherKinds.contains(type),
+            let branchEntry = onBranch(option)
+            guard option.betaKey.isEmpty || branchEntry, !otherKinds.contains(type),
                   option.requiredDLC == nil || option.requiredDLC == "" || option.requiredDLC == "0",
                   option.oslist.isEmpty || option.oslist.lowercased().contains("windows") else { return nil }
-            let kind: Int
-            if type == "default" { kind = 0 } else if type.isEmpty || type == "none" { kind = 1 } else { kind = 2 }
-            let arch: Int
-            if option.osarch == "64" { arch = 0 } else if option.osarch.isEmpty { arch = 1 } else { arch = 2 }
-            return kind * 3 + arch
+            let kind = type == "default" ? 0 : (type.isEmpty || type == "none" ? 1 : 2)
+            let arch = option.osarch == "64" ? 0 : (option.osarch.isEmpty ? 1 : 2)
+            return (branchEntry ? 0 : 9) + kind * 3 + arch
         }
         var ranked: [(rank: Int, index: Int, option: SteamLaunchOption)] = []
         for (index, option) in options.enumerated() {
             if let value = rank(option) { ranked.append((rank: value, index: index, option: option)) }
         }
         ranked.sort { a, b in a.rank != b.rank ? a.rank < b.rank : a.index < b.index }
+        return ranked.map(\.option)
+    }
+
+    /// Steam can also start a batch file. Use the actual config.launch key, never a filtered array offset.
+    static func dockFallbackIndex(_ options: [SteamLaunchOption]) -> UInt32? {
+        ranked(options, branch: nil).compactMap(\.index).first
+    }
+
+    static func choose(_ options: [SteamLaunchOption], installFolder root: URL, branch: String? = nil) -> Choice? {
+        let active = MadeiraConfig.flag("MADEIRA_STEAM_BRANCH_LAUNCH", fallback: false) ? branch : nil
         let spaces = CharacterSet.whitespaces
-        for entry in ranked {
-            let option = entry.option
+        for option in ranked(options, branch: active) {
             guard let path = relativePath(option.executable), !path.isEmpty,
                   URL(fileURLWithPath: path).pathExtension.lowercased() == "exe",
                   let program = onDisk(path, in: root, directory: false) else { continue }
@@ -340,9 +348,9 @@ enum SteamDirectStart {
     /// API), found as "The game" finds it: the user's pick while it is installed, else
     /// Steam's launch configuration, else the install folder's only program; nil when
     /// none is known (the card then shows only the install size).
-    static func program(picked: String?, options: [SteamLaunchOption]?, installFolder root: URL) -> String? {
+    static func program(picked: String?, options: [SteamLaunchOption]?, installFolder root: URL, branch: String? = nil) -> String? {
         if let picked, !picked.isEmpty, let found = onDisk(picked, in: root, directory: false) { return found }
-        if let options, let choice = choose(options, installFolder: root) { return choice.program }
+        if let options, let choice = choose(options, installFolder: root, branch: branch) { return choice.program }
         let found = programs(in: root)
         return found.count == 1 ? found[0] : nil
     }
@@ -400,15 +408,16 @@ enum SteamDirectStart {
             let found = MadeiraDock.games(drive: drive)
             var builds: [Int: Int] = [:], languages: [Int: String] = [:], depots: [Int: Set<Int>] = [:]
             var dlc: [Int: [Int: Int64]] = [:], branches: [Int: String] = [:]
-            for game in found where SteamInstallPaths.isManaged(library: game.library) && game.installed {
+            for game in found where game.installed {
                 let steamApps = drive.appendingPathComponent(game.library, isDirectory: true)
+                branches[game.id] = SteamInstallFiles.betaKey(appID: game.id, steamApps: steamApps)
+                guard SteamInstallPaths.isManaged(library: game.library) else { continue }
                 if let build = SteamInstallFiles.buildID(appID: game.id, steamApps: steamApps) {
                     builds[game.id] = build
                 }
                 languages[game.id] = SteamInstallFiles.language(appID: game.id, steamApps: steamApps)
                 depots[game.id] = SteamInstallFiles.depots(appID: game.id, steamApps: steamApps)
                 dlc[game.id] = SteamInstallFiles.installedDLC(appID: game.id, steamApps: steamApps)
-                branches[game.id] = SteamInstallFiles.betaKey(appID: game.id, steamApps: steamApps)
             }
             let recorded = builds, recordedLanguages = languages, recordedDepots = depots, recordedDLC = dlc
             let recordedBranches = branches
@@ -854,7 +863,7 @@ struct SteamGameCell: View {
         // Read once per install folder, build and picked program, and again when Steam's
         // launch configuration arrives (LibraryModel.refreshSteamMetadata).
         .task(id: "\(status.showsFormat) \(item.installed?.windowsInstallPath ?? "") \(games.builds[item.id] ?? 0) " +
-                  "\(entry?.steamProgram ?? "") \(steam.game(item.id)?.launches != nil)", priority: .utility) {
+                  "\(games.branches[item.id] ?? "") \(entry?.steamProgram ?? "") \(steam.game(item.id)?.launches != nil)", priority: .utility) {
             if status.showsFormat, let game = item.installed { await library.refreshSteamMetadata(game, title: item.name) }
         }
     }
@@ -1764,7 +1773,7 @@ struct SteamEntrySection: View {
         .task(id: "\(String(describing: download?.state)) \(installed?.library ?? "")") {
             freeSpace = SteamOwnedLibrary.drive.appendingPathComponent(installed?.library ?? steam.library(for: appID)).freeSpace
         }
-        .task(id: "\(entry.steamStart ?? "client") \(installed?.installed == true) \(download == nil)") { await resolveProgram() }
+        .task(id: "\(entry.steamStart ?? "client") \(installed?.installed == true) \(download == nil) \(games.branches[appID] ?? "")") { await resolveProgram() }
         .task(id: "\(installed?.installed == true) \(download == nil) \(games.builds[appID] ?? 0)") { await loadDLC() }
         .confirmationDialog("Uninstall \(entry.title)? Its downloaded files are deleted from where it is installed. Saves stored elsewhere are kept.",
                             isPresented: $confirmUninstall, titleVisibility: .visible) {
@@ -1846,7 +1855,12 @@ struct SteamEntrySection: View {
         let options = await steam.launchOptions(appID: appID) ?? []
         resolving = false
         guard entry.startsSteamGameDirectly, entry.steamAppID == appID else { return }
-        let choice = await Task.detached(priority: .userInitiated) { SteamDirectStart.choose(options, installFolder: folder) }.value
+        let branch = games.branches[appID]
+        let choice = await Task.detached(priority: .userInitiated) {
+            SteamDirectStart.choose(options, installFolder: folder, branch: branch)
+        }.value
+        guard !Task.isCancelled, entry.startsSteamGameDirectly, entry.steamAppID == appID,
+              entry.steamProgramSource != "choice" || !found.contains(entry.steamProgram ?? "") else { return }
         if let choice {
             entry.steamProgram = choice.program
             entry.steamProgramArguments = choice.arguments.isEmpty ? nil : choice.arguments
