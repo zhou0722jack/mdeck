@@ -8,6 +8,11 @@ DIST="$ROOT/dist"
 CONFIGURATION="${CONFIGURATION:-Debug}"
 APP="$DERIVED/Build/Products/$CONFIGURATION-iphoneos/Madeira.app"
 
+if [[ -n "${MADEIRA_OBELISK_PAYLOAD:-}" && -n "${GITHUB_ACTIONS:-}" ]]; then
+  echo "ERROR: Private Obelisk resources are local only" >&2
+  exit 1
+fi
+
 required=(
   "$ROOT/FEX/build-ios/FEXCore/Source/libFEXCore.a"
   "$ROOT/FEX/build-ios/FEXCore/Source/libFEXCore_Base.a"
@@ -53,11 +58,11 @@ python3 "$ROOT/tools/build/vcruntime.py" "$APP/x86_64-vcruntime"
 python3 "$ROOT/tools/build/runtime-components.py" bundle "$APP"
 
 # CI can verify the linked product and embedded files without creating or signing an IPA.
-if [[ "${MADEIRA_VERIFY_ONLY:-0}" == 1 ]]; then
+# A local enhanced verification also exercises nested and outer signing below.
+if [[ "${MADEIRA_VERIFY_ONLY:-0}" == 1 && -z "${MADEIRA_OBELISK_PAYLOAD:-}" ]]; then
   test -s "$APP/Madeira"
   test -s "$APP/i386-windows/ntdll.dll"
   test -s "$APP/fonts-zh/NotoSansSC-Regular.otf"
-  test -z "${MADEIRA_OBELISK_PAYLOAD:-}"
   for item in Frameworks/ObeliskCore.framework Frameworks/DXMTNative.framework obelisk-guestfiles; do
     test ! -e "$APP/$item"
   done
@@ -110,7 +115,6 @@ fi
 for resource in Frameworks/ObeliskCore.framework Frameworks/DXMTNative.framework obelisk-guestfiles; do
   if [[ -n "${MADEIRA_OBELISK_PAYLOAD:-}" ]]; then
     [[ -d "$APP/$resource" ]] || { echo "ERROR: optional resource missing: $resource" >&2; exit 1; }
-    if [[ "$resource" == *.framework ]]; then codesign --verify --strict "$APP/$resource"; fi
   elif [[ -e "$APP/$resource" ]]; then
     echo "ERROR: stale optional resource: $resource" >&2
     exit 1
@@ -126,6 +130,14 @@ codesign -d --entitlements :- "$APP" 2>/dev/null | grep -q 'com.apple.security.c
   echo "ERROR: packaged app is missing the allow-jit entitlement" >&2
   exit 1
 }
+
+if [[ -n "${MADEIRA_OBELISK_PAYLOAD:-}" ]]; then
+  bash "$ROOT/tools/obelisk/sign-core.sh" verify "$APP"
+  if [[ "${MADEIRA_VERIFY_ONLY:-0}" == 1 ]]; then
+    echo "Verified local Wine Linux app and nested signatures (no IPA requested)"
+    exit 0
+  fi
+fi
 
 mkdir -p "$DIST/Payload"
 ditto "$APP" "$DIST/Payload/Madeira.app"

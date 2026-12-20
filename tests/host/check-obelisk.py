@@ -8,11 +8,13 @@ import os
 import re
 from pathlib import Path
 import subprocess
+import sys
 import tarfile
 import tempfile
 
 root = Path(__file__).resolve().parents[2]
 app = root / "app/Madeira"
+subprocess.run([sys.executable, Path(__file__).with_name("check-obelisk-payload.py")], check=True)
 pin = json.loads((root / "runtime/linux-runtime.json").read_text())
 with tempfile.TemporaryDirectory() as tmp:
     tmp = Path(tmp)
@@ -21,6 +23,11 @@ with tempfile.TemporaryDirectory() as tmp:
     # bridge and checks assignment to the exact @convention(c) aliases.
     native = root / "integration/ObeliskCore"
     loader = (app / "ObeliskLinux.swift").read_text()
+    game = loader[loader.index("func startGame("):]
+    preflight = loader[loader.index("static func missing(for game:"):loader.index("func startGame(")]
+    assert "if let gameUnavailable { return gameUnavailable }" in preflight
+    assert game.index("Self.missing(for: game)") < game.index("try Core()") < game.index("loaded.renderStart(")
+    assert "dlopen(path, RTLD_NOW | RTLD_LOCAL)" in loader
     block = loader[loader.index("    private typealias Done"):loader.index("    func start(mode:")]
     names = re.findall(r'symbol\("(md_obelisk_\w+)", (\w+)\.self\)', block)
     exports = {s.removeprefix("_") for s in (native / "exports.txt").read_text().split()}
@@ -54,8 +61,14 @@ with tempfile.TemporaryDirectory() as tmp:
                     info.type, info.linkname, info.size = tarfile.SYMTYPE, str(tmp), 0
                 tar.addfile(info, io.BytesIO(data))
     main = tmp / "main.swift"
-    main.write_text(r'''
+    mode = loader[loader.index("    enum Mode:"):loader.index("    static let shared =")]
+    main.write_text(mode + r'''
 import Foundation
+func verified(_ mode: Mode, frames: UInt64 = 0, status: Int32 = 0, markers: Bool = false) -> Bool {
+    mode.verified(exitCode: status, commandMarkers: markers, windows: 1, presentations: 1, rendered: frames)
+}
+assert(!verified(.game) && verified(.game, frames: 1) && !verified(.game, frames: 1, status: 1))
+assert(verified(.notepad) && !verified(.diagnostic) && verified(.diagnostic, markers: true))
 let support = URL(fileURLWithPath: CommandLine.arguments[1])
 let pin = try JSONDecoder().decode(LinuxRuntimeRelease.self, from: Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[2])))
 assert(pin == .pinned)
@@ -78,6 +91,15 @@ try store.activate(pin)
 try FileManager.default.moveItem(at: store.runtime, to: store.previous)
 let recovered = try store.recover()
 assert(recovered)
+let marker = store.runtime.appendingPathComponent("root.etat")
+let complete = try String(contentsOf: marker, encoding: .utf8)
+assert(complete == "complète \(pin.sha256) \(LinuxCompatibility.guestID) \(pin.version)\n")
+for token in [pin.sha256, LinuxCompatibility.guestID, pin.version] {
+    try complete.replacingOccurrences(of: token, with: "other").write(to: marker, atomically: true, encoding: .utf8)
+    let mismatch = try store.recover()
+    assert(!mismatch)
+}
+try complete.write(to: marker, atomically: true, encoding: .utf8)
 try unpack("good")
 let manifest = store.staging.appendingPathComponent("runtime.json")
 let before = try Data(contentsOf: manifest)
@@ -101,6 +123,11 @@ try FileManager.default.removeItem(at: store.staging.appendingPathComponent("win
 do { try store.activate(pin); fatalError("missing frontend") } catch {}
 let intact = try store.recover()
 assert(intact)
+let loader = store.runtime.appendingPathComponent("wine/bin/wine")
+try FileManager.default.removeItem(at: loader)
+try FileManager.default.createDirectory(at: loader, withIntermediateDirectories: false)
+let badLoader = try store.recover()
+assert(!badLoader)
 try FileManager.default.removeItem(at: store.runtime.appendingPathComponent("wine"))
 let partial = try store.recover()
 assert(!partial)
@@ -109,14 +136,19 @@ func available(_ major: Int, _ minor: Int, _ id: String, renderer: Bool = true) 
         os: OperatingSystemVersion(majorVersion: major, minorVersion: minor, patchVersion: 0)) == nil
 }
 let id = LinuxCompatibility.guestID
-assert(available(27,2,id) && !available(27,1,id) && !available(18,0,id))
+for major in 18...26 { assert(!available(major, 9, id)) }
+assert(!available(27,0,id) && !available(27,1,id))
+assert(available(27,2,id) && available(27,3,id) && available(28,0,id))
+let supported = OperatingSystemVersion(majorVersion: 27, minorVersion: 2, patchVersion: 0)
+assert(LinuxCompatibility.unavailable(core: false, guest: id, renderer: true, os: supported) != nil)
+assert(LinuxCompatibility.unavailable(core: true, guest: nil, renderer: true, os: supported) != nil)
 assert(!available(28,0,"other") && !available(28,0,id,renderer:false))
 print("PASS: Linux policy, pin, streaming tar, missing files, link containment, rollback and recovery")
 ''')
     subprocess.run(["swiftc", app / "LinuxRuntimeInstaller.swift", app / "LinuxRuntimeStore.swift",
                     main, "-o", tmp / "run"], check=True)
     subprocess.run([tmp / "run", tmp, root / "runtime/linux-runtime.json"], check=True)
-    tool = ["python3", root / "tools/obelisk/payload.py", "--root", tmp / "payload"]
+    tool = [sys.executable, root / "tools/obelisk/payload.py", "--root", tmp / "payload"]
     assert subprocess.run(tool + ["--ipa", tmp / "bad"], capture_output=True).returncode
     # No payload means a universal build must lose any outputs left by a previous build.
     bundle = tmp / "Test.app"

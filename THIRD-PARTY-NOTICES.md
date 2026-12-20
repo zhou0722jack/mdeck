@@ -79,7 +79,7 @@ The separately downloaded -25 release supplies the Wine tree used for games.
 The Zagrios repositories state "GNU General Public License v3.0". Where that means GPL-3.0-only, a build that
 bundles the engine is GPL-3.0-only as a whole. The Converter Exception that some Madeira parts carry does NOT
 cover the Wine Linux engine or Zagrios's work: those parts keep their own GPL-3.0 licence. The upstream notes describe a verbal agreement with the engine authors.
-That account does not establish distribution rights for the extracted 215 binaries.
+That account does not establish distribution rights for the extracted 215 or 216 binaries.
 
 ## Game settings directories
 

@@ -8,7 +8,20 @@ import UniformTypeIdentifiers
 
 /// Linux probes and library game sessions hosted in the native Madeira interface.
 final class ObeliskLinuxSession: ObservableObject {
-    enum Mode: String { case diagnostic, notepad, game }
+    enum Mode: String {
+        case diagnostic, notepad, game
+
+        func verified(exitCode: Int32, commandMarkers: @autoclosure () -> Bool,
+                      windows: UInt32, presentations: UInt32, rendered: UInt64) -> Bool {
+            guard exitCode == 0 else { return false }
+            switch self {
+            case .diagnostic: return commandMarkers()
+            case .notepad: return windows > 0 && presentations > 0
+            // A launcher can present a window without rendering any game frames.
+            case .game: return windows > 0 && presentations > 0 && rendered > 0
+            }
+        }
+    }
     static let shared = ObeliskLinuxSession()
     private static let guest = Bundle.main.url(forResource: "obelisk-guestfiles", withExtension: nil)
     private static func present(_ name: String) -> Bool {
@@ -319,7 +332,8 @@ final class ObeliskLinuxSession: ObservableObject {
         running = false
         timer?.invalidate(); timer = nil
         refreshOutput()
-        let passed = code == 0 && (mode == .diagnostic ? commandMarkersFound() : windowsCreated > 0 && presentations > 0)
+        let passed = mode.verified(exitCode: code, commandMarkers: commandMarkersFound(),
+                                   windows: windowsCreated, presentations: presentations, rendered: gameFrames)
         if mode == .game { showDesktop = false }
         if mode == .game {
             status = "\(gameTitle) (Wine Linux) ended with status \(code). Restart Madeira before another session."
