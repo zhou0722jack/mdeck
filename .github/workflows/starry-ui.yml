@@ -1,0 +1,39 @@
+name: Starry Night UI
+on:
+  push:
+    branches: [codex/starry-ui]
+    paths: ['StarryUI/**', '.github/workflows/starry-ui.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: xcode-27
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: StarryUI
+          persist-credentials: false
+      - name: Build standalone iOS interface
+        run: bash StarryUI/package.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Madeira-Starry-UI
+          path: dist/Madeira-Starry-UI.ipa
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+      - name: Capture interface when a simulator is installed
+        id: preview
+        continue-on-error: true
+        timeout-minutes: 5
+        run: bash StarryUI/preview.sh
+      - uses: actions/upload-artifact@v4
+        if: steps.preview.outputs.ready == 'yes'
+        with:
+          name: Starry-Preview
+          path: dist/*.png
+          overwrite: true
