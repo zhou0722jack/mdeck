@@ -912,14 +912,19 @@ enum DockInstallers {
         guard !parts.isEmpty, !parts.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." || $0.contains("/") }) else { return nil }
         var current = drive
         for part in parts {
-            let exact = current.appendingPathComponent(part)
-            if FileManager.default.fileExists(atPath: exact.path) { current = exact }
+            // On case-insensitive APFS fileExists also succeeds for a spelling
+            // never stored on disk. Preserve the real spelling for drive checks,
+            // install records, and paths passed back to a Windows process.
+            guard let names = try? FileManager.default.contentsOfDirectory(atPath: current.path) else { return nil }
+            let name: String
+            if names.contains(part) { name = part }
             else {
-                guard let names = try? FileManager.default.contentsOfDirectory(atPath: current.path),
-                      let match = names.first(where: { $0.caseInsensitiveCompare(part) == .orderedSame }) else { return nil }
-                current.appendPathComponent(match)
+                let matches = names.lazy.filter { $0.caseInsensitiveCompare(part) == .orderedSame }.prefix(2)
+                guard matches.count == 1, let only = matches.first else { return nil }
+                name = only
             }
-            guard inside(current, drive: drive) else { return nil }
+            current.appendPathComponent(name)
+            guard inside(current, drive: drive), FileManager.default.fileExists(atPath: current.path) else { return nil }
         }
         return current
     }

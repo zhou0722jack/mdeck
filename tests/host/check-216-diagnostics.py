@@ -210,7 +210,7 @@ print("PASS: rotated inode, preserved timing and bounds, child process filtering
         assert set(archive.namelist()) == {
             'madeira.cfg.txt', 'device.txt', 'game-config.txt', 'recommended.txt', 'game-history.txt',
             'run-ledger.txt', 'madeira-log.txt', 'madeira-log.prev.txt', 'madeira-last-game-log.txt',
-            'madeira-summary.txt', 'session-report.txt', 'errors.txt'}
+            'madeira-summary.txt', 'session-report.txt', 'errors.txt'}, archive.namelist()
         for name in archive.namelist():
             assert b'HIDDEN' not in archive.read(name), name
         assert b'visible failure' in archive.read('errors.txt')

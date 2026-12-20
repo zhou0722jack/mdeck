@@ -16,7 +16,10 @@ ended = lib[lib.index("    func finishLinuxSession("):lib.index("    private fun
 stage = ea[ea.index("        Self.clearEnvironment()", ea.index("    func prepareLaunch(")):ea.index("        startTimer()", ea.index("    func prepareLaunch("))]
 cleanup = ea[ea.index("    private func launchEnded()"):ea.index("    // MARK: Sessions", ea.index("    private func launchEnded()"))]
 clear = ea[ea.index("    nonisolated static func clearEnvironment()"):ea.index("    /// Everything an EA game needs")]
-assert linux.count("endSessionInput()") == 4 and linux.count("EALibrary.shared.reconcileSession()") == 3
+# The Linux routing teardown also calls the distinct shared gamepad reset.
+assert linux.count("GamepadInput.endSessionInput()") == 2
+assert linux.replace("GamepadInput.endSessionInput()", "").count("endSessionInput()") == 4
+assert linux.count("EALibrary.shared.reconcileSession()") == 3
 content = (app / "ContentView.swift").read_text()
 assert "defer { EALibrary.shared.reconcileSession() }" in content
 start = content[content.index("    private func startWineLinuxEntry("):]

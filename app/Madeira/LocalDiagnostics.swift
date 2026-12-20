@@ -128,9 +128,13 @@ enum DiagnosticArchive {
         var errors = CrashReportsCore.Scanner()
         // The file list is fixed. Never enumerate Documents, package raw files
         // or use an unfiltered source as a fallback after any failure.
-        for name in ["madeira-log.txt", "madeira-log.prev.txt", LogSummary.gameLogName, LogSummary.fileName] {
-            let url = docs.appendingPathComponent(name)
-            if url != source && !fm.fileExists(atPath: url.path) { continue }
+        // Keep the actual source URL. Reconstructing it from the parent can
+        // change URL base/relative semantics even for the same on-disk file.
+        let names = ["madeira-log.txt", "madeira-log.prev.txt", LogSummary.gameLogName, LogSummary.fileName]
+        for (index, name) in names.enumerated() {
+            let current = index == 0
+            let url = current ? source : docs.appendingPathComponent(name)
+            if !current && !fm.fileExists(atPath: url.path) { continue }
             let info = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
             guard info.isRegularFile == true, info.isSymbolicLink != true else {
                 throw CocoaError(.fileReadCorruptFile)
@@ -139,7 +143,7 @@ enum DiagnosticArchive {
             defer { try? fm.removeItem(at: copy) }
             try PrivacyScrub.copy(from: url, to: copy, archive: true) { errors.see($0) }
             try zip.add(name: name, data: Data(contentsOf: copy, options: .alwaysMapped))
-            if url == source {
+            if current {
                 let report = HelpReport.text(build: BuildStamp.text, device: LogRuns.device, log: HelpReport.read(copy),
                                              game: game, cfg: config, title: entry?.title)
                 try add("session-report.txt", report)

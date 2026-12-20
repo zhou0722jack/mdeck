@@ -63,7 +63,11 @@ for key in ["MADEIRA_LINUX_DEFAULT", "MADEIRA_ROCKSTAR_PIPE_TIMEOUT"]:
 print("PASS: library and Dock handoff, Steam shared settings, Epic engine selection and translations")
 
 seed = re.search(r"env\.MADEIRA_UE_INI_SEED = (Subnautica2:[^\n]+)", source("GameRecommendations")).group(1)
-registry = source("DockInstallers").split("// MARK: - Planning, the batch and its results", 1)[0]
+installers = source("DockInstallers")
+registry = installers.split("// MARK: - Planning, the batch and its results", 1)[0]
+# Registry string entries expand %INSTALLDIR% through the same code as a Dock install.
+start = installers.index("    static func expand(", installers.index("enum DockInstallScripts {"))
+registry += "\nenum DockInstallScripts {\n" + installers[start:installers.index("\n    }", start) + 6] + "\n}\n"
 ini = source("GameIniFiles")
 ini = ini[ini.index("struct IniDocument:"):ini.index("enum GameIniFiles {")]
 fixture = r'''import Foundation
