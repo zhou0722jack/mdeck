@@ -277,6 +277,8 @@ final class LogStore: ObservableObject {
         if skipped > 0 { appendToFile(Self.repeatLine(skipped, previous), level: .info) }
     }
 
+    func drainSessionLog() { tail?.drain() }
+
     /// Called from tail-file callback (background queue) or C callback.
     private func handleRawLine(_ raw: String) {
         JITPoolMeter.note(raw)   // the overlay's JIT memory, also while the live log is hidden

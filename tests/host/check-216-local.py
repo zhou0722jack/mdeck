@@ -9,6 +9,7 @@ import tempfile
 
 root = Path(__file__).resolve().parents[2]
 app = root / 'app/Madeira'
+subprocess.run(['node', str(root / 'tests/host/check-jit-protocol.js')], check=True)
 core = (app / 'AutoTuneCore.swift').read_text()
 table = json.loads(core.split('static let logRulesJSON = ##"""')[1].split('"""##')[0])['rules']
 assert len(table) == len({r['id'] for r in table}) == 24
@@ -34,6 +35,19 @@ assert 'ios_wow_short_map_hold_take( want )' in host
 assert 'ios_short_map_hold_intact( base )' in host
 swift = (app / 'StikJITHelper.swift').read_text()
 assert 'pairA == nil || pairBelowWins' in swift
+assert 'windowGuard ? window : nil' in swift and 'for (base, size) in windowPlugs' in swift
+assert 'logBigMappings("app start")' in (app / 'MadeiraApp.swift').read_text()
+assert 'logBigMappings("before pool request", atRequest: true)' in swift
+assert 'logMappings("[pool-occupants]"' in swift and 'if enabled("MADEIRA_BIG_MAP")' in swift
+assert 'guard enabled("MADEIRA_MID_MAP")' in swift
+library = (app / 'Library.swift').read_text()
+finish = library[library.index('    private func finish() {'):]
+assert finish.index('drainSessionLog()') < finish.index('checkPoolFailure(') < finish.index('madeira_config_end()')
+assert 'madeira_respawn_guard_reset()' in library and 'RespawnGuard.finish(' in finish
+assert '!inherited && !readOnly && LocalAutoTune.applyJITPool(' in library
+assert 'library.closeForPoolRestart()' in (app / 'DeckStartup.swift').read_text()
+assert 'JITPoolAuto.takeRetry()' in (app / 'ContentView.swift').read_text()
+print('PASS: pool window guard, diagnostics, startup notices, Steam routing and session-end checks')
 assert 'gapMayHoldWindow: pairBelow' in swift
 assert swift.count('&& dropShortMapWowHold(') == 3
 assert 'if !contiguousOnly { takeShortMapWowHold() }' in swift
@@ -70,7 +84,7 @@ with tempfile.TemporaryDirectory() as temp:
     static func flag(_ key: String, fallback: Bool = true) -> Bool { flags[key] ?? fallback }
 }
 enum SteamClient { static let settingsWindowsExecutable = "steam" }
-enum LibraryPrefs { static func stableHash(_ s: String) -> UInt64 { s == "game" ? 1 : 2 } }
+enum LibraryPrefs { static func stableHash(_ s: String) -> UInt64 { s == "game" ? 1 : (s == "other" ? 2 : 3) } }
 enum LogTrail { static func clip(_ text: String, _ n: Int) -> String { String(text.prefix(n)) } }
 final class LogStore { static let shared = LogStore(); func log(_ s: String) {} }
 let profile = GameProfile(windowsPath: "game")
@@ -105,7 +119,102 @@ assert(LocalAutoTune.state("game").kept.contains("bo3-kernelbase-null-call"))
 assert(profile.values["env.MADEIRA_KB_STUBS"] == "1")
 assert(GameProfile(windowsPath: "other").text.isEmpty)
 print("PASS: settings transaction, preserve manual edits, trial rollback, successful trial and isolation")
+
+let other = GameProfile(windowsPath: "other")
+let noCopy = "env.MADEIRA_X64_IMAGE_NOCOPY"
+let poolFix = "jit-pool-auto"
+func applyPool(_ name: String = "game.exe", steam: Bool = false) -> Bool {
+    LocalAutoTune.applyJITPool(path: "other", program: name, steam: steam)
+}
+assert(!LocalAutoTune.applyJITPool(path: "steam", program: "Steam.exe", steam: true))
+assert(other.write("env.MADEIRA_JIT_POOL_AUTO = 0\n"))
+assert(!applyPool())
+assert(other.write(""))
+assert(SettingsFile.shared.update("global", [("pool-split", "0")]))
+assert(!applyPool("C:\\bin\\REDprelauncher.exe"))
+assert(!applyPool("PlayGTAV.exe"))
+assert(SettingsFile.shared.update("steam", [(noCopy, "0")]))
+assert(!applyPool("steam.exe", steam: true))
+assert(SettingsFile.shared.update("global", [("pool-split", nil)]))
+assert(other.write("env.MADEIRA_JIT_POOL_AUTO_RECORD = 0\n"))
+assert(applyPool("bin/Launcher.exe"))
+assert(other.values[noCopy] == nil && other.values["pool-split"] == "1")
+assert(LocalAutoTune.state("other").trial == nil)
+assert(other.write("# manual\npool-split = 1\n"))
+let prior = Date().addingTimeInterval(-10)
+assert(applyPool())
+assert(!applyPool() && LocalAutoTune.state("other").trial?.appliedKeys == [noCopy])
+func judge(_ start: Date) throws {
+    let record = "[jit-pool] EXHAUSTED want=0x4000\n"
+    try Data(record.utf8).write(to: log)
+    LocalAutoTune.ended(path: "other", title: "Other", start: start, seconds: 1,
+        shown: false, ending: .killed, log: log, offset: 0, end: UInt64(record.utf8.count), allowChanges: true)
+}
+try judge(prior)
+assert(other.values[noCopy] == "1")
+try judge(Date())
+assert(other.text == "# manual\npool-split = 1\n")
+assert(!applyPool() && LocalAutoTune.state("other").tried.contains(poolFix))
+assert(LocalAutoTune.applyJITPool(path: "game", program: "game.exe", steam: false))
+assert(profile.write(profile.text.replacingOccurrences(of: "pool-split = 1", with: "pool-split = 0")))
+assert(LocalAutoTune.undo(poolFix, path: "game"))
+assert(profile.values[noCopy] == nil && profile.values["pool-split"] == "0")
+assert(!LocalAutoTune.applyJITPool(path: "game", program: "game.exe", steam: false))
+assert(LocalAutoTune.reset(path: "game") && profile.values["env.MADEIRA_KB_STUBS"] == nil)
+assert(profile.values["pool-split"] == "0")
+assert(!LocalAutoTune.reset(path: "steam"))
+let third = GameProfile(windowsPath: "third")
+assert(third.write("env.MADEIRA_X64_IMAGE_NOCOPY = 1\n"))
+assert(LocalAutoTune.applyJITPool(path: "third", program: "game.exe", steam: false))
+try Data("Played\n".utf8).write(to: log)
+LocalAutoTune.ended(path: "third", title: "Third", start: Date(), seconds: 100, shown: true,
+                    ending: .played, log: log, offset: 0, end: 7, allowChanges: true)
+assert(LocalAutoTune.state("third").keptJITKeys == ["pool-split"])
+assert(LocalAutoTune.reset(path: "third"))
+assert(third.text == "env.MADEIRA_X64_IMAGE_NOCOPY = 1\n")
+print("PASS: JIT trial ownership, settings precedence, launcher exceptions, disabled recording, killed run, undo and reset")
 ''', 'AutoTuneCore.swift', 'LocalAutoTune.swift', 'GameProfiles.swift')
+    bcd = (app / 'LibraryBCD.swift').read_text()
+    notices = bcd[bcd.index('enum JITPoolAuto {'):bcd.index('// End JIT session notices.')]
+    test('import Foundation\n' + document + file + '\n}\nenum MadeiraConfig {\n' + parse + r'''
+    static var url: URL? { URL(fileURLWithPath: "notices.cfg") }
+    static var setting: String?
+    static func gameValue(_ key: String) -> String? { setting }
+    static func flag(_ key: String, fallback: Bool = true) -> Bool { fallback }
+}
+struct LibraryEntry { var title = "Game"; var runsOnWineLinux = false }
+final class LogStore { static let shared = LogStore(); func log(_ s: String) {} }
+func LF(_ key: String, _ args: CVarArg...) -> String { String(format: key, arguments: args) }
+var image = ""
+func madeira_respawn_guard_image(_ buf: UnsafeMutablePointer<CChar>, _ size: Int32) -> Int32 {
+    let bytes = image.utf8CString
+    precondition(bytes.count <= Int(size))
+    for i in bytes.indices { buf[i] = bytes[i] }
+    return Int32(bytes.count - 1)
+}
+var maxAddress: UInt64 = 0
+func jit_task_map_range(_ low: inout UInt64, _ high: inout UInt64) -> Bool {
+    high = maxAddress
+    return high != 0
+}
+''' + notices + r'''
+for value: UInt64 in [0, 63 << 30, 448 << 30, 512 << 30] {
+    maxAddress = value
+    assert(ShortMap.gigabytes == nil)
+}
+maxAddress = 454 << 30
+assert(ShortMap.gigabytes == 454)
+let id = UUID()
+JITPoolAuto.rememberRetry(id)
+assert(JITPoolAuto.takeRetry() == id && JITPoolAuto.takeRetry() == nil)
+assert(RespawnGuard.finish(LibraryEntry()) == nil)
+image = "C:\\bin\\Sub/game.exe"
+assert(RespawnGuard.finish(LibraryEntry()) == "Game kept restarting itself (game.exe), so mdeck stopped it.")
+assert(RespawnGuard.finish(LibraryEntry(runsOnWineLinux: true)) == nil)
+MadeiraConfig.setting = "0"
+assert(RespawnGuard.finish(LibraryEntry()) == nil)
+print("PASS: shortened map bounds, single-use retry, respawn name and disabled guard")
+''')
     scan = pad[pad.index('    static func gameFolder('):pad.index('    /// ml2106:')]
     button = pad[pad.index('    static func swapFaceButtons('):]
     button = button[:button.index('\n    }') + 6]

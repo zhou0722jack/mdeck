@@ -1081,6 +1081,7 @@ enum AutoTuneCore {
         var tried: [String] = []
         /// Rules that stayed.
         var kept: [String] = []
+        var keptJITKeys: [String]?
         /// (auto-fix) The rule the last failed run fitted. A rule is offered when the next failed run fits it again
         /// ("died the same way twice"); a run that played clears it.
         var seen: String?
@@ -1090,6 +1091,8 @@ enum AutoTuneCore {
             var appliedAt: Date
             /// Runs since Apply too short to judge.
             var unclear: Int = 0
+            /// A partial JIT trial owns only the missing lines it actually wrote.
+            var appliedKeys: [String]?
 
             init(rule: String, appliedAt: Date, unclear: Int = 0) { self.rule = rule; self.appliedAt = appliedAt; self.unclear = unclear }
             init(from decoder: Decoder) throws {
@@ -1097,6 +1100,7 @@ enum AutoTuneCore {
                 rule = try c.decode(String.self, forKey: .rule)
                 appliedAt = try c.decode(Date.self, forKey: .appliedAt)
                 unclear = try c.decodeIfPresent(Int.self, forKey: .unclear) ?? 0
+                appliedKeys = try c.decodeIfPresent([String].self, forKey: .appliedKeys)
             }
         }
 
@@ -1109,6 +1113,7 @@ enum AutoTuneCore {
             trial = try? c.decodeIfPresent(Trial.self, forKey: .trial)
             tried = (try? c.decodeIfPresent([String].self, forKey: .tried)) ?? []
             kept = (try? c.decodeIfPresent([String].self, forKey: .kept)) ?? []
+            keptJITKeys = try? c.decodeIfPresent([String].self, forKey: .keptJITKeys)
             seen = try? c.decodeIfPresent(String.self, forKey: .seen)
         }
     }

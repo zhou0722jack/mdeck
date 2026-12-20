@@ -39,6 +39,13 @@ final class LogTail {
         }
     }
 
+    /// A session can end between hidden-log timer ticks. Called by the main
+    /// thread with no LogStore locks held. The callback never waits on main.
+    func drain() {
+        dispatchPrecondition(condition: .notOnQueue(queue))
+        queue.sync { readAvailable() }
+    }
+
     /// Drain earlier callbacks before truncation. A writer can append immediately
     /// after truncate, so a later file-size comparison cannot detect every clear.
     func clear(_ truncate: () throws -> Void) rethrows {

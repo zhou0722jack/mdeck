@@ -57,17 +57,79 @@ enum LocalAutoTune {
         state.offerAt = nil
     }
     private static func remove(_ rule: Rule, _ state: inout State, _ doc: inout SettingsDocument, _ scope: String) throws {
-        // Remove only our own unchanged line. Preserve duplicates and user edits.
+        try removeLines(rule, keys: state.trial?.appliedKeys, &doc, scope)
+        state.trial = nil
+        if !state.tried.contains(rule.id) { state.tried.append(rule.id) }
+    }
+    private static func removeLines(_ rule: Rule, keys: [String]?, _ doc: inout SettingsDocument, _ scope: String) throws {
+        // Only the JIT rule may have written part of a rule. If ownership
+        // metadata is missing, leave the ambiguous lines intact.
         var lines = doc.text(scope).components(separatedBy: "\n")
-        for line in rule.lines {
+        for line in rule.lines where keys?.contains(line.key) ?? (rule.id != "jit-pool-auto") {
             let exact = "\(line.key) = \(line.value)"
             let matches = lines.indices.filter { GameProfile.parse(lines[$0])[line.key] != nil }
             if matches.count == 1, let i = matches.first, lines[i] == exact { lines.remove(at: i) }
         }
         try doc.replace(scope, lines.joined(separator: "\n"))
-        state.trial = nil
-        if !state.tried.contains(rule.id) { state.tried.append(rule.id) }
     }
+
+    /// Reset recorded changes without reviving failed or manually undone trials.
+    static func reset(path: String) -> Bool {
+        guard !path.isEmpty else { return false }
+        return change(path) { state, doc, scope in
+            if let pending = state.trial, let selected = rule(pending.rule) {
+                try remove(selected, &state, &doc, scope)
+            }
+            for id in state.kept {
+                guard let selected = rule(id) else { continue }
+                try removeLines(selected, keys: id == "jit-pool-auto" ? state.keptJITKeys : nil, &doc, scope)
+                if !state.tried.contains(id) { state.tried.append(id) }
+            }
+            state.kept = []
+            state.keptJITKeys = nil
+            state.offer = nil
+            state.offerAt = nil
+            state.seen = nil
+        }
+    }
+    /// JITPoolAuto uses the existing compiled-in rule. Re-read all settings
+    /// inside the edit so a concurrent manual change is never overwritten.
+    static func applyJITPool(path: String, program: String, steam: Bool, inline: String = "") -> Bool {
+        guard let rule = rule("jit-pool-auto"), !path.isEmpty else { return false }
+        let auto = MadeiraConfig.flag("MADEIRA_JIT_POOL_AUTO")
+        let protectLauncher = MadeiraConfig.flag("MADEIRA_JIT_POOL_AUTO_LAUNCHER")
+        let record = MadeiraConfig.flag("MADEIRA_JIT_POOL_AUTO_RECORD")
+        var added = [String]()
+        let ok = change(path) { state, doc, scope in
+            guard state.trial == nil, !state.tried.contains(rule.id), !state.kept.contains(rule.id) else { return }
+            var config = MadeiraConfig.parse(doc.text("global"))
+            if steam { config.merge(MadeiraConfig.parse(doc.text("steam"))) { _, new in new } }
+            config.merge(MadeiraConfig.parse(inline)) { _, new in new }
+            config.merge(MadeiraConfig.parse(doc.text(scope))) { _, new in new }
+            guard config["env.MADEIRA_JIT_POOL_AUTO"].map({ $0 != "0" }) ?? auto else { return }
+            let name = program.split { $0 == "/" || $0 == "\\" }.last?.lowercased() ?? ""
+            let launcher = (name.contains("launcher") || name == "playgtav.exe")
+                && (config["env.MADEIRA_JIT_POOL_AUTO_LAUNCHER"].map { $0 != "0" } ?? protectLauncher)
+            let missing = rule.lines.filter {
+                config[$0.key] == nil && !(launcher && $0.key == "env.MADEIRA_X64_IMAGE_NOCOPY")
+            }
+            guard !missing.isEmpty else { return }
+            try doc.update(scope, missing.map { ($0.key, Optional($0.value)) })
+            added = missing.map(\.key)
+            if config["env.MADEIRA_JIT_POOL_AUTO_RECORD"].map({ $0 != "0" }) ?? record {
+                var trial = State.Trial(rule: rule.id, appliedAt: Date())
+                trial.appliedKeys = added
+                state.trial = trial
+                state.seen = nil
+                state.offer = nil
+                state.offerAt = nil
+            }
+        }
+        guard ok, !added.isEmpty else { return false }
+        LogStore.shared.log("[jit-pool-auto] added " + added.joined(separator: ", "))
+        return true
+    }
+
     static func apply(_ id: String, path: String) -> Bool {
         guard let selected = rules.first(where: { $0.id == id }), MadeiraConfig.flag("MADEIRA_AUTO_TUNE") else { return false }
         return change(path) { state, doc, scope in
@@ -107,6 +169,7 @@ enum LocalAutoTune {
                     state.trial = pending
                 case .keep:
                     state.kept.append(tested.id)
+                    if tested.id == "jit-pool-auto" { state.keptJITKeys = pending.appliedKeys }
                     state.trial = nil
                     result = "kept " + tested.id
                 case .takeOut:
@@ -166,7 +229,7 @@ struct LocalFixSection: View {
             if let rule = LocalAutoTune.rule(state.trial?.rule ?? state.offer) {
                 Section("Game compatibility fix") {
                     Text(L(rule.reason)).font(.subheadline)
-                    ForEach(rule.lines, id: \.key) { line in
+                    ForEach(rule.lines.filter { state.trial?.appliedKeys?.contains($0.key) ?? true }, id: \.key) { line in
                         Text(verbatim: "\(line.key) = \(line.value)").font(.footnote.monospaced())
                     }
                     if state.trial != nil {

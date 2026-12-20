@@ -1404,6 +1404,68 @@ final class LibraryModel: ObservableObject {
     @Published var error: String? { didSet { if error != nil { preparing = nil } } }
     @Published var sessionMessage = ""
     private var smallPoolNoted = false
+    private var poolAutoChecked = false
+    private var poolEndNote: String?
+    private var shortMapChecked = false
+    @Published private(set) var poolRestartNote: String?
+    private var poolRestartEntry: UUID?
+
+    // A customized Steam game launches under the client's transient ID.
+    // Resolve the actual library record and never write the shared Steam section.
+    private func poolGame(_ entry: LibraryEntry) -> LibraryEntry? {
+        guard !entry.runsOnWineLinux, entry.desktop != true else { return nil }
+        if let appID = entry.steamClientAppID {
+            return entries.first { $0.steamAppID == appID }
+        }
+        guard !SteamClient.owns(entry), entries.contains(where: { $0.id == entry.id }) else { return nil }
+        return entry
+    }
+
+    private func poolNotice(_ note: String, game: LibraryEntry) {
+        poolRestartEntry = game.id
+        poolRestartNote = note
+        MainActor.assumeIsolated {
+            let loading = DeckSteamLaunchPreparation.shared
+            if loading.presented, loading.requestID == launchRequest, !loading.closing { loading.fail(note) }
+        }
+    }
+
+    private func checkPoolFailure(startFailed: Bool) {
+        let exhausted = !poolAutoChecked && JITPoolMeter.current.exhausted > 0
+        guard exhausted || (startFailed && !shortMapChecked && poolEndNote == nil),
+              let session = activeEntry, let game = poolGame(session) else { return }
+        if exhausted {
+            poolAutoChecked = true
+            let viaSteam = session.steamClientAppID != nil || (game.steamAppID != nil && !game.startsSteamGameDirectly)
+            let inherited = viaSteam && game.steamUseGlobalSettings != false
+            let changed = !inherited && !readOnly && LocalAutoTune.applyJITPool(
+                path: game.windowsPath, program: viaSteam ? "" : game.launchRelativePath,
+                steam: viaSteam || game.steamAppID != nil, inline: session.gameConfigText ?? "")
+            let reason = changed
+                ? L("mdeck saved JIT settings for this game. Close and reopen mdeck to try them.")
+                : L("Close and reopen mdeck before trying again. No settings were changed.")
+            let note = LF("%@ ran out of JIT memory.", game.title) + " " + reason
+            poolEndNote = note
+            LogStore.shared.log("[jit-pool-auto] exhausted, inherited=\(inherited) changed=\(changed)")
+            if launching && !quitRequested && JITPoolAuto.enabled("MADEIRA_JIT_POOL_NOTICE_NOW") {
+                poolNotice(note, game: game)
+            }
+        } else if startFailed && launching && !quitRequested {
+            shortMapChecked = true
+            guard JITPoolAuto.enabled("MADEIRA_SHORT_MAP_NOTICE"), let gb = ShortMap.gigabytes else { return }
+            let note = LF("iOS gave mdeck a smaller address space (%@ GB instead of 512 GB). Restart your device, then open mdeck first and try again.", String(gb))
+            poolEndNote = note
+            poolNotice(note, game: game)
+            LogStore.shared.log("[short-map] launch failed on a \(gb) GB address map")
+        }
+    }
+
+    func closeForPoolRestart() {
+        guard let id = poolRestartEntry, poolRestartNote != nil else { return }
+        JITPoolAuto.rememberRetry(id)
+        LogStore.shared.log("[jit-pool-auto] closed by the user to retry on reopen")
+        exit(0)
+    }
     /// Quit game was asked for and the program is still running after `forceCloseAfter`
     /// seconds: a frozen program never handles Alt+F4, so the menu offers to close Madeira.
     @Published var forceCloseOffered = false
@@ -2166,7 +2228,12 @@ final class LibraryModel: ObservableObject {
         menuButtonRect = .zero; performanceRect = .zero
         menuOwner = nil; performanceOwner = nil
         wine_exit_status_reset()
-        JITPoolMeter.reset(); smallPoolNoted = false
+        madeira_respawn_guard_reset()
+        LogStore.shared.drainSessionLog()
+        JITPoolMeter.reset()
+        smallPoolNoted = !JITPoolAuto.enabled("MADEIRA_JIT_SMALL_NOTICE", fallback: false)
+        poolAutoChecked = false; shortMapChecked = false
+        poolRestartEntry = nil; poolRestartNote = nil; poolEndNote = nil
         quitRequested = false
  quitRequestedAt = nil; forceCloseOffered = false; dockGameEnded = false; dockGameEndedAt = nil
         dockGraceLogged = false; dockEndedWhileStarting = false
@@ -2175,7 +2242,8 @@ final class LibraryModel: ObservableObject {
         Self.sessionsThisRun += 1
         dxScanRevision = UUID()
         dxLogStart = !entry.runsOnWineLinux && MadeiraConfig.flag("MADEIRA_DX_PILL") ? logOffset() : nil
-        LogTrail.began(entry, dock: dock != nil)
+        let loggedGame = entry.steamClientAppID.flatMap { id in entries.first { $0.steamAppID == id } }
+        LogTrail.began(loggedGame ?? entry, dock: dock != nil)
         SessionSummary.shared.begin(title: entry.title)
         launchPresent = madeira_frame_count(); launchStarted = Date(); launchSlow = false; launchLogs = entry.liveLogs
         launchSurface = winios_surface_present_count()
@@ -2316,6 +2384,10 @@ final class LibraryModel: ObservableObject {
                 showGameView(reason: "surface")
             } else if Date().timeIntervalSince(launchStarted) > 30 { launchSlow = true }
         }
+        checkPoolFailure(startFailed: launching && (dockStart.failure != nil || MainActor.assumeIsolated {
+            let loading = DeckSteamLaunchPreparation.shared
+            return loading.presented && !loading.closing && loading.requestID == launchRequest && loading.phase == .failed
+        }))
         // iPadOS gave the JIT pool less room than asked at launch: say so once the game is up.
         if !smallPoolNoted, !launching, current != nil, JITPoolMeter.current.shrunk {
             smallPoolNoted = true
@@ -2377,10 +2449,11 @@ final class LibraryModel: ObservableObject {
     /// offers Enable JIT instead of only reporting.
     func launchFailed(_ reason: String? = nil, offerJIT: Bool = false) {
         guard current != nil && !sawProcess else { return }
+        checkPoolFailure(startFailed: !offerJIT && reason == nil)
         LogTrail.end(reason ?? "start failed", requested: false, failed: true)
         finish()
         if offerJIT, let reason { jitNotice = reason }
-        else { error = reason ?? L("The session could not start. Check the diagnostic log and JIT status.") }
+        else if poolEndNote == nil { error = reason ?? L("The session could not start. Check the diagnostic log and JIT status.") }
     }
     @MainActor func revealSession(request: UUID, session: UUID, manual: Bool) -> Bool {
         guard current == session, let entry = activeEntry, entry.id == session,
@@ -2538,6 +2611,9 @@ final class LibraryModel: ObservableObject {
         restartNotice = ObeliskLinuxSession.shared.status
     }
     private func finish() {
+        LogStore.shared.drainSessionLog()
+        checkPoolFailure(startFailed: launching && sawProcess)
+        let respawn = activeEntry.flatMap { RespawnGuard.finish($0) }
         SessionSummary.shared.end()
         if sawProcess { recordDirectX() }
         dxLogStart = nil
@@ -2550,7 +2626,10 @@ final class LibraryModel: ObservableObject {
         HardwareInput.shared.cs2Session(false)
         winios_cs2_diag_end(0, 0)
         madeira_config_end()
-        if sawProcess, let next = steamRunRequest() { restartNotice = next }
+        if let respawn {
+            error = [respawn, poolEndNote].compactMap { $0 }.joined(separator: "\n")
+        } else if let poolEndNote { error = poolEndNote }
+        else if sawProcess, let next = steamRunRequest() { restartNotice = next }
         else if sawProcess, let report = exitReport() { error = report }
         MainActor.assumeIsolated {
             if let entry = activeEntry {
@@ -8840,10 +8919,12 @@ struct LibraryHUD: View {
                     .modifier(LaunchEntrance(visible: launchVisible, step: 0, rise: CGSize(width: 0, height: 26), scale: 0.84, still: curtained))
                 Text(entry.title).font(.title2.bold()).multilineTextAlignment(.center)
                     .modifier(LaunchEntrance(visible: launchVisible, step: 1, rise: CGSize(width: 0, height: 14), still: curtained))
-                if dockStart.failure == nil {
+                if dockStart.failure == nil && model.poolRestartNote == nil {
                     ProgressView().tint(.white).modifier(LaunchEntrance(visible: launchVisible, step: 2, still: curtained))
                 }
-                if let failure = dockStart.failure {
+                if let note = model.poolRestartNote {
+                    Text(note).font(.subheadline).multilineTextAlignment(.center).frame(maxWidth: 360)
+                } else if let failure = dockStart.failure {
                     Text("Madeira Dock stopped").font(.headline)
                     Text(failure).font(.caption).multilineTextAlignment(.center).frame(maxWidth: 360)
                 } else if dockStart.active {
@@ -8875,7 +8956,10 @@ struct LibraryHUD: View {
                 // VoiceOver labels. A stopped Dock start can be closed; while a Dock start
                 // holds the desktop back, Show desktop reveals it.
                 HStack(spacing: 14) {
-                    if dockStart.failure != nil {
+                    if model.poolRestartNote != nil {
+                        launchGlyph(L("Close and retry on reopen"), "arrow.clockwise") { model.closeForPoolRestart() }
+                    }
+                    if dockStart.failure != nil || model.poolRestartNote != nil {
                         launchGlyph(L("Close session"), "stop.circle") { model.requestQuit() }
                     }
                     launchGlyph(showLogs ? L("Hide live log") : L("Show live log"), "text.alignleft", on: showLogs) {
@@ -8926,7 +9010,10 @@ struct LibraryHUD: View {
                     .modifier(LaunchEntrance(visible: launchVisible, step: 1, rise: CGSize(width: 22, height: 0), still: curtained))
                 launchWideStatus.modifier(LaunchEntrance(visible: launchVisible, step: 2, rise: CGSize(width: 22, height: 0), still: curtained))
                 HStack(spacing: 12) {
-                    if dockStart.failure != nil {
+                    if model.poolRestartNote != nil {
+                        launchGlyph(L("Close and retry on reopen"), "arrow.clockwise") { model.closeForPoolRestart() }
+                    }
+                    if dockStart.failure != nil || model.poolRestartNote != nil {
                         launchGlyph(L("Close session"), "stop.circle") { model.requestQuit() }
                     }
                     launchGlyph(showLogs ? L("Hide live log") : L("Show live log"), "text.alignleft", on: showLogs) {
@@ -8961,7 +9048,9 @@ struct LibraryHUD: View {
     /// The landscape status: a small spinner and one line of what the start is doing,
     /// the one-time-install note and the elapsed time under it; or why the Dock stopped.
     @ViewBuilder private var launchWideStatus: some View {
-        if let failure = dockStart.failure {
+        if let note = model.poolRestartNote {
+            Text(note).font(.subheadline).frame(maxWidth: 440, alignment: .leading)
+        } else if let failure = dockStart.failure {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Madeira Dock stopped").font(.headline)
                 Text(failure).font(.subheadline).foregroundStyle(.white.opacity(0.75)).frame(maxWidth: 440, alignment: .leading)

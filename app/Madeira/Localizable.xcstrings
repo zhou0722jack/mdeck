@@ -88290,6 +88290,237 @@
           }
         }
       }
+    },
+    "%@ kept restarting itself (%@), so mdeck stopped it.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 反复自行重启（%@），mdeck 已阻止其继续重启。"
+          }
+        }
+      }
+    },
+    "%@ ran out of JIT memory.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 的 JIT 内存已耗尽。"
+          }
+        }
+      }
+    },
+    "Adjust JIT settings after pool exhaustion": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "JIT 池耗尽后自动调整设置"
+          }
+        }
+      }
+    },
+    "After a failed start, warn if iOS provided more than 448 GB but less than 512 GB of address space.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "启动失败时，若 iOS 提供的地址空间大于 448 GB 且小于 512 GB，显示提醒。"
+          }
+        }
+      }
+    },
+    "Allow a second JIT region if needed. Unset follows MADEIRA_POOL_SPLIT_AUTO. A pool prepared at app entry uses Steam and global settings until mdeck reopens.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "需要时允许分配第二块 JIT 区域。未设置时遵循 MADEIRA_POOL_SPLIT_AUTO。应用启动时预分配的内存池采用 Steam 和全局设置，重新打开 mdeck 后才会重新分配。"
+          }
+        }
+      }
+    },
+    "Allow a split when pool-split is unset and the full pool cannot fit in one region. Explicit choices take priority.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未设置 pool-split 且单个区域放不下完整内存池时允许拆分。优先采用手动设置。"
+          }
+        }
+      }
+    },
+    "Allow automatic JIT pool splitting": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "允许自动拆分 JIT 池"
+          }
+        }
+      }
+    },
+    "At startup and before allocating the JIT pool, log up to 16 mappings of at least 64 MB in the 4–6 GB address range.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在启动时和分配 JIT 池前，记录 4 至 6 GB 地址范围内不小于 64 MB 的映射，每次最多 16 条。"
+          }
+        }
+      }
+    },
+    "Close and reopen mdeck before trying again. No settings were changed.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请关闭并重新打开 mdeck 后重试。未更改任何设置。"
+          }
+        }
+      }
+    },
+    "Close and retry on reopen": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关闭应用，重开后重试"
+          }
+        }
+      }
+    },
+    "Fill missing pool-split and MADEIRA_X64_IMAGE_NOCOPY settings in this game only. Shared Steam settings and existing choices are preserved. Reopen mdeck to try the changes.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅为此游戏补充缺失的 pool-split 和 MADEIRA_X64_IMAGE_NOCOPY 设置，保留共享 Steam 设置和已有选择。重新打开 mdeck 后即可试用。"
+          }
+        }
+      }
+    },
+    "If the executable window is partly occupied, exclude it from JIT pool selection and temporarily reserve its free ranges during allocation.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可执行文件地址窗口被部分占用时，选择 JIT 池位置时将跳过该窗口，并在分配期间临时预留其中的空闲区域。"
+          }
+        }
+      }
+    },
+    "Log large mappings near the JIT pool": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "记录 JIT 池附近的大型映射"
+          }
+        }
+      }
+    },
+    "Offer to close mdeck and retry the game on reopen when the pool runs out during startup. Turn off to wait until the session ends.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "启动时 JIT 池耗尽会提示关闭 mdeck，重新打开后重试该游戏。关闭此选项后仅在会话结束时提示。"
+          }
+        }
+      }
+    },
+    "Protect the executable address window": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保护可执行文件地址窗口"
+          }
+        }
+      }
+    },
+    "Record only newly added lines as a local trial. Undo in game settings or roll back after another failure. Turn off to write without a trial.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅将新增配置行记录为本地试用设置。可在游戏设置中撤销，再次失败时也可自动回退。关闭后直接写入，不记录试用。"
+          }
+        }
+      }
+    },
+    "Show JIT exhaustion during startup": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "启动期间立即提示 JIT 内存耗尽"
+          }
+        }
+      }
+    },
+    "Track automatic JIT changes for undo": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "记录自动调整的 JIT 设置以便撤销"
+          }
+        }
+      }
+    },
+    "Warn about a smaller address space": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "地址空间缩小时提醒"
+          }
+        }
+      }
+    },
+    "iOS gave mdeck a smaller address space (%@ GB instead of 512 GB). Restart your device, then open mdeck first and try again.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iOS 本次分配给 mdeck 的地址空间只有 %@ GB，通常为 512 GB。请重启设备，首先打开 mdeck 后重试。"
+          }
+        }
+      }
+    },
+    "mdeck saved JIT settings for this game. Close and reopen mdeck to try them.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "mdeck 已为此游戏保存 JIT 设置。关闭并重新打开 mdeck 后即可试用。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

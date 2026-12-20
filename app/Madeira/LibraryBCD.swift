@@ -348,3 +348,46 @@ enum RuntimeLaunch {
         }
     }
 }
+
+/// Session notices read the staged game or Steam base before global defaults.
+enum JITPoolAuto {
+    static func enabled(_ key: String, fallback: Bool = true) -> Bool {
+        MadeiraConfig.gameValue("env." + key).map { $0 != "0" } ?? MadeiraConfig.flag(key, fallback: fallback)
+    }
+
+    // One explicit tap queues only a library UUID, never a command or executable.
+    private static let retryKey = "mdeck.jit.retry"
+    static func rememberRetry(_ id: UUID) {
+        ConfigPreferences.standard.set(["id": id.uuidString, "at": Date().timeIntervalSince1970], forKey: retryKey)
+    }
+    static func takeRetry() -> UUID? {
+        guard let saved = ConfigPreferences.standard.dictionary(forKey: retryKey) else { return nil }
+        guard SettingsFile.shared.update(ConfigPreferences.standard.scope, [(retryKey, nil)]),
+              let value = saved["id"] as? String, let time = saved["at"] as? Double else { return nil }
+        let age = Date().timeIntervalSince1970 - time
+        guard age >= 0, age < 1800 else { return nil }
+        return UUID(uuidString: value)
+    }
+}
+
+enum ShortMap {
+    static func shortenedGB(_ high: UInt64) -> UInt64? {
+        high > 0x7000000000 && high < 0x8000000000 ? high >> 30 : nil
+    }
+    static var gigabytes: UInt64? {
+        var low: UInt64 = 0, high: UInt64 = 0
+        return jit_task_map_range(&low, &high) ? shortenedGB(high) : nil
+    }
+}
+
+enum RespawnGuard {
+    static func finish(_ entry: LibraryEntry) -> String? {
+        guard !entry.runsOnWineLinux, JITPoolAuto.enabled("MADEIRA_RESPAWN_GUARD") else { return nil }
+        var buffer = [CChar](repeating: 0, count: 512)
+        guard madeira_respawn_guard_image(&buffer, Int32(buffer.count)) > 0,
+              let name = String(cString: buffer).split(whereSeparator: { $0 == "\\" || $0 == "/" }).last else { return nil }
+        LogStore.shared.log("[respawn-guard] stopped repeated restarts of \(name)")
+        return LF("%@ kept restarting itself (%@), so mdeck stopped it.", entry.title, String(name))
+    }
+}
+// End JIT session notices.

@@ -230,6 +230,9 @@ int main(void) {
 fields = swift[swift.index('    private static let allocationLock'):swift.index('    private static func configurationValue(')]
 methods = ''.join(function(swift, signature) for signature in [
     '    private static func configurationValue(',
+    '    private static func poolFlag(',
+    '    private static func poolRanges(',
+    '    private static func splitPolicy(',
     '    static func requestedPoolMB(',
     '    static func bindEntryProbe(',
     '    private static func logPreparedPool(',
@@ -292,9 +295,25 @@ swift_suffix = r'''
         MadeiraConfig.global=["pool-low":"1"];MadeiraConfig.game=[:];debuggerAttached=true;LogStore.shared.lines=[]
     }
     static func resetFixtureBinding() { entryProbeBound=false }
+    static func checkWindow() {
+        let window: Range<UInt> = 100..<200
+        precondition(poolRanges(50..<300, excluding: window) == [50..<100, 200..<300])
+        precondition(poolRanges(100..<200, excluding: window).isEmpty)
+        precondition(poolRanges(110..<130, excluding: window).isEmpty)
+        precondition(poolRanges(50..<130, excluding: window) == [50..<100])
+        precondition(poolRanges(130..<210, excluding: window) == [200..<210])
+        precondition(poolRanges(50..<100, excluding: window) == [50..<100])
+        precondition(poolRanges(50..<300, excluding: nil) == [50..<300])
+        precondition(splitPolicy(contiguousOnly: true, setting: "1", automatic: true).value == "0")
+        precondition(splitPolicy(contiguousOnly: false, setting: " 0 ", automatic: true).value == "0")
+        precondition(splitPolicy(contiguousOnly: false, setting: " ON ", automatic: false).value == "on")
+        precondition(splitPolicy(contiguousOnly: false, setting: nil, automatic: true).automatic)
+        precondition(splitPolicy(contiguousOnly: false, setting: nil, automatic: false).value == "0")
+    }
 }
 @main struct Check {
     static func main() {
+        StikJITHelper.checkWindow()
         let mb=1024*1024
         precondition(StikJITHelper.requestedPoolMB(in:["pool":"1152"])==1152)
         precondition(StikJITHelper.requestedPoolMB(in:["pool":"255"])==896)
