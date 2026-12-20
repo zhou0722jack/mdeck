@@ -24,12 +24,18 @@ struct LinuxRuntimeStore {
     var staging: URL { support.appendingPathComponent("runtime.partial") }
     var previous: URL { support.appendingPathComponent("runtime.previous") }
 
+    private static var completionStamp: String {
+        let pin = LinuxRuntimeRelease.pinned
+        return "complète \(pin.sha256) \(LinuxCompatibility.guestID) \(pin.version)\n"
+    }
+
     static func hasGameWine(in root: URL) -> Bool {
         let base = root.appendingPathComponent("wine")
         return ["bin/wine", "bin/wineserver", "lib/wine/x86_64-unix/ntdll.so", "lib/wine/x86_64-unix/nptunix.so"].allSatisfy {
             let file = base.appendingPathComponent($0).resolvingSymlinksInPath()
-            return file.path.hasPrefix(base.resolvingSymlinksInPath().path + "/") &&
-                ((try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) > 0
+            guard file.path.hasPrefix(base.resolvingSymlinksInPath().path + "/"),
+                  let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]) else { return false }
+            return values.isRegularFile == true && (values.fileSize ?? 0) > 0
         }
     }
 
@@ -37,7 +43,7 @@ struct LinuxRuntimeStore {
         let pin = LinuxRuntimeRelease.pinned
         if stamped {
             guard let stamp = try? String(contentsOf: tree.appendingPathComponent("root.etat"), encoding: .utf8),
-                  stamp.hasPrefix("complète \(pin.sha256) \(LinuxCompatibility.guestID) ") else { return false }
+                  stamp == Self.completionStamp else { return false }
         }
         guard let data = try? Data(contentsOf: tree.appendingPathComponent("runtime.json")),
               let manifest = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -66,8 +72,7 @@ struct LinuxRuntimeStore {
         guard release == .pinned, valid(staging, stamped: false) else {
             throw LinuxRuntimeError.message("The Voile version, root filesystem or Neptune DLLs do not match this engine.")
         }
-        try "complète \(release.sha256) \(LinuxCompatibility.guestID) \(release.version)\n"
-            .write(to: staging.appendingPathComponent("root.etat"), atomically: true, encoding: .utf8)
+        try Self.completionStamp.write(to: staging.appendingPathComponent("root.etat"), atomically: true, encoding: .utf8)
         try recover()
         if fm.fileExists(atPath: previous.path) { try fm.removeItem(at: previous) }
         if fm.fileExists(atPath: runtime.path) { try fm.moveItem(at: runtime, to: previous) }
