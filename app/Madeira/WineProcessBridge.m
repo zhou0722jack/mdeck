@@ -50,6 +50,7 @@ static int madeira_wpb_off_word(const char *s)
 #include "PrefixExtractor.h"
 #include "FEXBridge.h"  // fex_get_jit_write_offset()
 #include "ChineseFonts.h"
+#include <CommonCrypto/CommonDigest.h>
 #include "Winios/MadeiraVRR.h"
 #include "Winios/MadeiraFrameGen.h"
 
@@ -612,6 +613,7 @@ void madeira_config_end(void)
 static int madeira_env_is_locked(const char *name)
 {
     if (name && (!strcmp(name, "MADEIRA_CFG_GAME") || !strcmp(name, "MADEIRA_DOCS_DIR") ||
+                 !strcmp(name, "MADEIRA_BEPINEX_DIRS") ||
                  !strcmp(name, "MADEIRA_ENV_LOCKED") || !strcmp(name, "CFFIXED_USER_HOME"))) return 1;
     const char *locked = getenv("MADEIRA_ENV_LOCKED");
     if (!locked || !*locked || !name || !*name) return 0;
@@ -842,6 +844,78 @@ static void madeira_japanese_prefix(NSString *prefix)
            family.UTF8String);
 }
 
+/* Exact family names for games such as RimWorld. The bundled faces are
+ * OFL derivatives. Only manage copies whose contents still match our marker,
+ * including when the player replaces a font with a same-size file. */
+static int madeira_font_option(const char *key)
+{
+    char value[16];
+    const char *v = madeira_cfg_get(key, value, sizeof value) ? value : getenv(key + 4);
+    if (!v) return 0;
+    return !strcmp(v, "2") ? 2 : !strcmp(v, "1") ? 1 : 0;
+}
+
+static NSData *madeira_font_hash(NSData *data)
+{
+    if (!data.length || data.length > UINT32_MAX) return nil;
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
+    return [NSData dataWithBytes:digest length:sizeof digest];
+}
+
+static void madeira_windows_fonts_prefix(NSString *prefix, NSString *resources)
+{
+    int level = madeira_font_option("env.MADEIRA_CORE_FONTS");
+    BOOL standalone = madeira_font_option("env.MADEIRA_ARIAL_FONT") == 1;
+    BOOL arial = level > 0 || standalone;
+    NSString *dir = [prefix stringByAppendingPathComponent:@"drive_c/windows/Fonts"];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (arial) [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSArray *existing = [[fm contentsOfDirectoryAtPath:dir error:nil] valueForKey:@"lowercaseString"];
+    if (!arial && ![existing containsObject:@".madeira-fonts"]) return;
+    NSString *markers = [dir stringByAppendingPathComponent:@".madeira-fonts"];
+    if (arial) [fm createDirectoryAtPath:markers withIntermediateDirectories:NO attributes:nil error:nil];
+    // 216 keeps a standalone Arial installation. A pack-only copy follows the pack level.
+    NSString *permanent = [markers stringByAppendingPathComponent:@"standalone"];
+    if (standalone && ![fm fileExistsAtPath:permanent])
+        [fm createFileAtPath:permanent contents:nil attributes:nil];
+    BOOL keepArial = [fm fileExistsAtPath:permanent];
+    NSArray *sets = @[
+        @[@"arial", @"arialbd"],
+        @[@"ariali", @"arialbi", @"times", @"timesbd", @"timesi", @"timesbi", @"cour", @"courbd", @"couri", @"courbi"],
+        @[@"segoeui", @"segoeuib", @"segoeuil", @"segoeuisl", @"seguisb", @"georgia", @"georgiab", @"georgiai", @"georgiaz"]
+    ];
+    for (int i = 0; i < 3; i++) {
+        BOOL wanted = i == 0 ? arial : level >= i;
+        if (i == 0 && !wanted && keepArial) continue;
+        NSString *srcDir = [resources stringByAppendingPathComponent:i == 0 ? @"fonts-arial" : @"fonts-core"];
+        for (NSString *base in sets[i]) {
+            NSString *name = [base stringByAppendingPathExtension:@"ttf"];
+            NSString *dst = [dir stringByAppendingPathComponent:name];
+            NSString *marker = [markers stringByAppendingPathComponent:base];
+            NSData *recorded = [NSData dataWithContentsOfFile:marker];
+            BOOL exists = [existing containsObject:name];
+            if (exists && (!recorded || ![[[fm attributesOfItemAtPath:dst error:nil] fileType] isEqualToString:NSFileTypeRegular]
+                           || ![recorded isEqualToData:madeira_font_hash([NSData dataWithContentsOfFile:dst])])) {
+                if (recorded) [fm removeItemAtPath:marker error:nil];
+                continue;
+            }
+            if (!wanted) {
+                if (exists && ![fm removeItemAtPath:dst error:nil]) continue;
+                if (recorded) [fm removeItemAtPath:marker error:nil];
+                continue;
+            }
+            NSData *file = [NSData dataWithContentsOfFile:[srcDir stringByAppendingPathComponent:name]];
+            NSData *hash = madeira_font_hash(file);
+            if (!hash || (exists && [hash isEqualToData:recorded])) continue;
+            if ([file writeToFile:dst options:exists ? NSDataWritingAtomic : NSDataWritingWithoutOverwriting error:nil]) {
+                [hash writeToFile:marker atomically:YES];
+                ws_log("[%s] installed %s", i ? "core-fonts" : "arial-font", name.UTF8String);
+            }
+        }
+    }
+}
+
 /***********************************************************************
  *           madeira_seed_prefix_if_needed
  *
@@ -899,6 +973,7 @@ void madeira_seed_prefix_if_needed(const char *prefix_path) {
         madeira_ensure_locallow( prefix );
         madeira_chinese_fonts( prefix, NSBundle.mainBundle.resourcePath );
         madeira_japanese_prefix( prefix );
+        madeira_windows_fonts_prefix(prefix, NSBundle.mainBundle.resourcePath);
         if (madeira_prepare_desktop_applications) madeira_prepare_desktop_applications(prefix_path);
     }
 }
@@ -2034,6 +2109,264 @@ static void madeira_seed_winsxs_x86(NSFileManager *fm, NSString *prefix, NSStrin
             seeded, count, skipped);
 }
 
+/* (d3dcompiler-47) BEGIN-PURE-C: the file check, kept plain C so tests/host/check-d3dcompiler-47.py
+ * can compile it. A usable d3dcompiler_47.dll is a PE file of the wanted machine (0x8664 x64,
+ * 0x014c x86), at least 1 MB (Microsoft's are 3-5 MB; Wine's placeholder is tiny), and NOT a Wine
+ * builtin or placeholder (the "Wine builtin DLL" / "Wine placeholder DLL" tag at 0x40, as Proton's
+ * default_pfx.py checks). Returns 1 when usable, 0 otherwise. */
+static int madeira_d3dc47_usable(const char *path, unsigned short want_machine)
+{
+    unsigned char dos[0x60], pe[6];
+    long size;
+    unsigned int lfanew;
+    FILE *f;
+    if (!path || !*path || !(f = fopen(path, "rb"))) return 0;
+    if (fseek(f, 0, SEEK_END) != 0 || (size = ftell(f)) < (1L << 20) || fseek(f, 0, SEEK_SET) != 0 ||
+        fread(dos, 1, sizeof(dos), f) != sizeof(dos) || dos[0] != 'M' || dos[1] != 'Z' ||
+        !memcmp(dos + 0x40, "Wine builtin DLL", 16) || !memcmp(dos + 0x40, "Wine placeholder DLL", 20)) {
+        fclose(f);
+        return 0;
+    }
+    lfanew = (unsigned)dos[0x3c] | ((unsigned)dos[0x3d] << 8) | ((unsigned)dos[0x3e] << 16) | ((unsigned)dos[0x3f] << 24);
+    if (lfanew > (16u << 20) || fseek(f, (long)lfanew, SEEK_SET) != 0 || fread(pe, 1, sizeof(pe), f) != sizeof(pe) ||
+        pe[0] != 'P' || pe[1] != 'E' || pe[2] || pe[3] || (unsigned short)(pe[4] | (pe[5] << 8)) != want_machine) {
+        fclose(f);
+        return 0;
+    }
+    fclose(f);
+    return 1;
+}
+/* (d3dcompiler-47) END-PURE-C */
+
+/* [bepinex-auto] A game folder modded with BepInEx (Unity Doorstop): the Doorstop proxy
+ * (winhttp.dll; version.dll, winmm.dll or dinput8.dll in other builds) sits beside the
+ * program with a BepInEx folder or doorstop_config.ini. Wine takes its own builtin of
+ * those names before a copy in the program's folder, so without "name=n,b" the proxy
+ * is never loaded and BepInEx never starts. The scan is pure C (host-tested,
+ * tests/host/check-bepinex-auto.py). It adds "name=n,b" for each proxy found, to the end
+ * of WINEDLLOVERRIDES, only when the game's own list does not name that DLL already
+ * (the Mods page's winhttp=n,b, or a line the player wrote, wins). A folder with a
+ * MelonLoader folder is left alone (MelonLoader has its own list). Off:
+ * env.MADEIRA_BEPINEX_AUTO = 0 in madeira.cfg, or in one game's own config for that
+ * game only. NOT device-tested. */
+/* bepinex-auto begin */
+static int madeira_bi_names(const char *list, const char *dll)
+{
+    size_t n = strlen(dll);
+    const char *p = list;
+    while (p && *p) {
+        const char *end = strchr(p, ';');
+        size_t len = end ? (size_t)(end - p) : strlen(p);
+        const char *eq = memchr(p, '=', len);
+        size_t nl = eq ? (size_t)(eq - p) : len, i = 0;
+        while (i <= nl) {
+            size_t j = i, a = i, z;
+            while (j < nl && p[j] != ',') j++;
+            z = j;
+            while (a < z && p[a] == ' ') a++;           /* "video64= ; winhttp=d" */
+            while (z > a && p[z - 1] == ' ') z--;
+            if (a < z && p[a] == '*') a++;
+            if (z - a == n + 4 && !strncasecmp(p + a + n, ".dll", 4)) z -= 4;   /* "winhttp.dll=d" */
+            if (z - a == n && !strncasecmp(p + a, dll, n)) return 1;
+            i = j + 1;
+        }
+        p = end ? end + 1 : NULL;
+    }
+    return 0;
+}
+
+/* dir: the program's folder (host path). current: WINEDLLOVERRIDES now (may be NULL).
+ * Returns how many names were added (out = the new value); 0 = nothing to do (out = current).
+ * found: the proxy names in the folder ("winhttp version"), "" when it is not a BepInEx folder. */
+static int madeira_bepinex_scan(const char *dir, const char *current, char *out, size_t outsz, char *found, size_t foundsz)
+{
+    static const char *const proxies[] = { "winhttp", "version", "winmm", "dinput8" };
+    int has[4] = { 0, 0, 0, 0 }, bep = 0, ds = 0, melon = 0, added = 0;
+    DIR *d = opendir(dir);
+    struct dirent *e;
+    snprintf(out, outsz, "%s", current ? current : "");
+    if (foundsz) found[0] = 0;
+    if (!d) return 0;
+    while ((e = readdir(d))) {
+        if (!strcasecmp(e->d_name, "BepInEx")) bep = 1;
+        else if (!strcasecmp(e->d_name, "doorstop_config.ini")) ds = 1;
+        else if (!strcasecmp(e->d_name, "MelonLoader")) melon = 1;
+        else for (int i = 0; i < 4; i++) {
+            size_t n = strlen(proxies[i]);
+            if (strlen(e->d_name) == n + 4 && !strncasecmp(e->d_name, proxies[i], n) && !strcasecmp(e->d_name + n, ".dll")) has[i] = 1;
+        }
+    }
+    closedir(d);
+    if (!(bep || ds) || melon) return 0;
+    for (int i = 0; i < 4; i++) {
+        if (!has[i] || (i > 0 && has[0])) continue;   /* winhttp.dll present: the other names are some other mod's, left as they are */
+        size_t fl = strlen(found);
+        if (fl + strlen(proxies[i]) + 2 < foundsz) snprintf(found + fl, foundsz - fl, "%s%s", fl ? " " : "", proxies[i]);
+        if (madeira_bi_names(out, proxies[i])) continue;
+        size_t ol = strlen(out);
+        if (ol + strlen(proxies[i]) + 6 >= outsz) continue;
+        snprintf(out + ol, outsz - ol, "%s%s=n,b", ol ? ";" : "", proxies[i]);
+        added++;
+    }
+    return added;
+}
+/* bepinex-auto end */
+
+static void madeira_bepinex_auto(NSString *prefix, const char *exe)
+{
+    const char *given = getenv("MADEIRA_BEPINEX_DIRS");   /* selected program and install folders for this launch only */
+    NSString *paths = given ? [NSString stringWithUTF8String:given] : @"";
+    unsetenv("MADEIRA_BEPINEX_DIRS");
+    const char *sw = getenv("MADEIRA_BEPINEX_AUTO");   /* 0: disable automatic Doorstop proxy overrides for BepInEx */
+    if ((sw && !strcmp(sw, "0")) || madeira_env_is_locked("WINEDLLOVERRIDES")) return;
+    if (!paths.length && exe && !strncasecmp(exe, "C:\\", 3)) {
+        NSString *relative = [[NSString stringWithUTF8String:exe + 3] stringByReplacingOccurrencesOfString:@"\\" withString:@"/"];
+        if ([relative.pathComponents containsObject:@".."]) return;
+        paths = [[prefix stringByAppendingPathComponent:@"drive_c"] stringByAppendingPathComponent:relative.stringByDeletingLastPathComponent];
+    }
+    const char *cur = getenv("WINEDLLOVERRIDES");
+    char out[8192], found[128];
+    if (cur && strlen(cur) >= sizeof out) return;
+    for (NSString *dir in [paths componentsSeparatedByString:@"\n"]) {
+        if (![dir isAbsolutePath]) continue;
+        int added = madeira_bepinex_scan(dir.fileSystemRepresentation, cur, out, sizeof out, found, sizeof found);
+        if (!found[0]) continue;
+        if (added) madeira_config_export("WINEDLLOVERRIDES", out);
+        dprintf(STDERR_FILENO, "[bepinex-auto] found %s (%d overrides added)\n", found, added);
+        break;
+    }
+}
+
+// Local copies only. Prefer an explicitly named game folder to Documents and Steam.
+static NSString *madeira_d3dc47_source(NSFileManager *fm, NSString *driveC, NSString *docs, BOOL x86)
+{
+    const char *enabled = getenv("MADEIRA_D3DCOMPILER_47");
+    if (!enabled || strcmp(enabled, "1")) return nil;
+    NSMutableArray<NSString *> *dirs = [NSMutableArray array];
+    const char *from = getenv("MADEIRA_D3DCOMPILER_47_FROM");
+    if (from && !strncasecmp(from, "C:\\", 3)) {
+        NSString *path = [[NSString stringWithUTF8String:from + 3] stringByReplacingOccurrencesOfString:@"\\" withString:@"/"];
+        if (path && ![path.pathComponents containsObject:@".."])
+            [dirs addObject:[driveC stringByAppendingPathComponent:path]];
+    }
+    [dirs addObject:[docs stringByAppendingPathComponent:x86 ? @"d3dcompiler47/x86" : @"d3dcompiler47/x64"]];
+    NSString *steam = [driveC stringByAppendingPathComponent:@"Program Files (x86)/Steam"];
+    [dirs addObject:steam];
+    NSString *cef = [steam stringByAppendingPathComponent:@"bin/cef"];
+    for (NSString *sub in [[fm contentsOfDirectoryAtPath:cef error:nil] sortedArrayUsingSelector:@selector(compare:)])
+        [dirs addObject:[cef stringByAppendingPathComponent:sub]];
+    unsigned short machine = x86 ? MADEIRA_IMAGE_FILE_MACHINE_I386 : MADEIRA_IMAGE_FILE_MACHINE_AMD64;
+    for (NSString *dir in dirs) {
+        for (NSString *file in [fm contentsOfDirectoryAtPath:dir error:nil]) {
+            if (![file.lowercaseString isEqualToString:@"d3dcompiler_47.dll"]) continue;
+            NSString *path = [dir stringByAppendingPathComponent:file];
+            if ([fm destinationOfSymbolicLinkAtPath:path error:nil]) continue;
+            if (madeira_d3dc47_usable(path.fileSystemRepresentation, machine)) return path;
+        }
+    }
+    dprintf(STDERR_FILENO, "[d3dc47] no usable local %s copy, keeping Wine\n", x86 ? "x86" : "x64");
+    return nil;
+}
+
+static BOOL madeira_runtime_name(NSString *file)
+{
+    return [file isEqualToString:@"xaudio2_7.dll"] || [file isEqualToString:@"xapofx1_5.dll"] ||
+        [file rangeOfString:@"^(d3dx9|d3dx10|d3dx11|d3dcompiler)_[0-9]{1,2}\\.dll$"
+                    options:NSRegularExpressionSearch].location != NSNotFound;
+}
+
+// Keep an ownership record for each symlink. On a cache hit, restore the bundle's
+// link when an option changes, even if the entire download directory disappeared.
+static void madeira_optional_runtimes(NSFileManager *fm, NSString *prefix, NSString *bundle, BOOL ec, BOOL wow)
+{
+    NSString *drive = [prefix stringByAppendingPathComponent:@"drive_c"];
+    NSString *windows = [drive stringByAppendingPathComponent:@"windows"];
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *note = [prefix stringByAppendingPathComponent:@".madeira-runtime-links.plist"];
+    NSDictionary *prior = [NSDictionary dictionaryWithContentsOfFile:note];
+    // x64 apphosts in an ARM64 prefix may look outside Program Files\dotnet\x64.
+    NSString *dotnet = [drive stringByAppendingPathComponent:@"Program Files/dotnet/x64"];
+    if (!getenv("DOTNET_ROOT_X64") && !getenv("DOTNET_ROOT") && !madeira_env_is_locked("DOTNET_ROOT_X64") &&
+        [fm fileExistsAtPath:[dotnet stringByAppendingPathComponent:@".madeira-dotnet10"]] &&
+        [fm fileExistsAtPath:[dotnet stringByAppendingPathComponent:@"dotnet.exe"]])
+        madeira_config_export("DOTNET_ROOT_X64", "C:\\Program Files\\dotnet\\x64");
+    NSMutableDictionary *next = [NSMutableDictionary dictionary];
+    const char *dx = getenv("MADEIRA_DX_NATIVES");   /* 1: use the downloaded Microsoft D3DX and compiler libraries for this game */
+    const char *overrides = getenv("WINEDLLOVERRIDES");
+    NSMutableString *list = [NSMutableString stringWithString:overrides ? [NSString stringWithUTF8String:overrides] : @""];
+    NSMutableSet<NSString *> *added = [NSMutableSet set];
+
+    for (int i = 0; i < 2; i++) {
+        BOOL x86 = i == 1;
+        NSMutableDictionary<NSString *, NSString *> *sources = [NSMutableDictionary dictionary];
+        if (!x86 || wow) {
+            NSString *audio = [docs stringByAppendingPathComponent:x86 ? @"xaudio2-32" : @"xaudio2"];
+            for (NSString *file in @[@"xaudio2_7.dll", @"xapofx1_5.dll"]) {
+                NSString *path = [audio stringByAppendingPathComponent:file];
+                if ([fm fileExistsAtPath:path]) sources[file] = path;
+            }
+            if (dx && !strcmp(dx, "1")) {
+                NSString *dir = [docs stringByAppendingPathComponent:x86 ? @"dxnative-32" : @"dxnative"];
+                for (NSString *file in [fm contentsOfDirectoryAtPath:dir error:nil]) {
+                    NSString *name = file.lowercaseString;
+                    if (![name hasPrefix:@"d3d"] || !madeira_runtime_name(name) || [name isEqualToString:@"d3dcompiler_47.dll"]) continue;
+                    sources[name] = [dir stringByAppendingPathComponent:file];
+                }
+            }
+            NSString *compiler = madeira_d3dc47_source(fm, drive, docs, x86);
+            if (compiler) sources[@"d3dcompiler_47.dll"] = compiler;
+        }
+
+        NSArray *farms = x86 ? @[@"syswow64"] : @[@"system32", @"sysx64"];
+        for (NSString *farm in farms) {
+            NSString *dir = [windows stringByAppendingPathComponent:farm];
+            BOOL supported = x86 ? wow : ec || [farm isEqualToString:@"sysx64"];
+            NSDictionary *owned = prior[farm];
+            if (![owned isKindOfClass:NSDictionary.class]) owned = nil;
+            NSMutableDictionary *installed = [NSMutableDictionary dictionary];
+            NSMutableSet *names = [NSMutableSet setWithArray:sources.allKeys];
+            if (owned) [names addObjectsFromArray:owned.allKeys];
+            for (NSString *file in names) {
+                if (!madeira_runtime_name(file)) continue;
+                NSString *dest = [dir stringByAppendingPathComponent:file];
+                NSString *link = [fm destinationOfSymbolicLinkAtPath:dest error:nil];
+                BOOL ours = link && [link isEqual:owned[file]];
+                NSString *source = supported ? sources[file] : nil;
+                NSString *subdir = x86 ? @"i386-windows" : @"arm64ec-windows";
+                NSString *builtin = [[bundle stringByAppendingPathComponent:subdir] stringByAppendingPathComponent:file];
+                if (!source) {
+                    if (!ours) continue;
+                    if (unlink(dest.fileSystemRepresentation) != 0) { installed[file] = link; continue; }
+                    if (supported && [fm fileExistsAtPath:builtin])
+                        [fm createSymbolicLinkAtPath:dest withDestinationPath:builtin error:nil];
+                    continue;
+                }
+                if (link && !ours && ![link hasPrefix:[bundle stringByAppendingString:@"/"]]) continue;
+                if (!link && [fm fileExistsAtPath:dest]) continue;
+                if (![source isEqualToString:link]) {
+                    if (link && unlink(dest.fileSystemRepresentation) != 0) continue;
+                    if (![fm createSymbolicLinkAtPath:dest withDestinationPath:source error:nil]) {
+                        if (link) [fm createSymbolicLinkAtPath:dest withDestinationPath:link error:nil];
+                        continue;
+                    }
+                }
+                installed[file] = source;
+                [added addObject:file.stringByDeletingPathExtension];
+            }
+            if (installed.count) next[farm] = installed;
+        }
+    }
+    if (next.count) [next writeToFile:note atomically:YES];
+    else if (prior) [fm removeItemAtPath:note error:nil];
+    if (!added.count || madeira_env_is_locked("WINEDLLOVERRIDES")) return;
+    for (NSString *name in [added.allObjects sortedArrayUsingSelector:@selector(compare:)]) {
+        if (!madeira_bi_names(list.UTF8String, name.UTF8String))
+            [list appendFormat:@"%@%@=n,b", list.length ? @";" : @"", name];
+    }
+    export_config_variable(@"WINEDLLOVERRIDES", list);
+    dprintf(STDERR_FILENO, "[runtimes] selected %lu native libraries\n", (unsigned long)added.count);
+}
+
 /* hoi4-comctl-v6-x64: Common-Controls 6.0 for 64-bit (x64 / ARM64) processes. */
 static void madeira_seed_winsxs_arm64_comctl(NSFileManager *fm, NSString *prefix, NSString *bundle, BOOL use_arm64ec)
 {
@@ -2048,6 +2381,8 @@ static void madeira_seed_winsxs_arm64_comctl(NSFileManager *fm, NSString *prefix
 
     [fm removeItemAtPath:manifest error:nil];
     [fm removeItemAtPath:link error:nil];
+    const char *native = getenv("MADEIRA_WINSXS_COMCTL_NATIVE");
+    if (!use_arm64ec && (!e || strcmp(e, "1") || (native && !strcmp(native, "0")))) return;
     if (e && e[0] == '0' && !e[1])
     {
         dprintf(STDERR_FILENO, "[WineProc] winsxs: 64-bit Common-Controls 6.0 off (MADEIRA_WINSXS_X64_COMCTL=0)\n");
@@ -3244,10 +3579,8 @@ static void *wine_process_thread(void *arg) {
                 madeira_link_extra_modules(fm, prefix, bundlePath, use_arm64ec, extra_on);
             }
             madeira_overlay_mfc_sysx64(fm, prefix, bundlePath, use_arm64ec);
-            madeira_seed_winsxs_arm64_comctl(fm, prefix, bundlePath, use_arm64ec);
             madeira_overlay_openal(fm, prefix, bundlePath, has_i386_set, use_arm64ec);
             madeira_ensure_wine_inf_dirs(fm, prefix, has_i386_set);
-            madeira_link_wine_mono(fm, prefix, bundlePath);
             madeira_link_wine_gecko(fm, prefix);
             madeira_link_dbgcore(fm, prefix, bundlePath, use_arm64ec);
             madeira_setup_vulkan(fm, prefix, bundlePath, use_arm64ec);
@@ -3527,10 +3860,18 @@ static void *wine_process_thread(void *arg) {
             winios_surface_stats_configure(0);
             wine_steam_launcher_session_clear();
             graphics_restore_environment(inherited_vrr, inherited_fg, inherited_diag, inherited_load_pass);
+            madeira_config_end();
             g_wine_running = 0;
             wineserver_stop();
             return NULL;
         }
+
+        // The DLL farm cache describes builtins only. Per-game components and overrides
+        // must be reconciled on cache hits too, after all environment layers were read.
+        madeira_link_wine_mono(fm, prefix, bundlePath);
+        madeira_seed_winsxs_arm64_comctl(fm, prefix, bundlePath, use_arm64ec);
+        madeira_optional_runtimes(fm, prefix, bundlePath, use_arm64ec, has_i386_set);
+        madeira_bepinex_auto(prefix, madeira_exe);
 
         char *argv[67]; /* wine + executable + 64 arguments + NULL */
         int argc = 0;

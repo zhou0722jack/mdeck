@@ -4363,6 +4363,9 @@ struct LibraryView: View {
                 }
             }
             if settingsShow(".NET", "Mono", "Wine Mono", "framework", "download") { WineMonoSettingsSection() }
+            if settingsShow("运行库", "字体", "runtime", "PhysX", "XAudio", "DirectX", "D3DCompiler", ".NET", "BepInEx", "Arial") {
+                RuntimeOptionsSection()
+            }
             if VCRedistModel.enabled, settingsShow("Visual C++", "C++", "runtime", "redist", "vcredist", "download") { VCRedistSettingsSection() }
             if settingsShow("Gecko", "Wine Gecko", "web", "HTML", "Internet Explorer", "download") { WineGeckoSettingsSection() }
             if settingsShow("saves", "backup", "restore", "save games") { SavesSection() }

@@ -222,6 +222,7 @@ struct SettingsPageView: View {
             }
             if GameJoltLibrary.enabled { GameJoltSettingsSection() }
             WineMonoSettingsSection()
+            RuntimeOptionsSection()
             ObeliskLinuxSettingsSection()
             if VCRedistModel.enabled { VCRedistSettingsSection() }
             WineGeckoSettingsSection()

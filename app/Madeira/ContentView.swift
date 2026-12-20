@@ -3026,6 +3026,18 @@ struct ContentView: View {
             LibraryEntry.setGOGSetup(GOGLibrary.shared.setupBatch(for: entry), for: entry.id)
             GOGGalaxy.shared.prepare(entry)
         }
+        if entry.usesLaunchOptions {
+            // Keep GOG prerequisites ahead of PhysX. Regenerate even when an earlier attempt finished.
+            let gog = entry.gogProductID == nil ? nil : LibraryEntry.gogSetup(for: entry.id)
+            let file = GameProfile(windowsPath: entry.settingsWindowsPath)
+            let own = file.scope == "steam" ? "" : [entry.gameConfigText, file.text]
+                .compactMap { $0 }.joined(separator: "\n")
+            let physx = PhysXInstaller.setupBatch(gameConfig: own, drive: LibraryModel.drive,
+                                                  hasMsiexec: DockInstallers.bundleHasMsiexec,
+                                                  log: { LogStore.shared.log("[physx-parts] " + $0) })
+            let setup = [gog, physx].compactMap { $0 }.joined(separator: "\r\n")
+            LibraryEntry.setGOGSetup(setup.isEmpty ? nil : setup, for: entry.id)
+        }
         // A manually added Dock steam.exe can also start through the library.
         // Apply the bootstrap flag only to this launch, never to saved arguments.
         let savedArguments = entry.arguments
@@ -3078,6 +3090,8 @@ struct ContentView: View {
             DeckSteamNativeFrames.begin(appID: entry.steamClientAppID, request: steamRequest)
         }
         TouchControlsHost.attach()
+        let runtimeGame = entry.steamClientAppID.flatMap { id in library.entries.first { $0.steamAppID == id } }
+        RuntimeLaunch.prepare(RuntimeLaunch.folders(for: runtimeGame ?? entry))
         runWineFullSequence(profile: entry)
     }
 
@@ -4150,6 +4164,8 @@ struct ContentView: View {
                 if let profile { library.begin(profile, dock: game) }
                 else { library.begin(.dockSession(title: game.name, width: width, height: height), remember: false, dock: game) }
             }
+            RuntimeLaunch.prepare(DockInstallers.installsOnly ? [] :
+                RuntimeLaunch.folders(root: gameFolder, program: steamEntry?.program))
             runWineFullSequence(profile: profile)
         }
     }

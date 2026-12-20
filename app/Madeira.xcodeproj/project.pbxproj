@@ -190,6 +190,8 @@
 		A1000022 /* nls in Resources */ = {isa = PBXBuildFile; fileRef = A2000021 /* nls */; };
 		A10009A1 /* fonts-ja in Resources */ = {isa = PBXBuildFile; fileRef = A20009A1 /* fonts-ja */; };
 		D3C000000000000000000104 /* fonts-zh in Resources */ = {isa = PBXBuildFile; fileRef = D3C000000000000000000204 /* fonts-zh */; };
+		D3C000000000000000003100 /* fonts-arial in Resources */ = {isa = PBXBuildFile; fileRef = D3C000000000000000003200 /* fonts-arial */; };
+		D3C000000000000000003101 /* fonts-core in Resources */ = {isa = PBXBuildFile; fileRef = D3C000000000000000003201 /* fonts-core */; };
 		D3C000000000000000000105 /* DeckSteamLoading.swift in Sources */ = {isa = PBXBuildFile; fileRef = D3C000000000000000000205 /* DeckSteamLoading.swift */; };
 		D3C000000000000000000106 /* AppEntryJITProbe.c in Sources */ = {isa = PBXBuildFile; fileRef = D3C000000000000000000206 /* AppEntryJITProbe.c */; };
 		D3C000000000000000000107 /* AppEntryJIT.swift in Sources */ = {isa = PBXBuildFile; fileRef = D3C000000000000000000207 /* AppEntryJIT.swift */; };
@@ -565,6 +567,8 @@
 		A2000021 /* nls */ = {isa = PBXFileReference; lastKnownFileType = folder; path = nls; sourceTree = "<group>"; };
 		A20009A1 /* fonts-ja */ = {isa = PBXFileReference; lastKnownFileType = folder; path = "fonts-ja"; sourceTree = "<group>"; };
 		D3C000000000000000000204 /* fonts-zh */ = {isa = PBXFileReference; lastKnownFileType = folder; path = "fonts-zh"; sourceTree = "<group>"; };
+		D3C000000000000000003200 /* fonts-arial */ = {isa = PBXFileReference; lastKnownFileType = folder; path = "fonts-arial"; sourceTree = "<group>"; };
+		D3C000000000000000003201 /* fonts-core */ = {isa = PBXFileReference; lastKnownFileType = folder; path = "fonts-core"; sourceTree = "<group>"; };
 		D3C000000000000000000205 /* DeckSteamLoading.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeckSteamLoading.swift; sourceTree = "<group>"; };
 		D3C000000000000000000206 /* AppEntryJITProbe.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = AppEntryJITProbe.c; sourceTree = "<group>"; };
 		D3C000000000000000000207 /* AppEntryJIT.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppEntryJIT.swift; sourceTree = "<group>"; };
@@ -1029,6 +1033,8 @@
 				A2000021 /* nls */,
 				A20009A1 /* fonts-ja */,
 				D3C000000000000000000204 /* fonts-zh */,
+				D3C000000000000000003200 /* fonts-arial */,
+				D3C000000000000000003201 /* fonts-core */,
 				D3C000000000000000000205 /* DeckSteamLoading.swift */,
 				D3C000000000000000000206 /* AppEntryJITProbe.c */,
 				D3C000000000000000000207 /* AppEntryJIT.swift */,
@@ -1262,6 +1268,8 @@
 				A1000022 /* nls in Resources */,
 				A10009A1 /* fonts-ja in Resources */,
 				D3C000000000000000000104 /* fonts-zh in Resources */,
+				D3C000000000000000003100 /* fonts-arial in Resources */,
+				D3C000000000000000003101 /* fonts-core in Resources */,
 				A1000032 /* aarch64-windows in Resources */,
 				A10000F1 /* legal in Resources */,
 				A1000080 /* arm64ec-windows in Resources */,

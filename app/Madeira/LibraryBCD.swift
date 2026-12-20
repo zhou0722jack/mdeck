@@ -291,3 +291,60 @@ enum D3D9Identity {
         return changed ? lines.joined(separator: "\n") : nil
     }
 }
+
+/// Detect the game behind explorer.exe, cmd.exe and Steam before Wine starts.
+/// Only inspect the game root and its selected program, never unrelated games.
+enum RuntimeLaunch {
+    static func folders(root: URL, program: String?) -> [URL] {
+        let root = root.standardizedFileURL
+        guard let program else { return [root] }
+        let parts = program.replacingOccurrences(of: "\\", with: "/").split(separator: "/").dropLast()
+        guard !parts.isEmpty, !parts.contains("..") else { return [root] }
+        let dir = root.appendingPathComponent(parts.joined(separator: "/")).standardizedFileURL
+        return dir.path.hasPrefix(root.path + "/") ? [dir, root] : [root]
+    }
+
+    static func folders(for entry: LibraryEntry) -> [URL] {
+        guard entry.desktop != true, let file = LibraryEntry.hostURL(ofWindowsPath: entry.windowsPath) else { return [] }
+        if entry.steamAppID != nil { return folders(root: file, program: entry.steamProgram) }
+        let dir = file.deletingLastPathComponent()
+        // A directly imported Unreal shipping binary can live two levels below the bootstrap.
+        if dir.lastPathComponent.lowercased().hasPrefix("win"),
+           dir.deletingLastPathComponent().lastPathComponent.lowercased() == "binaries" {
+            return [dir, dir.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()]
+        }
+        return [dir]
+    }
+
+    static func isUnreal(_ folders: [URL]) -> Bool {
+        var dirs = folders
+        if let root = folders.last, var dir = folders.first {
+            while dir.path.hasPrefix(root.path + "/") {
+                dir = dir.deletingLastPathComponent()
+                if dir == root { break }
+                dirs.append(dir)
+            }
+        }
+        return dirs.contains { dir in
+            ["Engine/Binaries", "Engine/Extras"].contains { relative in
+                var isDir: ObjCBool = false
+                return FileManager.default.fileExists(atPath: dir.appendingPathComponent(relative).path,
+                                                      isDirectory: &isDir) && isDir.boolValue
+            }
+        }
+    }
+
+    static func prepare(_ dirs: [URL]) {
+        // The session's profile is exported after this, so explicit choices (including 0) win.
+        let paths = dirs.map(\.path).filter { !$0.contains(where: \.isNewline) }
+        madeira_config_export("MADEIRA_BEPINEX_DIRS", paths.joined(separator: "\n"))
+        let unreal = MadeiraConfig.flag("MADEIRA_VCRT_ARM64_AUTO") && isUnreal(dirs)
+        for (name, enabled) in [("MADEIRA_VCRT_ARM64_KEY", unreal),
+                                ("MADEIRA_VCRT_X64_KEY", unreal && MadeiraConfig.flag("MADEIRA_VCRT_X64_AUTO"))] {
+            if enabled && MadeiraConfig.get("env." + name) == nil && getenv(name) == nil {
+                madeira_config_export(name, "1")
+                LogStore.shared.log("[vcrt] Unreal game: \(name)=1")
+            }
+        }
+    }
+}
