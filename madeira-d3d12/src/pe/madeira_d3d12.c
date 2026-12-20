@@ -11542,6 +11542,55 @@ static int mad_fence_pop(struct mad_device *d, struct mad_fence_job *job) {
     return 1;
 }
 
+/* ml-erE343: observe teardown without joining from Release. Only the last
+ * draining worker owns destruction. Never keep a raw device pointer for a
+ * timeout log, even when the worker appears to be hung. */
+struct mad_drain_watch {
+    HANDLE worker;
+    HMODULE module;
+    const char *stage;
+    unsigned pending;
+};
+
+static DWORD WINAPI mad_drain_observer(void *arg) {
+    struct mad_drain_watch *watch = arg;
+    HMODULE module = watch->module;
+    DWORD status = WaitForSingleObject(watch->worker, 10000);
+    if (status == WAIT_TIMEOUT)
+        d3d12_log("[madeira-d3d12] ml-erE343 %s worker still running after 10 s (%u queued at shutdown); "
+                  "device retained until drain completes\n", watch->stage, watch->pending);
+    CloseHandle(watch->worker);
+    free(watch);
+    FreeLibraryAndExitThread(module, 0);
+}
+
+/* Called under fence_lock before waking a worker that can close its own
+ * handle. Take a duplicate here, then start the observer outside the lock. */
+static HANDLE mad_drain_handle(HANDLE worker) {
+    char e[8];
+    HANDLE copy = NULL, process = GetCurrentProcess();
+    DWORD n = GetEnvironmentVariableA("MADEIRA_D3D12_DEV_LEAK_ON_HANG", e, sizeof e);   /* Report D3D12 workers still draining after 10 seconds. Set 0 to disable this warning. The device stays alive until both workers finish. */
+    if (n == 1 && e[0] == '0') return NULL;
+    return DuplicateHandle(process, worker, process, &copy, SYNCHRONIZE, FALSE, 0) ? copy : NULL;
+}
+
+static void mad_watch_drain(HANDLE worker, const char *stage, unsigned pending) {
+    struct mad_drain_watch *watch;
+    if (!worker) return;
+    watch = malloc(sizeof *watch);
+    if (watch && GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCSTR)mad_drain_observer, &watch->module)) {
+        HANDLE thread;
+        watch->worker = worker;
+        watch->stage = stage;
+        watch->pending = pending;
+        thread = CreateThread(NULL, 0, mad_drain_observer, watch, 0, NULL);
+        if (thread) { CloseHandle(thread); return; }
+        FreeLibrary(watch->module);
+    }
+    CloseHandle(worker);
+    free(watch);
+}
+
 /* ml1061: ASYNCHRONOUS FENCES.
  * Signal() used to commit and then BLOCK in waitUntilCompleted on every pending
  * command buffer while holding the queue's submission lock -- i.e. the render
@@ -11563,9 +11612,12 @@ static DWORD WINAPI mad_fence_worker(void *arg) {
             /* Only this worker can start/feed the retire worker. Transfer
              * destruction once, after its last possible enqueue. */
             if (d->retire_thread) {
+                HANDLE worker = mad_drain_handle(d->retire_thread);
+                unsigned pending = d->nretire;
                 d->retire_quit = 1;
                 SetEvent(d->retire_wake);
                 LeaveCriticalSection(&d->fence_lock);
+                mad_watch_drain(worker, "retire", pending);
             } else {
                 LeaveCriticalSection(&d->fence_lock);
                 mad_device_destroy(d);
@@ -12620,9 +12672,12 @@ static ULONG STDMETHODCALLTYPE device_Release(ID3D12Device *This) {
          * drain. Never join a worker from a Release on that worker itself. */
         if (d->fence_thread) {
             EnterCriticalSection(&d->fence_lock);
+            HANDLE worker = mad_drain_handle(d->fence_thread);
+            unsigned pending = d->nfence_jobs;
             d->fence_quit = 1;
             SetEvent(d->fence_wake);
             LeaveCriticalSection(&d->fence_lock);
+            mad_watch_drain(worker, "fence", pending);
         } else {
             mad_device_destroy(d);
         }

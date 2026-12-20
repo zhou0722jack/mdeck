@@ -74255,13 +74255,13 @@
         }
       }
     },
-    "1/unset: keep (leak) a device whose worker did not stop; 0: free it anyway, as before": {
+    "Report D3D12 workers still draining after 10 seconds. Set 0 to disable this warning. The device stays alive until both workers finish.": {
       "extractionState": "manual",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "D3D12 卡死后保留设备对象。未指定时由对应组件决定。\n1/unset: keep (leak) a device whose worker did not stop; 0: free it anyway, as before"
+            "value": "D3D12 工作线程在退出 10 秒后仍未处理完队列时记录警告。设为 0 可关闭警告。设备会保留到两个工作线程都结束。"
           }
         }
       }
