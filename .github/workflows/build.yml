@@ -106,6 +106,9 @@ jobs:
       - name: Fetch pinned sources for runtime and frontend checks
         if: steps.checked.outputs.cache-hit != 'true' && (matrix.group == 'runtime' || matrix.group == 'frontend')
         run: git submodule update --init --depth 1 wine FEX dxmt
+      - name: Fetch the pinned Dock for the launch contract
+        if: steps.checked.outputs.cache-hit != 'true' && matrix.group == 'frontend'
+        run: git submodule update --init --depth 1 madeira-dock
       - name: Verify directory cache refresh and spelling on macOS
         if: steps.checked.outputs.cache-hit != 'true' && matrix.group == 'runtime'
         run: python3 tests/host/check-dircache.py

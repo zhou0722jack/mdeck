@@ -205,30 +205,6 @@
       ],
       "choices": []
     },
-    "env.MADEIRA_BEPINEX_AUTO": {
-      "key": "env.MADEIRA_BEPINEX_AUTO",
-      "title": "",
-      "category": "App & front end",
-      "note": "0: a game folder with BepInEx (Doorstop proxy winhttp.dll, or version/winmm/dinput8.dll when there is no winhttp.dll, + a BepInEx folder or doorstop_config.ini) is not given name=n,b in WINEDLLOVERRIDES; default on; put it in one game's ...",
-      "kind": "text",
-      "default": "",
-      "sources": [
-        "app/Madeira/WineProcessBridge.m"
-      ],
-      "choices": []
-    },
-    "env.MADEIRA_BEPINEX_DIRS": {
-      "key": "env.MADEIRA_BEPINEX_DIRS",
-      "title": "",
-      "category": "App & front end",
-      "note": "set by the app for one Dock start; not a setting",
-      "kind": "text",
-      "default": "",
-      "sources": [
-        "app/Madeira/WineProcessBridge.m"
-      ],
-      "choices": []
-    },
     "env.MADEIRA_COMPAT_REPORT": {
       "key": "env.MADEIRA_COMPAT_REPORT",
       "title": "",
@@ -262,30 +238,6 @@
       "default": "1",
       "sources": [
         "app/Madeira/Library.swift"
-      ],
-      "choices": []
-    },
-    "env.MADEIRA_D3DCOMPILER_47": {
-      "key": "env.MADEIRA_D3DCOMPILER_47",
-      "title": "",
-      "category": "App & front end",
-      "note": "1 (in a game's own config): this game loads Microsoft's D3DCompiler_47 found on the device (game folder named by MADEIRA_D3DCOMPILER_47_FROM, Documents/d3dcompiler47/x64|x86, or the Steam client's own copy) instead of Wine's own. Unset o...",
-      "kind": "text",
-      "default": "",
-      "sources": [
-        "app/Madeira/WineProcessBridge.m"
-      ],
-      "choices": []
-    },
-    "env.MADEIRA_D3DCOMPILER_47_FROM": {
-      "key": "env.MADEIRA_D3DCOMPILER_47_FROM",
-      "title": "",
-      "category": "App & front end",
-      "note": "C:\\folder inside this prefix that has a Microsoft d3dcompiler_47.dll of the game's architecture (game config or madeira.cfg). Used first by MADEIRA_D3DCOMPILER_47 = 1",
-      "kind": "text",
-      "default": "",
-      "sources": [
-        "app/Madeira/WineProcessBridge.m"
       ],
       "choices": []
     },
@@ -358,42 +310,6 @@
       "default": "1",
       "sources": [
         "app/Madeira/MadeiraApp.swift"
-      ],
-      "choices": []
-    },
-    "env.MADEIRA_DX_NATIVES": {
-      "key": "env.MADEIRA_DX_NATIVES",
-      "title": "",
-      "category": "App & front end",
-      "note": "1 (in a game's own config): this game loads Microsoft's d3dx / d3dcompiler DLLs from Documents/dxnative instead of Wine's own. Unset or anything else: Wine's own",
-      "kind": "text",
-      "default": "",
-      "sources": [
-        "app/Madeira/WineProcessBridge.m"
-      ],
-      "choices": []
-    },
-    "env.MADEIRA_DX_NATIVES_ROW": {
-      "key": "env.MADEIRA_DX_NATIVES_ROW",
-      "title": "",
-      "category": "App & front end",
-      "note": "env.MADEIRA_DX_NATIVES_ROW = 1 shows the Settings row. Off by default.",
-      "kind": "bool",
-      "default": "0",
-      "sources": [
-        "app/Madeira/VCRedist.swift"
-      ],
-      "choices": []
-    },
-    "env.MADEIRA_DX_NATIVES_SET": {
-      "key": "env.MADEIRA_DX_NATIVES_SET",
-      "title": "",
-      "category": "App & front end",
-      "note": "more d3dx / d3dcompiler names for DirectX extras to keep besides the four newest, e.g. d3dx9_36,d3dx9_42 (madeira.cfg; install again after changing it)",
-      "kind": "text",
-      "default": "",
-      "sources": [
-        "app/Madeira/VCRedist.swift"
       ],
       "choices": []
     },
@@ -622,18 +538,6 @@
       "default": "1",
       "sources": [
         "app/Madeira/GameIniFiles.swift"
-      ],
-      "choices": []
-    },
-    "env.MADEIRA_INSTALL_CHECK": {
-      "key": "env.MADEIRA_INSTALL_CHECK",
-      "title": "",
-      "category": "App & front end",
-      "note": "madeira-install-check: the install record says much more is installed than the folder holds (a game copied from a PC mid-update, an unfinished copy, a missing folder). The folder walk runs off the main actor (at most 2 s), once per game ...",
-      "kind": "bool",
-      "default": "1",
-      "sources": [
-        "app/Madeira/ContentView.swift"
       ],
       "choices": []
     },
@@ -886,18 +790,6 @@
       "default": "1",
       "sources": [
         "app/Madeira/PadHighlight.swift"
-      ],
-      "choices": []
-    },
-    "env.MADEIRA_PHYSX_ROW": {
-      "key": "env.MADEIRA_PHYSX_ROW",
-      "title": "",
-      "category": "App & front end",
-      "note": "env.MADEIRA_PHYSX_ROW = 1 shows the Settings row. Off by default.",
-      "kind": "bool",
-      "default": "0",
-      "sources": [
-        "app/Madeira/VCRedist.swift"
       ],
       "choices": []
     },
@@ -1407,18 +1299,6 @@
       ],
       "choices": []
     },
-    "env.MADEIRA_VCRT_X64_AUTO": {
-      "key": "env.MADEIRA_VCRT_X64_AUTO",
-      "title": "",
-      "category": "App & front end",
-      "note": "(vcrt-x64-key) The x64 marker too (UE4 bootstraps that look for it). Off: env.MADEIRA_VCRT_X64_AUTO = 0.",
-      "kind": "bool",
-      "default": "1",
-      "sources": [
-        "app/Madeira/LibraryBCD.swift"
-      ],
-      "choices": []
-    },
     "env.MADEIRA_VERSION_IN_SETTINGS": {
       "key": "env.MADEIRA_VERSION_IN_SETTINGS",
       "title": "",
@@ -1587,18 +1467,6 @@
       ],
       "choices": []
     },
-    "env.MADEIRA_D3D12_DEV_LEAK_ON_HANG": {
-      "key": "env.MADEIRA_D3D12_DEV_LEAK_ON_HANG",
-      "title": "",
-      "category": "Direct3D 12",
-      "note": "Report D3D12 workers still draining after 10 seconds. Set 0 to disable this warning. The device stays alive until both workers finish.",
-      "kind": "text",
-      "default": "",
-      "sources": [
-        "madeira-d3d12/src/pe/madeira_d3d12.c"
-      ],
-      "choices": []
-    },
     "early-pool-above": {
       "key": "early-pool-above",
       "title": "",
@@ -1620,18 +1488,6 @@
       "default": "1",
       "sources": [
         "app/Madeira/StikJITHelper.swift"
-      ],
-      "choices": []
-    },
-    "env.MADEIRA_BG_EXPIRY_FALLBACK": {
-      "key": "env.MADEIRA_BG_EXPIRY_FALLBACK",
-      "title": "",
-      "category": "Steam & Dock",
-      "note": "When iOS ends the continued-processing task, the download keeps going while Madeira keeps itself running (background-download minutes), as on earlier iOS. 0: it pauses at once, as 0.2.100.",
-      "kind": "bool",
-      "default": "1",
-      "sources": [
-        "app/Madeira/SteamDownloadBackground.swift"
       ],
       "choices": []
     },
@@ -1707,18 +1563,6 @@
       ],
       "choices": []
     },
-    "env.MADEIRA_INSTALL_SKIP_DIRECTX": {
-      "key": "env.MADEIRA_INSTALL_SKIP_DIRECTX",
-      "title": "",
-      "category": "Steam & Dock",
-      "note": "0: the DirectX redistributable runs too",
-      "kind": "bool",
-      "default": "1",
-      "sources": [
-        "app/Madeira/DockInstallers.swift"
-      ],
-      "choices": []
-    },
     "env.MADEIRA_ONBOARDING_TRANSLATE": {
       "key": "env.MADEIRA_ONBOARDING_TRANSLATE",
       "title": "",
@@ -1762,18 +1606,6 @@
       "note": "(sheet-update) An installed game Madeira manages that Steam lists as not fully installed (Steam wants an update: the Store list's \"Update\"), or that has a newer build on Steam (the game page's \"Update available — download\"): the sheet's ...",
       "kind": "bool",
       "default": "1",
-      "sources": [
-        "app/Madeira/SteamGames.swift"
-      ],
-      "choices": []
-    },
-    "env.MADEIRA_STEAM_BRANCH_LAUNCH": {
-      "key": "env.MADEIRA_STEAM_BRANCH_LAUNCH",
-      "title": "",
-      "category": "Steam & Dock",
-      "note": "The launch entry \"The game\" starts. Candidates are the Windows entries (no platform list, or one naming Windows) outside beta branches and of a kind that is the game itself; Steam's default comes first (\"default\", then no type or \"none\",...",
-      "kind": "bool",
-      "default": "0",
       "sources": [
         "app/Madeira/SteamGames.swift"
       ],
@@ -3088,6 +2920,163 @@
       "sources": [
         "app/Madeira/ExternalDrives.swift"
       ]
+    },
+    "env.MADEIRA_DX_NATIVES_ROW": {
+      "key": "env.MADEIRA_DX_NATIVES_ROW",
+      "title": "",
+      "category": "App & front end",
+      "note": "env.MADEIRA_DX_NATIVES_ROW = 1 shows the Settings row. Off by default.",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "app/Madeira/VCRedist.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_PHYSX_ROW": {
+      "key": "env.MADEIRA_PHYSX_ROW",
+      "title": "",
+      "category": "App & front end",
+      "note": "env.MADEIRA_PHYSX_ROW = 1 shows the Settings row. Off by default.",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "app/Madeira/VCRedist.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_DX_NATIVES_SET": {
+      "key": "env.MADEIRA_DX_NATIVES_SET",
+      "title": "",
+      "category": "App & front end",
+      "note": "more d3dx / d3dcompiler names for DirectX extras to keep besides the four newest, e.g. d3dx9_36,d3dx9_42 (madeira.cfg; install again after changing it)",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/VCRedist.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_D3DCOMPILER_47_FROM": {
+      "key": "env.MADEIRA_D3DCOMPILER_47_FROM",
+      "title": "",
+      "category": "App & front end",
+      "note": "C:\\folder inside this prefix that has a Microsoft d3dcompiler_47.dll of the game's architecture (game config or madeira.cfg). Used first by MADEIRA_D3DCOMPILER_47 = 1",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/WineProcessBridge.m"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_BG_EXPIRY_FALLBACK": {
+      "key": "env.MADEIRA_BG_EXPIRY_FALLBACK",
+      "title": "",
+      "category": "Steam & Dock",
+      "note": "When iOS ends the continued-processing task, the download keeps going while Madeira keeps itself running (background-download minutes), as on earlier iOS. 0: it pauses at once, as 0.2.100.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/SteamDownloadBackground.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_INSTALL_SKIP_DIRECTX": {
+      "key": "env.MADEIRA_INSTALL_SKIP_DIRECTX",
+      "title": "",
+      "category": "Steam & Dock",
+      "note": "0: the DirectX redistributable runs too",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/DockInstallers.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_VCRT_X64_AUTO": {
+      "key": "env.MADEIRA_VCRT_X64_AUTO",
+      "title": "",
+      "category": "App & front end",
+      "note": "(vcrt-x64-key) The x64 marker too (UE4 bootstraps that look for it). Off: env.MADEIRA_VCRT_X64_AUTO = 0.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/LibraryBCD.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_BEPINEX_AUTO": {
+      "key": "env.MADEIRA_BEPINEX_AUTO",
+      "title": "Detect BepInEx when the game starts",
+      "category": "App & front end",
+      "note": "Use the game’s Doorstop proxy DLL if BepInEx is present. Explicit DLL overrides take priority.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/WineProcessBridge.m"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_D3DCOMPILER_47": {
+      "key": "env.MADEIRA_D3DCOMPILER_47",
+      "title": "Use a local Microsoft D3DCompiler 47 library",
+      "category": "App & front end",
+      "note": "Look in the selected game folder, Documents/d3dcompiler47 and Steam. Keep Wine’s compiler if no matching DLL is available.",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "app/Madeira/WineProcessBridge.m"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_DX_NATIVES": {
+      "key": "env.MADEIRA_DX_NATIVES",
+      "title": "Load installed DirectX extras",
+      "category": "App & front end",
+      "note": "Enable the downloaded Microsoft D3DX and compiler libraries for this game.",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "app/Madeira/WineProcessBridge.m"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_INSTALL_CHECK": {
+      "key": "env.MADEIRA_INSTALL_CHECK",
+      "title": "Check installed size before starting a Steam game",
+      "category": "Steam & Dock",
+      "note": "Compare the installed size with Steam’s record once per game per app session. After a warning, press Play again to proceed.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/ContentView.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_STEAM_BRANCH_LAUNCH": {
+      "key": "env.MADEIRA_STEAM_BRANCH_LAUNCH",
+      "title": "Use the launch entry for the installed Steam branch",
+      "category": "Steam & Dock",
+      "note": "Prefer a matching game executable for the installed branch. Fall back to the standard Windows entry.",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "app/Madeira/Library.swift",
+        "app/Madeira/SteamGames.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_D3D12_DEV_LEAK_ON_HANG": {
+      "key": "env.MADEIRA_D3D12_DEV_LEAK_ON_HANG",
+      "title": "Warn if D3D12 workers are slow to exit",
+      "category": "Direct3D 12",
+      "note": "Report D3D12 workers still draining after 10 seconds. Set 0 to disable this warning. The device stays alive until both workers finish.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "madeira-d3d12/src/pe/madeira_d3d12.c"
+      ],
+      "choices": []
     }
   }
 }

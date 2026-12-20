@@ -88158,6 +88158,138 @@
           }
         }
       }
+    },
+    "Detect BepInEx when the game starts": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "启动时检测 BepInEx"
+          }
+        }
+      }
+    },
+    "Use the game’s Doorstop proxy DLL if BepInEx is present. Explicit DLL overrides take priority.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "检测到 BepInEx 时使用游戏目录中的 Doorstop 代理 DLL。手动指定的 DLL 加载顺序优先。"
+          }
+        }
+      }
+    },
+    "Use a local Microsoft D3DCompiler 47 library": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用本地 Microsoft D3DCompiler 47"
+          }
+        }
+      }
+    },
+    "Look in the selected game folder, Documents/d3dcompiler47 and Steam. Keep Wine’s compiler if no matching DLL is available.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "依次查找指定的游戏目录、Documents/d3dcompiler47 和 Steam。没有匹配架构的 DLL 时继续使用 Wine 自带编译器。"
+          }
+        }
+      }
+    },
+    "Load installed DirectX extras": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "加载已安装的 DirectX 附加组件"
+          }
+        }
+      }
+    },
+    "Enable the downloaded Microsoft D3DX and compiler libraries for this game.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "为该游戏启用已下载的微软 D3DX 和着色器编译器。"
+          }
+        }
+      }
+    },
+    "Check installed size before starting a Steam game": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "启动 Steam 游戏前检查安装大小"
+          }
+        }
+      }
+    },
+    "Compare the installed size with Steam’s record once per game per app session. After a warning, press Play again to proceed.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每次打开应用后，首次启动某个游戏时核对目录大小与 Steam 的安装记录。出现提醒后可再次点开始继续启动。"
+          }
+        }
+      }
+    },
+    "Use the launch entry for the installed Steam branch": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用已安装的 Steam 分支对应的启动项"
+          }
+        }
+      }
+    },
+    "Prefer a matching game executable for the installed branch. Fall back to the standard Windows entry.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "优先选择与当前分支匹配的游戏程序，找不到时回退到常规 Windows 启动项。"
+          }
+        }
+      }
+    },
+    "Warn if D3D12 workers are slow to exit": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "D3D12 工作线程退出超时时提醒"
+          }
+        }
+      }
+    },
+    "XAudio2 2.7": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "XAudio2 2.7"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

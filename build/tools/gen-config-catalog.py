@@ -2225,6 +2225,10 @@ def scan():
         opts.setdefault(key, option)
     for key, override in catalog["local"].items():
         opts.setdefault(key, {}).update(override)
+    # A dynamic key prefix and the launcher's private folder list are not settings.
+    # Both are matched as string literals when scanning getenv/config calls.
+    for name in ("env.", "env.MADEIRA_BEPINEX_DIRS"):
+        opts.pop(name, None)
     return [opts[k] for k in sorted(opts, key=lambda k: (opts[k]["category"], k.lower()))]
 
 

@@ -31,7 +31,17 @@
     "check-chinese-fonts.py",
     "check-nls-extra-switch.py",
     "check-control-presets.py",
-    "check-steam-cm-transport.py"
+    "check-steam-cm-transport.py",
+    "check-steam-launch-preflight.py",
+    "check-dock-start-program.py",
+    "check-dock-installers.py",
+    "check-dock-reset.py",
+    "check-steam-games.py",
+    "check-steam-workshop.py",
+    "check-dock-contract.py",
+    "check-optional-runtimes.py",
+    "check-vcredist.py",
+    "check-wine-mono.py"
   ],
   "runtime": [
     "check-address-space-scan.py",
@@ -78,6 +88,7 @@
     "check-clean-bootstrap.py",
     "check-app-link-inputs.py",
     "check-runtime-components.py",
-    "check-windows-runtime-parts.py"
+    "check-windows-runtime-parts.py",
+    "check-graphics-216.py"
   ]
 }
