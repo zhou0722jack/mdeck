@@ -449,7 +449,7 @@ struct EpicEntrySection: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
-            if LibraryEntry.epicAntiCheatOffProgram[app] != nil {
+            if LibraryEntry.epicAntiCheatOffProgram[app] != nil, !entry.runsOnWineLinux {
                 Toggle("Start without Easy Anti-Cheat", isOn: Binding(get: { entry.epicAntiCheatOff != false },
                                                                        set: { entry.epicAntiCheatOff = $0 ? nil : false }))
                 Text("Easy Anti-Cheat cannot run in Wine on iOS. With this on, the game starts in its own offline mode without it: offline matches, training, LAN and replays work, online matches do not.")

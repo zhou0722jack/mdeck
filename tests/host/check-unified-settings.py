@@ -29,6 +29,7 @@ import Foundation
 enum ObeliskLinuxSession {
     static var gameUnavailable: String? = nil
     static var bundled = true
+    static var gameRuntimeReady = false
 }
 typealias GestureZone = String
 typealias TouchControl = String
@@ -142,7 +143,30 @@ for source in ["steam", "client", "gog", "itch", "desktop", "epic", "ea", "manua
     ObeliskLinuxSession.bundled = true
     ObeliskLinuxSession.gameUnavailable = nil
     precondition(!entry.runsOnWineLinux)
-    if source == "epic" { precondition(entry.showsEngineChoice) }
+    ObeliskLinuxSession.gameRuntimeReady = true
+    precondition(entry.runsOnWineLinux == (source == "epic"))
+    if source == "epic" {
+        precondition(entry.showsEngineChoice && entry.engine == nil && entry.effectiveEngine == "linux")
+        entry.sessionEngine = entry.defaultEngine
+        ObeliskLinuxSession.gameRuntimeReady = false
+        precondition(entry.runsOnWineLinux)
+        entry = try entry.saveSettings()
+        precondition(entry.engine == nil && entry.sessionEngine == nil && !entry.runsOnWineLinux)
+        ObeliskLinuxSession.gameRuntimeReady = true
+        entry.engine = "ios"
+        entry = try entry.saveSettings()
+        precondition(entry.engine == "ios" && !entry.runsOnWineLinux)
+        entry.engine = nil
+        entry.epicAppName = "Other"
+        precondition(!entry.runsOnWineLinux)
+        entry.epicAppName = "Sugar"
+        precondition(MadeiraConfig.set("env.MADEIRA_LINUX_DEFAULT", "0"))
+        precondition(!entry.runsOnWineLinux)
+        entry.engine = "linux"
+        precondition(entry.runsOnWineLinux)
+        precondition(MadeiraConfig.set("env.MADEIRA_LINUX_DEFAULT", nil))
+    }
+    ObeliskLinuxSession.gameRuntimeReady = false
 }
 precondition(linux.wineLinuxCustomFolderAndProgram?.folder == "Games/Foo")
 precondition(linux.wineLinuxCustomFolderAndProgram?.program == "Play.exe")

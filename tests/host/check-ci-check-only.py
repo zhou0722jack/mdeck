@@ -96,7 +96,7 @@ assert checks.index('name: Run check group') < checks.index('name: Retain succes
 groups = json.loads((root / 'tools/build/ci-check-groups.json').read_text())
 assert set(groups) == {'frontend', 'runtime', 'build'}
 names = [name for group in groups.values() for name in group]
-assert len(names) == len(set(names)) == 89
+assert len(names) == len(set(names)) == 90
 assert {"check-config-catalog.py", "check-obelisk.py", "check-linux-session.py", "check-port-business.py",
         "check-port-policies.py", "check-ini-editor.py", "check-game-setup-share.py"} <= set(groups["frontend"])
 assert 'check-d3d12-fences.py' in groups['runtime']

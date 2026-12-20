@@ -44,7 +44,8 @@
     "check-wine-mono.py",
     "check-jit-method.py",
     "check-touch-input-216.py",
-    "check-216-diagnostics.py"
+    "check-216-diagnostics.py",
+    "check-game-prefix-settings.py"
   ],
   "runtime": [
     "check-address-space-scan.py",

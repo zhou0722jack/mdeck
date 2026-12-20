@@ -47,7 +47,9 @@ try tar.finish()
 let r = tar.result
 #endif
 print("files", r.files, "links", r.links, "directories", r.directories)
+precondition(!store.ready)
 try store.activate(.pinned)
+precondition(store.ready)
 let ready = try store.recover()
 precondition(ready)
 ''')

@@ -219,6 +219,17 @@ for ident, p in presets.items():
     assert p['lines'][c:] == tail, (ident, "the list ends with the community build's defaults it does not set itself")
     p['tested'], p['fork'] = p['lines'][2:c], tail[1:]
 
+# Only the intended recommendations enable each game-specific workaround.
+for key, games in {
+    'MADEIRA_ARIAL_FONT': {'rimworld'},
+    'MADEIRA_RAW_ABS_DELTA': {'batman-arkham-asylum'},
+    'MADEIRA_ROCKSTAR_PIPE_TIMEOUT': {'gta4-steam', 'gta5e-other', 'gta5l-other',
+                                      'rockstar-launcher', 'rockstar-launcher-setup'},
+}.items():
+    assert {i for i, p in presets.items() if f'env.{key} = 1' in p['lines']} == games, key
+assert [i for i, p in presets.items() if any(line.startswith('env.MADEIRA_UE_INI_SEED = Subnautica2:')
+        for line in p['lines'])] == ['subnautica-2']
+
 # Just Cause 2 turns the input-desktop keep switch off (Steam code 55); no other list does (Counter-Strike 2 needs it on).
 assert [i for i, p in presets.items() if any(l.startswith('env.MADEIRA_KEEP_INPUT_DESKTOP') for l in p['lines'])] == ['just-cause-2']
 
@@ -798,6 +809,25 @@ let steam = #"C:\Program Files (x86)\Steam\steamapps\common"#
 func id(_ path: String, _ app: Int? = nil, files: [String] = []) -> String {
     let have = Set(files.map { $0.lowercased() })
     return R.match(windowsPath: path, steamAppID: app, fileExists: { have.contains($0.lowercased()) })?.id ?? "none"
+}
+
+// Exercise the actual Steam matcher and exported switches. The runtime and
+// pointer fixtures exercise the resulting prefix and mouse behavior.
+for (appID, expected, key) in [(294100, "rimworld", "env.MADEIRA_ARIAL_FONT"),
+                              (35140, "batman-arkham-asylum", "env.MADEIRA_RAW_ABS_DELTA"),
+                              (1962700, "subnautica-2", "env.MADEIRA_UE_INI_SEED")] {
+    let path = steam + "\\Game \(appID)"
+    var candidate = LibraryEntry(title: expected, windowsPath: path, steamAppID: appID)
+    check(R.reset(&candidate)?.id == expected, "matched \(expected)")
+    let profile = GameProfile(windowsPath: path)
+    let value = profile.values[key] ?? ""
+    check(appID == 1962700 ? value.hasPrefix("Subnautica2:") : value == "1", "reset wrote \(key)")
+    profile.text += "\n\(key) = 0\n"
+    MadeiraConfig.stage(profile: profile.text)
+    _ = try MadeiraConfig.applyGame(nil)
+    check(MadeiraConfig.gameValue(key) == "0", "explicit off wins for \(expected)")
+    _ = try MadeiraConfig.applyGame(nil)
+    check(MadeiraConfig.gameValue(key) == nil, "unrelated launch clears \(key)")
 }
 
 // How a game is recognised.

@@ -60,6 +60,10 @@ struct LinuxRuntimeStore {
         return Self.hasGameWine(in: tree)
     }
 
+    /// Read-only availability for the automatic engine picker. Recovery moves
+    /// directories and must not run while SwiftUI is rendering a game card.
+    var ready: Bool { valid(runtime) }
+
     @discardableResult func recover() throws -> Bool {
         if valid(runtime) { return true }
         guard valid(previous) else { return false }

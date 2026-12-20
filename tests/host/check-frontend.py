@@ -76,7 +76,7 @@ def block(text, header):
 
 swift = r'''
 import Foundation
-enum ObeliskLinuxSession { static let gameUnavailable: String? = nil; static let bundled = true }
+enum ObeliskLinuxSession { static let gameUnavailable: String? = nil; static let bundled = true; static let gameRuntimeReady = true }
 enum TestDefaults {
     static func applyForGame(exe: String, steamAppID: Int?) {}
     static func logFixesForGame(_ pairs: [String: String]) {}

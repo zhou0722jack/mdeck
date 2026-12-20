@@ -341,13 +341,25 @@ struct LibraryEntry: Codable, Identifiable {
     /// licence, the EA app's environment and Madeira's stand-in for the EA app's
     /// local service (EALibrary.prepareLaunch).
     var eaOfferID: String?
-    /// The engine this game runs on (ADR-0036 in obelisk-ios): nil or "ios" is Wine iOS,
-    /// "linux" is Wine Linux (ObeliskLinux.swift: LKD + FEX + Linux Wine, wsd, DXMT native),
-    /// offered only in builds that bundle it. One engine per app run. Optional, so older files decode.
+    /// A saved choice always wins. Keep nil for automatic, even after a launch
+    /// or an Epic update, so installing/removing the optional runtime takes effect.
     var engine: String?
-    /// Only in a build that bundles the engine: a game set to Wine Linux, opened in a build without it,
-    /// runs on Wine iOS (the Engine picker that could set it back is hidden there). The setting is kept.
-    var runsOnWineLinux: Bool { engine == "linux" && supportsLinux && ObeliskLinuxSession.gameUnavailable == nil }
+    /// Resolve automatic once at the launch boundary. Pacing and termination
+    /// checks must not change routes if the runtime or preferences change.
+    var sessionEngine: String?
+    var hasAutomaticLinuxChoice: Bool { epicAppName == "Sugar" && supportsLinux }
+    var defaultEngine: String {
+        guard hasAutomaticLinuxChoice, ObeliskLinuxSession.gameUnavailable == nil,
+              MadeiraConfig.flag("MADEIRA_LINUX_DEFAULT", fallback: true),
+              ObeliskLinuxSession.gameRuntimeReady else { return "ios" }
+        return "linux"
+    }
+    var effectiveEngine: String { engine ?? sessionEngine ?? defaultEngine }
+    /// An explicit Linux choice still uses the missing-runtime prompt on a
+    /// compatible build. Incompatible builds keep the choice and run Wine iOS.
+    var runsOnWineLinux: Bool {
+        effectiveEngine == "linux" && supportsLinux && ObeliskLinuxSession.gameUnavailable == nil
+    }
     /// (eac-linux-toggle) Easy Anti-Cheat files in the game's folder: the Engine choice is offered only
     /// for such games (and for one already set to Wine Linux, or Rocket League), off by default.
     /// Proton does the same: its EAC runtime is switched on only for games that ship EAC files.
@@ -1161,7 +1173,7 @@ extension LibraryEntry {
         "fastSync", "semaphoreFastPath", "frameGeneration", "frameGenerationMode", "vrrMode", "autoCompanionEco",
         "processQoSRules", "graphicsPreset", "metalFXUpscale", "upscaleBackend", "fsrSharpness", "largeReservations"
     ]
-    private static let transientFields: Set<String> = ["settingsBase", "steamSettingsPath", "steamClientAppID", "avx", "reportNVIDIA", "config"]
+    private static let transientFields: Set<String> = ["settingsBase", "sessionEngine", "steamSettingsPath", "steamClientAppID", "avx", "reportNVIDIA", "config"]
     static func metadata(_ row: [String: Any]) -> [String: Any] {
         row.filter { !settingFields.contains($0.key) && !transientFields.contains($0.key) }
     }
@@ -7082,7 +7094,11 @@ struct LibraryDetail: View {
         }
         if !isSteamGlobal, entry.showsEngineChoice {
             Section("Engine") {
-                Picker("Engine", selection: Binding(get: { entry.engine ?? "ios" }, set: { entry.engine = $0 })) {
+                Picker("Engine", selection: Binding(get: { entry.engine ?? (entry.hasAutomaticLinuxChoice ? "auto" : "ios") },
+                                                    set: { entry.engine = $0 == "auto" ? nil : $0 })) {
+                    if entry.hasAutomaticLinuxChoice {
+                        Text(L("Automatic") + " · " + (entry.defaultEngine == "linux" ? "Wine Linux" : "Wine iOS")).tag("auto")
+                    }
                     Text("Wine iOS").tag("ios")
                     Text("Wine Linux").tag("linux").disabled(ObeliskLinuxSession.gameUnavailable != nil)
                 }
@@ -7482,6 +7498,15 @@ struct LibraryDetail: View {
         setupActions
     }
 
+    @ViewBuilder private var gameDiagnostics: some View {
+        if !isSteamGlobal {
+            LocalDiagnosticsButton(entry: entry,
+                                   editable: !inheritsSteamSettings && !entry.runsOnWineLinux &&
+                                        !SteamClient.owns(entry) && model.current == nil && !model.startingScreen,
+                                   changed: { reloadBCD() })
+        }
+    }
+
     /// Shared actions live in Advanced for Steam, the Desktop and individual games.
     @ViewBuilder private var setupActions: some View {
         Section {
@@ -7495,12 +7520,7 @@ struct LibraryDetail: View {
                 let configText = bcd.configText
                 UIPasteboard.general.string = configText.isEmpty ? "# Default configuration" : configText
             }
-            if !isSteamGlobal {
-                LocalDiagnosticsButton(entry: entry,
-                                       editable: !inheritsSteamSettings && !entry.runsOnWineLinux &&
-                                            !SteamClient.owns(entry) && model.current == nil && !model.startingScreen,
-                                       changed: { reloadBCD() })
-            }
+            gameDiagnostics
             ClaudeHelpButton(entry: entry)
             Button("Reset to Recommended", systemImage: "arrow.counterclockwise") { confirmReset = true }
                 .confirmationDialog(GameRecommendations.question(recommended, desktop: entry.desktop == true),
