@@ -89111,6 +89111,28 @@
           }
         }
       }
+    },
+    "Choose the unmodified NVIDIA PhysX 9.21.0713 EXE or Legacy 9.13.0604 MSI.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请选择未修改的 NVIDIA PhysX 9.21.0713 EXE 或旧版 9.13.0604 MSI 安装包。"
+          }
+        }
+      }
+    },
+    "Import an NVIDIA installer from Files": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "从“文件”导入 NVIDIA 安装包"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

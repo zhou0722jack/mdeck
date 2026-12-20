@@ -117,10 +117,23 @@ else:
         else:
             require(False, f"{arch}: the cached installer matches the pin ({target.stat().st_size} bytes, sha256 {digest[:16]}...)")
 
+    # This optional real-archive exercise never runs guest code.
+    if "MADEIRA_DX_REDIST" in os.environ:
+        package = Path(os.environ["MADEIRA_DX_REDIST"])
+        assert package.stat().st_size == 100_275_120
+        assert hashlib.sha256(package.read_bytes()).hexdigest() == "053f76dcbb28802e23341b6a787e3b0791c0fa5c8d4d011b1044172dbf89c73b"
     slice_ = redist[redist.index("// MARK: - Pin"):redist.index("// MARK: - Model")]
     # Compile the real nested-CAB reader plus the side-effect free runtime selectors.
     slice_ += redist[redist.index("enum XAudio2Pin {"):redist.index("    /// The batch lines that install")] + "}\n"
     profiles = (APP / "GameProfiles.swift").read_text()
+    if sys.platform == "darwin":
+        # Compile the real Files importer and its hash reader without invoking a game or installer.
+        stage = redist[redist.index("    /// Verify the staged bytes"):redist.index("    /// The installer inside drive_c:")]
+        mono = (APP / "WineMono.swift").read_text()
+        sha = mono[mono.index("    static func sha256("):mono.index("    /// The path under the runtime folder")]
+        slice_ += "import CryptoKit\n" + "enum WineMonoInstaller {\n" + sha + "}\n"
+        slice_ += "extension PhysXInstaller {\n" + stage + "}\n"
+
     slice_ += "enum GameProfile {\n" + profiles[profiles.index("    static func parse("):profiles.index("    /// True when")] + "}\n"
     auto = redist[redist.index("@MainActor enum RuntimesAuto {"):]
     slice_ += "enum RuntimesAuto {\n" + auto[auto.index("    enum Part:"):auto.index("    /// env.MADEIRA_RUNTIMES_AUTO")]
@@ -161,6 +174,16 @@ func expect(_ c: Bool, _ what: String) { print((c ? "ok   " : "FAIL ") + what); 
         pe[0x208] = 0x2C; pe[0x209] = 0x00; pe[0x20A] = 0x0E; pe[0x20B] = 0x00   // 14.44
         pe[0x20C] = 0x00; pe[0x20D] = 0x00; pe[0x20E] = 0x8B; pe[0x20F] = 0x89   // 35211.0
         let facts = VCRedistInstaller.peFacts(pe)
+        if let input = env["MADEIRA_DX_REDIST"] {
+            let source = URL(fileURLWithPath: input)
+            for audio in [false, true] {
+                let dlls = try DXNativesInstaller.extract(installer: source, bases: DXNativesPin.defaults, audio: audio)
+                let names = audio ? XAudio2Pin.names : DXNativesPin.defaults.map { $0 + ".dll" }
+                for arch in ["x86", "x64"] {
+                    expect(Set(dlls[arch]!.keys) == Set(names), "\(arch) LZX payload: \(names)")
+                }
+            }
+        }
         expect(facts == VCRedistInstaller.PEFacts(machine: 0x8664, signed: true, version: "14.44.35211.0"), "PE facts: machine, signature directory, version")
         expect(VCRedistInstaller.peFacts(Data("not a program".utf8)) == nil, "not a PE")
         expect((try? VCRedistInstaller.check(pe, name: "x.dll", package: packages[0])) != nil
@@ -175,6 +198,25 @@ func expect(_ c: Bool, _ what: String) { print((c ? "ok   " : "FAIL ") + what); 
         expect(bases == DXNativesPin.defaults + ["d3dx9_36"], "extra DirectX names are restricted to the expected families")
         expect(DXNativesInstaller.wanted(cabinet: "Jun2010_d3dx9_43_x86.cab", bases: bases)?.arch == "x86", "DirectX cabinet architecture")
         expect((try? XAudio2Installer.check(pe, name: "xaudio2_7.dll", arch: "x86")) == nil, "audio PE rejects wrong machine")
+        for package in PhysXPin.all {
+            expect(PhysXPin.identify(bytes: package.bytes, sha256: package.sha256)?.id == package.id,
+                   "local installer identification uses both pinned fields")
+            expect(PhysXPin.identify(bytes: package.bytes + 1, sha256: package.sha256) == nil &&
+                   PhysXPin.identify(bytes: package.bytes, sha256: String(repeating: "0", count: 64)) == nil,
+                   "wrong size or digest does not select an installer")
+        }
+        #if canImport(Darwin)
+        let invalid = tmp.appendingPathComponent("PhysX.exe")
+        let temporary = tmp.appendingPathComponent("staged")
+        try Data("not an installer".utf8).write(to: invalid)
+        expect((try? PhysXInstaller.stageImport(from: invalid, to: temporary)) == nil
+               && !FileManager.default.fileExists(atPath: temporary.path), "Files import rejects wrong size before copying")
+        let handle = try FileHandle(forWritingTo: invalid)
+        try handle.truncate(atOffset: UInt64(PhysXPin.legacy.bytes))
+        try handle.close()
+        expect((try? PhysXInstaller.stageImport(from: invalid, to: temporary)) == nil,
+               "Files import rejects the right length with the wrong SHA-256")
+        #endif
         let wanted = PhysXInstaller.wanted(gameConfig: "env.MADEIRA_PHYSX = 1\nenv.MADEIRA_PHYSX_LEGACY = 1\nenv.MADEIRA_PHYSX = 0")
         expect(wanted.count == 1 && wanted[0].isPackage, "PhysX Legacy choice survives a separate system opt-out")
         expect(RuntimesAuto.wanted(missing: Set(RuntimesAuto.Part.allCases), removed: [.wineMono],

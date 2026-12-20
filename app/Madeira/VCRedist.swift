@@ -25,6 +25,7 @@ import SwiftUI
 import CryptoKit
 import Network
 import UIKit
+import UniformTypeIdentifiers
 
 // MARK: - Pin
 
@@ -721,6 +722,12 @@ enum PhysXPin {
         sha256: "2b78df4a9004f5c4220d62c363709e5ac5e2e58df9f2284df0254cbfa4970d91", bytes: 20_154_368,
         arguments: "/qn", switchName: "env.MADEIRA_PHYSX_LEGACY")
     static let all = [system, legacy]
+
+    /// A Files import can be renamed. Only the two known size and digest pairs
+    /// identify a package. Never let a document choose the destination name.
+    static func identify(bytes: Int64, sha256: String) -> Package? {
+        all.first { $0.bytes == bytes && $0.sha256 == sha256 }
+    }
     static var megabytes: Int { Int((all.reduce(Int64(0)) { $0 + $1.bytes } + 500_000) / 1_000_000) }
 }
 
@@ -737,7 +744,7 @@ enum PhysXInstaller {
     /// The kept file has the pinned size (its SHA-256 was checked when it was downloaded).
     static func kept(_ package: PhysXPin.Package) -> Bool {
         let attrs = try? FileManager.default.attributesOfItem(atPath: keptURL(package).path)
-        return (attrs?[.size] as? Int64) == package.bytes
+        return attrs?[.type] as? FileAttributeType == .typeRegular && (attrs?[.size] as? Int64) == package.bytes
     }
 
     /// "1" and nothing else asks for a package (the game's own config text, GameProfile.text).
@@ -767,6 +774,32 @@ enum PhysXInstaller {
         guard !lines.isEmpty else { return nil }
         log("this start runs \(programs.map(\.executable).joined(separator: ", "))")
         return lines.map { $0.replacingOccurrences(of: "gogsetup", with: "physxsetup") }.joined(separator: "\r\n")
+    }
+
+    /// Verify the staged bytes, never the picker URL after it has been released.
+    /// Bound the read even for a document provider reporting an incorrect size.
+    static func stageImport(from source: URL, to file: URL) throws -> PhysXPin.Package {
+        let access = source.startAccessingSecurityScopedResource()
+        defer { if access { source.stopAccessingSecurityScopedResource() } }
+        let failure = VCRedistError.message(L("Choose the unmodified NVIDIA PhysX 9.21.0713 EXE or Legacy 9.13.0604 MSI."))
+        let info = try source.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
+        guard info.isRegularFile == true, info.isSymbolicLink != true, let count = info.fileSize,
+              PhysXPin.all.contains(where: { $0.bytes == Int64(count) }) else { throw failure }
+        let input = try FileHandle(forReadingFrom: source)
+        defer { try? input.close() }
+        try Data().write(to: file, options: .withoutOverwriting)
+        let output = try FileHandle(forWritingTo: file)
+        defer { try? output.close() }
+        var copied = 0
+        while let chunk = try input.read(upToCount: 1 << 20), !chunk.isEmpty {
+            copied += chunk.count
+            guard copied <= count else { throw failure }
+            try output.write(contentsOf: chunk)
+        }
+        try output.synchronize()
+        guard copied == count, let package = PhysXPin.identify(bytes: Int64(count), sha256: try WineMonoInstaller.sha256(of: file))
+        else { throw failure }
+        return package
     }
 
     /// The installer inside drive_c: a hard link to the kept file where the volume allows it, else a copy.
@@ -919,14 +952,13 @@ enum DotNet10Installer {
                     try checkDotNetTarget(target)
                     try RuntimeInstall.replace(base, at: target)
                 case .physx:
-                    try fm.createDirectory(at: PhysXInstaller.folder, withIntermediateDirectories: true)
                     for package in PhysXPin.all {
+                        guard RuntimeInstall.idle else { throw VCRedistError.message(RuntimeInstall.sessionError) }
+                        if PhysXInstaller.kept(package),
+                           (try? WineMonoInstaller.sha256(of: PhysXInstaller.keptURL(package))) == package.sha256 { continue }
                         let file = try await RuntimeDownload.checked(package.url, bytes: package.bytes, sha256: package.sha256)
                         defer { try? fm.removeItem(at: file) }
-                        guard RuntimeInstall.idle else { throw VCRedistError.message(RuntimeInstall.sessionError) }
-                        let target = PhysXInstaller.keptURL(package)
-                        if fm.fileExists(atPath: target.path) { _ = try fm.replaceItemAt(target, withItemAt: file) }
-                        else { try fm.moveItem(at: file, to: target) }
+                        try keepPhysX(package, file: file)
                     }
                 }
                 refresh()
@@ -936,6 +968,40 @@ enum DotNet10Installer {
                 self.error = error.localizedDescription
                 LogStore.shared.log("[runtimes] \(title) failed: \(error.localizedDescription)")
             }
+        }
+    }
+
+    private func keepPhysX(_ package: PhysXPin.Package, file: URL) throws {
+        guard RuntimeInstall.idle else { throw VCRedistError.message(RuntimeInstall.sessionError) }
+        let folder = PhysXInstaller.folder
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        guard try fm.attributesOfItem(atPath: folder.path)[.type] as? FileAttributeType == .typeDirectory else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        let target = PhysXInstaller.keptURL(package)
+        if fm.fileExists(atPath: target.path) {
+            guard try fm.attributesOfItem(atPath: target.path)[.type] as? FileAttributeType == .typeRegular else {
+                throw CocoaError(.fileWriteNoPermission)
+            }
+            _ = try fm.replaceItemAt(target, withItemAt: file)
+        } else { try fm.moveItem(at: file, to: target) }
+    }
+
+    func importPhysX(_ url: URL) {
+        guard kind == .physx, !busy else { return }
+        guard RuntimeInstall.idle else { error = RuntimeInstall.sessionError; return }
+        error = nil
+        busy = true
+        let staged = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        Task {
+            defer { try? fm.removeItem(at: staged); busy = false; refresh() }
+            do {
+                let package = try await Task.detached(priority: .userInitiated) {
+                    try PhysXInstaller.stageImport(from: url, to: staged)
+                }.value
+                try keepPhysX(package, file: staged)
+                LogStore.shared.log("[runtimes] imported " + package.fileName)
+            } catch { self.error = error.localizedDescription }
         }
     }
 
@@ -976,11 +1042,26 @@ enum DotNet10Installer {
 struct OptionalRuntimeSection: View {
     @ObservedObject var model: OptionalRuntime
     @State private var confirmRemove = false
+    @State private var choosingInstaller = false
     var body: some View {
         Section {
             LabeledContent(model.title, value: model.kind == .physx
                 ? (model.complete ? L("Downloaded") : L("Not downloaded"))
                 : (model.complete ? L("Installed") : L("Not installed")))
+            if model.kind == .physx {
+                ForEach(PhysXPin.all, id: \.id) { package in
+                    LabeledContent(package.isPackage ? "Legacy 9.13.0604" : "PhysX 9.21.0713",
+                                   value: PhysXInstaller.kept(package) ? L("Downloaded") : L("Not downloaded"))
+                }
+                Button(L("Import an NVIDIA installer from Files")) { choosingInstaller = true }
+                    .disabled(model.busy)
+                    .fileImporter(isPresented: $choosingInstaller, allowedContentTypes: [.data]) { result in
+                        switch result {
+                        case .success(let url): model.importPhysX(url)
+                        case .failure(let error): model.error = error.localizedDescription
+                        }
+                    }
+            }
             if let error = model.error { Text(error).font(.caption).foregroundStyle(.red) }
             if model.busy { ProgressView(L("Downloading and verifying components…")) }
             else {
