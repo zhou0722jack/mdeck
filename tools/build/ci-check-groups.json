@@ -71,6 +71,7 @@
   ],
   "build": [
     "check-ci-check-only.py",
+    "check-ios-app-sources.py",
     "check-build-inputs.py",
     "check-ci-component-keys.py",
     "check-ci-llvm-cache.py",
