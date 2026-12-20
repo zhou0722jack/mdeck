@@ -2167,7 +2167,7 @@ final class LibraryModel: ObservableObject {
         Self.sessionsThisRun += 1
         dxScanRevision = UUID()
         dxLogStart = !entry.runsOnWineLinux && MadeiraConfig.flag("MADEIRA_DX_PILL") ? logOffset() : nil
-        LogTrail.began(entry, dock: dock != nil)
+        LogTrail.began(entry, dock: dock != nil, dockPath: dock?.windowsInstallPath)
         SessionSummary.shared.begin(title: entry.title)
         launchPresent = madeira_frame_count(); launchStarted = Date(); launchSlow = false; launchLogs = entry.liveLogs
         launchSurface = winios_surface_present_count()
@@ -4335,6 +4335,7 @@ struct LibraryView: View {
                 Section {
                     LogAnalyzerLink()
                     AddressSpaceScanLink()
+                    LocalDiagnosticsButton()
                     // ClaudeHelp.swift: the fixes guide, logs and madeira.cfg to a chat.
                     ClaudeHelpButton(entry: nil)
                 } header: { Text("Diagnostics") } footer: {
@@ -5422,6 +5423,7 @@ private extension LibraryView {
                 Section("Diagnostics") {
                     LogAnalyzerLink()
                     AddressSpaceScanLink()
+                    LocalDiagnosticsButton()
                     PrivateLogShare()
                         .foregroundStyle(palette.text)
                     ClaudeHelpButton(entry: nil)
@@ -7368,6 +7370,12 @@ struct LibraryDetail: View {
                 let configText = bcd.configText
                 UIPasteboard.general.string = configText.isEmpty ? "# Default configuration" : configText
             }
+            if !isSteamGlobal {
+                LocalDiagnosticsButton(entry: entry,
+                                       editable: !inheritsSteamSettings && !entry.runsOnWineLinux &&
+                                            !SteamClient.owns(entry) && model.current == nil && !model.startingScreen,
+                                       changed: { reloadBCD() })
+            }
             ClaudeHelpButton(entry: entry)
             Button("Reset to Recommended", systemImage: "arrow.counterclockwise") { confirmReset = true }
                 .confirmationDialog(GameRecommendations.question(recommended, desktop: entry.desktop == true),
@@ -9223,6 +9231,7 @@ struct LibraryHUD: View {
                 if model.dockGameEnded {
                     Button {
                         LogStore.shared.log("[frontend] closing Madeira after the Dock game ended")
+                        LogTrail.userClosing()
                         exit(0)
                     } label: {
                         Label("Close Madeira", systemImage: "checkmark.circle")
@@ -9232,6 +9241,7 @@ struct LibraryHUD: View {
                 } else if model.forceCloseOffered {
                     Button(role: .destructive) {
                         LogStore.shared.log("[frontend] force close: the program ignored the close request; closing Madeira", level: .error)
+                        LogTrail.userClosing()
                         exit(0)
                     } label: {
                         Label("Force close Madeira", systemImage: "xmark.octagon").foregroundStyle(.red)

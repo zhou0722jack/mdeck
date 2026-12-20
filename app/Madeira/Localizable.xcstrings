@@ -28481,6 +28481,292 @@
         }
       }
     },
+    "Signing status is unavailable. Reopen the app and check JIT again.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法读取签名状态。请重新打开应用，再检查 JIT。"
+          }
+        }
+      }
+    },
+    "The entry probe failed. Close mdeck, reopen it and enable JIT before launching a game.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "启动时的 JIT 检测失败。请完全关闭并重新打开 mdeck，启用 JIT 后再启动游戏。"
+          }
+        }
+      }
+    },
+    "The debugger disconnected before the pool was ready. Reopen mdeck and enable JIT again.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "内存池就绪前调试器已断开。请重新打开 mdeck 并再次启用 JIT。"
+          }
+        }
+      }
+    },
+    "Check the selected JIT method. In external mode, run the matching script in StikDebug, then return and refresh.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请检查所选的 JIT 方式。使用外部模式时，在 StikDebug 中运行对应脚本，再返回此处刷新。"
+          }
+        }
+      }
+    },
+    "The JIT pool ran out. Close mdeck and retry, then check the game's pool settings and the memory log.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "JIT 内存池已耗尽。请完全关闭 mdeck 后重试，再检查游戏的内存池设置和内存日志。"
+          }
+        }
+      }
+    },
+    "Less contiguous memory was available. Restart mdeck and compare the pool size before playing.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可用的连续内存偏小。请重启 mdeck，启动游戏前比较内存池大小。"
+          }
+        }
+      }
+    },
+    "JIT is ready. If the game still stops, check the previous log for Windows errors or memory warnings.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "JIT 已就绪。如果游戏仍会退出，请查看上次日志中的 Windows 错误或内存警告。"
+          }
+        }
+      }
+    },
+    "JIT check and diagnostic ZIP": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "JIT 检查与诊断包"
+          }
+        }
+      }
+    },
+    "Compare settings and export diagnostics": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "比较配置与导出诊断包"
+          }
+        }
+      }
+    },
+    "Remove earlier duplicate assignments? The final value and comments will stay.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清理重复设置吗？将保留最后生效的值和所有注释。"
+          }
+        }
+      }
+    },
+    "Reset local fixes for this game? Unchanged automatic fixes and suggestions will be removed. Manual edits and the list of tried fixes will stay.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重置此游戏的本地修复吗？将移除未经修改的自动修复和建议，保留手动修改和已试用的修复列表。"
+          }
+        }
+      }
+    },
+    "Reset %@ to its recommended value, or remove its override if there is no recommendation?": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将 %@ 恢复为推荐值吗？如果没有推荐值，将移除此游戏的覆盖设置。"
+          }
+        }
+      }
+    },
+    "JIT troubleshooting": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "JIT 故障排查"
+          }
+        }
+      }
+    },
+    "Memory+": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "内存+"
+          }
+        }
+      }
+    },
+    "Export diagnostic ZIP": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导出诊断包（ZIP）"
+          }
+        }
+      }
+    },
+    "The ZIP includes current and earlier logs, a report, device details and filtered settings. Game names may appear. Review it before sharing. Nothing is sent automatically.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "诊断包包含本次和此前的日志、报告、设备信息和过滤后的设置，可能包含游戏名称。请在分享前检查内容，应用不会自动发送。"
+          }
+        }
+      }
+    },
+    "Could not finish. Check storage or refresh the settings and try again.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "操作失败。请检查存储空间或刷新设置后重试。"
+          }
+        }
+      }
+    },
+    "Clean duplicate lines (%@)": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清理重复行（%@）"
+          }
+        }
+      }
+    },
+    "Reset local fixes": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重置本地修复"
+          }
+        }
+      }
+    },
+    "Changes affect only this game. Finish any active trial before editing individual settings.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更改仅影响此游戏。请先结束正在试用的修复，再单独修改设置。"
+          }
+        }
+      }
+    },
+    "Configuration differences": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "配置差异"
+          }
+        }
+      }
+    },
+    "This profile matches the recommendation.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此配置与推荐值一致。"
+          }
+        }
+      }
+    },
+    "Game override": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "游戏覆盖值"
+          }
+        }
+      }
+    },
+    "Global": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全局值"
+          }
+        }
+      }
+    },
+    "Reset this setting": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重置此设置"
+          }
+        }
+      }
+    },
+    "Not set": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未设置"
+          }
+        }
+      }
+    },
     "JIT": {
       "localizations": {
         "de": {

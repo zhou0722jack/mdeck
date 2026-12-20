@@ -4,6 +4,40 @@
 import Foundation
 import CryptoKit
 import UIKit
+import os
+
+// The marker stays in private app storage. A matching inode survives log rotation,
+// while a replaced, truncated or unrelated file cannot supply trial evidence.
+struct RunCheckpoint: Codable {
+    let title: String
+    let path: String
+    let started: Date
+    let inode: UInt64
+    let offset: UInt64
+    let allowChanges: Bool
+    var background: Date?
+    var shown = false
+    var lastStep: String?
+    var warnings = 0
+    var ending: AutoTuneCore.Ending?
+    var seconds: Double?
+    var end: UInt64?
+
+    static func file(_ url: URL) -> (inode: UInt64, size: UInt64, modified: Date)? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              attrs[.type] as? FileAttributeType == .typeRegular,
+              let inode = attrs[.systemFileNumber] as? NSNumber, let size = attrs[.size] as? NSNumber,
+              let modified = attrs[.modificationDate] as? Date else { return nil }
+        return (inode.uint64Value, size.uint64Value, modified)
+    }
+
+    func evidence(in log: URL) -> (ending: AutoTuneCore.Ending, seconds: Double, end: UInt64)? {
+        guard let file = Self.file(log), inode == file.inode,
+              !path.isEmpty, offset <= (end ?? file.size), (end ?? file.size) <= file.size,
+              ending != nil || background == nil else { return nil }
+        return (ending ?? .killed, max(0, seconds ?? file.modified.timeIntervalSince(started)), end ?? file.size)
+    }
+}
 
 enum LogTrail {
     static let enabled = MadeiraConfig.flag("MADEIRA_LOG_TRAIL")
@@ -11,8 +45,9 @@ enum LogTrail {
     private struct Session {
         var title: String?
         var windowsPath: String?
-        var offset: UInt64?
-        var allowChanges = false
+        var checkpoint: RunCheckpoint?
+        var childPath: String?
+        var native = false
         var started = Date()
         var steps: [(String, Double)] = []
         var crash: String?
@@ -24,15 +59,151 @@ enum LogTrail {
     static func clip(_ text: String, _ length: Int = 48) -> String { String(PrivacyScrub.line(text).prefix(length)) }
     static func clock(_ date: Date) -> String { PlainTime.text(date, utc: false, withDate: false) }
 
-    static func began(_ entry: LibraryEntry, dock: Bool) {
+    @MainActor private static var installed = false
+    @MainActor private static var tapWatch: TrailTapWatch?
+
+    @MainActor static func install() {
+        guard enabled, !installed else { return }
+        installed = true
+        _ = LogStore.shared // rotate and recover even if the JIT helper is disabled
+        let center = NotificationCenter.default
+        center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { _ in
+            background(Date())
+        }
+        center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { _ in
+            background(nil)
+        }
+        center.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main) { _ in
+            lock.lock()
+            session.checkpoint?.warnings += 1
+            if let checkpoint = session.checkpoint { save(checkpoint) }
+            lock.unlock()
+            LogStore.shared.log("[app] iOS memory warning" + memorySplit() + during())
+        }
+        guard MadeiraConfig.flag("MADEIRA_TAP_DIAG") else { return }
+        let watch = TrailTapWatch(target: nil, action: nil)
+        watch.cancelsTouchesInView = false
+        watch.delaysTouchesBegan = false
+        watch.delaysTouchesEnded = false
+        watch.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        tapWatch = watch
+        center.addObserver(forName: UIWindow.didBecomeKeyNotification, object: nil, queue: .main) { note in
+            MainActor.assumeIsolated {
+                guard let window = note.object as? UIWindow, window.windowLevel == .normal,
+                      let watch = tapWatch, watch.view !== window else { return }
+                window.addGestureRecognizer(watch)
+            }
+        }
+    }
+
+    static func memorySplit() -> String {
+        guard enabled, MadeiraConfig.flag("MADEIRA_MEM_SPLIT") else { return "" }
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        var text = " [mem-split] available=\(os_proc_available_memory() >> 20) MB"
+        if result == KERN_SUCCESS {
+            text += " footprint=\(info.phys_footprint >> 20) peak=\(info.ledger_phys_footprint_peak >> 20)"
+            text += " compressed=\(info.compressed >> 20) internal=\(info.internal >> 20) external=\(info.external >> 20)"
+        }
+        var file: UInt64 = 0, donated: UInt64 = 0, pool: UInt64 = 0, guarded: UInt64 = 0
+        madeira_swap_overlay_stats(&file, &donated, &pool, &guarded)
+        text += " donor=\(donated)/\(pool) guarded=\(guarded) swap=\(file)"
+        let jit = JITPoolMeter.current
+        if let usage = JITPoolMeter.text(jit) { text += " \(usage) exhausted=\(jit.exhausted)" }
+        return text
+    }
+
+    private static let marker: URL? = {
+        let support = try? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                                  appropriateFor: nil, create: true)
+        return support?.appendingPathComponent("madeira-trail-open.json")
+    }()
+
+    // Always called under lock, including terminal writes and clear. A late
+    // tail callback must never resurrect a session that has already ended.
+    private static func save(_ checkpoint: RunCheckpoint?) {
+        guard let marker else { return }
+        guard let checkpoint else { try? FileManager.default.removeItem(at: marker); return }
+        do {
+            try JSONEncoder().encode(checkpoint).write(to: marker, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        } catch {
+            try? FileManager.default.removeItem(at: marker)
+        }
+    }
+
+    static func background(_ date: Date?) {
+        lock.lock(); defer { lock.unlock() }
+        guard session.checkpoint != nil else { return }
+        session.checkpoint?.background = date
+        save(session.checkpoint)
+    }
+
+    // exit(0) from a user action while Wine is still alive has no normal end
+    // callback. It must not look like a foreground kill or erase a queued verdict.
+    static func userClosing() {
+        lock.lock(); defer { lock.unlock() }
+        guard session.title != nil else { return }
+        session = Session()
+        save(nil)
+    }
+
+    static func logCleared() {
+        lock.lock(); defer { lock.unlock() }
+        // Losing part of the evidence must not silently turn a trial into a success.
+        session.checkpoint = nil
+        save(nil)
+    }
+
+    // Called once during rotation, before another game can overwrite the recorder.
+    static func recover(previous log: URL) -> Bool {
+        guard let marker, let data = try? Data(contentsOf: marker) else { return false }
+        defer { try? FileManager.default.removeItem(at: marker) }
+        guard enabled, let run = try? JSONDecoder().decode(RunCheckpoint.self, from: data),
+              let file = RunCheckpoint.file(log), file.inode == run.inode else { return false }
+        let evidence = run.evidence(in: log)
+        tuning.async {
+            if run.ending == nil {
+                let state = run.background == nil ? "foreground interruption" : "closed in background"
+                let words = clip("\(run.title) · \(state) · started \(clock(run.started)) · \(run.lastStep ?? "-") · memory warnings \(run.warnings)", 400)
+                LogStore.shared.log("[last-run] " + words)
+                LogRuns.previousRun(words)
+                RunLedger.unknownEnd(game: run.title, words: words)
+                FlightRecorder.lastRunDied(started: run.started, log: log)
+                LogSummary.writeLater(from: log, source: "madeira-log.prev.txt (recovered)")
+                if run.background == nil { RunBadge.lastRun(windowsPath: run.path, stopped: true) }
+            }
+            guard run.allowChanges, let evidence else { return }
+            LocalAutoTune.ended(path: run.path, title: run.title, start: run.started,
+                                seconds: evidence.seconds, shown: run.shown, ending: evidence.ending,
+                                log: log, offset: run.offset, end: evidence.end, allowChanges: true)
+        }
+        return run.ending == nil // summary follows the recovered flight recorder
+    }
+
+    static func began(_ entry: LibraryEntry, dock: Bool, dockPath: String? = nil) {
         guard enabled else { return }
-        let offset = sizeOfLog()
+        let log = LogStore.shared.logURL
+        tuning.sync {} // finish recovery or the preceding run before reusing the marker
+        let started = Date()
+        let path = entry.windowsPath
+        let eligible = !dock && !entry.runsOnWineLinux && !SteamClient.owns(entry)
+            && GameProfile(windowsPath: path).scope.hasPrefix("game.")
+            && (entry.steamAppID == nil || entry.startsSteamGameDirectly || entry.steamUseGlobalSettings == false)
+        let checkpoint = RunCheckpoint.file(log).map {
+            RunCheckpoint(title: entry.title, path: path, started: started, inode: $0.inode,
+                          offset: $0.size, allowChanges: eligible)
+        }
         lock.lock()
-        session = Session(title: entry.title, windowsPath: entry.windowsPath, offset: offset,
-                          allowChanges: dock == false && !entry.runsOnWineLinux &&
-                            (entry.steamAppID == nil || entry.startsSteamGameDirectly || entry.steamUseGlobalSettings == false))
+        session = Session(title: entry.title, windowsPath: path, checkpoint: checkpoint,
+                          childPath: dockPath ?? path, native: !entry.runsOnWineLinux, started: started)
+        save(checkpoint)
         lock.unlock()
-        LogRuns.start(title: entry.title, store: dock ? "Madeira Dock" : "", windowsPath: entry.windowsPath,
+        LogRuns.start(title: entry.title, store: dock ? "Madeira Dock" : "", windowsPath: path,
                       settings: RunLedger.settingsText(entry))
         LogRuns.began(title: entry.title)
     }
@@ -41,35 +212,92 @@ enum LogTrail {
         guard session.title != nil, session.steps.count < 160, session.steps.last?.0 != name else { lock.unlock(); return }
         let seconds = max(0, date.timeIntervalSince(session.started))
         session.steps.append((name, seconds))
+        session.checkpoint?.lastStep = "\(clip(name, 100)) +\(Int(seconds)) s"
+        if name.hasPrefix("game shown (") || name == "Steam screen ended (game-window)" {
+            session.checkpoint?.shown = true
+        }
+        save(session.checkpoint)
         lock.unlock()
         LogRuns.stepped(name, seconds: seconds)
-    }
-    private static func sizeOfLog() -> UInt64? {
-        let attributes = try? FileManager.default.attributesOfItem(atPath: LogStore.shared.logURL.path)
-        return (attributes?[.size] as? NSNumber)?.uint64Value
     }
     static func end(_ reason: String, requested: Bool, failed: Bool = false, shown: Bool = false) {
         lock.lock()
         let previous = session
         session = Session()
         lock.unlock()
-        guard previous.title != nil else { return }
-        let words = [reason, previous.crash, previous.dockResult, previous.lastError].compactMap { $0 }.joined(separator: " · ")
-        let stopped = !requested && (failed || previous.crash != nil)
-        let quit = requested ? (shown ? "user" : "before-window") : (stopped ? "crash" : "process")
-        // LogRuns.ended drains the recorder once. Never call runEnded from its own queue.
-        LogRuns.ended(clip(words, 300), seconds: Date().timeIntervalSince(previous.started), quit: quit)
+        guard let title = previous.title else { return }
+        let seconds = max(0, Date().timeIntervalSince(previous.started))
+        let exit = previous.native ? processExit(path: previous.childPath, within: seconds) : nil
+        let words = [reason, exit?.text, previous.crash, previous.dockResult, previous.lastError].compactMap { $0 }.joined(separator: " · ")
+        let stopped = !requested && (failed || previous.crash != nil || exit?.failed == true)
+        let quit = requested ? (shown ? "user" : "before-window") : (stopped ? "crash" : "normal")
+        let log = LogStore.shared.logURL
+        let summary = clip(words, 300)
+        LogStore.shared.log("[game-end] \(clip(title)) · \(summary) · \(quit) · \(Int(seconds)) s" + memorySplit())
+        LogRuns.ended(summary, seconds: seconds, quit: quit)
         RunBadge.lastRun(windowsPath: previous.windowsPath, stopped: stopped ? true : (shown ? false : nil))
-        guard let path = previous.windowsPath, let title = previous.title,
-              let offset = previous.offset, let end = sizeOfLog() else { return }
-        let url = LogStore.shared.logURL
-        let seconds = Date().timeIntervalSince(previous.started)
-        tuning.async {
-            LocalAutoTune.ended(path: path, title: title, start: previous.started, seconds: seconds, shown: shown,
-                                ending: stopped ? .crashed : .played, log: url, offset: offset, end: end,
-                                allowChanges: previous.allowChanges)
+        lock.lock(); defer { lock.unlock() }
+        guard var run = previous.checkpoint, run.allowChanges,
+              let file = RunCheckpoint.file(log), file.inode == run.inode, file.size >= run.offset else {
+            save(nil)
+            return
+        }
+        run.ending = stopped ? .crashed : .played
+        run.shown = shown
+        run.seconds = seconds
+        run.end = file.size
+        // A restart while the async scan is pending replays this exact range and outcome.
+        save(run)
+        tuning.async { [run] in
+            LocalAutoTune.ended(path: run.path, title: title, start: previous.started, seconds: seconds, shown: shown,
+                                ending: stopped ? .crashed : .played, log: log, offset: run.offset, end: file.size,
+                                allowChanges: run.allowChanges)
+            lock.lock(); save(nil); lock.unlock()
         }
     }
+
+    private static func processExit(path: String?, within seconds: TimeInterval) -> (text: String, failed: Bool)? {
+        var status: UInt32 = 0
+        if wine_crash_exit_status(&status) != 0 { return (String(format: "Windows error 0x%08X", status), true) }
+        if MadeiraConfig.flag("MADEIRA_GAME_CHILD_EXIT"), let path {
+            var buf = [CChar](repeating: 0, count: 32768)
+            if madeira_child_report(&buf, Int32(buf.count)) > 0,
+               let child = gameChildEnd(report: String(cString: buf), windowsPath: path, within: seconds) {
+                return (child, true)
+            }
+        }
+        guard wine_launched_exit_code(&status) != 0 else { return nil }
+        return ("exit code \(Int32(bitPattern: status))", status != 0)
+    }
+
+    // Only completed, non-helper processes in this game's tree, within this run.
+    static func gameChildEnd(report: String, windowsPath: String, within seconds: TimeInterval) -> String? {
+        func normalize(_ raw: String) -> String {
+            var path = raw.replacingOccurrences(of: "/", with: "\\").lowercased()
+            for prefix in ["\\??\\", "\\\\?\\"] where path.hasPrefix(prefix) { path.removeFirst(prefix.count) }
+            while path.hasSuffix("\\") { path.removeLast() }
+            return path
+        }
+        var folder = normalize(windowsPath)
+        if folder.hasSuffix(".exe"), let cut = folder.lastIndex(of: "\\") { folder = String(folder[..<cut]) }
+        guard !folder.isEmpty, !folder.hasSuffix(":") else { return nil }
+        var best: (age: Double, text: String)?
+        for row in report.split(separator: "\n") {
+            let fields = row.split(separator: "\t", maxSplits: 5, omittingEmptySubsequences: false)
+            guard fields.count == 6, fields[0] == "E", fields[1] == "0",
+                  let code = UInt32(fields[2], radix: 16), code != 0,
+                  let age = Double(fields[3]), age >= 0, age <= seconds, age <= (best?.age ?? .infinity) else { continue }
+            let path = normalize(String(fields[5]))
+            guard path.hasPrefix(folder + "\\"), !path.contains("\\..\\"),
+                  let name = path.split(separator: "\\").last,
+                  !LogSummary.helperPrograms.contains(String(name)) else { continue }
+            let status = code >= 0xC0000000 && code != UInt32.max
+                ? String(format: "Windows error 0x%08X", code) : "exit code \(Int32(bitPattern: code))"
+            best = (age, "\(status) (child \(name))")
+        }
+        return best?.text
+    }
+
     static func see(_ line: String) {
         guard enabled else { return }
         lock.lock(); let running = session.title != nil; lock.unlock()
@@ -141,6 +369,53 @@ enum LogTrail {
         return ""
     }
 }
+
+// Passive observer only. Never emit coordinates, text, accessibility labels,
+// typed keys or view descriptions, even with verbose logging enabled.
+private final class TrailTapWatch: UIGestureRecognizer {
+    private var start: CGPoint?
+    private var time: TimeInterval = 0
+    private var remaining = 5
+
+    override func canPrevent(_ other: UIGestureRecognizer) -> Bool { false }
+    override func canBePrevented(by other: UIGestureRecognizer) -> Bool { false }
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard remaining > 0, start == nil, touches.count == 1, let touch = touches.first else {
+            state = .failed
+            return
+        }
+        start = touch.location(in: view)
+        time = touch.timestamp
+    }
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard let start, let point = touches.first?.location(in: view),
+              abs(point.x - start.x) < 12, abs(point.y - start.y) < 12 else { state = .failed; return }
+    }
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        defer { state = .failed }
+        guard start != nil, remaining > 0, let touch = touches.first, touch.timestamp - time < 1 else { return }
+        var target = "surface"
+        var interactive = true
+        var scroll = false
+        var node = touch.view
+        while let view = node {
+            if view is UITextInput { return }
+            if view is UIScrollView { scroll = true }
+            if let control = view as? UIControl {
+                target = "control"
+                interactive = interactive && control.isEnabled
+            }
+            interactive = interactive && view.isUserInteractionEnabled
+            node = view.superview
+        }
+        remaining -= 1
+        LogStore.shared.log("[tap-diag] #\(5 - remaining) target=\(target) interactive=\(interactive) scroll=\(scroll)")
+        if remaining == 0 { DispatchQueue.main.async { [weak self] in self?.isEnabled = false } }
+    }
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) { state = .failed }
+    override func reset() { super.reset(); start = nil }
+}
+
 enum LogRuns {
     static let enabled = LogTrail.enabled && MadeiraConfig.flag("MADEIRA_LOG_SUMMARY")
     static let headerBytes = 4096
@@ -465,9 +740,21 @@ enum RunLedger {
         }
     }
 
+    // The history folder is visible in Files. Never follow links or read
+    // arbitrarily large replacements while preparing a shared diagnostic.
+    private static func savedText(_ file: URL) -> String? {
+        guard let folder else { return nil }
+        let base = folder.deletingLastPathComponent().resolvingSymlinksInPath()
+        let history = base.appendingPathComponent(folder.lastPathComponent)
+        guard file.resolvingSymlinksInPath().path.hasPrefix(history.path + "/"),
+              let info = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+              info.isRegularFile == true, info.isSymbolicLink != true, (info.fileSize ?? Int.max) <= 2 * runCap else { return nil }
+        return try? String(contentsOf: file, encoding: .utf8)
+    }
+
     /// The last `count` ledger lines, for shared logs and Get Help.
     static func tailText(_ count: Int = 40, game: String? = nil) -> String? {
-        guard ledgerOn, let dir = folder, let text = try? String(contentsOf: dir.appendingPathComponent(ledgerName), encoding: .utf8) else { return nil }
+        guard ledgerOn, let dir = folder, let text = savedText(dir.appendingPathComponent(ledgerName)) else { return nil }
         let lines = text.split(separator: "\n").map(String.init)
         // (review 6) A share for one game lists only that game's launches; Settings (no game named) lists all.
         let want = game.map(field)
@@ -547,7 +834,7 @@ enum RunLedger {
         guard keepOn, let title, !title.isEmpty, let dir = gameFolder(title) else { return "" }
         var out = ""
         for (name, head) in [("fail.txt", "Last failed run"), ("good.txt", "Last good run")] {
-            guard let text = try? String(contentsOf: dir.appendingPathComponent(name), encoding: .utf8), !text.isEmpty else { continue }
+            guard let text = savedText(dir.appendingPathComponent(name)), !text.isEmpty else { continue }
             // (review 5) The shared log is this same run: do not add it twice.
             if let firstLine, text.split(separator: "\n", maxSplits: 2).dropFirst().first.map(String.init) == PrivacyScrub.line(firstLine) { continue }
             let cut = text.utf8.count > shareCap
@@ -814,15 +1101,11 @@ enum FlightRecorder {
 
 
     /// Madeira died while a game ran: the ring's last 60 s go to the end of madeira-log.prev.txt.
-    static func lastRunDied() {
-        guard enabled, let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
-        let prev = docs.appendingPathComponent("madeira-log.prev.txt")
-        DispatchQueue.global(qos: .utility).async {
-            guard FileManager.default.fileExists(atPath: prev.path) else { return }
-            let text = block(from: nil, died: true, why: "the last 60 s before Madeira closed")
-            guard !text.isEmpty else { return }
-            append("\n" + text, to: prev)
-            LogStore.shared.log("[flight-recorder] the previous run's last 60 s (\(text.utf8.count) bytes) were added to madeira-log.prev.txt")
-        }
+    static func lastRunDied(started: Date, log: URL) {
+        guard enabled else { return }
+        let text = block(from: started, died: true, why: "the last 60 s before Madeira closed")
+        guard !text.isEmpty else { return }
+        append("\n" + text, to: log)
+        LogStore.shared.log("[flight-recorder] recovered \(text.utf8.count) bytes into madeira-log.prev.txt")
     }
 }

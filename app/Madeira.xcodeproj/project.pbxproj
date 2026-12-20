@@ -42,6 +42,7 @@
 		56A90E8FAB2E377E940B0674 /* ModsCore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F6940372E459BBB5E169EE57 /* ModsCore.swift */; };
 		8B260CBE577DB692BA0601A8 /* ModsArchive.swift in Sources */ = {isa = PBXBuildFile; fileRef = 502A668970C96675C8DCA9AD /* ModsArchive.swift */; };
 		6953B6081E45AF06060CB4C5 /* LogTrail.swift in Sources */ = {isa = PBXBuildFile; fileRef = 19D4913421AE160F7ED96579 /* LogTrail.swift */; };
+		A31D94D583CC4650B355E04B /* LocalDiagnostics.swift in Sources */ = {isa = PBXBuildFile; fileRef = 932B7D9A89A74DB9B52190F8 /* LocalDiagnostics.swift */; };
 		6EA1CDB4C06B0E00EA48921C /* LogSlim.swift in Sources */ = {isa = PBXBuildFile; fileRef = 86034CFB8BE9EA5B3AC1568A /* LogSlim.swift */; };
 		A0425EFF0255E90894A751EE /* KillList.swift in Sources */ = {isa = PBXBuildFile; fileRef = 524805812E435CEEDC5D6401 /* KillList.swift */; };
 		A8D42D6824C02C389878861C /* IniSettingHelp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 76213E63E37DFDBEF07C3839 /* IniSettingHelp.swift */; };
@@ -404,6 +405,7 @@
 		F6940372E459BBB5E169EE57 /* ModsCore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ModsCore.swift"; sourceTree = "<group>"; };
 		502A668970C96675C8DCA9AD /* ModsArchive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ModsArchive.swift"; sourceTree = "<group>"; };
 		19D4913421AE160F7ED96579 /* LogTrail.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "LogTrail.swift"; sourceTree = "<group>"; };
+		932B7D9A89A74DB9B52190F8 /* LocalDiagnostics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "LocalDiagnostics.swift"; sourceTree = "<group>"; };
 		86034CFB8BE9EA5B3AC1568A /* LogSlim.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "LogSlim.swift"; sourceTree = "<group>"; };
 		524805812E435CEEDC5D6401 /* KillList.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "KillList.swift"; sourceTree = "<group>"; };
 		76213E63E37DFDBEF07C3839 /* IniSettingHelp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "IniSettingHelp.swift"; sourceTree = "<group>"; };
@@ -969,6 +971,7 @@
 				F6940372E459BBB5E169EE57 /* ModsCore.swift */,
 				502A668970C96675C8DCA9AD /* ModsArchive.swift */,
 				19D4913421AE160F7ED96579 /* LogTrail.swift */,
+				932B7D9A89A74DB9B52190F8 /* LocalDiagnostics.swift */,
 				86034CFB8BE9EA5B3AC1568A /* LogSlim.swift */,
 				524805812E435CEEDC5D6401 /* KillList.swift */,
 				76213E63E37DFDBEF07C3839 /* IniSettingHelp.swift */,
@@ -1539,6 +1542,7 @@
 				56A90E8FAB2E377E940B0674 /* ModsCore.swift in Sources */,
 				8B260CBE577DB692BA0601A8 /* ModsArchive.swift in Sources */,
 				6953B6081E45AF06060CB4C5 /* LogTrail.swift in Sources */,
+				A31D94D583CC4650B355E04B /* LocalDiagnostics.swift in Sources */,
 				6EA1CDB4C06B0E00EA48921C /* LogSlim.swift in Sources */,
 				A0425EFF0255E90894A751EE /* KillList.swift in Sources */,
 				A8D42D6824C02C389878861C /* IniSettingHelp.swift in Sources */,

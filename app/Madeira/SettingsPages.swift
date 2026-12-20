@@ -249,6 +249,7 @@ struct SettingsPageView: View {
             Section {
                 LogAnalyzerLink()
                 AddressSpaceScanLink()
+                LocalDiagnosticsButton()
                 // ClaudeHelp.swift: the fixes guide, logs and madeira.cfg to a chat.
                 ClaudeHelpButton(entry: nil)
             } header: { Text("Diagnostics") } footer: {

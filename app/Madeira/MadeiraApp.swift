@@ -81,6 +81,7 @@ struct MadeiraApp: App {
         // Request attachment immediately, alongside startup initialization and
         // the movie. Do not wait for a scene, component downloads or a Play tap.
         AppEntryJIT.shared.requestAtAppEntry()
+        LogTrail.install()
         // Opt-in iPhone pointer experiments (PhonePointer.m): before any scene exists.
         madeira_phone_pointer_setup()
         winios_hotspot_prepare()
