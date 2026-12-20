@@ -122,6 +122,7 @@ struct MadeiraApp: App {
                     RemoteRecs.refresh()
                     RemoteRunStatus.refresh()
                     KillList.refresh()
+                    RuntimesAuto.start()
                     GamepadInput.shared.start()
                     HardwareInput.shared.start()
                     JITNetworkShortcut.shared.restoreLeftover()   // also starts its network path monitor

@@ -118,6 +118,17 @@ else:
             require(False, f"{arch}: the cached installer matches the pin ({target.stat().st_size} bytes, sha256 {digest[:16]}...)")
 
     slice_ = redist[redist.index("// MARK: - Pin"):redist.index("// MARK: - Model")]
+    # Compile the real nested-CAB reader plus the side-effect free runtime selectors.
+    slice_ += redist[redist.index("enum XAudio2Pin {"):redist.index("    /// The batch lines that install")] + "}\n"
+    profiles = (APP / "GameProfiles.swift").read_text()
+    slice_ += "enum GameProfile {\n" + profiles[profiles.index("    static func parse("):profiles.index("    /// True when")] + "}\n"
+    auto = redist[redist.index("@MainActor enum RuntimesAuto {"):]
+    slice_ += "enum RuntimesAuto {\n" + auto[auto.index("    enum Part:"):auto.index("    /// env.MADEIRA_RUNTIMES_AUTO")]
+    slice_ += auto[auto.index("    static let retrySeconds"):auto.index("    private static var started")]
+    slice_ += auto[auto.index("    static func wanted("):auto.index("    /// Called once")] + "}\n"
+    launch = (APP / "LibraryBCD.swift").read_text()
+    slice_ += launch[launch.index("enum RuntimeLaunch {"):launch.index("    static func folders(for entry:")]
+    slice_ += launch[launch.index("    static func isUnreal("):launch.index("    static func prepare(_ dirs:")] + "}\n"
     checks = r'''
 import Foundation
 var failures = 0
@@ -158,6 +169,24 @@ func expect(_ c: Bool, _ what: String) { print((c ? "ok   " : "FAIL ") + what); 
         // Staging install into a temporary folder, then the version read back.
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("vcredist-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        expect(XAudio2Installer.arch(ofCabinet: "Jun2010_XAudio_x64.cab") == "x64"
+               && XAudio2Installer.arch(ofCabinet: "Aug2009_XAudio_x64.cab") == nil, "XAudio2 cabinet version")
+        let bases = DXNativesPin.bases(extra: "d3dx9_36.DLL, d3dx9_36; kernel32 d3dx10_bad")
+        expect(bases == DXNativesPin.defaults + ["d3dx9_36"], "extra DirectX names are restricted to the expected families")
+        expect(DXNativesInstaller.wanted(cabinet: "Jun2010_d3dx9_43_x86.cab", bases: bases)?.arch == "x86", "DirectX cabinet architecture")
+        expect((try? XAudio2Installer.check(pe, name: "xaudio2_7.dll", arch: "x86")) == nil, "audio PE rejects wrong machine")
+        let wanted = PhysXInstaller.wanted(gameConfig: "env.MADEIRA_PHYSX = 1\nenv.MADEIRA_PHYSX_LEGACY = 1\nenv.MADEIRA_PHYSX = 0")
+        expect(wanted.count == 1 && wanted[0].isPackage, "PhysX Legacy choice survives a separate system opt-out")
+        expect(RuntimesAuto.wanted(missing: Set(RuntimesAuto.Part.allCases), removed: [.wineMono],
+                                   tried: [.visualCpp: 5], now: 86405, xaudio2: false, visualCpp: true) == [.visualCpp],
+               "auto download respects removal, optional audio and per-part retry date")
+        expect(RuntimesAuto.wanted(missing: [.wineMono], removed: [], tried: [.wineMono: 10],
+                                   now: 86405, xaudio2: true, visualCpp: true).isEmpty, "no retry within a day")
+        let dirs = RuntimeLaunch.folders(root: tmp, program: "MyGame\\Binaries\\Win64\\Game.exe")
+        expect(!RuntimeLaunch.isUnreal(dirs), "a shipping path alone does not request VC markers")
+        try FileManager.default.createDirectory(at: tmp.appendingPathComponent("MyGame/Engine/Extras"), withIntermediateDirectories: true)
+        expect(RuntimeLaunch.isUnreal(dirs), "Unreal Engine detected between Steam install root and selected program")
+        expect(RuntimeLaunch.folders(root: tmp, program: "../Other/game.exe").count == 1, "no proxy search above game root")
         let folder = tmp.appendingPathComponent("vcruntime", isDirectory: true)
         var files: [String: Data] = [:]
         for name in VCRedistPin.expectedNames("x64") { files[name] = pe }

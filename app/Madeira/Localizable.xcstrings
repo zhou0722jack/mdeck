@@ -66792,6 +66792,336 @@
         }
       }
     },
+    "%@ does not match its pinned SHA-512. Nothing was installed.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 与预设的 SHA-512 校验值不符。未安装任何内容。"
+          }
+        }
+      }
+    },
+    "A .NET download was not a zip file.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "下载的 .NET 文件不是 ZIP 压缩包。"
+          }
+        }
+      }
+    },
+    "Also Segoe UI and Georgia": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "另含 Segoe UI 和 Georgia"
+          }
+        }
+      }
+    },
+    "Also fetch XAudio2 2.7": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "一并下载 XAudio2 2.7"
+          }
+        }
+      }
+    },
+    "An existing .NET folder is managed outside DroidDeck. It was left unchanged.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已有 .NET 目录由其他程序管理，已保留原状。"
+          }
+        }
+      }
+    },
+    "Arial, Courier New, Times New Roman": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Arial、Courier New、Times New Roman"
+          }
+        }
+      }
+    },
+    "Arial-compatible font": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Arial 兼容字体"
+          }
+        }
+      }
+    },
+    "Automatic downloads skip metered connections, Low Data Mode and manually removed components.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动下载会跳过按流量计费的网络、低数据模式和手动移除的组件。"
+          }
+        }
+      }
+    },
+    "Automatically fetch missing Wine Mono and Visual C++": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动下载缺少的 Wine Mono 和 Visual C++"
+          }
+        }
+      }
+    },
+    "Change to Wine Mono %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "切换到 Wine Mono %@"
+          }
+        }
+      }
+    },
+    "Could not save settings.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法保存设置。"
+          }
+        }
+      }
+    },
+    "DirectX extras (per game)": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "DirectX 附加组件（按游戏启用）"
+          }
+        }
+      }
+    },
+    "Doorstop proxies are detected automatically. Set env.MADEIRA_BEPINEX_AUTO = 0 in a game’s config to disable this.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "默认自动检测 BepInEx 的 Doorstop 代理。可在游戏配置中添加 env.MADEIRA_BEPINEX_AUTO = 0 关闭。"
+          }
+        }
+      }
+    },
+    "Download and verify Microsoft’s .NET and Windows Desktop runtimes (%@ MB) for x64 apps. Microsoft’s terms apply.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "下载并校验微软的 x64 版 .NET 和 Windows 桌面运行库（%@ MB）。适用微软许可条款。"
+          }
+        }
+      }
+    },
+    "Download both NVIDIA installers (%@ MB). In the game’s config, set env.MADEIRA_PHYSX = 1 or env.MADEIRA_PHYSX_LEGACY = 1 for older games. Each runs once per prefix. Removing downloads keeps installed files. NVIDIA’s terms apply.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "下载两款 NVIDIA 安装程序（%@ MB）。在游戏配置中添加 env.MADEIRA_PHYSX = 1，老游戏可用 env.MADEIRA_PHYSX_LEGACY = 1。每款程序在同一个 Windows 环境中只运行一次。移除下载不会删除已安装的文件。适用 NVIDIA 许可条款。"
+          }
+        }
+      }
+    },
+    "Downloaded": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已下载"
+          }
+        }
+      }
+    },
+    "Downloading… %@ / %@ MB": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在下载… %@ / %@ MB"
+          }
+        }
+      }
+    },
+    "Extract D3DX 9–11 and D3DCompiler 43 from Microsoft DirectX June 2010 (%@ MB). Enable env.MADEIRA_DX_NATIVES = 1 in a game’s config. Microsoft’s terms apply.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "从微软 DirectX 2010 年 6 月版（%@ MB）提取 D3DX 9 至 11 和 D3DCompiler 43。在游戏配置中添加 env.MADEIRA_DX_NATIVES = 1 即可启用。适用微软许可条款。"
+          }
+        }
+      }
+    },
+    "Extract XAudio2 2.7 from Microsoft DirectX June 2010 (%@ MB). All games use it from the next launch. Microsoft’s terms apply.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "从微软 DirectX 2010 年 6 月版（%@ MB）提取 XAudio2 2.7。下次启动时对所有游戏生效。适用微软许可条款。"
+          }
+        }
+      }
+    },
+    "For a game that needs Microsoft D3DCompiler 47, set env.MADEIRA_D3DCOMPILER_47 = 1. Use a licensed d3dcompiler_47.dll in Documents/d3dcompiler47/x64 or x86, set env.MADEIRA_D3DCOMPILER_47_FROM to a game folder on C, or use Steam’s copy.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "如果游戏需要微软版 D3DCompiler 47，请在游戏配置中添加 env.MADEIRA_D3DCOMPILER_47 = 1。可将有权使用的 d3dcompiler_47.dll 放入 Documents/d3dcompiler47/x64 或 x86 目录，用 env.MADEIRA_D3DCOMPILER_47_FROM 指定 C 盘游戏文件夹，或使用 Steam 自带的副本。"
+          }
+        }
+      }
+    },
+    "Incomplete .NET Desktop runtime.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": ".NET 桌面运行库不完整。"
+          }
+        }
+      }
+    },
+    "Installing… %@%%": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在安装… %@%%"
+          }
+        }
+      }
+    },
+    "Missing %@ (%@).": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "缺少 %@（%@）。"
+          }
+        }
+      }
+    },
+    "Open fonts use Windows family names for compatibility. Existing fonts are preserved. Both packs include Arial. Standalone Arial remains installed when disabled.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这些开源字体使用 Windows 字体名称，以兼容按名称查找字体的游戏。保留已有字体。两个字体包都包含 Arial。单独启用的 Arial 在关闭后仍会保留。"
+          }
+        }
+      }
+    },
+    "Per-game libraries": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按游戏加载的组件"
+          }
+        }
+      }
+    },
+    "Run again at the next start": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "下次启动游戏时重新运行安装程序"
+          }
+        }
+      }
+    },
+    "Show Microsoft DirectX extras": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显示微软 DirectX 附加组件"
+          }
+        }
+      }
+    },
+    "Show NVIDIA PhysX installers": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显示 NVIDIA PhysX 安装程序"
+          }
+        }
+      }
+    },
+    "Windows font substitutes": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Windows 兼容字体包"
+          }
+        }
+      }
+    },
+    "Wine Mono 11.3.0": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用 Wine Mono 11.3.0"
+          }
+        }
+      }
+    },
     "Wine Mono": {
       "localizations": {
         "de": {
