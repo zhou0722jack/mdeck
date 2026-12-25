@@ -87,12 +87,31 @@ static void time_and_limits(NGGuest *g) {
     assert(ng_read(g, addr, pair, sizeof pair, NG_R) && pair[0] == NG_PAGE_COUNT * NG_PAGE_SIZE);
 }
 
+static void signal_state(NGGuest *g) {
+    const uint64_t addr = 0x1a00;
+    uint64_t blocked = UINT64_MAX, old;
+    assert(ng_write(g, addr, &blocked, 8));
+    assert(call(g, 135, 2, addr, addr, 8) == 0);
+    assert(ng_read(g, addr, &old, 8, NG_R) && !old);
+    assert(g->sigmask == ~(UINT64_C(0x40100)));
+    assert(call(g, 135, 2, addr, 0, 7) == -22);
+    assert(call(g, 135, 2, addr, 0, 8) == 0 && !g->sigmask);
+    uint64_t action[4] = {1, 2, 3, 4}, copied[4];
+    assert(ng_write(g, addr, action, sizeof action));
+    assert(call(g, 134, 9, addr, 0, 8) == -22);
+    assert(call(g, 134, 10, addr, 0, 8) == 0);
+    assert(call(g, 134, 10, 0, addr + 32, 8) == 0);
+    assert(ng_read(g, addr + 32, copied, sizeof copied, NG_R));
+    assert(!memcmp(action, copied, sizeof action));
+}
+
 int main(void) {
     NGGuest *g = calloc(1, sizeof *g);
     assert(g && ng_map_segment(g, 0x1000, NULL, 0, 8192, NG_R | NG_W) == NG_RUNNING);
     capture(g);
     identity(g);
     time_and_limits(g);
+    signal_state(g);
     assert(call(g, 999, 0, 0, 0, 0) == -38 && g->report.last_unknown_syscall == 999);
     uint64_t tid = UINT64_MAX;
     assert(ng_write(g, 0x1600, &tid, sizeof tid));

@@ -10,6 +10,7 @@ extern "C" {
 #endif
 
 typedef struct NGGuest NGGuest;
+typedef struct NGRoot NGRoot;
 
 typedef enum {
     NG_RUNNING,
@@ -24,7 +25,10 @@ typedef enum {
     NG_UNSUPPORTED_INSTRUCTION,
     NG_STEP_LIMIT,
     NG_CANCELLED,
-    NG_BAD_STARTUP
+    NG_BAD_STARTUP,
+    NG_THREAD_DEADLOCK,
+    NG_MISSING_PROGRAM,
+    NG_MISSING_INTERPRETER
 } NGStatus;
 
 typedef struct {
@@ -49,6 +53,9 @@ NGStatus ng_load_program(NGGuest **out, const uint8_t *elf, size_t size, uint64_
 // Explicit interpreter bytes only. No host path is resolved from PT_INTERP.
 NGStatus ng_load_musl(NGGuest **out, const uint8_t *elf, size_t size,
                       const uint8_t *interp, size_t interp_size, uint64_t step_limit,
+                      size_t argc, const char *const argv[]);
+// argv[0] is an absolute guest path. Keep root and its bytes alive until ng_free.
+NGStatus ng_load_root(NGGuest **out, const NGRoot *root, uint64_t step_limit,
                       size_t argc, const char *const argv[]);
 typedef enum {
     NG_HELLO, NG_LOOP, NG_WRITE_RX, NG_EXEC_RW, NG_BAD_PTR, NG_UNKNOWN, NG_TLS

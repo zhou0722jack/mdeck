@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build real static AArch64 fixtures and exercise the same C core as Debug iOS."""
+"""Exercise NativeGuest with offline AArch64 samples and optional Linux root filesystems."""
 import argparse
 import os
 from pathlib import Path
@@ -24,6 +24,68 @@ def tool(name):
 
 def run(*args):
     subprocess.run(args, check=True, timeout=45)
+
+
+def check_command(cli, args, output, code=0, error=""):
+    env = os.environ.copy()
+    env.pop("NG_TRACE", None)
+    result = subprocess.run([cli, *args], capture_output=True, timeout=15, env=env)
+    actual = (result.stdout, result.returncode, result.stderr)
+    assert actual == (output.encode(), code, error.encode()), (args, actual)
+
+
+THREAD_OUTPUT = "pthread: distinct tids, shared=42, tls=7/42\n"
+
+
+def check_debian(tmp, cli, directory):
+    # Use a private copy so the supplied fixture remains unchanged.
+    root = tmp / "debian"
+    shutil.copytree(directory, root, symlinks=True)
+    if (root / "bin").resolve() != root.resolve() / "bin":
+        raise SystemExit("Use the dedicated fetch-glibc.py fixture directory for --debian")
+    image = tmp / "debian.ngfs"
+    for name in ("pthread", "fork", "dlopen"):
+        run(sys.executable, TESTS / "build-probe.py", "--glibc", "--probe", name,
+            root, root / "bin" / (name + "-hello"))
+    run(sys.executable, TESTS / "import-rootfs.py", root, image)
+
+    def guest(*args, output="", code=0, error=""):
+        check_command(cli, ["--root", image, *args], output, code, error)
+
+    guest("/bin/true")
+    guest("/bin/false", code=1)
+    guest("/bin/echo", "glibc", output="glibc\n")
+    guest("/bin/pthread-hello", output=THREAD_OUTPUT)
+    guest("/bin/fork-hello", output="child\nparent: pid=1 child=2 status=10752 token=17\n")
+    guest("/bin/dlopen-hello", output="dlopen: libm sqrt=42\n")
+    guest("/bin/dash", "-c", "(echo child); echo parent", output="child\nparent\n")
+    guest("/bin/dash", "-c", "echo out; echo err >&2; echo end", output="out\nend\n", error="err\n")
+    guest("/bin/sh", "-c", "cd /bin && ./echo relative; /bin/false; echo status=$?",
+          output="relative\nstatus=1\n")
+    guest("/bin/dash", "-c", 'export MARK=preserved; exec /bin/sh -c \'echo "$MARK"\'',
+          output="preserved\n")
+    guest("/bin/busybox", "ls", "/", output="bin\netc\nlib\nusr\n")
+    guest("/nonexistent", code=125, error="load error 14\n")
+    # Neither the program nor its PT_INTERP can fall back to the host.
+    limited = tmp / "incomplete"
+    limited.mkdir()
+    shutil.copy2(root / "bin/true", limited / "true")
+    missing = tmp / "missing.ngfs"
+    run(sys.executable, TESTS / "import-rootfs.py", limited, missing)
+    check_command(cli, ["--root", missing, "/true"], "", 125, "load error 15\n")
+    print("PASS: Debian glibc, dlopen, pthread, fork/wait, execve, cwd, env and missing paths")
+
+
+def check_distribution(tmp, cli, source, distro):
+    image = tmp / (distro + ".ngfs")
+    run(sys.executable, TESTS / "import-rootfs.py", source, image)
+    base = ["--root", image]
+    shell = "/bin/bash" if distro == "ubuntu" else "/bin/sh"
+    check_command(cli, base + ["/bin/uname", "-m"], "aarch64\n")
+    check_command(cli, base + [shell, "-c", "/bin/echo child; echo parent; echo $((6*7))"],
+                  "child\nparent\n42\n")
+    check_command(cli, base + [shell, "-c", "cd /etc && . ./os-release && echo $ID"], distro + "\n")
+    print(f"PASS: {distro} base, {shell}, external command and os-release")
 
 
 def check_swift(tmp, objects):
@@ -68,11 +130,7 @@ def check_linux(tmp, cli, directory, clang, linker):
     ]
 
     def expect(args, out, code=0, err=""):
-        env = os.environ.copy()
-        env.pop("NG_TRACE", None)
-        result = subprocess.run([cli, *args], capture_output=True, timeout=15, env=env)
-        actual = (result.stdout, result.returncode, result.stderr)
-        assert actual == (out.encode(), code, err.encode()), (args, actual)
+        check_command(cli, args, out, code, err)
 
     bb = [busybox, "/bin/busybox"]
     for args, output in cases:
@@ -93,6 +151,10 @@ def check_linux(tmp, cli, directory, clang, linker):
     expect(["--musl", libc, elf, "/bin/hello", "world"],
            "musl: world pid=1 tls=42\n" + release, 42)
     print("PASS: musl dynamic loader, TLS, malloc, open/read, printf, exit")
+    pthread = tmp / "pthread-musl"
+    run(sys.executable, TESTS / "build-probe.py", directory, pthread)
+    expect(["--musl", libc, pthread, "/bin/pthread-hello"], THREAD_OUTPUT)
+    print("PASS: musl pthread_create/join, shared data, TID and TLS")
 
 
 def embedded_sample(fixtures):
@@ -141,6 +203,9 @@ def main():
     parser.add_argument("--update-sample", action="store_true", help="refresh the embedded Debug sample")
     parser.add_argument("--swift", action="store_true", help="exercise the Swift diagnostic without SwiftUI")
     parser.add_argument("--fixtures", type=Path, help="local trusted BusyBox and optional musl directory")
+    parser.add_argument("--debian", type=Path, help="directory prepared by fetch-glibc.py")
+    parser.add_argument("--ubuntu", type=Path, help="Ubuntu Base arm64 tar archive")
+    parser.add_argument("--alpine", type=Path, help="Alpine minirootfs aarch64 tar archive")
     options = parser.parse_args()
     clang, linker = tool("clang"), tool("ld.lld")
     with tempfile.TemporaryDirectory(prefix="nativeguest-") as tmp:
@@ -176,8 +241,16 @@ def main():
 
         for src in sorted(TESTS.glob("check-*.c")):
             run(build(src), *(fixtures if src.stem in ("check-session", "check-startup") else []))
+        run(sys.executable, TESTS / "test-rootfs-import.py")
+        cli = build(TESTS / "run-elf.c")
         if options.fixtures:
-            check_linux(tmp, build(TESTS / "run-elf.c"), options.fixtures.resolve(), clang, linker)
+            check_linux(tmp, cli, options.fixtures.resolve(), clang, linker)
+        if options.debian:
+            check_debian(tmp, cli, options.debian.resolve())
+        for distro in ("ubuntu", "alpine"):
+            source = getattr(options, distro)
+            if source:
+                check_distribution(tmp, cli, source, distro)
         if options.swift:
             check_swift(tmp, objects)
 

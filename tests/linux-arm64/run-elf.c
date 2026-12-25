@@ -2,6 +2,7 @@
 // Host-only runner for trusted test binaries. Usage: run-elf ELF /guest/argv0 [args...]
 #define _CRT_SECURE_NO_WARNINGS
 #include "NGInternal.h"
+#include "RootImage.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,7 +15,7 @@ static uint8_t *read_image(const char *path, size_t *size) {
     FILE *f = fopen(path, "rb");
     if (!f || fseek(f, 0, SEEK_END)) exit(125);
     long n = ftell(f);
-    if (n <= 0 || n > 32 * 1024 * 1024) exit(125);
+    if (n <= 0 || n > 512 * 1024 * 1024) exit(125);
     rewind(f);
     uint8_t *data = malloc((size_t)n);
     if (!data || fread(data, 1, (size_t)n, f) != (size_t)n) exit(125);
@@ -37,16 +38,31 @@ int main(int argc, char **argv) {
         argc -= 2;
         argv += 2;
     }
+    NGRoot *root = NULL;
+    bool mounted = !ld && !strcmp(argv[1], "--root");
+    if (mounted) {
+        if (argc < 4) return 125;
+        argc--;
+        argv++;
+    }
     uint8_t *data = read_image(argv[1], &n);
+    if (mounted && ng_root_open(&root, data, n)) {
+        fprintf(stderr, "invalid root image\n");
+        free(data);
+        return 125;
+    }
     NGGuest *g = NULL;
     const char *const *args = (const char *const *)(argv + 2);
     const uint64_t budget = 10000000;
-    NGStatus s = ld ? ng_load_musl(&g, data, n, ld, ld_size, budget, argc - 2, args)
-                    : ng_load_program(&g, data, n, budget, argc - 2, args);
-    free(data);
+    NGStatus s;
+    if (mounted) s = ng_load_root(&g, root, budget, argc - 2, args);
+    else if (ld) s = ng_load_musl(&g, data, n, ld, ld_size, budget, argc - 2, args);
+    else s = ng_load_program(&g, data, n, budget, argc - 2, args);
     free(ld);
     if (s != NG_RUNNING) {
         fprintf(stderr, "load error %d\n", (int)s);
+        ng_root_close(root);
+        free(data);
         return 125;
     }
     int trace = getenv("NG_TRACE") != NULL;
@@ -67,5 +83,7 @@ int main(int argc, char **argv) {
     }
     int code = s == NG_EXITED ? r->exit_code : 125;
     ng_free(g);
+    ng_root_close(root);
+    free(data);
     return code;
 }

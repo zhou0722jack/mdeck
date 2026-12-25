@@ -96,8 +96,14 @@ NGStatus ng_execute(NGGuest *g, uint32_t insn) {
             next = pc + sign_extend((insn >> 5) & 0x7ffffu, 19) * 4;
     } else if (insn == 0xd4000001u) { // SVC #0
         g->exclusive_size = 0;
-        NGStatus status = ng_syscall(g);
-        if (status != NG_RUNNING) return status;
+        if ((uint32_t)g->x[8] == 221) {
+            int error = ng_execve(g);
+            if (!error) return NG_RUNNING; // The new ELF already set the PC.
+            g->x[0] = (uint64_t)error;
+        } else {
+            NGStatus status = ng_syscall(g);
+            if (status != NG_RUNNING) return status;
+        }
     } else if ((insn & 0xfffff0ffu) == 0xd503305fu) { // CLREX
         g->exclusive_size = 0;
     } else if ((insn & 0xfffff01fu) == 0xd503201fu ||

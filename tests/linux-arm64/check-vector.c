@@ -105,6 +105,12 @@ static void floating_point(NGGuest *g) {
     assert(g->nzcv == 0x30000000 && (g->fpsr & 1));
     op(g, 0x9e780000);
     assert(!g->x[0]);
+    g->x[1] = 1764;
+    op(g, 0x9e620020); // scvtf d0, x1
+    op(g, 0x1e61c000); // fsqrt d0, d0
+    op(g, 0x9e780000); // fcvtzs x0, d0
+    assert(g->x[0] == 42);
+    g->x[1] = lane64(g->v[0]);
     g->fpcr = 1u << 22;
     assert(ng_vector(g, 0x1e612800) == NG_UNSUPPORTED_INSTRUCTION);
     assert(lane64(g->v[0]) == g->x[1]);

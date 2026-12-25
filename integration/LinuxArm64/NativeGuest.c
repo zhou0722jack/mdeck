@@ -14,6 +14,7 @@ NGStatus ng_load(NGGuest **out, const uint8_t *elf, size_t size, uint64_t step_l
         return status;
     }
     g->step_limit = step_limit;
+    g->pid = g->tid = 1;
     g->report.exit_code = -1;
     *out = g;
     return NG_RUNNING;
@@ -21,6 +22,8 @@ NGStatus ng_load(NGGuest **out, const uint8_t *elf, size_t size, uint64_t step_l
 
 void ng_free(NGGuest *g) {
     if (!g) return;
+    ng_process_destroy(g);
+    ng_thread_destroy(g);
     ng_fs_destroy(g);
     ng_free_pages(g);
     free(g);
@@ -37,6 +40,11 @@ void ng_cancel(NGGuest *g) {
 NGStatus ng_run(NGGuest *g, uint32_t slice) {
     NGReport *r = &g->report;
     while (r->status == NG_RUNNING && slice != 0 && r->steps < g->step_limit) {
+        if (g->children && ng_process_tick(g)) {
+            ++r->steps;
+            --slice;
+            continue;
+        }
         uint8_t b[4];
         r->instruction = 0;
         if ((r->pc & 3) || !ng_read(g, r->pc, b, sizeof b, NG_X)) {
@@ -48,6 +56,8 @@ NGStatus ng_run(NGGuest *g, uint32_t slice) {
         ++r->steps;
         --slice;
         r->status = ng_execute(g, r->instruction);
+        if (r->status == NG_RUNNING && g->threads && !ng_thread_tick(g))
+            r->status = NG_THREAD_DEADLOCK;
     }
     if (r->status == NG_RUNNING && r->steps == g->step_limit)
         r->status = NG_STEP_LIMIT;

@@ -1,6 +1,6 @@
 # NativeGuest · ARM64 Linux 离线诊断
 
-这个原型在宿主进程内解释执行 AArch64 Linux 程序。P1 是可嵌入应用的离线诊断，P2 增加了本机命令测试、静态 BusyBox 和显式提供的 musl 动态加载器。程序只使用普通数据内存，无需 JIT、Wine 或 Obelisk。当前结果不能用于估计游戏性能。完整路线见[移植方案](../../docs/NATIVEGUEST_IOS_PLAN_ZH_CN.md)。
+这个原型在宿主进程内解释执行 AArch64 Linux 程序。P1 是可嵌入应用的离线诊断，P2 可以在 Windows 上从只读 RootFS 启动真实的动态链接程序，并验证线程和父子进程。程序只使用普通数据内存，无需 JIT、Wine 或 Obelisk。当前结果不能用于估计游戏性能。完整路线见[移植方案](../../docs/NATIVEGUEST_IOS_PLAN_ZH_CN.md)。
 
 ## 本机复测
 
@@ -27,8 +27,40 @@ python3 tests/host/check-linux-arm64.py --fixtures /tmp/mdeck-ng --swift
 Windows PowerShell 下可将两处目录换为 `"$env:TEMP\mdeck-ng-busybox"`，使用本机 Python 3 的可执行文件。提供的目录应只包含已验证的测试文件。运行器仅用于受信任的 ELF。
 
 - **静态程序**　调用 `ng_load_program` 设置 16 字节对齐的启动栈、参数、固定环境和辅助向量。BusyBox 由 glibc 静态链接。17 组用例逐字节比较标准输出、标准错误和退出码，覆盖 `uname -m`、`ls /`、`cat /etc/os-release`、浮点数格式化、Shell 内建命令及失败路径。
-- **动态程序**　将 [musl-hello.c](../../tests/linux-arm64/musl-hello.c) 交叉编译为 PIE。裸加载时应拒绝该文件。调用 `ng_load_musl` 时，程序的 PT_INTERP 必须是 `/lib/ld-musl-aarch64.so.1`，由调用者显式传入兼作加载器和 libc 的 ARM64 musl。客户加载器完成重定位及 TLS 初始化。样本分配内存、读取虚拟文件、打印线程局部变量 42 并退出。没有加载其他共享库，未验证动态 glibc。
-- **命令行调试**　[run-elf.c](../../tests/linux-arm64/run-elf.c) 仅在宿主测试中使用。参数是 `[--musl libc.so] ELF 客户argv0 [参数...]`。设置 `NG_TRACE=1` 时输出系统调用结果和停止位置。每次运行上限为一千万条解释指令。测试未实现交互终端、管道或外部子进程。
+- **显式 musl**　将 [musl-hello.c](../../tests/linux-arm64/musl-hello.c) 交叉编译为 PIE。裸加载时应拒绝该文件。调用 `ng_load_musl` 时，程序的 PT_INTERP 必须是 `/lib/ld-musl-aarch64.so.1`，由调用者显式传入兼作加载器和 libc 的 ARM64 musl。客户加载器完成重定位及 TLS 初始化。样本分配内存、读取虚拟文件、打印线程局部变量 42 并退出。
+- **命令行调试**　[run-elf.c](../../tests/linux-arm64/run-elf.c) 支持 `[--musl libc.so] ELF 客户argv0 [参数...]` 和 `--root root.ngfs /bin/sh -c 'echo hello'`。设置 `NG_TRACE=1` 时输出系统调用结果和停止位置。每次运行上限为一千万条解释指令，父子进程共享预算。
+
+## 从 RootFS 运行程序
+
+从干净的临时目录开始。以下测试使用 [Debian 12 固定版本软件包](../../tests/linux-arm64/fetch-glibc.py) 的最小文件集合。脚本核对 SHA-256，只在指定目录写入测试文件。主测试脚本复制该目录后再添加探针。
+
+```sh
+python3 tests/linux-arm64/fetch-glibc.py /tmp/ng-debian
+python3 tests/host/check-linux-arm64.py --debian /tmp/ng-debian --fixtures /tmp/mdeck-ng --swift
+```
+
+| 样本 | 核对内容 |
+|---|---|
+| Debian glibc 2.36 | 从镜像查找 PT_INTERP、libc.so.6，执行 echo、dash，缺解释器时拒绝启动 |
+| [dlopen](../../tests/linux-arm64/dlopen-hello.c) | 启动后由客户加载器打开 libm.so.6，解析 sqrt，计算 1764 的平方根并关闭库 |
+| [pthread](../../tests/linux-arm64/pthread-hello.c) | glibc 和 musl 各创建、回收一个线程后再创建两个，验证共享写入、独立 TID、TLS 和逆序 join |
+| [fork](../../tests/linux-arm64/fork-hello.c) | 子进程改写数据后退出 42，父进程读到原值 17 和等待状态 10752 |
+| Shell | 相对路径执行、连续启动外部程序、继承环境变量与父进程继续运行 |
+
+另可传入已校验的官方 ARM64 压缩包。以下两个参数均可单独使用。测试从归档构建临时只读镜像，运行对应发行版的 shell、uname、外部命令以及 os-release 检查。
+
+```sh
+python3 tests/host/check-linux-arm64.py --ubuntu ubuntu-base-24.04.5-base-arm64.tar.gz --alpine alpine-minirootfs-3.21.3-aarch64.tar.gz
+```
+
+| 验证过的归档 | SHA-256 |
+|---|---|
+| [Ubuntu Base 24.04.5](https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-arm64.tar.gz) | `a91d5a93010193712d346d761372b7c9db6dfcf093893161c64ca107f05914f2` |
+| [Alpine 3.21.3](https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/alpine-minirootfs-3.21.3-aarch64.tar.gz) | `ead8a4b37867bd19e7417dd078748e2312c0aea364403d96758d63ea8ff261ea` |
+
+单独使用 `python3 tests/linux-arm64/import-rootfs.py SOURCE OUTPUT.ngfs` 可将目录或 tar、tar.gz、tar.xz 转换为 NGFS0001。Windows 下优先使用原始 tar，以保留 Linux 的权限和符号链接。上限为 100000 个条目、单文件 128 MiB、总镜像 512 MiB。设备节点等特殊文件会被略过。导入器不在宿主文件系统解包归档。
+
+调用方用 `ng_root_open` 建立索引，再用 `ng_load_root` 从绝对路径启动程序。路径和链接只能解析到镜像内部。镜像字节保持只读且有效，依次调用 `ng_free`、`ng_root_close` 后才能释放。
 
 ## iPad 调试（P1 内置样本）
 
@@ -47,9 +79,11 @@ Windows PowerShell 下可将两处目录换为 `"$env:TEMP\mdeck-ng-busybox"`，
 
 ## 实现范围
 
-- 仅支持小端宿主和受信任的 Linux AArch64 ELF。支持静态 `ET_EXEC`、自行重定位的静态 PIE 和上述 musl 程序。Debug 界面仅运行内置 P1 样本，不提供外部文件导入。宿主测试的解释器不构成安全沙箱。
+- 仅支持小端宿主和受信任的 Linux AArch64 ELF。支持静态 `ET_EXEC`、自行重定位的静态 PIE 和上述动态程序。Debug 界面仅运行内置 P1 样本，不提供外部文件导入。宿主测试的解释器不构成安全沙箱。
 - 64 MiB 客户地址范围，按 4 KiB 分配普通数据页。取指、读、写分别检查权限。样本的 RX 和 RW 段落在同一 16 KiB 对齐区间内的不同客户页。该测试不创建宿主可执行映射。
-- 进程模式的映像和堆位于 0–32 MiB，匿名映射位于 32–60 MiB，解释器映像位于 60–63 MiB，栈位于最后 1 MiB。没有通用文件映射和共享内存。指令覆盖常用整数、访存、分支、部分 NEON 和标量浮点。原子指令限单线程语义，未完整模拟浮点异常。
+- 进程映像和堆位于 0–32 MiB，匿名和私有文件映射位于 32–60 MiB，解释器位于 60–63 MiB，初始栈位于最后 1 MiB。指令覆盖常用整数、访存、分支、部分 NEON 和标量浮点，未完整模拟浮点异常。
+- 同一进程最多 16 个客户线程，宿主单线程每 256 条指令轮转，支持主动让出及无超时 futex 等待与唤醒。没有真正的多核并行、限时等待和异步信号投递。
+- 允许一个未回收的子进程，子进程先执行。fork 复制客户页，文件偏移共享。受限 vfork 也复制内存，执行 execve 前的写入不会传回父进程。暂不支持嵌套 fork、多线程派生、跨进程共享映射、管道或交互终端。
 - 只读虚拟目录与宿主磁盘隔离。`uname`、用户 ID、时钟及 `/etc/os-release` 描述的是模拟环境。时钟从 2024 年 1 月 1 日 UTC 起每条指令推进一微秒。标准输出、错误各限 4096 字节。未知指令停止，未实现的系统调用返回 Linux ENOSYS。BusyBox 启动中的 `set_robust_list`、`rseq`、`getrandom` 依赖客户程序自行降级。
 - 每个会话由单一调用者管理。只在执行片之间取消。退出和错误不会终止宿主。诊断界面每 16 步检查取消和两秒总超时。
 - 验证记录为 Windows x86_64、4 KiB 宿主页，C 与 Swift 诊断均通过。iPad 真机、标准 ARM64 Linux 对照和完整 Xcode 类型检查尚未完成。

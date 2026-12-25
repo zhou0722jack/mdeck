@@ -32,6 +32,14 @@ struct NGGuest {
     uint64_t brk_base, brk_current;
     uint64_t clear_child_tid;
     void *fs;
+    const NGRoot *root;
+    void *threads;
+    void *children;
+    uint32_t pid, ppid, tid;
+    uint32_t next_tid;
+    unsigned fork_depth;
+    uint64_t sigmask;
+    uint64_t sigactions[65][4];
     NGPage pages[NG_PAGE_COUNT];
 };
 
@@ -54,8 +62,19 @@ NGStatus ng_load_store(NGGuest *g, uint32_t insn);
 int64_t ng_vm_call(NGGuest *g, uint32_t nr);
 int64_t ng_fs_call(NGGuest *g, uint32_t nr);
 bool ng_fs_open(const NGGuest *g, uint32_t fd);
-bool ng_fs_output(const NGGuest *g, uint32_t fd);
+unsigned ng_fs_output(const NGGuest *g, uint32_t fd);
 void ng_fs_destroy(NGGuest *g);
+int64_t ng_fs_bytes(const NGGuest *g, uint32_t fd, const uint8_t **data, size_t *size);
+bool ng_fs_copy(NGGuest *dst, const NGGuest *src);
+int ng_fs_resolve_exec(const NGGuest *g, const char *path);
+void ng_fs_exec(NGGuest *g);
+int ng_execve(NGGuest *g);
+NGStatus ng_thread_call(NGGuest *g, uint32_t nr);
+bool ng_thread_tick(NGGuest *g);
+void ng_thread_destroy(NGGuest *g);
+NGStatus ng_process_call(NGGuest *g, uint32_t nr);
+bool ng_process_tick(NGGuest *g);
+void ng_process_destroy(NGGuest *g);
 NGStatus ng_syscall(NGGuest *g);
 
 #endif

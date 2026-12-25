@@ -73,7 +73,11 @@ static NGStatus scalar_fp(NGGuest *g, uint32_t op) {
         if (op & 0x10000) out[bytes - 1] ^= 128; // FNEG
         else out[bytes - 1] &= 127; // FABS
     } else if (g->fpcr != 0) return NG_UNSUPPORTED_INSTRUCTION;
-    else if ((op & 0xffa0fc07u) == 0x1e202000) { // FCMP, FCMPE
+    else if ((op & 0xffbffc00u) == 0x1e21c000u) { // FSQRT S/D
+        double x = read_fp(a, bytes);
+        if (x < 0) g->fpsr |= 1;
+        write_fp(out, bytes, bytes == 4 ? sqrtf((float)x) : sqrt(x));
+    } else if ((op & 0xffa0fc07u) == 0x1e202000) { // FCMP, FCMPE
         if ((op & 8) && rm) return NG_UNSUPPORTED_INSTRUCTION;
         double x = read_fp(a, bytes), y = op & 8 ? 0 : read_fp(b, bytes);
         if (isnan(x) || isnan(y)) {

@@ -7,11 +7,12 @@
 enum {
     PROT_R = 1, PROT_W = 2, PROT_X = 4,
     VM_PRIVATE = 2, VM_FIXED = 0x10, VM_ANON = 0x20,
+    VM_DENYWRITE = 0x800, VM_EXECUTABLE = 0x1000,
     VM_NORESERVE = 0x4000, VM_POPULATE = 0x8000, VM_STACK = 0x20000,
     VM_NOREPLACE = 0x100000,
     VM_NOMEM = -12, VM_ACCESS = -13, VM_EXISTS = -17, VM_INVAL = -22,
     VM_NOSYS = -38,
-    HEAP = 1, ANONYMOUS = 2,
+    HEAP = 1, ANONYMOUS = 2, FILE_PRIVATE = 3, PAST_EOF = 4,
     MAP_START = 32 * 1024 * 1024, MAP_END = 60 * 1024 * 1024
 };
 
@@ -61,16 +62,69 @@ static int64_t change_break(NGGuest *g, uint64_t requested) {
     return (int64_t)requested;
 }
 
-static int64_t map_anonymous(NGGuest *g) {
+static bool replaceable(const NGPage *p) {
+    return p->kind == ANONYMOUS || p->kind == FILE_PRIVATE || p->kind == PAST_EOF;
+}
+
+// Stage the whole range so MAP_FIXED failures leave the previous mapping intact.
+// Shared object loaders reserve a large region, then overlay individual PT_LOADs.
+static bool install_map(NGGuest *g, size_t first, size_t count, uint8_t perm,
+                        bool file, const uint8_t *src, size_t left) {
+    NGPage *pages = calloc(count, sizeof *pages);
+    if (!pages) return false;
+    for (size_t i = 0; i < count; ++i) {
+        uint8_t *bytes = calloc(NG_PAGE_SIZE, 1);
+        if (!bytes) {
+            while (i) free(pages[--i].bytes);
+            free(pages);
+            return false;
+        }
+        pages[i] = (NGPage){bytes, perm, ANONYMOUS};
+        if (!file) continue;
+        // Only the final partial page is zero-filled. Entire pages past EOF
+        // fault through guest permissions until replaced by an anonymous map.
+        if (!left) {
+            pages[i].kind = PAST_EOF;
+            pages[i].flags = 0;
+            continue;
+        }
+        pages[i].kind = FILE_PRIVATE;
+        size_t n = left < NG_PAGE_SIZE ? left : NG_PAGE_SIZE;
+        memcpy(bytes, src, n);
+        src += n;
+        left -= n;
+    }
+    drop_pages(g, first, first + count);
+    memcpy(g->pages + first, pages, count * sizeof *pages);
+    free(pages);
+    return true;
+}
+
+static int64_t map_private(NGGuest *g) {
     uint64_t hint = g->x[0], len = g->x[1], flags = g->x[3];
     int perm = permissions(g->x[2]);
     if (perm < 0) return perm;
     if (!len || g->x[5] % NG_PAGE_SIZE) return VM_INVAL;
     if (len > MAP_END - MAP_START) return VM_NOMEM;
-    if (!(flags & VM_ANON)) return VM_NOSYS;
     if ((flags & 0xf) != VM_PRIVATE ||
         (flags & ~(uint64_t)(VM_PRIVATE | VM_ANON | VM_FIXED | VM_NOREPLACE |
+                              VM_DENYWRITE | VM_EXECUTABLE |
                               VM_STACK | VM_NORESERVE | VM_POPULATE))) return VM_INVAL;
+
+    const bool file = !(flags & VM_ANON);
+    const uint8_t *src = NULL;
+    size_t left = 0;
+    if (file) {
+        uint64_t offset = g->x[5];
+        if (offset > INT64_MAX - len) return VM_INVAL;
+        int64_t result = ng_fs_bytes(g, (uint32_t)g->x[4], &src, &left);
+        if (result < 0) return result;
+        if (offset >= left) left = 0;
+        else {
+            src += (size_t)offset;
+            left -= (size_t)offset;
+        }
+    }
 
     size_t count = ceil_pages(len);
     bool fixed = (flags & (VM_FIXED | VM_NOREPLACE)) != 0;
@@ -81,7 +135,11 @@ static int64_t map_anonymous(NGGuest *g) {
     if (available) {
         for (size_t i = first; i < first + count; ++i) {
             if (!g->pages[i].bytes) continue;
-            if (fixed) return (flags & VM_NOREPLACE) ? VM_EXISTS : VM_ACCESS;
+            if (flags & VM_NOREPLACE) return VM_EXISTS;
+            if (fixed) {
+                if (!replaceable(&g->pages[i])) return VM_ACCESS;
+                continue;
+            }
             available = false;
             break;
         }
@@ -98,7 +156,7 @@ static int64_t map_anonymous(NGGuest *g) {
         }
         if (run < count) return VM_NOMEM;
     }
-    if (!allocate_pages(g, first, first + count, perm, ANONYMOUS)) return VM_NOMEM;
+    if (!install_map(g, first, count, (uint8_t)perm, file, src, left)) return VM_NOMEM;
     return (int64_t)(first * NG_PAGE_SIZE);
 }
 
@@ -111,7 +169,7 @@ static int64_t change_pages(NGGuest *g, uint32_t nr) {
     if (nr == 215) { // munmap never releases image, stack or brk pages.
         for (size_t i = first; i < end; ++i) {
             NGPage *p = &g->pages[i];
-            if (p->bytes && p->kind != ANONYMOUS) return VM_ACCESS;
+            if (p->bytes && !replaceable(p)) return VM_ACCESS;
         }
         drop_pages(g, first, end);
         return 0;
@@ -122,13 +180,14 @@ static int64_t change_pages(NGGuest *g, uint32_t nr) {
     for (size_t i = first; i < end; ++i) {
         NGPage *p = &g->pages[i];
         if (!p->bytes) return VM_NOMEM;
+        if (nr == 233 && arg == 4 && p->kind == FILE_PRIVATE) return VM_NOSYS;
         // The loader may narrow image permissions for RELRO.
         if (!p->kind && ((perm & ~p->flags) || (nr == 233 && arg == 4))) return VM_ACCESS;
     }
     g->exclusive_size = 0;
     for (size_t i = first; i < end; ++i) {
         NGPage *p = &g->pages[i];
-        if (nr == 226) p->flags = (uint8_t)perm;
+        if (nr == 226) p->flags = p->kind == PAST_EOF ? 0 : (uint8_t)perm;
         else if (arg == 4) memset(p->bytes, 0, NG_PAGE_SIZE); // MADV_DONTNEED
     }
     return 0;
@@ -137,7 +196,7 @@ static int64_t change_pages(NGGuest *g, uint32_t nr) {
 int64_t ng_vm_call(NGGuest *g, uint32_t nr) {
     switch (nr) {
         case 214: return change_break(g, g->x[0]);
-        case 222: return map_anonymous(g);
+        case 222: return map_private(g);
         case 215: case 226: case 233: return change_pages(g, nr);
         default: return VM_NOSYS;
     }

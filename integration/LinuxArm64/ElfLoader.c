@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "NGInternal.h"
+#include "RootImage.h"
 #include <string.h>
 
-typedef enum { STATIC_IMAGE, MUSL_PROGRAM, MUSL_LOADER } ImageRole;
+typedef enum { STATIC_IMAGE, DYNAMIC_PROGRAM, INTERPRETER } ImageRole;
 
 enum {
     ELF_HEADER_SIZE = 64, PROGRAM_HEADER_SIZE = 56,
@@ -37,7 +38,7 @@ static NGStatus check_dynamic(const uint8_t *elf, size_t size, const uint8_t *ph
     for (uint64_t i = 0; i < len; i += 16) {
         uint64_t tag = le64(elf + offset + i);
         if (tag == DYN_NULL) return NG_RUNNING;
-        if ((tag == DYN_NEEDED && role != MUSL_PROGRAM) || tag == DYN_AUXILIARY || tag == DYN_FILTER)
+        if ((tag == DYN_NEEDED && role != DYNAMIC_PROGRAM) || tag == DYN_AUXILIARY || tag == DYN_FILTER)
             return NG_UNSUPPORTED_ELF;
     }
     return NG_BAD_SEGMENT;
@@ -48,7 +49,7 @@ static NGStatus load_image(NGGuest *g, const uint8_t *elf, size_t size, ImageRol
         elf[0] != 0x7f || elf[1] != 'E' || elf[2] != 'L' || elf[3] != 'F')
         return NG_INVALID_ELF;
     const uint16_t kind = le16(elf + 16);
-    if (role == MUSL_LOADER && kind != ELF_DYN) return NG_UNSUPPORTED_ELF;
+    if (role == INTERPRETER && kind != ELF_DYN) return NG_UNSUPPORTED_ELF;
     if (elf[4] != 2 || elf[5] != 1 || (elf[7] != 0 && elf[7] != 3) ||
         (kind != ELF_EXEC && kind != ELF_DYN) || le16(elf + 18) != ELF_AARCH64)
         return NG_UNSUPPORTED_ELF;
@@ -66,21 +67,37 @@ static NGStatus load_image(NGGuest *g, const uint8_t *elf, size_t size, ImageRol
 
     const uint8_t *dynamic = NULL;
     bool has_interp = false;
+    const NGRootEntry *loader = NULL;
+    if (g->root && role == STATIC_IMAGE) {
+        for (size_t i = 0; i < phnum; ++i) {
+            if (le32(elf + phoff + i * PROGRAM_HEADER_SIZE) == SEG_INTERP)
+                role = DYNAMIC_PROGRAM;
+        }
+    }
     uint64_t bias = kind == ELF_DYN ? 4u * 1024 * 1024 : 0;
-    if (role == MUSL_LOADER) bias = 60u * 1024 * 1024;
+    if (role == INTERPRETER) bias = 60u * 1024 * 1024;
     for (size_t i = 0; i < phnum; ++i) {
         const uint8_t *ph = elf + phoff + i * PROGRAM_HEADER_SIZE;
         const uint32_t type = le32(ph);
         if (type == SEG_INTERP) {
-            static const char name[] = "/lib/ld-musl-aarch64.so.1";
-            uint64_t offset = le64(ph + 8);
-            if (role != MUSL_PROGRAM || has_interp || le64(ph + 32) != sizeof name ||
-                !contains(0, size, offset, sizeof name) || memcmp(elf + offset, name, sizeof name))
+            uint64_t offset = le64(ph + 8), len = le64(ph + 32);
+            if (role != DYNAMIC_PROGRAM || has_interp || len < 2 || len > 4096 ||
+                !contains(0, size, offset, len) || elf[offset + len - 1] ||
+                memchr(elf + offset, 0, len - 1) || elf[offset] != '/')
                 return NG_UNSUPPORTED_ELF;
+            const char *path = (const char *)elf + offset;
+            if (g->root) {
+                int id = ng_root_resolve(g->root, 0, path, true);
+                loader = ng_root_entry(g->root, id);
+                if (!loader || (loader->mode & 0170000) != 0100000)
+                    return NG_MISSING_INTERPRETER;
+            } else if (strcmp(path, "/lib/ld-musl-aarch64.so.1")) {
+                return NG_UNSUPPORTED_ELF;
+            }
             has_interp = true;
         }
         if (type == SEG_DYNAMIC) {
-            if (kind != ELF_DYN && role != MUSL_PROGRAM) return NG_UNSUPPORTED_ELF;
+            if (kind != ELF_DYN && role != DYNAMIC_PROGRAM) return NG_UNSUPPORTED_ELF;
             if (dynamic) return NG_BAD_SEGMENT;
             NGStatus status = check_dynamic(elf, size, ph, role);
             if (status != NG_RUNNING) return status;
@@ -89,8 +106,8 @@ static NGStatus load_image(NGGuest *g, const uint8_t *elf, size_t size, ImageRol
             bias = le64(ph + 48);
         }
     }
-    if ((kind == ELF_DYN || role == MUSL_PROGRAM) && !dynamic) return NG_UNSUPPORTED_ELF;
-    if (role == MUSL_PROGRAM && !has_interp) return NG_UNSUPPORTED_ELF;
+    if ((kind == ELF_DYN || role == DYNAMIC_PROGRAM) && !dynamic) return NG_UNSUPPORTED_ELF;
+    if (role == DYNAMIC_PROGRAM && !has_interp) return NG_UNSUPPORTED_ELF;
     if ((kind == ELF_DYN && !entry) || entry > UINT64_MAX - bias) return NG_BAD_ENTRY;
 
     bool has_load = false, has_entry = false, dynamic_mapped = false;
@@ -111,9 +128,9 @@ static NGStatus load_image(NGGuest *g, const uint8_t *elf, size_t size, ImageRol
             (align > 1 && ((align & (align - 1)) || offset % align != addr % align)))
             return NG_BAD_SEGMENT;
 
-        if (role == MUSL_LOADER && !contains(60u << 20, 3u << 20, bias + addr, memsz))
+        if (role == INTERPRETER && !contains(60u << 20, 3u << 20, bias + addr, memsz))
             return NG_BAD_SEGMENT;
-        if (role == MUSL_PROGRAM && !contains(0, 32u << 20, bias + addr, memsz))
+        if (role == DYNAMIC_PROGRAM && !contains(0, 32u << 20, bias + addr, memsz))
             return NG_BAD_SEGMENT;
         NGStatus status = ng_map_segment(g, bias + addr, elf + offset, filesz, memsz, flags);
         if (status != NG_RUNNING) return status;
@@ -129,7 +146,7 @@ static NGStatus load_image(NGGuest *g, const uint8_t *elf, size_t size, ImageRol
     if (!has_load) return NG_INVALID_ELF;
     if (dynamic && !dynamic_mapped) return NG_BAD_SEGMENT;
     if (!has_entry || (entry & 3)) return NG_BAD_ENTRY;
-    if (role == MUSL_LOADER) {
+    if (role == INTERPRETER) {
         g->interpreter_base = bias;
         g->interpreter_entry = bias + entry;
         return NG_RUNNING;
@@ -138,6 +155,7 @@ static NGStatus load_image(NGGuest *g, const uint8_t *elf, size_t size, ImageRol
     g->phnum = phnum;
     g->load_bias = bias;
     g->report.pc = bias + entry;
+    if (loader) return load_image(g, loader->data, loader->size, INTERPRETER);
     return NG_RUNNING;
 }
 
@@ -147,6 +165,6 @@ NGStatus ng_load_elf(NGGuest *g, const uint8_t *elf, size_t size) {
 
 NGStatus ng_load_pair(NGGuest *g, const uint8_t *elf, size_t size,
                       const uint8_t *interp, size_t interp_size) {
-    NGStatus status = load_image(g, elf, size, MUSL_PROGRAM);
-    return status == NG_RUNNING ? load_image(g, interp, interp_size, MUSL_LOADER) : status;
+    NGStatus status = load_image(g, elf, size, DYNAMIC_PROGRAM);
+    return status == NG_RUNNING ? load_image(g, interp, interp_size, INTERPRETER) : status;
 }

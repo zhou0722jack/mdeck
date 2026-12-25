@@ -3,6 +3,7 @@
 #define _CRT_RAND_S
 #endif
 #include "NGInternal.h"
+#include "RootImage.h"
 #include <stdlib.h>
 #include <string.h>
 #ifdef __linux__
@@ -36,7 +37,14 @@ static bool stack_random(uint8_t bytes[16]) {
 #endif
 }
 
-static NGStatus startup(NGGuest *g, const uint8_t *elf, size_t argc, const char *const argv[]) {
+typedef struct {
+    const char *path;
+    size_t argc;
+    const char *const *argv;
+    const char *const *env;
+} Arguments;
+
+static NGStatus startup(NGGuest *g, const uint8_t *elf, const Arguments *args) {
     // Reserve the upper half for mmap and the stack. The program break follows the last LOAD.
     size_t end = g->interpreter_base ? NG_PAGE_COUNT / 2 : NG_PAGE_COUNT;
     while (end && !g->pages[end - 1].bytes) --end;
@@ -58,24 +66,25 @@ static NGStatus startup(NGGuest *g, const uint8_t *elf, size_t argc, const char 
     uint64_t platform = push(g, "aarch64", sizeof "aarch64");
     if (!random || !platform) return NG_BAD_STARTUP;
 
-    static const char *const env[] = { "PATH=/bin:/usr/bin", "HOME=/home", "LANG=C", "TZ=UTC0" };
-    uint64_t words[1 + MAX_ARGS + 1 + sizeof env / sizeof env[0] + 1];
+    uint64_t words[1 + MAX_ARGS + 1 + MAX_ARGS + 1];
     size_t n = 0;
-    words[n++] = argc;
-    for (size_t i = 0; i < argc; i++) {
-        if (!argv[i] || !(words[n++] = push(g, argv[i], strlen(argv[i]) + 1)))
+    words[n++] = args->argc;
+    for (size_t i = 0; i < args->argc; i++) {
+        const char *s = args->argv[i];
+        if (!s || !(words[n++] = push(g, s, strlen(s) + 1)))
             return NG_BAD_STARTUP;
     }
-    g->exec_path = push(g, argv[0], strlen(argv[0]) + 1);
+    g->exec_path = push(g, args->path, strlen(args->path) + 1);
     if (!g->exec_path) return NG_BAD_STARTUP;
-    const char *base = strrchr(argv[0], '/');
-    base = base ? base + 1 : argv[0];
+    const char *base = strrchr(args->path, '/');
+    base = base ? base + 1 : args->path;
     size_t name_size = strlen(base);
     if (name_size >= sizeof g->task_name) name_size = sizeof g->task_name - 1;
     memcpy(g->task_name, base, name_size);
     words[n++] = 0;
-    for (size_t i = 0; i < sizeof env / sizeof env[0]; i++) {
-        if (!(words[n++] = push(g, env[i], strlen(env[i]) + 1))) return NG_BAD_STARTUP;
+    for (size_t i = 0; args->env[i]; i++) {
+        const char *s = args->env[i];
+        if (i == MAX_ARGS || !(words[n++] = push(g, s, strlen(s) + 1))) return NG_BAD_STARTUP;
     }
     words[n++] = 0;
     const uint64_t auxv[] = {
@@ -94,15 +103,20 @@ static NGStatus startup(NGGuest *g, const uint8_t *elf, size_t argc, const char 
 }
 
 static NGStatus program(NGGuest **out, const uint8_t *elf, size_t size, const uint8_t *interp,
-                        size_t interp_size, uint64_t step_limit, size_t argc, const char *const argv[]) {
+                        size_t interp_size, const NGRoot *root, uint64_t step_limit,
+                        size_t argc, const char *const argv[]) {
     if (!out) return NG_BAD_STARTUP;
     *out = NULL;
     if (!argc || argc > MAX_ARGS || !argv || !argv[0] || !*argv[0]) return NG_BAD_STARTUP;
     NGGuest *g = calloc(1, sizeof *g);
     if (!g) return NG_NO_MEMORY;
+    g->pid = g->tid = 1;
+    g->root = root;
     NGStatus status = interp ? ng_load_pair(g, elf, size, interp, interp_size)
                              : ng_load_elf(g, elf, size);
-    if (status == NG_RUNNING) status = startup(g, elf, argc, argv);
+    static const char *const env[] = { "PATH=/bin:/usr/bin", "HOME=/home", "LANG=C", "TZ=UTC0", NULL };
+    const Arguments args = {argv[0], argc, argv, env};
+    if (status == NG_RUNNING) status = startup(g, elf, &args);
     if (status != NG_RUNNING) {
         ng_free(g);
         return status;
@@ -115,7 +129,7 @@ static NGStatus program(NGGuest **out, const uint8_t *elf, size_t size, const ui
 
 NGStatus ng_load_program(NGGuest **out, const uint8_t *elf, size_t size, uint64_t step_limit,
                          size_t argc, const char *const argv[]) {
-    return program(out, elf, size, NULL, 0, step_limit, argc, argv);
+    return program(out, elf, size, NULL, 0, NULL, step_limit, argc, argv);
 }
 
 NGStatus ng_load_musl(NGGuest **out, const uint8_t *elf, size_t size,
@@ -125,5 +139,102 @@ NGStatus ng_load_musl(NGGuest **out, const uint8_t *elf, size_t size,
         if (out) *out = NULL;
         return NG_INVALID_ELF;
     }
-    return program(out, elf, size, interp, interp_size, step_limit, argc, argv);
+    return program(out, elf, size, interp, interp_size, NULL, step_limit, argc, argv);
+}
+
+NGStatus ng_load_root(NGGuest **out, const NGRoot *root, uint64_t step_limit,
+                      size_t argc, const char *const argv[]) {
+    if (!out) return NG_BAD_STARTUP;
+    *out = NULL;
+    if (!root || !argc || !argv || !argv[0] || argv[0][0] != '/') return NG_BAD_STARTUP;
+    int id = ng_root_resolve(root, 0, argv[0], true);
+    const NGRootEntry *entry = ng_root_entry(root, id);
+    if (!entry || (entry->mode & 0170000) != 0100000 || !(entry->mode & 0111))
+        return NG_MISSING_PROGRAM;
+    return program(out, entry->data, entry->size, NULL, 0, root, step_limit, argc, argv);
+}
+
+// Keep the original process live until all pointers have been copied and both
+// the program and its interpreter have loaded into a fresh address space.
+static int read_vector(const NGGuest *g, uint64_t ptr, const char **v,
+                       char *storage, size_t *used, size_t *count) {
+    for (size_t i = 0; i <= MAX_ARGS; i++) {
+        uint64_t addr = 0;
+        if (ptr && !ng_read(g, ptr + 8 * i, &addr, sizeof addr, NG_R)) return -14;
+        if (!addr) {
+            v[i] = NULL;
+            *count = i;
+            return 0;
+        }
+        if (i == MAX_ARGS) break;
+        v[i] = storage + *used;
+        do {
+            if (*used == STARTUP_LIMIT) return -7;
+            if (!ng_read(g, addr++, storage + *used, 1, NG_R)) return -14;
+        } while (storage[(*used)++] != 0);
+    }
+    return -7;
+}
+
+int ng_execve(NGGuest *g) {
+    if (!g->root) return -38;
+    if (g->threads || g->children) return -11;
+    char path[4096];
+    for (size_t i = 0; ; i++) {
+        if (i == sizeof path) return -36;
+        if (!ng_read(g, g->x[0] + i, path + i, 1, NG_R)) return -14;
+        if (!path[i]) break;
+    }
+    if (!*path) return -2;
+    int id = ng_fs_resolve_exec(g, path);
+    if (id < 0) return id;
+    const NGRootEntry *entry = ng_root_entry(g->root, id);
+    if (!entry || (entry->mode & 0170000) != 0100000 || !(entry->mode & 0111)) return -13;
+
+    const char *argv[MAX_ARGS + 1], *env[MAX_ARGS + 1];
+    size_t used = 0, argc = 0, envc = 0;
+    char *storage = malloc(STARTUP_LIMIT);
+    if (!storage) return -12;
+    int err = read_vector(g, g->x[1], argv, storage, &used, &argc);
+    if (!err) err = read_vector(g, g->x[2], env, storage, &used, &envc);
+    if (err) {
+        free(storage);
+        return err;
+    }
+    if (!argc) argv[argc++] = "";
+    const Arguments args = {entry->path, argc, argv, env};
+    NGGuest *fresh = calloc(1, sizeof *fresh);
+    if (!fresh) {
+        free(storage);
+        return -12;
+    }
+    fresh->root = g->root;
+    NGStatus status = ng_load_elf(fresh, entry->data, entry->size);
+    if (status == NG_RUNNING) status = startup(fresh, entry->data, &args);
+    free(storage);
+    if (status != NG_RUNNING) {
+        ng_free(fresh);
+        if (status == NG_NO_MEMORY) return -12;
+        if (status == NG_MISSING_INTERPRETER) return -2;
+        return status == NG_BAD_STARTUP ? -7 : -8;
+    }
+
+    uint64_t entry_pc = fresh->report.pc;
+    fresh->report = g->report;
+    fresh->report.pc = entry_pc;
+    fresh->report.instruction = 0;
+    fresh->step_limit = g->step_limit;
+    fresh->pid = fresh->tid = g->pid;
+    fresh->ppid = g->ppid;
+    fresh->fork_depth = g->fork_depth;
+    fresh->next_tid = g->next_tid;
+    fresh->sigmask = g->sigmask;
+    for (int i = 1; i <= 64; i++)
+        if (g->sigactions[i][0] == 1) fresh->sigactions[i][0] = 1; // SIG_IGN
+    fresh->fs = g->fs;
+    ng_fs_exec(fresh);
+    ng_free_pages(g);
+    memcpy(g, fresh, sizeof *g);
+    free(fresh);
+    return 0;
 }
