@@ -1,8 +1,8 @@
 # mdeck 在 iPad 上运行 ARM64 Linux 的技术方案
 
-2026-12-25 · P1 诊断原型 · 开发分支 `codex/linux-arm64` 基于 `main` 的 `63b07bee` · 尚未在 iPad 上验证
+2026-12-25 · P2 运行库原型 · 开发分支 `codex/linux-arm64` 基于 `main` 的 `63b07bee` · 尚未在 iPad 上验证
 
-**当前进度**　已在 Windows x86_64 上完成静态 AArch64 ELF 解释执行、客户页权限和 Swift 调用测试。Debug 构建已配置内置样本入口。尚缺标准 ARM64 Linux 对照、iPad 真机与性能基线。复测步骤见[原型说明](../integration/LinuxArm64/README.md)。
+**当前进度**　Windows x86_64 宿主已运行真实的 ARM64 静态 BusyBox，17 组命令测试通过。显式传入 musl 加载器的动态 C 样本通过 TLS、堆分配、文件读取、输出和退出检查。P2 仍缺多线程、通用共享库加载和动态 glibc 验证。Debug 界面维持 P1 内置样本。尚缺标准 ARM64 Linux 对照、iPad 真机与性能基线。复测步骤见[原型说明](../integration/LinuxArm64/README.md)。
 
 ## 1. 建议先做什么
 

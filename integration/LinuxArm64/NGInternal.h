@@ -11,6 +11,7 @@ enum { NG_X = 1, NG_W = 2, NG_R = 4, NG_PAGE_SIZE = 4096,
 typedef struct {
     uint8_t *bytes;
     uint8_t flags;
+    uint8_t kind;
 } NGPage;
 
 struct NGGuest {
@@ -20,11 +21,24 @@ struct NGGuest {
     uint64_t sp;
     uint64_t tpidr;
     uint32_t nzcv;
+    uint8_t v[32][16];
+    uint32_t fpcr, fpsr;
+    uint64_t exclusive_addr;
+    uint8_t exclusive_size;
+    uint64_t phdr, phnum, load_bias;
+    uint64_t interpreter_base, interpreter_entry;
+    uint64_t exec_path;
+    char task_name[16];
+    uint64_t brk_base, brk_current;
+    uint64_t clear_child_tid;
+    void *fs;
     NGPage pages[NG_PAGE_COUNT];
 };
 
 // Internal load helpers operate on a fresh zeroed guest. ng_free owns all pages.
 NGStatus ng_load_elf(NGGuest *g, const uint8_t *elf, size_t size);
+NGStatus ng_load_pair(NGGuest *g, const uint8_t *elf, size_t size,
+                      const uint8_t *interp, size_t interp_size);
 NGStatus ng_map_segment(NGGuest *g, uint64_t addr, const uint8_t *src,
                         uint64_t filesz, uint64_t memsz, uint32_t flags);
 bool ng_read(const NGGuest *g, uint64_t addr, void *dst, size_t size, uint8_t access);
@@ -33,6 +47,15 @@ void ng_free_pages(NGGuest *g);
 
 // ng_execute advances report.pc on success only. The caller fetches and counts.
 NGStatus ng_execute(NGGuest *g, uint32_t insn);
+bool ng_condition(uint32_t nzcv, unsigned cond);
+NGStatus ng_integer(NGGuest *g, uint32_t insn);
+NGStatus ng_vector(NGGuest *g, uint32_t insn);
+NGStatus ng_load_store(NGGuest *g, uint32_t insn);
+int64_t ng_vm_call(NGGuest *g, uint32_t nr);
+int64_t ng_fs_call(NGGuest *g, uint32_t nr);
+bool ng_fs_open(const NGGuest *g, uint32_t fd);
+bool ng_fs_output(const NGGuest *g, uint32_t fd);
+void ng_fs_destroy(NGGuest *g);
 NGStatus ng_syscall(NGGuest *g);
 
 #endif

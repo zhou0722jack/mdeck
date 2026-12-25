@@ -23,7 +23,8 @@ typedef enum {
     NG_DATA_FAULT,
     NG_UNSUPPORTED_INSTRUCTION,
     NG_STEP_LIMIT,
-    NG_CANCELLED
+    NG_CANCELLED,
+    NG_BAD_STARTUP
 } NGStatus;
 
 typedef struct {
@@ -35,11 +36,20 @@ typedef struct {
     int exit_code;
     size_t output_size;
     uint8_t output[4096];
+    size_t stderr_size;
+    uint8_t stderr_data[4096];
 } NGReport;
 
 // Diagnostic subset for trusted, static fixtures. The input may be released after load.
 // On failure *out is NULL. Each session has one owner and no global CPU state.
 NGStatus ng_load(NGGuest **out, const uint8_t *elf, size_t size, uint64_t step_limit);
+// A trusted static Linux executable with a private initial stack and no inherited host environment.
+NGStatus ng_load_program(NGGuest **out, const uint8_t *elf, size_t size, uint64_t step_limit,
+                         size_t argc, const char *const argv[]);
+// Explicit interpreter bytes only. No host path is resolved from PT_INTERP.
+NGStatus ng_load_musl(NGGuest **out, const uint8_t *elf, size_t size,
+                      const uint8_t *interp, size_t interp_size, uint64_t step_limit,
+                      size_t argc, const char *const argv[]);
 typedef enum {
     NG_HELLO, NG_LOOP, NG_WRITE_RX, NG_EXEC_RW, NG_BAD_PTR, NG_UNKNOWN, NG_TLS
 } NGSample;

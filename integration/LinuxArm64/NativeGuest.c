@@ -21,6 +21,7 @@ NGStatus ng_load(NGGuest **out, const uint8_t *elf, size_t size, uint64_t step_l
 
 void ng_free(NGGuest *g) {
     if (!g) return;
+    ng_fs_destroy(g);
     ng_free_pages(g);
     free(g);
 }

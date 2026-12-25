@@ -38,7 +38,7 @@ NGStatus ng_map_segment(NGGuest *g, uint64_t addr, const uint8_t *src,
             release_pages(g, first, i);
             return NG_NO_MEMORY;
         }
-        g->pages[i] = (NGPage){bytes, (uint8_t)flags};
+        g->pages[i] = (NGPage){bytes, (uint8_t)flags, 0};
         if (filesz) {
             size_t n = NG_PAGE_SIZE - offset;
             if (n > filesz) n = (size_t)filesz;
@@ -81,6 +81,9 @@ bool ng_read(const NGGuest *g, uint64_t addr, void *dst, size_t size, uint8_t ac
 
 bool ng_write(NGGuest *g, uint64_t addr, const void *src, size_t size) {
     if ((size && !src) || !accessible(g, addr, size, NG_W)) return false;
+    if (size && g->exclusive_size && addr < g->exclusive_addr + g->exclusive_size &&
+        addr + size > g->exclusive_addr)
+        g->exclusive_size = 0;
     const uint8_t *in = src;
     while (size) {
         size_t offset = (size_t)(addr % NG_PAGE_SIZE);

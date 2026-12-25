@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -25,31 +26,73 @@ def run(*args):
     subprocess.run(args, check=True, timeout=45)
 
 
-def check_swift(tmp, clang):
+def check_swift(tmp, objects):
     # Run the app's non-UI diagnostic with the host page-size API.
     source = (ROOT / "app/Madeira/LinuxArm64Diagnostic.swift").read_text(encoding="utf-8")
     runner = source[source.index("private func runLinuxArm64Sample()"):source.rindex("#endif")]
     imports = "import Foundation\n"
-    cflags = []
     if os.name == "nt":
         imports += ("import WinSDK\nfunc getpagesize() -> DWORD { var i = SYSTEM_INFO(); "
                     "GetSystemInfo(&i); return i.dwPageSize }\n")
-        cflags.append("-fms-runtime-lib=dll")
     else:
         imports += "#if canImport(Darwin)\nimport Darwin\n#else\nimport Glibc\n#endif\n"
     main = tmp / "main.swift"
     main.write_text(imports + runner + '\nlet report = runLinuxArm64Sample()\nprint(report)\n'
                     'precondition(report.contains("PASS") && report.contains("20/20"))\n',
                     encoding="utf-8")
-    objects = []
-    for src in sorted(CORE.glob("*.c")):
-        obj = tmp / (src.stem + ".o")
-        run(clang, "-std=c11", *cflags, "-c", src, "-o", obj)
-        objects.append(obj)
     exe = tmp / ("swift-check.exe" if os.name == "nt" else "swift-check")
     run(tool("swiftc"), "-swift-version", "5", "-import-objc-header", CORE / "NativeGuest.h",
         main, *objects, "-o", exe)
     run(exe)
+
+
+def check_linux(tmp, cli, directory, clang, linker):
+    busybox = directory / "busybox"
+    release = 'NAME="NativeGuest"\nID=nativeguest\nPRETTY_NAME="NativeGuest ARM64"\n'
+    cases = [
+        (["echo", "Hello NativeGuest"], "Hello NativeGuest\n"),
+        (["uname", "-m"], "aarch64\n"),
+        (["ls", "/"], "bin\ndev\netc\nhome\nlib\nproc\ntmp\nusr\n"),
+        (["pwd"], "/\n"),
+        (["cat", "/etc/os-release"], release),
+        (["id", "-u"], "1000\n"),
+        (["readlink", "/proc/self/exe"], "/bin/busybox\n"),
+        (["grep", "^ID=", "/etc/os-release"], "ID=nativeguest\n"),
+        (["expr", "6", "*", "7"], "42\n"),
+        (["seq", "1.0", "0.25", "2.0"], "1.00\n1.25\n1.50\n1.75\n2.00\n"),
+        (["printf", "%.4f", "3.14159"], "3.1416"),
+        (["sh", "-c", "cd /etc && pwd"], "/etc\n"),
+        (["sh", "-c", "for i in a b; do echo \"$i\"; done"], "a\nb\n"),
+        (["sh", "-c", "echo $((6*7))"], "42\n"),
+        (["true"], ""),
+    ]
+
+    def expect(args, out, code=0, err=""):
+        env = os.environ.copy()
+        env.pop("NG_TRACE", None)
+        result = subprocess.run([cli, *args], capture_output=True, timeout=15, env=env)
+        actual = (result.stdout, result.returncode, result.stderr)
+        assert actual == (out.encode(), code, err.encode()), (args, actual)
+
+    bb = [busybox, "/bin/busybox"]
+    for args, output in cases:
+        expect(bb + args, output)
+    expect(bb + ["false"], "", 1)
+    expect(bb + ["cat", "/missing"], "", 1, "cat: can't open '/missing': No such file or directory\n")
+    print(f"PASS: {len(cases) + 2} BusyBox command cases (stdout, stderr, exit)")
+    libc = directory / "libc.so"
+    if not libc.exists():
+        print("SKIP: no musl binary supplied")
+        return
+    obj, elf = tmp / "musl-hello.o", tmp / "musl-hello"
+    run(clang, "--target=aarch64-linux-gnu", "-fPIE", "-O2", "-ffreestanding",
+        "-c", TESTS / "musl-hello.c", "-o", obj)
+    run(linker, "-pie", "--dynamic-linker", "/lib/ld-musl-aarch64.so.1",
+        "-L", directory, obj, "-lc", "-o", elf)
+    expect([elf, "/bin/hello", "world"], "", 125, "load error 3\n")
+    expect(["--musl", libc, elf, "/bin/hello", "world"],
+           "musl: world pid=1 tls=42\n" + release, 42)
+    print("PASS: musl dynamic loader, TLS, malloc, open/read, printf, exit")
 
 
 def embedded_sample(fixtures):
@@ -97,6 +140,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--update-sample", action="store_true", help="refresh the embedded Debug sample")
     parser.add_argument("--swift", action="store_true", help="exercise the Swift diagnostic without SwiftUI")
+    parser.add_argument("--fixtures", type=Path, help="local trusted BusyBox and optional musl directory")
     options = parser.parse_args()
     clang, linker = tool("clang"), tool("ld.lld")
     with tempfile.TemporaryDirectory(prefix="nativeguest-") as tmp:
@@ -113,13 +157,29 @@ def main():
             target.write_bytes(generated.encode("utf-8"))
         if target.read_text(encoding="utf-8") != generated:
             raise SystemExit("Debug sample differs from guest.S. Review and run --update-sample.")
-        for name in ("check-memory", "check-cpu", "check-session"):
-            exe = tmp / (name + (".exe" if os.name == "nt" else ""))
-            run(clang, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
-                "-I", CORE, TESTS / (name + ".c"), *sorted(CORE.glob("*.c")), "-o", exe)
-            run(exe, *(fixtures if name == "check-session" else []))
+        flags = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-I", CORE]
+        if os.name == "nt":
+            flags.append("-fms-runtime-lib=dll")
+        objects = []
+        for src in sorted(CORE.glob("*.c")):
+            obj = tmp / (src.stem + ".o")
+            run(clang, *flags, "-c", src, "-o", obj)
+            objects.append(obj)
+
+        def build(src):
+            exe = tmp / (src.stem + (".exe" if os.name == "nt" else ""))
+            libs = ["-lm"] if sys.platform.startswith("linux") else []
+            if os.name == "nt":
+                libs.append("-Wl,/nodefaultlib:libcmt")
+            run(clang, *flags, src, *objects, *libs, "-o", exe)
+            return exe
+
+        for src in sorted(TESTS.glob("check-*.c")):
+            run(build(src), *(fixtures if src.stem in ("check-session", "check-startup") else []))
+        if options.fixtures:
+            check_linux(tmp, build(TESTS / "run-elf.c"), options.fixtures.resolve(), clang, linker)
         if options.swift:
-            check_swift(tmp, clang)
+            check_swift(tmp, objects)
 
 
 if __name__ == "__main__":

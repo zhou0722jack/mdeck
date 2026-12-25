@@ -10,7 +10,7 @@ mkdir -p "$app/zh-Hans.lproj"
 sdk=$(xcrun --sdk iphoneos --show-sdk-path)
 target=arm64-apple-ios18.0
 core=integration/LinuxArm64
-for src in "$core"/{NativeGuest,Arm64CPU,ElfLoader,GuestMemory,LinuxSyscall,NGSample}.c; do
+for src in "$core"/{NativeGuest,Arm64CPU,Arm64Integer,Arm64Memory,Arm64Vector,ElfLoader,GuestMemory,GuestVM,GuestFS,LinuxStartup,LinuxSyscall,NGSample}.c; do
   xcrun --sdk iphoneos clang -isysroot "$sdk" -target "$target" -std=c11 -DDEBUG=1 -O0 -g \
     -c "$src" -o "$work/$(basename "$src" .c).o"
 done
