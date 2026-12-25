@@ -4877,10 +4877,7 @@ private extension LibraryView {
         }
         // Paint behind the status bar and home indicator without moving the dock
         // or changing the safe-area dimensions used for the layout above.
-        .background {
-            palette.background.ignoresSafeArea(.container)
-            if palette.isStarry { DeckNightSky().ignoresSafeArea(.container) }
-        }
+        .background(palette.background.ignoresSafeArea(.container))
     }
 
     var deckPage: some View {
@@ -4975,7 +4972,7 @@ private extension LibraryView {
                 }
             }
         }
-        .background(palette.isStarry ? Color.clear : palette.background)
+        .background(palette.background)
         .task {
             if deckHomeCovers.isEmpty { deckHomeCovers = await DeckSteamLocalCovers.loadImages() }
         }
@@ -5403,7 +5400,7 @@ private extension LibraryView {
 
                 Group {
                     if !SettingsPages.enabled || searching {
-                        settings.modifier(DeckFormSkin(overDeck: true))
+                        settings.modifier(DeckFormSkin())
                     } else if wide {
                         HStack(alignment: .top, spacing: 8) {
                             DeckSetupTabs(selected: $deckSetupTab)
@@ -5530,7 +5527,7 @@ private extension LibraryView {
                 }.listRowBackground(palette.surface)
             }
             .tint(palette.accent)
-            .modifier(DeckFormSkin(overDeck: true))
+            .modifier(DeckFormSkin())
         case .storage:
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 18) {
@@ -5576,7 +5573,7 @@ private extension LibraryView {
             }.listRowBackground(palette.surface)
         }
         .tint(palette.accent)
-        .modifier(DeckFormSkin(overDeck: true))
+        .modifier(DeckFormSkin())
     }
 
     var deckApps: some View {
@@ -5635,7 +5632,7 @@ private extension LibraryView {
                     Text("Open a game's details to update, repair, or manage its downloads.")
                 }
             }.listRowBackground(palette.surface)
-        }.modifier(DeckFormSkin(overDeck: true))
+        }.modifier(DeckFormSkin())
     }
 }
 

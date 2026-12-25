@@ -436,10 +436,3 @@ in `build/vulkan-ios/README.md`.
 
 - `build/ntdll-unix/pukey_binned3.h` and its use in `virtual_ios.c`: ported from Horoshik/Madeira-Pukey commit 81ee053 (GPL-3.0 fork of Madeira; the files keep their LGPL-2.1-or-later notice). Credit: Horoshik. Original finding: Coratol-Rirris (willfaust/Madeira issue 667).
 - RG32 atomic rule in DXMT (`build/dxmt-patches/0016`): our own code; the idea is from VertXcorporation's patch of December 2026.
-
-## Starry Night theme
-
-`app/Madeira/DeckStarryNight.jpg` is a cropped, color-adjusted reproduction of
-Vincent van Gogh's *The Starry Night* (1889). The public-domain painting and
-[reproduction](https://commons.wikimedia.org/wiki/File:Van_Gogh_-_Starry_Night_-_Google_Art_Project.jpg)
-are credited to Vincent van Gogh and Google Art Project via Wikimedia Commons.
