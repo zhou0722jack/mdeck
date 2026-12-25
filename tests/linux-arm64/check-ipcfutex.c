@@ -47,7 +47,7 @@ static void shared_keys(void) {
     NGGuest *a = child(g), *b = child(g);
     assert(call(a, 98, addr, WAIT, 1, 0, 0) == -11);
     assert(call(a, 98, addr, WAIT_BITS, 0, 0, 0) == -22);
-    assert(call(a, 98, addr, WAIT, 0, addr, 0) == -38);
+    assert(call(a, 98, addr, WAIT, 0, addr, 0) == -110);
     assert(!a->futex_waiting);
     assert(call(a, 98, addr, WAIT_BITS, 0, 0, 4) == 0);
     assert(call(b, 98, addr, WAIT, 0, 0, 0) == 0);
@@ -81,7 +81,11 @@ static void threaded_wait(void) {
     NGGuest *g = session(&addr);
     // VM | FS | FILES | SIGHAND | THREAD. No thread can park its whole process.
     assert(call(g, 220, 0x10f00, 0, 0, 0, 0) == 2);
-    assert(call(g, 98, addr, WAIT, 0, 0, 0) == -38);
+    assert(call(g, 98, addr, WAIT, 0, 0, 0) == 0);
+    assert(ng_thread_tick(g) && g->tid == 2 && !g->futex_waiting);
+    assert(call(g, 98, addr, PRIVATE | WAKE, 1, 0, 0) == 0);
+    assert(call(g, 98, addr, WAKE, 1, 0, 0) == 1);
+    assert(!call(g, 124, 0, 0, 0, 0, 0) && ng_thread_tick(g) && g->tid == 1);
     assert(g->threads && !g->futex_waiting);
     assert(call(g, 98, addr, PRIVATE | WAIT, 0, 0, 0) == 0);
     assert(ng_thread_tick(g) && g->tid == 2 && !g->futex_waiting);

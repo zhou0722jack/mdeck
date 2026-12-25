@@ -1,14 +1,36 @@
 # mdeck 在 iPad 上运行 ARM64 Linux 的技术方案
 
-2026-12-25 · P2 运行库原型 · 开发分支 `codex/linux-arm64` 基于 `main` 的 `63b07bee` · 尚未在 iPad 上验证
+2026-12-26 · P3.5 主机复核 · 开发分支 `codex/linux-arm64` · iPad 真机待验收
 
-**当前进度**　P2 的本机运行库验证已通过。Windows x86_64 宿主已运行 Debian 动态 glibc 程序、Ubuntu Base 的 Bash、Alpine 的 BusyBox 和 musl。已验证只读 RootFS、私有文件映射、dlopen、pthread 创建与回收、TLS 隔离，以及单个子进程的 fork、execve、wait4。P3 仍缺并发子进程、管道、共享内存和异步信号。Debug 界面维持 P1 内置样本。尚缺标准 ARM64 Linux 对照、iPad 真机与性能基线。复测步骤见[原型说明](../integration/LinuxArm64/README.md)。
+<a id="p35"></a>
+## P3.5 十四项复核
+
+Windows x86_64 已联编运行 31 组 C 测试、5 个根镜像导入用例、Swift 非界面诊断、Debian、Ubuntu 和 Alpine 的命令行样本。下列范围按已运行的用例记录。后文保留原阶段目标。P4 图形、P5 Steam 和 P6 Proton 仍待开发。
+
+| 项目 | 已复核行为 | 边界与待验收内容 |
+|---|---|---|
+| 1. ARM64 JIT | [算术块](../integration/LinuxArm64/GuestJIT.md)在 x64 宿主上实际编译执行。ARM64 发射器输出另行编入 ELF，在 ARM64 Linux 上运行通过 | 只覆盖寄存器 MOVZ 和立即数 ADD/SUB。其余回退到解释器。iPad 未接入代码发布器 |
+| 2. 地址空间 | 512 MiB，验证了 447 MiB 连续映射、跨页读写、首次写入分配及 fork 隔离 | 映像与堆仍限低 32 MiB，尚未验证大型应用 |
+| 3. 可写 RootFS | Debian shell 写文件、重命名、删除、导出后跨会话恢复，拒绝覆盖已有宿主快照 | /tmp 与 /home 的新增内容，64 MiB、512 项，基础镜像只读 |
+| 4. Unix 域套接字 | 路径和抽象名称，bind、listen、connect、accept4、解绑和进程继承 | 会话内流式套接字，无持久化节点 |
+| 5. poll 和 epoll | AArch64 ppoll、epoll_create1、ctl、pwait、pwait2、单次通知、超时与 EOF | 64 个监听项，未支持边沿触发、嵌套 epoll 及临时信号掩码切换 |
+| 6. TCP、UDP 和 DNS | 回环 TCP、UDP、DNS A/AAAA 及不存在名称、网络读等待和事件超时 | 默认关闭。仅 IPv4 套接字，出站需宿主开启，系统解析同步执行，公网未测 |
+| 7. 嵌套 fork | 直接父任务回收、父退托孤、嵌套 shell 管道和 PID 分配 | 每个会话共 4 个未回收后代 |
+| 8. 多线程 fork | 主线程和工作线程均可派生，子任务只继承调用线程，验证 TLS、寄存器和回收 | 多线程 vfork 和 execve 仍有限制 |
+| 9. Linux 信号 | glibc 自定义处理、嵌套投递、信号帧与掩码恢复、SIGCHLD、等待中断 | 无备用信号栈、实时队列或完整作业控制，线程定向发送限当前线程 |
+| 10. 文件共享映射 | MAP_SHARED 与可写文件、fork、映射别名、关闭、删除及 msync 的一致性 | 调整文件长度后应重新映射。msync 只保证会话内一致，快照另存 |
+| 11. 描述符传递 | SCM_RIGHTS、CLOEXEC、截断、PEEK、共享偏移和接收前关闭源 fd | 限客户描述符，拒绝套接字自身传递，每端最多 64 个在途描述符 |
+| 12. Futex 超时 | WAIT 相对、WAIT_BITSET 绝对期限、跨线程和进程唤醒、中断、同地址重映射 | 微秒级虚拟时钟，无 PI 和 requeue |
+| 13. 标准 Linux 对照 | [9/9 份相同 ELF](../tests/linux-arm64/reference.md) 的 stdout、退出码一致，含内存摘要，另测 ARM64 发射器输出 | Linux 6.12.115-0-virt aarch64，QEMU 系统模拟，未使用实体 ARM 设备 |
+| 14. 性能、内存与发热 | [5 个宿主进程、100 次微基准](../tests/linux-arm64/BASELINE.md)，增加 60 秒可取消负载、内存及热状态记录 | Windows 无 Apple 热状态数据。仍需 iPad 编译、冷启动、持续负载及现有 Wine 回归 |
+
+[本机复测步骤](../integration/LinuxArm64/README.md)包含离线样本及可选发行版镜像。新增的 [p35-io.c](../tests/linux-arm64/p35-io.c) 在一个 ELF 中依次验证已删除文件的描述符传递、epoll、共享写回和 futex 超时，已纳入 Debug 内置检查。
 
 ## 1. 建议先做什么
 
 **先验证 iPad 能否稳定执行一个有代表性的 ARM64 Linux 程序，再决定是否开发 Steam 后端。** 借鉴 DroidDeck NativeGuest 的根文件系统、启动参数和路径映射设计。在 mdeck 内新增独立的实验执行器，由它承担 Linux 与 iPadOS 之间的差异。保留 Wine iOS、Wine Linux 和原有 Steam 启动流程。
 
-首轮只投入 P0 和 P1。交付一个离线诊断程序、可重复的测试样本及真机结果。它必须同时证明三件事：
+原计划首轮只投入 P0 和 P1。交付一个离线诊断程序、可重复的测试样本及真机结果。它必须同时证明三件事：
 
 1. ARM64 Linux 程序能从 ELF 入口运行，通过 Linux 的 `write` 输出指定文本并以预期状态退出。
 2. 程序使用 Linux 的 `x18`、线程指针和 4 KiB 页面布局时，宿主仍能正确运行并保持内存权限隔离。
@@ -76,7 +98,7 @@ mdeck 实验诊断入口（默认关闭）
 | 位置 | 内容 |
 |---|---|
 | `integration/LinuxArm64/` | 可独立编译的 ELF 解析器、客户内存、执行器、系统调用适配与停止接口 |
-| `tests/linux-arm64/` | 汇编样本、链接脚本、边界条件测试。标准 Linux 对照结果待补 |
+| `tests/linux-arm64/` | 汇编样本、链接脚本、边界条件测试。标准 Linux 对照 9/9 通过 |
 | `tests/host/check-linux-arm64.py` | 校验样本架构、段布局、预期输出及诊断报告 |
 | `app/Madeira/LinuxArm64Diagnostic.swift` | 仅开发构建可见的诊断入口，后台运行、取消、导出脱敏结果 |
 

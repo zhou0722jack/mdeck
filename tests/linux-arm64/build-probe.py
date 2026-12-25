@@ -35,10 +35,10 @@ def main():
     parser.add_argument("fixtures", type=Path, help="musl fixture directory or glibc root")
     parser.add_argument("output", type=Path, help="guest ELF destination")
     parser.add_argument("--glibc", action="store_true", help="use Debian glibc and its CRT")
-    parser.add_argument("--probe", choices=["pthread", "fork", "dlopen"], default="pthread")
+    parser.add_argument("--probe", choices=["pthread", "fork", "dlopen", "signal"], default="pthread")
     args = parser.parse_args()
     if not args.glibc and args.probe != "pthread":
-        parser.error("fork and dlopen probes require --glibc")
+        parser.error("fork, dlopen and signal probes require --glibc")
     root = args.fixtures.resolve()
     source = Path(__file__).with_name(args.probe + "-hello.c")
     with tempfile.TemporaryDirectory(prefix="ng-pthread-") as tmp:

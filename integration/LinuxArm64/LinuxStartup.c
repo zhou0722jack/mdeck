@@ -45,10 +45,11 @@ typedef struct {
 } Arguments;
 
 static NGStatus startup(NGGuest *g, const uint8_t *elf, const Arguments *args) {
-    // Reserve the upper half for mmap and the stack. The program break follows the last LOAD.
-    size_t end = g->interpreter_base ? NG_PAGE_COUNT / 2 : NG_PAGE_COUNT;
+    // Keep the interpreter and mmap arena out of the program break.
+    const size_t image_end = (32u << 20) / NG_PAGE_SIZE;
+    size_t end = g->interpreter_base ? image_end : NG_PAGE_COUNT;
     while (end && !g->pages[end - 1].bytes) --end;
-    if (!end || end > NG_PAGE_COUNT / 2) return NG_BAD_SEGMENT;
+    if (!end || end > image_end) return NG_BAD_SEGMENT;
     g->brk_base = g->brk_current = end * NG_PAGE_SIZE;
     NGStatus status = ng_map_segment(g, STACK_TOP - STACK_SIZE, NULL, 0, STACK_SIZE, NG_R | NG_W);
     if (status != NG_RUNNING) return status;
@@ -229,6 +230,10 @@ int ng_execve(NGGuest *g) {
     fresh->parent = g->parent;
     fresh->children = g->children;
     fresh->pending_signals = g->pending_signals;
+    memcpy(fresh->signal_sender, g->signal_sender, sizeof fresh->signal_sender);
+    fresh->idle_us = g->idle_us;
+    fresh->allow_loopback = g->allow_loopback;
+    fresh->allow_internet = g->allow_internet;
     fresh->fork_depth = g->fork_depth;
     fresh->next_tid = g->next_tid;
     fresh->sigmask = g->sigmask;

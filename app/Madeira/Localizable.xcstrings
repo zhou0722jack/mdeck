@@ -89123,6 +89123,17 @@
         }
       }
     },
+    "Run 60-second CPU baseline": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "运行 60 秒 CPU 基准测试"
+          }
+        }
+      }
+    },
     "Run ARM64 sample": {
       "extractionState": "manual",
       "localizations": {
@@ -89134,13 +89145,13 @@
         }
       }
     },
-    "Runs 20 offline launches and 7 Linux ARM64 checks, including a parent–child pipe test. No JIT or downloads required.": {
+    "Runs 20 offline launches and 8 Linux ARM64 checks, including file sharing and process communication. No JIT or downloads required.": {
       "extractionState": "manual",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "离线启动 20 次并执行 7 项 Linux ARM64 检查，包括父子进程管道通信。无需 JIT 或下载。"
+            "value": "离线启动 20 次并执行 8 项 Linux ARM64 检查，包括文件共享和进程通信。无需 JIT 或下载。"
           }
         }
       }

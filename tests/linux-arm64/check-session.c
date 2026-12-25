@@ -122,11 +122,18 @@ int main(int argc, char **argv) {
     }
     NGGuest *g = NULL;
     assert(ng_load_sample(&g, (NGSample)99, 64) == NG_BAD_ENTRY && !g);
+    assert(ng_load_sample(&g, NG_P35_IO, 4096) == NG_RUNNING);
+    while (ng_run(g, 16) == NG_RUNNING) {}
+    const NGReport *io = ng_report(g);
+    const char expected[] = "p35: fd transfer, mapped file and timeout ok\n";
+    assert(io->status == NG_EXITED && !io->exit_code && !io->stderr_size);
+    assert(io->output_size == sizeof expected - 1 && !memcmp(io->output, expected, sizeof expected - 1));
+    ng_free(g);
     assert(ng_load_sample(&g, NG_HELLO, 64) == NG_RUNNING);
     assert(ng_run(g, 2) == NG_RUNNING);
     ng_cancel(g);
     assert(ng_run(g, 1) == NG_CANCELLED && ng_report(g)->steps == 2);
     ng_free(g);
-    puts("PASS: 8 ELF entries including P3 IPC, malformed images, cancellation and 20 Debug sample sessions");
+    puts("PASS: 8 assembly entries, P3.5 I/O ELF, malformed images, cancellation and 20 Debug sample sessions");
     return 0;
 }

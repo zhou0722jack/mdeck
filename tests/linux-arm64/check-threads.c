@@ -92,7 +92,7 @@ static void wake_and_yield(void) {
     assert(call(g, 98, OTHER + 1, 0, 0, 0, 0, 0) == -22);
     assert(call(g, 98, 0x2000, 0, 0, 0, 0, 0) == -14);
     assert(call(g, 98, LOCK, 9, 0, 0, 0, 0) == -22);
-    assert(call(g, 98, LOCK, 0, 0, 0x1800, 0, 0) == -38);
+    assert(call(g, 98, LOCK, 0, 0, 0x1800, 0, 0) == -110);
     assert(call(g, 220, FLAGS, 0x1800, PTID, 0, CTID, 0) == 2);
     assert(call(g, 98, LOCK, 9 | 128, 0, 0, 0, 4) == 0 && g->tid == 2);
     assert(call(g, 98, OTHER, 1 | 128, 1, 0, 0, 0) == 0);

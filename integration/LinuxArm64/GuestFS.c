@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "NGInternal.h"
 #include "RootImage.h"
+#include "GuestOverlay.h"
+#include "GuestNetwork.h"
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,7 +17,7 @@ enum {
 
 enum {
     ROOT, BIN, DEV, ETC, HOME, LIB, PROC, TMP, USR, USR_BIN, USR_LIB, SELF,
-    EXE, NULL_DEV, OS_RELEASE, CONSOLE, PIPE_NODE, SOCKET_NODE, NODE_COUNT
+    EXE, NULL_DEV, OS_RELEASE, CONSOLE, PIPE_NODE, SOCKET_NODE, EPOLL_NODE, NODE_COUNT
 };
 
 static const struct {
@@ -42,7 +44,8 @@ static const struct {
         "NAME=\"NativeGuest\"\nID=nativeguest\nPRETTY_NAME=\"NativeGuest ARM64\"\n" },
     [CONSOLE] = { -1, NULL, CHAR_DEV | 0600, "" },
     [PIPE_NODE] = { -1, NULL, 0010000 | 0600, "" },
-    [SOCKET_NODE] = { -1, NULL, 0140000 | 0600, "" }
+    [SOCKET_NODE] = { -1, NULL, 0140000 | 0600, "" },
+    [EPOLL_NODE] = { -1, NULL, 0600, "" }
 };
 
 // One bounded receive queue per endpoint. A pipe uses only queue 0.
@@ -50,15 +53,31 @@ typedef struct {
     uint8_t data[4096];
     size_t used;
     bool read_closed, write_closed, released;
+    struct NGDelivery *rights;
 } Endpoint;
 
 typedef struct {
     Endpoint end[2];
 } Channel;
 
+typedef struct NGOverlay NGOverlay;
+typedef struct NGOverlayFile NGOverlayFile;
+static void overlay_drop(NGOverlay *overlay);
+static void overlay_close(NGOverlayFile *item);
+static NGRootEntry overlay_entry(const NGGuest *g, int node);
+static int overlay_snapshot(const NGGuest *g, int node, const uint8_t **data, size_t *size);
+static void overlay_retain(NGOverlay *overlay);
+static NGOverlay *overlay_new(void);
+enum { OVERLAY_BASE = 1 << 20 };
+
 // Open file description shared by fork and dup. CLOEXEC stays on File.
 typedef struct {
     int64_t offset;
+    NGOverlayFile *overlay_file;
+    struct NGUnixState *local;
+    struct NGEpoll *epoll;
+    struct NGWatch *watchers;
+    NGNetwork *net;
     size_t references;
     Channel *channel;
     unsigned side;
@@ -74,6 +93,7 @@ typedef struct {
 
 typedef struct {
     int cwd;
+    NGOverlay *overlay;
     File fd[MAX_FDS];
 } GuestFS;
 
@@ -93,11 +113,26 @@ bool ng_fs_ipc(const NGGuest *g, uint32_t fd) {
     return fs && fd < MAX_FDS && fs->fd[fd].position && fs->fd[fd].position->channel;
 }
 
+bool ng_fs_stream(const NGGuest *g, uint32_t fd) {
+    const GuestFS *fs = g->fs;
+    if (!fs || fd >= MAX_FDS) return false;
+    int node = fs->fd[fd].node;
+    return node == SOCKET_NODE || node == PIPE_NODE || node == EPOLL_NODE;
+}
+
+static void poll_release(Position *pos);
+static void unix_destroy(Position *pos);
+static void rights_consume(Endpoint *queue, size_t bytes);
 static void close_file(File *file) {
     Position *pos = file->position;
     if (pos && !--pos->references) {
+        poll_release(pos);
+        unix_destroy(pos);
+        if (pos->net) ng_net_close(pos->net);
+        overlay_close(pos->overlay_file);
         if (pos->channel) {
             Endpoint *self = &pos->channel->end[pos->side];
+            rights_consume(self, self->used);
             self->released = self->read_closed = self->write_closed = true;
             if (pos->channel->end[pos->side ^ 1].released) free(pos->channel);
         }
@@ -113,13 +148,30 @@ void ng_fs_exec(NGGuest *g) {
         if (fs->fd[i].flags & F_CLOEXEC) close_file(&fs->fd[i]);
 }
 
-bool ng_fs_copy(NGGuest *dst, const NGGuest *src) {
+static GuestFS *ensure_guest_fs(NGGuest *g) {
+    GuestFS *fs = g->fs;
+    if (fs) return fs;
+    fs = calloc(1, sizeof *fs);
+    if (!fs) return NULL;
+    fs->overlay = overlay_new();
+    if (!fs->overlay) { free(fs); return NULL; }
+    fs->cwd = g->root ? NODE_COUNT : ROOT;
+    for (int i = 0; i < MAX_FDS; ++i) fs->fd[i].node = i < 3 ? CONSOLE : -1;
+    fs->fd[1].flags = fs->fd[2].flags = 1;
+    fs->fd[1].stream = 1;
+    fs->fd[2].stream = 2;
+    g->fs = fs;
+    return fs;
+}
+
+bool ng_fs_copy(NGGuest *dst, NGGuest *src) {
     if (dst->fs) return false;
-    const GuestFS *from = src->fs;
-    if (!from) return true;
+    const GuestFS *from = ensure_guest_fs(src);
+    if (!from) return false;
     GuestFS *to = malloc(sizeof *to);
     if (!to) return false;
     *to = *from;
+    overlay_retain(to->overlay);
     // Each descriptor retains the same description, including its IPC endpoint.
     for (int i = 0; i < MAX_FDS; ++i)
         if (to->fd[i].position) ++to->fd[i].position->references;
@@ -131,12 +183,14 @@ void ng_fs_destroy(NGGuest *g) {
     GuestFS *fs = g->fs;
     if (fs)
         for (int i = 0; i < MAX_FDS; ++i) close_file(&fs->fd[i]);
+    if (fs) overlay_drop(fs->overlay);
     free(g->fs);
     g->fs = NULL;
 }
 
 // Image nodes start above the synthetic range, keeping console and /proc/self/exe special.
 static NGRootEntry entry(const NGGuest *g, int node) {
+    if (node >= OVERLAY_BASE) return overlay_entry(g, node);
     if (node >= NODE_COUNT) {
         NGRootEntry e = *ng_root_entry(g->root, node - NODE_COUNT);
         e.parent += NODE_COUNT;
@@ -160,6 +214,7 @@ int64_t ng_fs_bytes(const NGGuest *g, uint32_t fd, const uint8_t **data, size_t 
     if (!fs || !ng_fs_open(g, fd)) return -9;
     const File *file = &fs->fd[fd];
     if (file->flags & F_PATH) return -9;
+    if (file->node >= OVERLAY_BASE) return overlay_snapshot(g, file->node, data, size);
     NGRootEntry e = entry(g, file->node);
     if ((e.mode & 0170000) != FILE_MODE) return -19;
     *data = e.data;
@@ -188,7 +243,7 @@ int ng_fs_resolve_exec(const NGGuest *g, const char *path) {
     return ng_root_resolve(g->root, fs ? fs->cwd - NODE_COUNT : 0, path, true);
 }
 
-static int resolve(const NGGuest *g, int dirfd, uint64_t addr, unsigned flags) {
+static int resolve_base(const NGGuest *g, int dirfd, uint64_t addr, unsigned flags) {
     const GuestFS *fs = g->fs;
     char path[MAX_PATH_BYTES];
     int err = copy_path(g, addr, path);
@@ -202,6 +257,7 @@ static int resolve(const NGGuest *g, int dirfd, uint64_t addr, unsigned flags) {
     }
     if (!path[0]) return node;
     if (!is_dir(g, node)) return -20;
+    if (node >= OVERLAY_BASE) return -2;
     if (g->root) {
         bool self = !strcmp(path, "/proc/self/exe");
         if (self && (flags & AT_NOFOLLOW)) return EXE;
@@ -234,10 +290,14 @@ static int resolve(const NGGuest *g, int dirfd, uint64_t addr, unsigned flags) {
     return node;
 }
 
+#include "GuestOverlay.inc"
+
 static int64_t open_file(NGGuest *g, int dirfd, uint64_t path, uint32_t flags) {
     GuestFS *fs = g->fs;
-    if (!(flags & F_PATH) && (flags & (3 | 0x40 | 0x200))) return -30; // EROFS
     int node = resolve(g, dirfd, path, flags & F_NOFOLLOW ? AT_NOFOLLOW : 0);
+    if (node >= OVERLAY_BASE || (node == -2 && (flags & 0x40) && !(flags & F_PATH)))
+        return overlay_open(g, dirfd, path, flags, node);
+    if (!(flags & F_PATH) && (flags & (3 | 0x40 | 0x200))) return -30; // EROFS
     if (node < 0) return node;
     if ((entry(g, node).mode & 0170000) == LINK && !(flags & F_PATH)) return -40;
     if ((flags & F_DIR) && !is_dir(g, node)) return -20;
@@ -271,7 +331,8 @@ static int64_t read_file(NGGuest *g, File *file, uint64_t dst, uint64_t bytes,
 
 static int64_t seek_file(NGGuest *g, File *file, int64_t offset, int whence) {
     if (file->flags & F_PATH) return -9;
-    if (file->node == CONSOLE || file->position->channel) return -29;
+    if (file->node == CONSOLE || file->node == PIPE_NODE ||
+        file->node == SOCKET_NODE || file->node == EPOLL_NODE) return -29;
     int64_t base = 0;
     if (whence == 1) base = file->position->offset;
     else if (whence == 2 && !is_dir(g, file->node))
@@ -286,7 +347,7 @@ static void put(uint8_t *dst, uint64_t value, size_t size) {
     for (size_t i = 0; i < size; ++i) dst[i] = (uint8_t)(value >> (i * 8));
 }
 
-static int next_child(const NGGuest *g, int node, int after) {
+static int base_child(const NGGuest *g, int node, int after) {
     if (node >= NODE_COUNT) {
         int child = ng_root_child(g->root, node - NODE_COUNT, after);
         return child > 0 ? NODE_COUNT + child : child;
@@ -295,6 +356,15 @@ static int next_child(const NGGuest *g, int node, int after) {
     for (int i = after + 1; i < NODE_COUNT; ++i)
         if (nodes[i].parent == node) return i;
     return 0;
+}
+
+static int next_child(const NGGuest *g, int node, int after) {
+    int last = after ? after + (g->root ? NODE_COUNT : 0) : 0;
+    if (node < OVERLAY_BASE && last < OVERLAY_BASE) {
+        int child = base_child(g, node, after);
+        if (child) return child;
+    }
+    return overlay_child(g, node, last);
 }
 
 static int64_t list_dir(NGGuest *g, File *dir, uint64_t dst, uint32_t bytes) {
@@ -475,6 +545,7 @@ static int64_t transfer(NGGuest *g, File *file, bool writing, unsigned flags,
     }
     if (writing) queue->used += total;
     else if (!(flags & 2)) { // MSG_PEEK
+        rights_consume(queue, total);
         queue->used -= total;
         memmove(queue->data, queue->data + total, queue->used);
     }
@@ -507,23 +578,31 @@ static int64_t channel_io(NGGuest *g, File *file, uint32_t nr) {
     return result;
 }
 
+#include "GuestUnix.inc"
+#include "GuestRights.inc"
+#include "GuestPoll.inc"
+#include "GuestNetwork.inc"
+
 int64_t ng_fs_call(NGGuest *g, uint32_t nr) {
-    GuestFS *fs = g->fs;
-    if (!fs) {
-        fs = calloc(1, sizeof *fs);
-        if (!fs) return -12;
-        fs->cwd = g->root ? NODE_COUNT : ROOT;
-        for (int i = 0; i < MAX_FDS; ++i) fs->fd[i].node = i < 3 ? CONSOLE : -1;
-        fs->fd[1].flags = fs->fd[2].flags = 1;
-        fs->fd[1].stream = 1;
-        fs->fd[2].stream = 2;
-        g->fs = fs;
-    }
+    GuestFS *fs = ensure_guest_fs(g);
+    if (!fs) return -12;
     const uint64_t *x = g->x;
     int fd = (int32_t)x[0];
     File *file = ng_fs_open(g, (uint32_t)fd) ? &fs->fd[fd] : NULL;
     bool ipc = ng_fs_ipc(g, (uint32_t)fd);
+    Position *pos = file ? file->position : NULL;
+    if ((nr == 198 && (uint32_t)x[0] == 2) || (pos && pos->net && ng_net_handles(nr)))
+        return net_call(g, fs, file, nr);
+    if ((nr == 198 && (uint32_t)x[0] == 1) || (nr >= 200 && nr <= 205) || nr == 242)
+        return ng_unix_call(g, nr);
+    if (nr == 198) return -97;
+    if ((nr >= 63 && nr <= 67) || nr == 206 || nr == 207 || (nr >= 210 && nr <= 212)) {
+        if (pos && pos->local && !pos->channel) return -107;
+        if (pos && pos->epoll) return -22;
+    }
     switch (nr) {
+    case 20: case 21: case 22: case 73: case 441: return poll_dispatch(g, nr);
+    case 211: case 212: return rights_message(g, file, nr == 211);
     case 17: { // getcwd
         const char *cwd = entry(g, fs->cwd).path;
         size_t size = strlen(cwd) + 1;
@@ -543,9 +622,9 @@ int64_t ng_fs_call(NGGuest *g, uint32_t nr) {
             file->flags = (file->flags & ~F_CLOEXEC) | ((x[2] & 1) ? F_CLOEXEC : 0);
             return 0;
         case 3: return (file->flags & ~F_CLOEXEC) |
-                       ((ipc && file->position->nonblock) ? F_NONBLOCK : 0);
+                       ((pos && pos->nonblock) ? F_NONBLOCK : 0);
         case 4: // F_SETFL status flags belong to the open file description.
-            if (!ipc) return -22;
+            if (!ipc && !(pos && (pos->net || pos->local))) return -22;
             file->position->nonblock = (x[2] & F_NONBLOCK) != 0;
             return 0;
         default: return -22;
@@ -558,12 +637,20 @@ int64_t ng_fs_call(NGGuest *g, uint32_t nr) {
             return ng_write(g, x[2], &size, sizeof size) ? 0 : -14;
         }
         return file ? -25 : -9;
+    case 34: return overlay_mkdir(g, fd, x[1], (uint32_t)x[2]);
+    case 35: {
+        int result = unix_unlink(g, fd, x[1], (uint32_t)x[2]);
+        return result == -2 ? overlay_unlink(g, fd, x[1], (uint32_t)x[2]) : result;
+    }
+    case 38: case 276: return overlay_rename(g, nr == 276 ? (unsigned)x[4] : 0);
+    case 46: return overlay_truncate(file, x[1]);
     case 48: // faccessat
     case 439: { // faccessat2
         unsigned flags = nr == 48 ? 0 : (unsigned)x[3];
         if (flags & ~(AT_EMPTY | AT_NOFOLLOW | 0x200) || (unsigned)x[2] > 7) return -22;
         int node = resolve(g, fd, x[1], flags);
         if (node < 0) return node;
+        if (node >= OVERLAY_BASE) return (x[2] & ~((entry(g, node).mode >> 6) & 7)) ? -13 : 0;
         if (x[2] & 2) return -30;
         return (x[2] & ~entry(g, node).mode & 7) ? -13 : 0;
     }
@@ -585,10 +672,15 @@ int64_t ng_fs_call(NGGuest *g, uint32_t nr) {
     case 62: return file ? seek_file(g, file, (int64_t)x[1], (int)x[2]) : -9;
     case 63: case 64: case 65: case 66:
         if (!file) return -9;
+        if (file->node >= OVERLAY_BASE) return overlay_io(g, file, nr);
         if (ipc) return channel_io(g, file, nr);
         if (nr != 63) return nr == 65 ? -38 : -9;
         return read_file(g, file, x[1], x[2], file->position ? file->position->offset : 0, true);
+    case 68:
+        if (!file) return -9;
+        return file->node >= OVERLAY_BASE ? overlay_io(g, file, nr) : ipc ? -29 : -9;
     case 67:
+        if (file && file->node >= OVERLAY_BASE) return overlay_io(g, file, nr);
         if (ipc) return -29;
         return file ? read_file(g, file, x[1], x[2], (int64_t)x[3], false) : -9;
     case 78: return read_link(g, fd, x[1], x[2], (int)x[3]);

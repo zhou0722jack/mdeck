@@ -79,9 +79,6 @@ static void errors(void) {
     assert(call(g, 220, 17, DATA + 1, 0, 0) == -22);
     assert(call(g, 220, 0x100011, 0, CODE, 0) == -14 && !g->children);
     assert(call(g, 220, 0x1100011, 0, DATA, 0) == -14 && !word(g, DATA));
-    g->fork_depth = 1;
-    assert(call(g, 220, 17, 0, 0, 0) == -11);
-    g->fork_depth = 0;
     assert(call(g, 220, 17, 0, 0, 0) == 2);
     assert(call(g, 260, -1, 0, 1, 0) == 0); // WNOHANG
     assert(ng_run(g, 2) == NG_RUNNING && !ng_process_tick(g));

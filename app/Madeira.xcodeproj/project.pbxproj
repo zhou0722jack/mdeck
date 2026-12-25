@@ -66,6 +66,7 @@
 		DFC06BAF25A148C5B000000F /* GuestThreads.c in Sources */ = {isa = PBXBuildFile; fileRef = DFC06BAF25A148C5A000000F /* GuestThreads.c */; };
 		DFC06BAF25A148C5B0000010 /* GuestProcess.c in Sources */ = {isa = PBXBuildFile; fileRef = DFC06BAF25A148C5A0000010 /* GuestProcess.c */; };
 		DFC06BAF25A148C5B0000013 /* GuestSignals.c in Sources */ = {isa = PBXBuildFile; fileRef = DFC06BAF25A148C5A0000013 /* GuestSignals.c */; };
+		DFC06BAF25A148C5B0000014 /* GuestNetwork.c in Sources */ = {isa = PBXBuildFile; fileRef = DFC06BAF25A148C5A0000014 /* GuestNetwork.c */; };
 		DFC06BAF25A148C5B0000011 /* RootImage.c in Sources */ = {isa = PBXBuildFile; fileRef = DFC06BAF25A148C5A0000011 /* RootImage.c */; };
 		5F396AFC9062D8C023AB7FCC /* DesktopKeys.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9B6B45AC20BC2909AA6484AB /* DesktopKeys.swift */; };
 		A4DE554C20728A8558822B7B /* SessionInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = 28CB0760B6C6930035269C24 /* SessionInput.swift */; };
@@ -449,6 +450,7 @@
 		DFC06BAF25A148C5A000000F /* GuestThreads.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "../../integration/LinuxArm64/GuestThreads.c"; sourceTree = "<group>"; };
 		DFC06BAF25A148C5A0000010 /* GuestProcess.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "../../integration/LinuxArm64/GuestProcess.c"; sourceTree = "<group>"; };
 		DFC06BAF25A148C5A0000013 /* GuestSignals.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "../../integration/LinuxArm64/GuestSignals.c"; sourceTree = "<group>"; };
+		DFC06BAF25A148C5A0000014 /* GuestNetwork.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "../../integration/LinuxArm64/GuestNetwork.c"; sourceTree = "<group>"; };
 		DFC06BAF25A148C5A0000011 /* RootImage.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "../../integration/LinuxArm64/RootImage.c"; sourceTree = "<group>"; };
 		DFC06BAF25A148C5A0000006 /* NativeGuest.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "../../integration/LinuxArm64/NativeGuest.h"; sourceTree = "<group>"; };
 		DFC06BAF25A148C5A0000007 /* NGInternal.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "../../integration/LinuxArm64/NGInternal.h"; sourceTree = "<group>"; };
@@ -831,6 +833,7 @@
 				DFC06BAF25A148C5A000000F /* GuestThreads.c */,
 				DFC06BAF25A148C5A0000010 /* GuestProcess.c */,
 				DFC06BAF25A148C5A0000013 /* GuestSignals.c */,
+				DFC06BAF25A148C5A0000014 /* GuestNetwork.c */,
 				DFC06BAF25A148C5A0000011 /* RootImage.c */,
 				DFC06BAF25A148C5A0000006 /* NativeGuest.h */,
 				DFC06BAF25A148C5A0000007 /* NGInternal.h */,
@@ -1643,6 +1646,7 @@
 				DFC06BAF25A148C5B000000F /* GuestThreads.c in Sources */,
 				DFC06BAF25A148C5B0000010 /* GuestProcess.c in Sources */,
 				DFC06BAF25A148C5B0000013 /* GuestSignals.c in Sources */,
+				DFC06BAF25A148C5B0000014 /* GuestNetwork.c in Sources */,
 				DFC06BAF25A148C5B0000011 /* RootImage.c in Sources */,
 				5F396AFC9062D8C023AB7FCC /* DesktopKeys.swift in Sources */,
 				A4DE554C20728A8558822B7B /* SessionInput.swift in Sources */,
@@ -1874,6 +1878,7 @@
 					GuestThreads.c,
 					GuestProcess.c,
 					GuestSignals.c,
+					GuestNetwork.c,
 					RootImage.c,
 				);
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Host-only runner for trusted test binaries. Usage: run-elf ELF /guest/argv0 [args...]
+// Host-only runner for trusted test binaries.
+// run-elf [--overlay-in FILE] [--overlay-out NEW_FILE] ELF /guest/argv0 [args...]
 #define _CRT_SECURE_NO_WARNINGS
 #include "NGInternal.h"
 #include "RootImage.h"
+#include "GuestOverlay.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,12 +26,32 @@ static uint8_t *read_image(const char *path, size_t *size) {
     return data;
 }
 
+static bool save_overlay(const NGGuest *guest, const char *path) {
+    uint8_t *bytes;
+    size_t n;
+    if (ng_overlay_export(guest, &bytes, &n)) return false;
+    FILE *f = fopen(path, "wbx");
+    bool ok = f && fwrite(bytes, 1, n, f) == n;
+    if (f && fclose(f)) ok = false;
+    free(bytes);
+    return ok;
+}
+
 int main(int argc, char **argv) {
     if (argc < 3) return 125;
 #ifdef _WIN32
     _setmode(_fileno(stdout), _O_BINARY);
     _setmode(_fileno(stderr), _O_BINARY);
 #endif
+    const char *overlay_in = NULL, *overlay_out = NULL;
+    while (!strcmp(argv[1], "--overlay-in") || !strcmp(argv[1], "--overlay-out")) {
+        if (argc < 5) return 125;
+        const char **slot = !strcmp(argv[1], "--overlay-in") ? &overlay_in : &overlay_out;
+        if (*slot) return 125;
+        *slot = argv[2];
+        argc -= 2;
+        argv += 2;
+    }
     size_t n, ld_size = 0;
     uint8_t *ld = NULL;
     if (!strcmp(argv[1], "--musl")) {
@@ -65,6 +87,19 @@ int main(int argc, char **argv) {
         free(data);
         return 125;
     }
+    if (overlay_in) {
+        size_t size;
+        uint8_t *bytes = read_image(overlay_in, &size);
+        int result = ng_overlay_import(g, bytes, size);
+        free(bytes);
+        if (result) {
+            fprintf(stderr, "invalid overlay image\n");
+            ng_free(g);
+            ng_root_close(root);
+            free(data);
+            return 125;
+        }
+    }
     int trace = getenv("NG_TRACE") != NULL;
     const NGReport *r = ng_report(g);
     while (s == NG_RUNNING) {
@@ -82,6 +117,10 @@ int main(int argc, char **argv) {
                 r->last_unknown_syscall);
     }
     int code = s == NG_EXITED ? r->exit_code : 125;
+    if (s == NG_EXITED && overlay_out && !save_overlay(g, overlay_out)) {
+        fprintf(stderr, "cannot save overlay image\n");
+        code = 125;
+    }
     ng_free(g);
     ng_root_close(root);
     free(data);

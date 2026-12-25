@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "NGInternal.h"
 #include <stdlib.h>
+#include "GuestJIT.inc"
 
 NGStatus ng_load(NGGuest **out, const uint8_t *elf, size_t size, uint64_t step_limit) {
     if (!out) return NG_INVALID_ELF;
@@ -40,17 +41,25 @@ void ng_cancel(NGGuest *g) {
 NGStatus ng_run(NGGuest *g, uint32_t slice) {
     NGReport *r = &g->report;
     while (r->status == NG_RUNNING && slice != 0 && r->steps < g->step_limit) {
+        ng_futex_expire(g);
         ng_signal_pending(g);
         if (r->status != NG_RUNNING) break;
         if (g->children && ng_process_tick(g)) {
+            if (g->yield_network) {
+                g->yield_network = false;
+                break;
+            }
             ++r->steps;
             --slice;
             continue;
         }
         if (g->futex_waiting || (g->retry && !g->threads && !g->parent && !g->children)) {
+            if (ng_net_wait(g)) break;
+            if (ng_timer_skip(g)) continue;
             r->status = NG_THREAD_DEADLOCK;
             break;
         }
+        if (g->jit && ng_jit_step(g, &slice)) continue;
         uint8_t b[4];
         r->instruction = 0;
         if ((r->pc & 3) || !ng_read(g, r->pc, b, sizeof b, NG_X)) {

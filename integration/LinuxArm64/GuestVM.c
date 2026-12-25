@@ -13,7 +13,11 @@ enum {
     VM_NOMEM = -12, VM_ACCESS = -13, VM_EXISTS = -17, VM_INVAL = -22,
     VM_NOSYS = -38,
     HEAP = 1, ANONYMOUS = 2, FILE_PRIVATE = 3, PAST_EOF = 4,
-    MAP_START = 32 * 1024 * 1024, MAP_END = 60 * 1024 * 1024
+    FILE_SHARED_RO = 5, FILE_SHARED_RW = 6,
+    MAP_START = 32 * 1024 * 1024, MAP_END = NG_ADDRESS_SPACE - 1024 * 1024,
+    // ElfLoader places the interpreter at 60 MiB. Keep the original low arena
+    // and its guard separate from the larger high arena.
+    LOADER_FIRST = (60 << 20) / NG_PAGE_SIZE, HIGH_FIRST = (64 << 20) / NG_PAGE_SIZE
 };
 
 _Static_assert(MAP_END <= NG_PAGE_COUNT * NG_PAGE_SIZE, "mmap arena exceeds guest space");
@@ -60,39 +64,39 @@ static int64_t change_break(NGGuest *g, uint64_t requested) {
 }
 
 static bool replaceable(const NGPage *p) {
-    return p->kind == ANONYMOUS || p->kind == FILE_PRIVATE || p->kind == PAST_EOF;
+    return p->kind == ANONYMOUS || p->kind == FILE_PRIVATE || p->kind == PAST_EOF ||
+           p->kind == FILE_SHARED_RO || p->kind == FILE_SHARED_RW;
 }
+
+#include "GuestFileMap.inc"
 
 // Stage the whole range so MAP_FIXED failures leave the previous mapping intact.
 // Shared object loaders reserve a large region, then overlay individual PT_LOADs.
-static bool install_map(NGGuest *g, size_t first, size_t count, uint8_t perm,
-                        bool file, bool shared, const uint8_t *src, size_t left) {
+static int install_map(NGGuest *g, size_t first, size_t count, uint8_t perm,
+                       bool file, bool shared) {
     NGPage *pages = calloc(count, sizeof *pages);
-    if (!pages) return false;
+    if (!pages) return VM_NOMEM;
     for (size_t i = 0; i < count; ++i) {
-        if (!ng_page_create(&pages[i], perm, ANONYMOUS, shared)) {
-            while (i) ng_page_drop(&pages[--i]);
-            free(pages);
-            return false;
-        }
-        if (!file) continue;
-        // Only the final partial page is zero-filled. Entire pages past EOF
-        // fault through guest permissions until replaced by an anonymous map.
-        if (!left) {
-            pages[i].kind = PAST_EOF;
-            pages[i].flags = 0;
+        if (!file && !shared) {
+            ng_page_zero(&pages[i], perm, ANONYMOUS);
             continue;
         }
-        pages[i].kind = FILE_PRIVATE;
-        size_t n = left < NG_PAGE_SIZE ? left : NG_PAGE_SIZE;
-        memcpy(pages[i].bytes, src, n);
-        src += n;
-        left -= n;
+        int error = 0;
+        if (file)
+            error = map_file_page(g, &pages[i], (size_t)g->x[5] + i * NG_PAGE_SIZE, perm, shared);
+        else if (!ng_page_create(&pages[i], perm, ANONYMOUS, shared))
+            error = VM_NOMEM;
+        if (error) {
+            while (i) ng_page_drop(&pages[--i]);
+            free(pages);
+            return error;
+        }
     }
     drop_pages(g, first, first + count);
+    ng_track_pages(g, first, count);
     memcpy(g->pages + first, pages, count * sizeof *pages);
     free(pages);
-    return true;
+    return 0;
 }
 
 static int64_t map_pages(NGGuest *g) {
@@ -108,29 +112,17 @@ static int64_t map_pages(NGGuest *g) {
                               VM_STACK | VM_NORESERVE | VM_POPULATE))) return VM_INVAL;
 
     const bool file = !(flags & VM_ANON);
-    if (shared && file) return VM_NOSYS;
+    if (file && g->x[5] > INT64_MAX - len) return VM_INVAL;
     // A sibling may still have a writable alias of any shared page.
     if (shared && (perm & NG_X)) return VM_ACCESS;
-    const uint8_t *src = NULL;
-    size_t left = 0;
-    if (file) {
-        uint64_t offset = g->x[5];
-        if (offset > INT64_MAX - len) return VM_INVAL;
-        int64_t result = ng_fs_bytes(g, (uint32_t)g->x[4], &src, &left);
-        if (result < 0) return result;
-        if (offset >= left) left = 0;
-        else {
-            src += (size_t)offset;
-            left -= (size_t)offset;
-        }
-    }
 
     size_t count = ceil_pages(len);
     bool fixed = (flags & (VM_FIXED | VM_NOREPLACE)) != 0;
     if (fixed && hint % NG_PAGE_SIZE) return VM_INVAL;
     size_t first = (size_t)(hint / NG_PAGE_SIZE);
     bool available = first >= MAP_START / NG_PAGE_SIZE &&
-                     first <= MAP_END / NG_PAGE_SIZE - count;
+                     first <= MAP_END / NG_PAGE_SIZE - count &&
+                     (first >= HIGH_FIRST || first + count <= LOADER_FIRST);
     if (available) {
         for (size_t i = first; i < first + count; ++i) {
             if (!g->pages[i].bytes) continue;
@@ -147,6 +139,10 @@ static int64_t map_pages(NGGuest *g) {
         if (fixed) return VM_NOMEM;
         size_t run = 0;
         for (size_t i = MAP_START / NG_PAGE_SIZE; i < MAP_END / NG_PAGE_SIZE; ++i) {
+            if (i == LOADER_FIRST) {
+                run = 0;
+                i = HIGH_FIRST;
+            }
             run = g->pages[i].bytes ? 0 : run + 1;
             if (run == count) {
                 first = i + 1 - count;
@@ -155,7 +151,8 @@ static int64_t map_pages(NGGuest *g) {
         }
         if (run < count) return VM_NOMEM;
     }
-    if (!install_map(g, first, count, (uint8_t)perm, file, shared, src, left)) return VM_NOMEM;
+    int error = install_map(g, first, count, (uint8_t)perm, file, shared);
+    if (error) return error;
     return (int64_t)(first * NG_PAGE_SIZE);
 }
 
@@ -180,6 +177,7 @@ static int64_t change_pages(NGGuest *g, uint32_t nr) {
         NGPage *p = &g->pages[i];
         if (!p->bytes) return VM_NOMEM;
         if (p->shared && (perm & NG_X)) return VM_ACCESS;
+        if (p->kind == FILE_SHARED_RO && (perm & NG_W)) return VM_ACCESS;
         if (nr == 233 && arg == 4 && p->kind == FILE_PRIVATE) return VM_NOSYS;
         // The loader may narrow image permissions for RELRO.
         if (!p->kind && ((perm & ~p->flags) || (nr == 233 && arg == 4))) return VM_ACCESS;
@@ -189,7 +187,11 @@ static int64_t change_pages(NGGuest *g, uint32_t nr) {
         NGPage *p = &g->pages[i];
         if (nr == 226) p->flags = p->kind == PAST_EOF ? 0 : (uint8_t)perm;
         // MADV_DONTNEED discards private pages, never shared object contents.
-        else if (arg == 4 && !p->shared) memset(p->bytes, 0, NG_PAGE_SIZE);
+        else if (arg == 4 && !p->shared) {
+            uint8_t flags = p->flags, kind = p->kind;
+            ng_page_drop(p);
+            ng_page_zero(p, flags, kind);
+        }
     }
     return 0;
 }
@@ -198,6 +200,7 @@ int64_t ng_vm_call(NGGuest *g, uint32_t nr) {
     switch (nr) {
         case 214: return change_break(g, g->x[0]);
         case 222: return map_pages(g);
+        case 227: return sync_pages(g);
         case 215: case 226: case 233: return change_pages(g, nr);
         default: return VM_NOSYS;
     }

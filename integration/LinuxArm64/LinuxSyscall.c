@@ -44,7 +44,8 @@ static int64_t copy_out(NGGuest *g, uint64_t addr, const void *data, size_t size
 // Deterministic diagnostic time: 1 us per interpreted instruction, starting
 // at 2024-01-01 UTC for wall time. Never expose the device clock or timezone.
 static int64_t guest_clock(NGGuest *g, uint32_t nr) {
-    uint64_t ts[2] = {g->report.steps / 1000000, g->report.steps % 1000000};
+    const uint64_t now = ng_time_us(g);
+    uint64_t ts[2] = {now / 1000000, now % 1000000};
     const uint64_t epoch = 1704067200;
     if (nr == 169) { // gettimeofday
         ts[0] += epoch;
@@ -109,7 +110,6 @@ static int64_t signal_state(NGGuest *g, uint32_t nr) {
         }
         if (g->x[2] && !ng_write(g, g->x[2], &g->sigmask, sizeof mask)) return LX_EFAULT;
         g->sigmask = mask & ~((UINT64_C(1) << 8) | (UINT64_C(1) << 18));
-        ng_signal_pending(g);
     }
     return 0;
 }
@@ -117,7 +117,8 @@ static int64_t signal_state(NGGuest *g, uint32_t nr) {
 static int64_t dispatch(NGGuest *g, uint32_t nr) {
     switch (nr) {
         case 64: case 66:
-            if (ng_fs_ipc(g, (uint32_t)g->x[0])) return ng_fs_call(g, nr);
+            if (ng_fs_stream(g, (uint32_t)g->x[0]) || ng_fs_overlay(g, (uint32_t)g->x[0]))
+                return ng_fs_call(g, nr);
             return capture(g, nr == 66);
         case 96: // set_tid_address
             g->clear_child_tid = g->x[0];
@@ -128,6 +129,14 @@ static int64_t dispatch(NGGuest *g, uint32_t nr) {
             if (pid <= 0) return LX_ENOSYS;
             NGGuest *target = ng_process_find(g, (uint32_t)pid);
             return target ? ng_signal_send(g, target, (int32_t)g->x[1]) : LX_ESRCH;
+        }
+        case 130: case 131: { // tkill / tgkill: only the active guest thread
+            uint32_t tid = (uint32_t)g->x[nr == 131];
+            if (!tid || (nr == 131 && !g->x[0])) return LX_EINVAL;
+            if (tid != (g->tid ? g->tid : GUEST_TID) ||
+                (nr == 131 && (uint32_t)g->x[0] != (g->pid ? g->pid : GUEST_TID)))
+                return LX_ESRCH;
+            return ng_signal_send(g, g, (int32_t)g->x[nr == 131 ? 2 : 1]);
         }
         case 134: case 135: return signal_state(g, nr);
         case 136: { // rt_sigpending
@@ -160,7 +169,7 @@ static int64_t dispatch(NGGuest *g, uint32_t nr) {
         case 178: return g->tid ? g->tid : GUEST_TID;
         case 173: return g->ppid;
         case 174: case 175: case 176: case 177: return GUEST_USER;
-        case 214: case 215: case 222: case 226: case 233:
+        case 214: case 215: case 222: case 226: case 227: case 233:
             return ng_vm_call(g, nr);
         default:
             return ng_fs_call(g, nr);
@@ -184,7 +193,8 @@ NGStatus ng_syscall(NGGuest *g) {
         return NG_EXITED;
     }
     const int64_t result = dispatch(g, nr);
-    if (result == -32 && !(nr == 206 && (g->x[3] & 0x4000)))
+    if (result == -32 && !(nr == 206 && (g->x[3] & 0x4000)) &&
+        !(nr == 211 && (g->x[2] & 0x4000)))
         ng_signal_send(g, g, 13); // EPIPE raises SIGPIPE unless MSG_NOSIGNAL
     if (result == NG_RETRY) {
         g->retry = true;

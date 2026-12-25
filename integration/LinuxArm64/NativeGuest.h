@@ -58,7 +58,8 @@ NGStatus ng_load_musl(NGGuest **out, const uint8_t *elf, size_t size,
 NGStatus ng_load_root(NGGuest **out, const NGRoot *root, uint64_t step_limit,
                       size_t argc, const char *const argv[]);
 typedef enum {
-    NG_HELLO, NG_LOOP, NG_WRITE_RX, NG_EXEC_RW, NG_BAD_PTR, NG_UNKNOWN, NG_TLS, NG_P3_IPC
+    NG_HELLO, NG_LOOP, NG_WRITE_RX, NG_EXEC_RW, NG_BAD_PTR, NG_UNKNOWN, NG_TLS, NG_P3_IPC,
+    NG_P35_IO
 } NGSample;
 NGStatus ng_load_sample(NGGuest **out, NGSample sample, uint64_t step_limit);
 static inline const uint8_t *ng_output(const NGReport *report) { return report->output; }

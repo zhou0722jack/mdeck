@@ -46,14 +46,13 @@ static void exclusive(NGGuest *a, NGGuest *b) {
 int main(void) {
     NGGuest *a = calloc(1, sizeof *a), *b = calloc(1, sizeof *b);
     assert(a && b);
-    assert(vm(a, MAP, BASE, PAGE, 3, 0x01) == -38); // shared file
+    assert(vm(a, MAP, BASE, PAGE, 3, 0x01) == -9); // shared file with invalid fd
     assert(vm(a, MAP, BASE, PAGE, 3, 0x23) == -22);
     assert(vm(a, MAP, BASE, PAGE, 5, 0x21) == -13);
     assert(vm(a, MAP, BASE, 2 * PAGE, 3, 0x21) == BASE);
     assert(vm(a, MAP, BASE, PAGE, 3, 0x22) == BASE + 2 * PAGE);
     set(a, BASE + 2 * PAGE, 17);
-    for (unsigned i = INDEX; i < INDEX + 3; ++i)
-        assert(ng_page_clone(&b->pages[i], &a->pages[i]));
+    assert(ng_clone_pages(b, a));
     set(b, BASE + 2 * PAGE, 42);
     assert(get(a, BASE + 2 * PAGE) == 17);
     assert(get(b, BASE + 2 * PAGE) == 42);
@@ -77,6 +76,7 @@ int main(void) {
     assert(vm(b, MAP, BASE, PAGE, 3, 0x31) == BASE);
     assert(get(b, BASE) == 0 && get(a, BASE) == 42);
     assert(ng_page_clone(&b->pages[INDEX + 1], &a->pages[INDEX + 1]));
+    ng_track_pages(b, INDEX + 1, 1);
     set(a, BASE + PAGE, 565);
     ng_free(a);
     assert(get(b, BASE + PAGE) == 565);

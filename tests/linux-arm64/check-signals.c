@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 enum { DATA = 0x3000, SIGTERM_BIT = 1 << 14 };
 
@@ -48,7 +49,11 @@ static void dispositions(void) {
     action[0] = 0x1000;
     assert(ng_write(g, DATA, action, sizeof action));
     assert(call(g, 134, 2, DATA, 0, 8) == 0);
-    assert(call(g, 129, 1, 2, 0, 0) == -38);
+    assert(call(g, 129, 1, 2, 0, 0) == 0);
+    assert(g->pending_signals == 2);
+    action[0] = 1;
+    assert(ng_write(g, DATA, action, sizeof action));
+    assert(call(g, 134, 2, DATA, 0, 8) == 0);
     assert(!g->term_signal && !g->pending_signals && g->report.status == NG_RUNNING);
     g->x[8] = 129;
     g->x[0] = 1;
@@ -108,6 +113,135 @@ static void child_wait(int sig) {
     ng_free(g);
 }
 
+enum { HANDLER = 0x5000, TOP = 0xc000, USR1 = 10, USR2 = 12 };
+
+static NGGuest *with_handler(void) {
+    NGGuest *g = session();
+    const uint32_t body[] = {
+        0xb9000260, // str w0,[x19]
+        0xd2800545, // mov x5,#42
+        0xd65f03c0, // ret
+        0xd2801168, 0xd4000001 // explicit restorer
+    };
+    assert(ng_map_segment(g, HANDLER, (const uint8_t *)body, sizeof body, sizeof body,
+                          NG_R | NG_X) == NG_RUNNING);
+    assert(ng_map_segment(g, TOP - 4 * NG_PAGE_SIZE, NULL, 0, 4 * NG_PAGE_SIZE,
+                          NG_R | NG_W) == NG_RUNNING);
+    uint64_t action[4] = {HANDLER, 4, 0, SIGTERM_BIT | (1u << 8) | (1u << 18)};
+    assert(ng_write(g, DATA, action, sizeof action));
+    assert(!call(g, 134, USR1, DATA, 0, 8));
+    action[1] = 0x04000000u | 0x40000000u | 0x80000000u; // RESTORER, NODEFER, RESETHAND
+    action[2] = HANDLER + 12;
+    assert(ng_write(g, DATA, action, sizeof action));
+    assert(!call(g, 134, USR2, DATA, 0, 8));
+    g->x[19] = DATA + 64;
+    g->sp = TOP;
+    return g;
+}
+
+static uint32_t word(NGGuest *g, uint64_t addr) {
+    uint32_t result;
+    assert(ng_read(g, addr, &result, sizeof result, NG_R));
+    return result;
+}
+
+static void nested_delivery(void) {
+    NGGuest *g = with_handler();
+    g->x[0] = 1;
+    g->x[1] = USR1;
+    g->x[8] = 129;
+    g->x[5] = 17;
+    g->x[30] = 123;
+    g->nzcv = 0x90000000;
+    g->fpcr = 1234;
+    g->fpsr = 5432;
+    g->sigmask = 2;
+    memset(g->v, 0xda, sizeof g->v);
+    assert(ng_run(g, 1) == NG_RUNNING && g->report.pc == 0x1004);
+    uint64_t before[31];
+    memcpy(before, g->x, sizeof before);
+    assert(ng_run(g, 1) == NG_RUNNING && g->report.pc == HANDLER + 4);
+    assert(word(g, DATA + 64) == USR1 && word(g, g->x[1]) == USR1);
+    assert(word(g, g->x[1] + 16) == 1 && word(g, g->x[1] + 20) == 1000);
+    assert(g->sp == g->x[1] && g->x[2] == g->sp + 128 && !(g->sp & 15));
+    assert(word(g, g->x[2] + 40) == 2 && word(g, g->x[2] + 176 + 264) == 0x1004);
+    assert(g->sigmask == (2 | SIGTERM_BIT | (1 << (USR1 - 1))));
+    assert(!ng_write(g, g->x[30], before, sizeof before));
+    uint64_t outer = g->sp;
+    assert(!ng_signal_send(g, g, USR2));
+    assert(ng_run(g, 1) == NG_RUNNING && g->sp < outer);
+    assert(g->x[30] == HANDLER + 12 && !g->sigactions[USR2][0]);
+    assert(!(g->sigmask & (1u << (USR2 - 1))) && word(g, DATA + 64) == USR2);
+    assert(ng_run(g, 4) == NG_RUNNING && g->sp == outer && g->report.pc == HANDLER + 4);
+    assert(g->x[5] == 17 && g->x[0] == USR1);
+    g->nzcv = g->fpcr = g->fpsr = 0;
+    memset(g->v, 0, sizeof g->v);
+    assert(ng_run(g, 4) == NG_RUNNING && g->sp == TOP && g->report.pc == 0x1004);
+    assert(!memcmp(before, g->x, sizeof before) && g->sigmask == 2);
+    assert(g->nzcv == 0x90000000 && g->fpcr == 1234 && g->fpsr == 5432);
+    for (unsigned i = 0; i < sizeof g->v; ++i) assert(((uint8_t *)g->v)[i] == 0xda);
+    ng_free(g);
+}
+
+static void unmask_and_return(void) {
+    NGGuest *g = with_handler();
+    uint64_t bit = 1u << (USR1 - 1);
+    g->sigmask = bit;
+    assert(!ng_signal_send(g, g, USR1));
+    assert(ng_write(g, DATA, &bit, sizeof bit));
+    g->x[0] = 1; // SIG_UNBLOCK
+    g->x[1] = DATA;
+    g->x[2] = 0;
+    g->x[3] = 8;
+    g->x[8] = 135;
+    assert(ng_run(g, 6) == NG_RUNNING && g->report.pc == 0x1004);
+    assert(!g->pending_signals && !g->sigmask && !g->x[0]);
+    assert(word(g, DATA + 64) == USR1 && g->sp == TOP);
+    ng_free(g);
+}
+
+static void broken_frame(void) {
+    NGGuest *g = with_handler();
+    assert(!ng_signal_send(g, g, USR1));
+    assert(ng_run(g, 1) == NG_RUNNING);
+    uint32_t bad_magic = 0;
+    assert(ng_write(g, g->sp + 592, &bad_magic, 4));
+    assert(ng_run(g, 4) == NG_EXITED && g->term_signal == 11);
+    ng_free(g);
+    g = with_handler();
+    g->sp = 0;
+    assert(!ng_signal_send(g, g, USR1));
+    assert(ng_run(g, 1) == NG_EXITED && g->term_signal == 11);
+    ng_free(g);
+}
+
+static void timed_waits(void) {
+    NGGuest *g = with_handler();
+    g->sigactions[USR1][1] |= 0x10000000; // SA_RESTART
+    g->x[8] = 73;
+    g->retry = true;
+    g->poll_deadline = 999;
+    assert(!ng_signal_send(g, g, USR1));
+    assert(ng_run(g, 5) == NG_RUNNING && g->report.pc == 0x1004);
+    assert(!g->retry && !g->poll_deadline && (int64_t)g->x[0] == -4);
+
+    g->x[8] = 98;
+    g->futex_waiting = true;
+    g->futex_deadline = 999;
+    assert(!ng_signal_send(g, g, USR1));
+    assert(ng_run(g, 5) == NG_RUNNING && g->report.pc == 0x1004);
+    assert(!g->futex_waiting && !g->futex_deadline && (int64_t)g->x[0] == -4);
+
+    g->x[8] = 63;
+    g->x[0] = 3;
+    g->report.pc = 0x1000;
+    g->retry = true;
+    assert(!ng_signal_send(g, g, USR1));
+    assert(ng_run(g, 5) == NG_RUNNING && g->report.pc == 0x1000);
+    assert(g->x[0] == 3 && g->x[8] == 63);
+    ng_free(g);
+}
+
 int main(void) {
     dispositions();
     masked_signal();
@@ -115,6 +249,10 @@ int main(void) {
     child_wait(9);
     child_wait(13);
     child_wait(15);
-    puts("PASS: virtual kill, ignored and masked signals, pending delivery and wait status");
+    nested_delivery();
+    unmask_and_return();
+    broken_frame();
+    timed_waits();
+    puts("PASS: virtual signals, nested handlers, arm64 rt_sigreturn, masks and wait status");
     return 0;
 }
