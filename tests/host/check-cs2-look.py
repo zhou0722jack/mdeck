@@ -225,7 +225,20 @@ int main(void){
         assert(poll());menu=1;assert(!poll());menu=0;
         pinned=hidden=0;assert(!poll());
     }
+    // Transient mouse disconnect during loading/menu (-3) must not block future auto-capture.
+    winios_look_choice(-3);assert(!poll() && !lookReleased && !look.suppress && winios_look_pinned()==0);
     hidden=pinned=1;assert(!poll() && !poll() && poll());
+    assert(winios_look_pinned()==1);
+    // Transient mouse disconnect (-3) drops current epoch & manual mode without sticky release.
+    winios_look_choice(1);e=poll();assert(e && look.manual);
+    winios_look_choice(-3);assert(!lookEpoch && !look.manual && !lookReleased && !look.suppress);
+    assert(poll() && winios_look_pinned()==1);
+    // Explicit release (-1) remains sticky across mouse disconnect (-3).
+    winios_look_choice(-1);assert(!poll() && lookReleased);
+    winios_look_choice(-3);assert(!poll() && lookReleased && look.suppress==LOOK_RELEASED);
+    winios_look_choice(0);assert(poll());
+    winios_look_clip(pid,0x6014c,1);assert(winios_look_pinned()==0);
+    pinned=1;assert(poll() && winios_look_pinned()==1);
     winios_post_key(27,1);assert(!poll() && !lookEpoch);
     hidden=0;assert(!poll());winios_post_key(27,1);
     hidden=1;assert(!poll() && !poll() && poll());

@@ -1105,6 +1105,7 @@ static struct cs2_look look;
 static _Atomic uint64_t lookTicket, lookDue;
 static uint64_t lookSerial;
 static _Atomic unsigned lookEpoch;
+static _Atomic int lookPinned;
 static unsigned lookSequence;
 static double lookNextLog;
 static int lookOverride = -1; /* main thread: -1 follows compositor */
@@ -1117,6 +1118,10 @@ static int lookReleased; /* Explicit release lasts until another choice or sessi
 
 int winios_look_enabled(void) {
     return atomic_load_explicit(&lookTicket, memory_order_relaxed) != 0;
+}
+
+int winios_look_pinned(void) {
+    return atomic_load_explicit(&lookPinned, memory_order_relaxed);
 }
 
 void winios_look_count(enum look_stage stage) {
@@ -1142,6 +1147,7 @@ static void lookRevalidate(double now) {
     int capture;
     look_reason(&look, now, 1, 1, &capture);
     if (!capture) atomic_store(&lookEpoch, 0);
+    atomic_store(&lookPinned, look.hwnd && now - look.sample <= .5 && look.pinned ? 1 : 0);
 }
 
 /* Never call Wine while holding lookLock. The server validates the live
@@ -1184,6 +1190,7 @@ int winios_look_position(unsigned epoch, unsigned pid, unsigned hwnd,
 static void lookReset(int enabled) {
     look = (struct cs2_look){ .ticket = enabled ? ++lookSerial : 0 };
     atomic_store(&lookEpoch, 0);
+    atomic_store(&lookPinned, 0);
     atomic_store(&lookTicket, look.ticket);
     atomic_store(&lookDue, 0);
 }
@@ -1279,6 +1286,9 @@ void winios_look_reader(int motion) {
     pthread_mutex_unlock(&lookLock);
 }
 
+/* mode: 1 manual capture, 0 auto detect, -1 explicit release (sticky),
+ * -2 Esc (clears when cursor shows), -3 mouse disconnect (drops capture and
+ * manual lock without setting sticky release). */
 void winios_look_choice(int mode) {
     pthread_mutex_lock(&lookLock);
     if (look.hwnd && winios_now_mono() - look.sample <= .5) {
@@ -1287,7 +1297,7 @@ void winios_look_choice(int mode) {
         if (mode == -2) {
             // Esc in a visible menu may itself resume play.
             if (!lookReleased && look.hidden) look.suppress = LOOK_ESC;
-        } else {
+        } else if (mode != -3) {
             lookReleased = mode < 0;
             look.suppress = lookReleased ? LOOK_RELEASED : LOOK_AUTO;
         }
@@ -1301,6 +1311,7 @@ unsigned winios_look_poll(int allowed, int automatic, int gc) {
     double now = winios_now_mono();
     if (look.hwnd && now - look.sample > .5) lookReset(1);
     look_expire(&look, now);
+    atomic_store(&lookPinned, look.hwnd && look.pinned ? 1 : 0);
     if (!allowed && atomic_load(&lookEpoch)) look.manual = 0;
     int capture = 0;
     const char *reason = look_reason(&look, now, allowed, automatic, &capture);

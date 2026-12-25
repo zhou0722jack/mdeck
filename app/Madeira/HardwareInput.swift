@@ -1638,6 +1638,7 @@ final class HardwareInput: ObservableObject {
         }
         noteMousePresent()
         if fresh {
+            if pointerLocked { PointerLock.mouseReconnected() }
             log("mouse connected: \(mouse.vendorName ?? "mouse") via=\(why) "
                 + "current=\(GCMouse.current === mouse) right=\(m.rightButton != nil) "
                 + "middle=\(m.middleButton != nil) aux=\(m.auxiliaryButtons?.count ?? 0)")
@@ -1675,12 +1676,13 @@ final class HardwareInput: ObservableObject {
         // UIKit-less state is "no mouse".
         mouseConnected = !remaining.isEmpty || uikitSeen
         if remaining.isEmpty {
-            if lookSession { winios_look_choice(-1) }
+            if lookSession { winios_look_choice(-3) }
             gcDeltaSeen = false
             gcButtonSeen = false
             attachedMice.removeAll()
             motionLock.lock(); gcDeltaLive = false; motionLock.unlock()
             if mousePath == .gcmouse { mousePath = .none; log("mouse path: none") }
+            PointerLock.resetRetries()
             setPointerLocked(false, byUs: false, why: "mouse disconnected")
             setMouseInUse(false)
         }
@@ -1795,6 +1797,7 @@ final class HardwareInput: ObservableObject {
         announcePath(.gcmouse)
         if assistiveTouchHint { assistiveTouchHint = false }
         refreshFocus("first GCMouse delta")
+        if pointerLocked { PointerLock.mouseReconnected() }
     }
 
     /// The single place a screen-down delta becomes Windows motion, shared by
@@ -2365,12 +2368,14 @@ final class HardwareInput: ObservableObject {
             pointerOver = true
             refreshFocus("pointer over the game view")
         }
-        if currentRoute == .absolute { postAbsolute(p, in: view) }
+        if currentRoute == .absolute && !(lookSession && winios_look_pinned() != 0) {
+            postAbsolute(p, in: view)
+        }
     }
 
     /// A pointer drag (a button held) on the game view: hover is silent then.
     func pointerDragged(at p: CGPoint, in view: UIView) {
-        guard Self.enabled, currentRoute == .absolute else { return }
+        guard Self.enabled, currentRoute == .absolute, !(lookSession && winios_look_pinned() != 0) else { return }
         postAbsolute(p, in: view)
     }
 
@@ -2701,6 +2706,12 @@ enum PointerLock {
         lastWanted = nil
         refresh()
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { retryIfDropped("app active") }
+    }
+
+    static func mouseReconnected() {
+        resetRetries()
+        lastWanted = nil
+        refresh()
     }
 
     private static func settle() {
