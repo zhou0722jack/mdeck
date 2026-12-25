@@ -50,6 +50,13 @@
 		59A15BEEEF88FF79F6D3FCFF /* CrashReportsCore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4375465D64D13A4DFE349386 /* CrashReportsCore.swift */; };
 		E42B2B7E11AC6B9B6B4F7FCD /* AutoTuneCore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8312D019063339D7B124DB9E /* AutoTuneCore.swift */; };
 		019023E7D085CAC8BEE64FDB /* LinuxRuntimeStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = FCD24C05452758798949C111 /* LinuxRuntimeStore.swift */; };
+		DFC06BAF25A148C5B0000000 /* LinuxArm64Diagnostic.swift in Sources */ = {isa = PBXBuildFile; fileRef = DFC06BAF25A148C5A0000000 /* LinuxArm64Diagnostic.swift */; };
+		DFC06BAF25A148C5B0000001 /* NativeGuest.c in Sources */ = {isa = PBXBuildFile; fileRef = DFC06BAF25A148C5A0000001 /* NativeGuest.c */; };
+		DFC06BAF25A148C5B0000002 /* GuestMemory.c in Sources */ = {isa = PBXBuildFile; fileRef = DFC06BAF25A148C5A0000002 /* GuestMemory.c */; };
+		DFC06BAF25A148C5B0000003 /* Arm64CPU.c in Sources */ = {isa = PBXBuildFile; fileRef = DFC06BAF25A148C5A0000003 /* Arm64CPU.c */; };
+		DFC06BAF25A148C5B0000004 /* ElfLoader.c in Sources */ = {isa = PBXBuildFile; fileRef = DFC06BAF25A148C5A0000004 /* ElfLoader.c */; };
+		DFC06BAF25A148C5B0000005 /* NGSample.c in Sources */ = {isa = PBXBuildFile; fileRef = DFC06BAF25A148C5A0000005 /* NGSample.c */; };
+		DFC06BAF25A148C5B0000008 /* LinuxSyscall.c in Sources */ = {isa = PBXBuildFile; fileRef = DFC06BAF25A148C5A0000008 /* LinuxSyscall.c */; };
 		5F396AFC9062D8C023AB7FCC /* DesktopKeys.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9B6B45AC20BC2909AA6484AB /* DesktopKeys.swift */; };
 		A4DE554C20728A8558822B7B /* SessionInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = 28CB0760B6C6930035269C24 /* SessionInput.swift */; };
 		C52EDF2BE340F2CAD8A5E81A /* ObeliskLinuxDisplay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 76CFB139DB7CD9D58D387FFB /* ObeliskLinuxDisplay.swift */; };
@@ -416,6 +423,15 @@
 		4375465D64D13A4DFE349386 /* CrashReportsCore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "CrashReportsCore.swift"; sourceTree = "<group>"; };
 		8312D019063339D7B124DB9E /* AutoTuneCore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AutoTuneCore.swift"; sourceTree = "<group>"; };
 		FCD24C05452758798949C111 /* LinuxRuntimeStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "LinuxRuntimeStore.swift"; sourceTree = "<group>"; };
+		DFC06BAF25A148C5A0000000 /* LinuxArm64Diagnostic.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "LinuxArm64Diagnostic.swift"; sourceTree = "<group>"; };
+		DFC06BAF25A148C5A0000001 /* NativeGuest.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "../../integration/LinuxArm64/NativeGuest.c"; sourceTree = "<group>"; };
+		DFC06BAF25A148C5A0000002 /* GuestMemory.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "../../integration/LinuxArm64/GuestMemory.c"; sourceTree = "<group>"; };
+		DFC06BAF25A148C5A0000003 /* Arm64CPU.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "../../integration/LinuxArm64/Arm64CPU.c"; sourceTree = "<group>"; };
+		DFC06BAF25A148C5A0000004 /* ElfLoader.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "../../integration/LinuxArm64/ElfLoader.c"; sourceTree = "<group>"; };
+		DFC06BAF25A148C5A0000005 /* NGSample.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "../../integration/LinuxArm64/NGSample.c"; sourceTree = "<group>"; };
+		DFC06BAF25A148C5A0000008 /* LinuxSyscall.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "../../integration/LinuxArm64/LinuxSyscall.c"; sourceTree = "<group>"; };
+		DFC06BAF25A148C5A0000006 /* NativeGuest.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "../../integration/LinuxArm64/NativeGuest.h"; sourceTree = "<group>"; };
+		DFC06BAF25A148C5A0000007 /* NGInternal.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "../../integration/LinuxArm64/NGInternal.h"; sourceTree = "<group>"; };
 		9B6B45AC20BC2909AA6484AB /* DesktopKeys.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesktopKeys.swift"; sourceTree = "<group>"; };
 		28CB0760B6C6930035269C24 /* SessionInput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SessionInput.swift"; sourceTree = "<group>"; };
 		76CFB139DB7CD9D58D387FFB /* ObeliskLinuxDisplay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ObeliskLinuxDisplay.swift"; sourceTree = "<group>"; };
@@ -775,6 +791,22 @@
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
+		DFC06BAF25A148C5D0000000 /* LinuxArm64 */ = {
+			isa = PBXGroup;
+			children = (
+				DFC06BAF25A148C5A0000000 /* LinuxArm64Diagnostic.swift */,
+				DFC06BAF25A148C5A0000001 /* NativeGuest.c */,
+				DFC06BAF25A148C5A0000002 /* GuestMemory.c */,
+				DFC06BAF25A148C5A0000003 /* Arm64CPU.c */,
+				DFC06BAF25A148C5A0000004 /* ElfLoader.c */,
+				DFC06BAF25A148C5A0000005 /* NGSample.c */,
+				DFC06BAF25A148C5A0000008 /* LinuxSyscall.c */,
+				DFC06BAF25A148C5A0000006 /* NativeGuest.h */,
+				DFC06BAF25A148C5A0000007 /* NGInternal.h */,
+			);
+			name = LinuxArm64;
+			sourceTree = "<group>";
+		};
 		A4000001 = {
 			isa = PBXGroup;
 			children = (
@@ -986,6 +1018,7 @@
 				4375465D64D13A4DFE349386 /* CrashReportsCore.swift */,
 				8312D019063339D7B124DB9E /* AutoTuneCore.swift */,
 				FCD24C05452758798949C111 /* LinuxRuntimeStore.swift */,
+				DFC06BAF25A148C5D0000000 /* LinuxArm64 */,
 				9B6B45AC20BC2909AA6484AB /* DesktopKeys.swift */,
 				28CB0760B6C6930035269C24 /* SessionInput.swift */,
 				76CFB139DB7CD9D58D387FFB /* ObeliskLinuxDisplay.swift */,
@@ -1562,6 +1595,13 @@
 				59A15BEEEF88FF79F6D3FCFF /* CrashReportsCore.swift in Sources */,
 				E42B2B7E11AC6B9B6B4F7FCD /* AutoTuneCore.swift in Sources */,
 				019023E7D085CAC8BEE64FDB /* LinuxRuntimeStore.swift in Sources */,
+				DFC06BAF25A148C5B0000000 /* LinuxArm64Diagnostic.swift in Sources */,
+				DFC06BAF25A148C5B0000001 /* NativeGuest.c in Sources */,
+				DFC06BAF25A148C5B0000002 /* GuestMemory.c in Sources */,
+				DFC06BAF25A148C5B0000003 /* Arm64CPU.c in Sources */,
+				DFC06BAF25A148C5B0000004 /* ElfLoader.c in Sources */,
+				DFC06BAF25A148C5B0000005 /* NGSample.c in Sources */,
+				DFC06BAF25A148C5B0000008 /* LinuxSyscall.c in Sources */,
 				5F396AFC9062D8C023AB7FCC /* DesktopKeys.swift in Sources */,
 				A4DE554C20728A8558822B7B /* SessionInput.swift in Sources */,
 				C52EDF2BE340F2CAD8A5E81A /* ObeliskLinuxDisplay.swift in Sources */,
@@ -1774,6 +1814,16 @@
 		A8000004 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				EXCLUDED_SOURCE_FILE_NAMES = (
+					"$(inherited)",
+					LinuxArm64Diagnostic.swift,
+					NativeGuest.c,
+					GuestMemory.c,
+					Arm64CPU.c,
+					ElfLoader.c,
+					NGSample.c,
+					LinuxSyscall.c,
+				);
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				"OTHER_LDFLAGS[sdk=iphoneos*]" = ("$(inherited)", "$(MADEIRA_VULKAN_LDFLAGS)", "-Wl,-export_dynamic");
 				CODE_SIGN_ENTITLEMENTS = Madeira/Madeira.entitlements;

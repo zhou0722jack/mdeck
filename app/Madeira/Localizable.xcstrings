@@ -89123,6 +89123,28 @@
         }
       }
     },
+    "Run ARM64 sample": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "运行 ARM64 样本"
+          }
+        }
+      }
+    },
+    "Runs 20 offline launches and 6 Linux ARM64 checks. No JIT or downloads required.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "离线执行 20 次启动和 6 项 Linux ARM64 检查。无需 JIT 或下载。"
+          }
+        }
+      }
+    },
     "Import an NVIDIA installer from Files": {
       "extractionState": "manual",
       "localizations": {

@@ -1,6 +1,8 @@
 # mdeck 在 iPad 上运行 ARM64 Linux 的技术方案
 
-2026-12-25 · 设计提案 · 基于 mdeck `1318958e` 工作区 · 尚未在 iPad 上验证
+2026-12-25 · P1 诊断原型 · 开发分支 `codex/linux-arm64` 基于 `main` 的 `63b07bee` · 尚未在 iPad 上验证
+
+**当前进度**　已在 Windows x86_64 上完成静态 AArch64 ELF 解释执行、客户页权限和 Swift 调用测试。Debug 构建已配置内置样本入口。尚缺标准 ARM64 Linux 对照、iPad 真机与性能基线。复测步骤见[原型说明](../integration/LinuxArm64/README.md)。
 
 ## 1. 建议先做什么
 
@@ -69,12 +71,12 @@ mdeck 实验诊断入口（默认关闭）
 
 ### P1 · 在 iPad 上完成最小执行闭环
 
-建议新增下列路径。它们是后续开发清单，当前提案未实现这些文件。
+当前原型文件如下。测试器与现有引擎独立，使用解释执行，无需申请 JIT 内存。
 
-| 拟新增位置 | 内容 |
+| 位置 | 内容 |
 |---|---|
 | `integration/LinuxArm64/` | 可独立编译的 ELF 解析器、客户内存、执行器、系统调用适配与停止接口 |
-| `tests/linux-arm64/` | 汇编样本、链接脚本、Linux 对照结果、边界条件测试 |
+| `tests/linux-arm64/` | 汇编样本、链接脚本、边界条件测试。标准 Linux 对照结果待补 |
 | `tests/host/check-linux-arm64.py` | 校验样本架构、段布局、预期输出及诊断报告 |
 | `app/Madeira/LinuxArm64Diagnostic.swift` | 仅开发构建可见的诊断入口，后台运行、取消、导出脱敏结果 |
 

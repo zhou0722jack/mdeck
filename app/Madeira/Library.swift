@@ -4454,6 +4454,9 @@ struct LibraryView: View {
                 Section {
                     LogAnalyzerLink()
                     AddressSpaceScanLink()
+#if DEBUG
+                    LinuxArm64DiagnosticLink()
+#endif
                     LocalDiagnosticsButton()
                     // ClaudeHelp.swift: the fixes guide, logs and madeira.cfg to a chat.
                     ClaudeHelpButton(entry: nil)
@@ -5547,6 +5550,9 @@ private extension LibraryView {
                 Section("Diagnostics") {
                     LogAnalyzerLink()
                     AddressSpaceScanLink()
+#if DEBUG
+                    LinuxArm64DiagnosticLink()
+#endif
                     LocalDiagnosticsButton()
                     PrivateLogShare()
                         .foregroundStyle(palette.text)
