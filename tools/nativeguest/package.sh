@@ -37,7 +37,7 @@ PY
 plutil -lint "$app/Info.plist"
 codesign --force --sign - --timestamp=none "$app"
 codesign --verify --strict --verbose "$app"
-xcrun lipo -verify_arch arm64 "$app/NativeGuest"
+xcrun lipo "$app/NativeGuest" -verify_arch arm64
 xcrun otool -L "$app/NativeGuest"
 (cd "$work" && zip -qr NativeGuest-Debug.ipa Payload)
 cp "$work/NativeGuest-Debug.ipa" "$out"
