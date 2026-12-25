@@ -80,9 +80,14 @@ check("on: only without upload-guard and query results, and only when the ring t
                + re.escape("                ID3D12Fence_Signal(job.fence, job.value);\n"
                            "                InterlockedIncrement(&g_fe_early);\n"), block[old_cond.end():]) is not None)
 rel = function("static ULONG STDMETHODCALLTYPE device_Release(ID3D12Device *This) {")
-check("teardown stops the retire thread after the fence thread",
-      rel.index("if (d->fence_thread) {") < rel.index("if (d->retire_thread) {") and
-      "InterlockedExchange(&d->retire_quit, 1);" in rel)
+check("release wakes the fence worker, which hands off destruction only after draining its queue",
+      "retire_quit" not in rel and
+      rel.index("if (d->fence_thread) {") < rel.index("EnterCriticalSection(&d->fence_lock);") <
+      rel.index("d->fence_quit = 1;") < rel.index("SetEvent(d->fence_wake);") <
+      rel.index("LeaveCriticalSection(&d->fence_lock);") and
+      fw.index("have = mad_fence_pop(d, &job);") < fw.index("if (!have && d->fence_quit)") <
+      fw.index("if (d->retire_thread) {") < fw.index("d->retire_quit = 1;") <
+      fw.index("SetEvent(d->retire_wake);") < fw.index("LeaveCriticalSection(&d->fence_lock);"))
 check("the [perf] line counts early and old-order fences", '"[perf] fence-early: %ld fences advanced when the GPU reached them' in src)
 
 cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
@@ -140,7 +145,6 @@ static DWORD WaitForSingleObject( HANDLE h, DWORD ms )
 }
 static void join_thread( HANDLE h ) { pthread_join( ((struct th *)h)->t, NULL ); }
 static LONG InterlockedIncrement( volatile LONG *p ) { return __atomic_add_fetch( p, 1, __ATOMIC_SEQ_CST ); }
-static LONG InterlockedExchange( volatile LONG *p, LONG v ) { return __atomic_exchange_n( p, v, __ATOMIC_SEQ_CST ); }
 static LONG64 InterlockedExchangeAdd64( volatile LONG64 *p, LONG64 v ) { return __atomic_fetch_add( p, v, __ATOMIC_SEQ_CST ); }
 #define FALSE 0
 static volatile LONG64 g_perf_sig_lat_ticks;
@@ -156,7 +160,9 @@ struct mad_device {
     struct mad_vis_batch **vis_pending; unsigned nvis_pending;
     obj_handle_t retire_q[256]; unsigned retire_head, nretire;
     HANDLE retire_wake, retire_thread;
+    DWORD retire_tid;
     volatile LONG retire_quit;
+    int destroyed, pending_at_destroy;
 };
 typedef struct { UINT64 serial; void *fence; UINT64 value; obj_handle_t cbs[16]; unsigned ncbs; } fjob;
 
@@ -177,6 +183,7 @@ static void note( char kind, UINT64 v )
     pthread_mutex_unlock( &rec_m );
 }
 static int retire_ms = 20;
+static void mad_device_destroy( struct mad_device *d ) { d->destroyed++; d->pending_at_destroy = d->nretire; }
 static void mad_cb_retire( struct mad_device *d, obj_handle_t cb ) { usleep( retire_ms * 1000 ); note( 'r', cb ); }
 static void mad_ug_verify( struct mad_device *d, UINT64 serial ) { note( 'u', serial ); }
 #define ID3D12Fence_Signal( f, v ) note( 's', (v) )
@@ -199,9 +206,12 @@ static struct mad_device *new_dev( void )
 static void stop( struct mad_device *d )
 {
     if (!d->retire_thread) return;
-    InterlockedExchange( &d->retire_quit, 1 );
+    EnterCriticalSection( &d->fence_lock );
+    d->retire_quit = 1;
     SetEvent( d->retire_wake );
+    LeaveCriticalSection( &d->fence_lock );
     join_thread( d->retire_thread );
+    if (d->destroyed != 1 || d->pending_at_destroy) fail( "device must be destroyed exactly once after the ring drains" );
 }
 static fjob job_of( UINT64 value, obj_handle_t first, unsigned n )
 {
@@ -272,10 +282,6 @@ int main( void )
     /* a ring with no room for the whole job: the old order, nothing lost */
     nrec = 0; retire_ms = 0;
     d = new_dev();
-    process_job( d, job_of( 10, 500, 1 ) );   /* creates the thread */
-    stop( d );
-    nrec = 0;
-    d->retire_quit = 0; d->retire_thread = NULL;
     d->nretire = 250; d->retire_head = 0;   /* 250 of 256 taken: a 16-buffer job does not fit */
     for (i = 0; i < 250; i++) d->retire_q[i] = 1000 + i;
     retire_ms = 1;

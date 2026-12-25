@@ -16,7 +16,7 @@ import UIKit
 /// request, the background library writer, the glow renderer) follows the same setting. The list layouts are the original page either way.
 enum LibraryGridArm {
     static let key = "madeiraLibraryNewGrid"
-    static var enabled: Bool { UserDefaults.standard.object(forKey: key) as? Bool ?? false }
+    static var enabled: Bool { ConfigPreferences.standard.object(forKey: key) as? Bool ?? false }
     static let releaseMemory = Notification.Name("madeiraLibraryGridReleaseMemory")
     static func zoomable(setting: Bool, layout: String) -> Bool {
         setting && (layout == "cards" || layout == "compact")
@@ -95,7 +95,7 @@ enum LibraryGridStore: String, CaseIterable {
     /// What each shown section's height follows: its games (the search's and the installed or downloading ones), the sign-in,
     /// the loaded library, its collapsed and Not installed switches and the layout. A change is a new element, measured again.
     @MainActor static func signatures(search: String, layout: String) -> [LibraryGridStore: String] {
-        let defaults = UserDefaults.standard
+        let defaults = ConfigPreferences.standard
         func signature(signedIn: Bool, refreshing: Bool, loaded: Bool, mine: Int, all: Int, hide: String, shown: String) -> String {
             "\(signedIn) \(refreshing) \(loaded) \(mine) \(all - mine) \(search.isEmpty) \(layout) "
                 + "\(defaults.bool(forKey: hide)) \(defaults.object(forKey: shown) as? Bool ?? true)"
@@ -161,15 +161,15 @@ enum LibraryGridStore: String, CaseIterable {
 
     static var shown: Bool {
         let library = SteamOwnedLibrary.enabled, account = SteamOwnedLibrary.shared
-        let owned = library ? account.owned : []
+        let owned = library ? account.listed : []
         let total = items(installed: SteamGamesModel.shared.games, owned: owned, search: "").count
-        return SteamGamesRules.showsSection(dock: MadeiraDock.enabled, library: library,
+        return SteamGamesRules.showsSection(dock: true, library: library,
                                             signedIn: library && account.signedIn, count: total)
     }
 
     static var hasInstalled: Bool {
         let library = SteamOwnedLibrary.enabled, account = SteamOwnedLibrary.shared
-        let owned = library ? account.owned : []
+        let owned = library ? account.listed : []
         let all = items(installed: SteamGamesModel.shared.games, owned: owned, search: "")
         let groups = SteamGamesRules.groups(all, downloading: Set(account.downloads.keys))
         return !groups.installed.isEmpty || !groups.downloading.isEmpty
@@ -223,11 +223,11 @@ struct LibraryGridPageModel: Equatable {
         } else {
             // A store tab shows only its own section, as on the original page.
             let tab = inputs.tab
-            let steamFirst = MadeiraDock.enabled && LibraryGridSteamItems.hasInstalled
+            let steamFirst = LibraryGridSteamItems.hasInstalled
             if steamFirst && tab.shows(.steam) { page.steamSection(inputs, part: .installed) }
             if LibraryGridSteamItems.shown {
                 if tab.shows(.other) { page.othersSection(inputs) }
-                if MadeiraDock.enabled && tab.shows(.steam) { page.steamSection(inputs, part: steamFirst ? .notInstalled : .all) }
+                if tab.shows(.steam) { page.steamSection(inputs, part: steamFirst ? .notInstalled : .all) }
             } else if !tab.shows(.other) {
                 // Another store's tab: no games you added.
             } else if LibraryModel.shared.entries.filter({ $0.desktop != true && $0.listedInLibrary && $0.steamAppID == nil && $0.epicAppName == nil
@@ -276,7 +276,7 @@ struct LibraryGridPageModel: Equatable {
         guard LibraryGridSteamItems.shown else { return }
         let account = SteamOwnedLibrary.shared, model = SteamGamesModel.shared
         let libraryEnabled = SteamOwnedLibrary.enabled
-        let owned = libraryEnabled ? account.owned : []
+        let owned = libraryEnabled ? account.listed : []
         let signedIn = libraryEnabled && account.signedIn
         let items = LibraryGridSteamItems.items(installed: model.games, owned: owned, search: inputs.search)
         let groups = SteamGamesRules.groups(items, downloading: Set(account.downloads.keys))
@@ -291,6 +291,9 @@ struct LibraryGridPageModel: Equatable {
             add(.fixed(.header(id: "steam", title: L("Steam"), count: installed.count,
                                collapse: collapsible ? "installed" : nil, collapsed: inputs.hideInstalled)))
             if SteamGamesRules.showsSignIn(library: libraryEnabled, signedIn: account.signedIn) { add(.fixed(.signIn)) }
+            if signedIn && !account.refreshing && !installed.isEmpty && owned.isEmpty {
+                add(.fixed(.note(id: "steam", text: L("Pull down to load your Steam library."))))
+            }
             if SteamOwnedLibrary.cloudEnabled, !account.cloudUndecided.isEmpty {
                 let names = account.cloudUndecided.compactMap { id in model.games.first { $0.id == id }?.name }
                 add(.fixed(.cloudNotice(LF("Steam Cloud: %@ %@ saves that differ from this device's. Open the game's details to choose which to keep.", String(describing: (names.joined(separator: ", "))), String(describing: (names.count == 1 ? "has" : "have"))))))
@@ -342,7 +345,7 @@ struct LibraryGridPageModel: Equatable {
         if LibraryGridSteamItems.shown {
             let enabled = SteamOwnedLibrary.enabled
             let downloading = Set(account.downloads.keys)
-            for item in LibraryGridSteamItems.items(installed: SteamGamesModel.shared.games, owned: enabled ? account.owned : [], search: query) {
+            for item in LibraryGridSteamItems.items(installed: SteamGamesModel.shared.games, owned: enabled ? account.listed : [], search: query) {
                 let installed = item.installed != nil || downloading.contains(item.id)
                 guard installed || (enabled && account.signedIn) else { continue }
                 let recorded = steamEntries[item.id]
@@ -464,7 +467,7 @@ struct LibraryGridInputsKey: Hashable {
         stores = i.stores
         tabs = i.tabs; tab = i.tab
         otherIDs = i.others.map(\.id)
-        switches = [SteamGamesSection.collapsible, MadeiraDock.enabled, LibraryGridSteamItems.shown, SteamOwnedLibrary.enabled]
+        switches = [SteamGamesSection.collapsible, LibraryGridSteamItems.shown, SteamOwnedLibrary.enabled]
         metadataMovesCards = i.sort == "size" || i.sort == "added"
     }
 }
@@ -504,27 +507,27 @@ struct LibraryGridPage: View {
     @ObservedObject private var itch = ItchLibrary.shared
     @ObservedObject private var epic = EpicLibrary.shared
     @ObservedObject private var ea = EALibrary.shared
-    @AppStorage("madeiraLibraryHideGOG") private var hideGOG = false
-    @AppStorage("madeiraGOGShowUninstalled") private var showGOG = true
-    @AppStorage("madeiraLibraryHideItch") private var hideItch = false
-    @AppStorage("madeiraItchShowUninstalled") private var showItch = true
-    @AppStorage("madeiraLibraryHideEpic") private var hideEpic = false
-    @AppStorage("madeiraEpicShowUninstalled") private var showEpic = true
-    @AppStorage("madeiraLibraryHideEA") private var hideEA = false
-    @AppStorage("madeiraEAShowUninstalled") private var showEA = true
+    @ConfigStorage("madeiraLibraryHideGOG") private var hideGOG = false
+    @ConfigStorage("madeiraGOGShowUninstalled") private var showGOG = true
+    @ConfigStorage("madeiraLibraryHideItch") private var hideItch = false
+    @ConfigStorage("madeiraItchShowUninstalled") private var showItch = true
+    @ConfigStorage("madeiraLibraryHideEpic") private var hideEpic = false
+    @ConfigStorage("madeiraEpicShowUninstalled") private var showEpic = true
+    @ConfigStorage("madeiraLibraryHideEA") private var hideEA = false
+    @ConfigStorage("madeiraEAShowUninstalled") private var showEA = true
     @Environment(\.scenePhase) private var scenePhase
-    @AppStorage("madeiraLibraryHideInstalled") private var hideInstalled = false
-    @AppStorage("madeiraSteamShowUninstalled") private var showUninstalled = true
-    @AppStorage("madeiraLibraryCollapsedGroups") private var collapsedGroups = ""
-    @AppStorage(LibraryGridSize.key) private var position: Double = -1
-    @AppStorage(LibraryStoreTab.key) private var storeTab = LibraryStoreTab.all.rawValue
+    @ConfigStorage("madeiraLibraryHideInstalled") private var hideInstalled = false
+    @ConfigStorage("madeiraSteamShowUninstalled") private var showUninstalled = true
+    @ConfigStorage("madeiraLibraryCollapsedGroups") private var collapsedGroups = ""
+    @ConfigStorage(LibraryGridSize.key) private var position: Double = -1
+    @ConfigStorage(LibraryStoreTab.key) private var storeTab = LibraryStoreTab.all.rawValue
     @State private var steamSheet: SteamSheetID?
     @State private var showSignIn = false
 
     private struct SteamSheetID: Identifiable { let id: Int }
 
     private var storeTabs: [LibraryStoreTab] {
-        group == "platform" ? LibraryStoreTab.available(steam: MadeiraDock.enabled && (LibraryGridSteamItems.shown || LibraryGridSteamItems.hasInstalled)) : []
+        group == "platform" ? LibraryStoreTab.available(steam: LibraryGridSteamItems.shown || LibraryGridSteamItems.hasInstalled) : []
     }
 
     var body: some View {
@@ -623,8 +626,8 @@ private struct LibraryGridHeader: View {
     let collapse: String?
     @Binding var hideOthers: Bool
     @ObservedObject private var steam = SteamOwnedLibrary.shared
-    @AppStorage("madeiraLibraryHideInstalled") private var hideInstalled = false
-    @AppStorage("madeiraLibraryCollapsedGroups") private var collapsedGroups = ""
+    @ConfigStorage("madeiraLibraryHideInstalled") private var hideInstalled = false
+    @ConfigStorage("madeiraLibraryCollapsedGroups") private var collapsedGroups = ""
 
     var body: some View {
         LibrarySectionHeader(title: title, count: count, collapsed: binding) {
@@ -647,7 +650,7 @@ private struct LibraryGridHeader: View {
 
 private struct LibraryGridNotInstalledToggle: View {
     let count: Int
-    @AppStorage("madeiraSteamShowUninstalled") private var showUninstalled = true
+    @ConfigStorage("madeiraSteamShowUninstalled") private var showUninstalled = true
     var body: some View {
         Button {
             withAnimation(UIAccessibility.isReduceMotionEnabled ? nil : .easeInOut(duration: 0.2)) { showUninstalled.toggle() }

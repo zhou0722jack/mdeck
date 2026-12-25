@@ -55,11 +55,15 @@ with tempfile.TemporaryDirectory(prefix='madeira-ci-llvm-') as tmp:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b'archive\n')
     fex_helper = root / 'tools/build/build-fex-ios.sh'
+    patcher = fixture / 'build/fex-patches/apply.sh'
+    patcher.parent.mkdir(parents=True)
+    patcher.write_text('echo patches >> "$TRACE"\n')
     result = subprocess.run(['bash', str(fex_helper)], env=env, capture_output=True)
     assert result.returncode == 0 and not trace.exists()
     (fex / libraries[-1]).unlink()
     assert subprocess.run(['bash', str(fex_helper)], env=env, capture_output=True).returncode != 0
-    assert trace.exists(), 'a missing FEX archive must request a real build'
+    assert trace.read_text().splitlines() == ['patches', 'unexpected-build'], (
+        'a missing FEX archive must apply the patches before requesting a real build')
     trace.unlink()
 
     output = fixture / 'app/Madeira/libdxmt_combined.a'
@@ -81,8 +85,16 @@ with tempfile.TemporaryDirectory(prefix='madeira-ci-llvm-') as tmp:
     (gnutls / 'obj').mkdir(parents=True)
     script = gnutls / 'build.sh'
     script.write_text((root / 'build/gnutls-ios/build.sh').read_text())
-    for stage in ['gmp', 'nettle', 'gnutls']:
-        (gnutls / 'obj' / (stage + '.done')).touch()
+    # Only GMP uses an empty marker. Nettle and GnuTLS validate the sources
+    # on every run, including a cache hit.
+    sources = root / 'build/gnutls-ios/src'
+    (gnutls / 'src').symlink_to(sources, target_is_directory=True)
+    hashes = {name.split('-')[0]: digest for digest, name in
+              (line.split() for line in (sources / 'SHA256SUMS').read_text().splitlines())}
+    (gnutls / 'obj/gmp.done').touch()
+    (gnutls / 'obj/nettle.done').write_text(hashes['nettle'] + '\n')
+    stamp = gnutls / 'obj/gnutls.done'
+    stamp.write_text(f"{hashes['gnutls']}:{hashes['nettle']}\n")
     prefix = fixture / 'toolchains/gnutls-ios/lib'
     prefix.mkdir(parents=True)
     for lib in ['gmp', 'nettle', 'hogweed', 'gnutls']:
@@ -97,6 +109,11 @@ with tempfile.TemporaryDirectory(prefix='madeira-ci-llvm-') as tmp:
         path.chmod(0o755)
     assert subprocess.run(['bash', str(script)], env=env, capture_output=True).returncode == 0
     assert not trace.exists(), 'restored GnuTLS stage markers must prevent a rebuild'
+    stamp.write_text(f"{hashes['gnutls']}:stale-nettle\n")
+    assert subprocess.run(['bash', str(script)], env=env, capture_output=True).returncode != 0
+    assert trace.exists(), 'GnuTLS must rebuild when the linked Nettle source changes'
+    trace.unlink()
+    stamp.write_text(f"{hashes['gnutls']}:{hashes['nettle']}\n")
     (gnutls / 'obj/gmp.done').unlink()
     assert subprocess.run(['bash', str(script)], env=env, capture_output=True).returncode != 0
     assert trace.exists(), 'missing stage markers must request a real build'

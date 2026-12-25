@@ -2,6 +2,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 export ROOT
+export HOMEBREW_NO_INSTALL_CLEANUP=1
 case "${1:-}" in
   dock) deps=() ;;
   windows) deps=(cmake ninja meson pkg-config bison flex) ;;
@@ -21,6 +22,7 @@ case "${1:-}" in
 esac
 case "${1:-}" in
   windows)
+    . "$ROOT/tools/build/rpmalloc-mirror.sh"
     git -C "$ROOT" submodule update --init --recursive wine dxmt FEX
     xcodebuild -downloadComponent MetalToolchain
     "$ROOT/tools/build/build-shader-headers.sh"

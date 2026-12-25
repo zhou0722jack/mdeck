@@ -59,7 +59,8 @@ signin_files = {'SteamSignIn.swift', 'SteamSignInView.swift', 'SteamAuthAPI.swif
                 'SteamDevice.swift', 'SteamLog.swift'}
 # The owned library and downloads (docs/STEAM_LIBRARY.md). SteamError and SteamProtoMessages are shared.
 library_files = {'CMServerList.swift', 'LicenseListBox.swift', 'SteamCMSession.swift', 'SteamConnection.swift', 'SteamMessageCodec.swift',
-                 'SteamProtocol.swift', 'SteamSession.swift', 'ContentDecryptor.swift', 'DepotDownloader.swift',
+                 'SteamProtocol.swift', 'SteamSession.swift', 'ContentDecryptor.swift', 'DepotDownloader.swift', 'DualNetworkDownload.swift',
+                 'SteamCDNLog.swift', 'SteamDownloadRegion.swift', 'SteamRegionalCDN.swift', 'SteamPipeServer.swift',
                  'DepotManifest.swift', 'SteamLANPeer.swift', 'SteamAppInfo.swift', 'SteamLibraryFetcher.swift', 'AppManifestWriter.swift'}
 shared_files = {'SteamError.swift', 'SteamProtoMessages.swift'}
 require(signin_files <= {f.name for f in files} <= signin_files | library_files,
@@ -105,6 +106,14 @@ import FoundationNetworking
 #endif
 enum MadeiraConfig { static func get(_ key: String) -> String? { nil } }
 enum SteamLog { static func trace(_ m: @autoclosure () -> String) {}; static func event(_ m: String) {} }
+// Tests the single-account path without linking the iOS Keychain.
+enum SteamAccounts {
+    static let enabled = false
+    static func saved() -> [SteamTokenStore.StoredTokens] { [] }
+    static func switchTo(_ name: String) -> Bool { false }
+    static func remove(_ name: String) {}
+    static func parkActive(incoming name: String) -> Bool { true }
+}
 final class SteamTokenStore {
     struct StoredTokens { var accountName: String; var refreshToken: String; var accessToken: String; var steamID: UInt64; var savedAt: Date }
     static var saved: StoredTokens?
@@ -240,6 +249,7 @@ func expectError(_ expected: SteamError, _ label: String, _ run: () async throws
         require(SteamAuthAPI.error(for: 84) == .rateLimited && SteamAuthAPI.error(for: 87) == .rateLimited, "rate limits")
         require(SteamAuthAPI.error(for: 17) == .accountDisabled, "banned")
         require(SteamAuthAPI.error(for: 9) == .authSessionExpired && SteamAuthAPI.error(for: 27) == .authSessionExpired, "expired session")
+        require([UInt32(15), 26, 94].allSatisfy { SteamAuthAPI.error(for: $0) == .authSessionExpired }, "denied, revoked or invalid refresh tokens cannot be retried as a transport error")
         if case .authenticationFailed(let text) = SteamAuthAPI.error(for: 65) { require(text.contains("Steam Guard"), "wrong code") } else { require(false, "wrong code") }
         if case .authenticationFailed(let text) = SteamAuthAPI.error(for: 2) { require(text.contains("(code 2)"), "other codes are named") } else { require(false, "other codes are named") }
 
@@ -297,7 +307,7 @@ with tempfile.TemporaryDirectory() as tmp:
     (tmp / 'api.swift').write_text(api_source)
     (tmp / 'checks.swift').write_text(checks)
     sources = [tmp / 'stubs.swift', tmp / 'api.swift', tmp / 'checks.swift',
-               steam / 'Proto/SteamProtoMessages.swift', steam / 'Core/SteamError.swift']
+               steam / 'Proto/SteamProtoMessages.swift', steam / 'Core/SteamError.swift', app / 'Localization.swift']
     exe = tmp / 'swift-checks'
     build = subprocess.run([SWIFTC, '-parse-as-library', '-swift-version', '5', '-sanitize=address', '-o', str(exe)] + [str(s) for s in sources])
     require(build.returncode == 0, 'production sign-in Swift compiles on the host')

@@ -65,6 +65,8 @@ struct EAInstalledGame: Codable, Sendable {
     private var queue: [String] = []
     private var active: (id: String, task: Task<Void, Never>)?
     private var inSession = false
+    private(set) var removing = false
+    var storageBusy: Bool { removing || active != nil || !queue.isEmpty }
     private var resumeAfterSession = Set<String>()
     private var resumeAfterBackground = Set<String>()
     private var started = false
@@ -90,7 +92,7 @@ struct EAInstalledGame: Codable, Sendable {
     }
     private static var cacheURL: URL { support.appendingPathComponent("ea-library.json") }
     private static var installedURL: URL { support.appendingPathComponent("ea-installed.json") }
-    /// The installed build's file list, so an update keeps unchanged files without reading them.
+    /// The installed build's file list identifies obsolete files on update.
     private static func filesURL(_ id: String) -> URL {
         support.appendingPathComponent("ea-manifests", isDirectory: true).appendingPathComponent(safeName(id) + ".json")
     }
@@ -126,7 +128,8 @@ struct EAInstalledGame: Codable, Sendable {
         NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.endGrace(); self?.resumeFromBackground() }
         }
-        if signedIn, owned.isEmpty { Task { await refreshLibrary(interactive: false) } }
+        // Local test build: also refreshes a cache from before the Steam flag (EAOwnedGame.steam).
+        if signedIn, owned.isEmpty || (MadeiraConfig.flag("MADEIRA_EA_STEAM_LINKED", fallback: true) && !owned.contains(where: { $0.steam == true })) { Task { await refreshLibrary(interactive: false) } }
     }
 
     private func loadCache(account: String) {
@@ -149,8 +152,21 @@ struct EAInstalledGame: Codable, Sendable {
     }
 
     private func writeInstalled() {
-        try? FileManager.default.createDirectory(at: Self.support, withIntermediateDirectories: true)
-        try? JSONEncoder().encode(installed.values.sorted { $0.offerID < $1.offerID }).write(to: Self.installedURL, options: .atomic)
+        do { try persistInstalled() }
+        catch { self.error = error.localizedDescription }
+    }
+
+    func installMoved(_ id: String, to folder: String) throws {
+        guard let previous = installed[id] else { throw ExternalStorageError.invalidRecord }
+        installed[id]?.folder = folder
+        do { try persistInstalled() }
+        catch { installed[id] = previous; throw error }
+        if let record = installed[id] { Self.writeRegistry(record) }
+    }
+
+    private func persistInstalled() throws {
+        try FileManager.default.createDirectory(at: Self.support, withIntermediateDirectories: true)
+        try JSONEncoder().encode(installed.values.sorted { $0.offerID < $1.offerID }).write(to: Self.installedURL, options: .atomic)
     }
 
     // MARK: Account
@@ -271,6 +287,10 @@ struct EAInstalledGame: Codable, Sendable {
     func repair(_ id: String) { enqueue(id, kind: .repair) }
 
     private func enqueue(_ id: String, kind: Download.Kind) {
+        guard !removing, GameMover.shared.moving == nil else {
+            error = L("Wait for downloads and cloud operations to finish.")
+            return
+        }
         guard signedIn || installed[id] != nil else { error = L("Sign in to EA to download games."); return }
         guard signedIn else { error = EAAPIError.signedOut.localizedDescription; return }
         if let current = downloads[id], current.state == .active || current.state == .queued { return }
@@ -311,22 +331,45 @@ struct EAInstalledGame: Codable, Sendable {
 
     /// Deletes the game's files and records; its library entry goes with them.
     func uninstall(_ id: String) {
-        pause(id)
-        downloads[id] = nil
-        guard let record = installed[id] else { return }
-        if record.folder.hasPrefix(Self.installRoot + "/") {
-            try? FileManager.default.removeItem(at: Self.drive.appendingPathComponent(record.folder, isDirectory: true))
+        _ = beginUninstall(id)
+    }
+
+    func beginUninstall(_ id: String) -> Task<Bool, Never>? {
+        guard let record = installed[id] else { return nil }
+        guard !inSession, !storageBusy, GameMover.shared.moving == nil else {
+            error = L("Wait for downloads and cloud operations to finish.")
+            return nil
         }
-        try? FileManager.default.removeItem(at: Self.filesURL(id))
-        try? FileManager.default.removeItem(at: Self.journalURL(id))
-        installed[id] = nil
-        writeInstalled()
-        LibraryModel.shared.removeEA(offerID: id)
-        EALog.event("[ea-library] uninstalled id=\(id)")
+        removing = true
+        return Task {
+            defer { removing = false; pump() }
+            do {
+                guard record.folder.hasPrefix(Self.installRoot + "/") || record.folder.hasPrefix("Games/") ||
+                        record.folder.hasPrefix("External/") else { throw ExternalStorageError.unsafePath }
+                let folder = try StoreFiles.url(record.folder)
+                var owner = LibraryModel.shared.entries.first { $0.eaOfferID == id }
+                    ?? LibraryEntry(title: record.title, relativePath: record.programPath, bits: 0)
+                owner.eaOfferID = id
+                try StoreFiles.requireExclusive(record.folder, owner: owner)
+                try await StoreFiles.remove([folder, Self.filesURL(id), Self.journalURL(id)])
+                pause(id)
+                downloads[id] = nil
+                installed[id] = nil
+                do { try persistInstalled() }
+                catch { installed[id] = record; throw error }
+                LibraryModel.shared.removeEA(offerID: id)
+                EALog.event("[ea-download] uninstalled id=\(id)")
+                return true
+            } catch {
+                self.error = error.localizedDescription
+                LogStore.shared.log("[ea-download] uninstall failed: \(error.localizedDescription)", level: .error)
+                return false
+            }
+        }
     }
 
     private func pump() {
-        guard active == nil, !inSession, !queue.isEmpty else { return }
+        guard !removing, active == nil, !inSession, !queue.isEmpty else { return }
         let id = queue.removeFirst()
         downloads[id]?.state = .active
         let task = Task { @MainActor [weak self] in
@@ -359,14 +402,14 @@ struct EAInstalledGame: Codable, Sendable {
             let previous = previousData.flatMap { try? JSONDecoder().decode([EAZipEntry].self, from: $0) }
             EALog.event("[ea-download] start id=\(id) kind=\(kind.rawValue) build=\(build.buildID) files=\(archive.files.count) bytes=\(archive.compressedBytes)")
             let result = try await downloader.install(
-                archive: archive, folder: Self.drive.appendingPathComponent(folder, isDirectory: true),
+                archive: archive, folder: try StoreFiles.url(folder),
                 previous: kind == .repair ? nil : previous, verifyAll: kind == .repair, journal: Self.journalURL(id)) { progress in
                     Task { @MainActor in EALibrary.shared.downloads[id]?.progress = progress }
                 }
             try? FileManager.default.createDirectory(at: Self.filesURL(id).deletingLastPathComponent(), withIntermediateDirectories: true)
             try? JSONEncoder().encode(archive.entries).write(to: Self.filesURL(id), options: .atomic)
             try? FileManager.default.removeItem(at: Self.journalURL(id).deletingPathExtension().appendingPathExtension("folder"))
-            let launch = try Self.launch(folder: Self.drive.appendingPathComponent(folder, isDirectory: true), catalogPath: game?.executePath)
+            let launch = try Self.launch(folder: try StoreFiles.url(folder), catalogPath: game?.executePath)
             let finished = EAInstalledGame(
                 offerID: id, title: title, folder: folder, buildID: build.buildID, version: launch.version ?? build.version,
                 contentID: game?.contentID ?? launch.contentID ?? record?.contentID ?? "", multiplayerID: game?.multiplayerID ?? record?.multiplayerID ?? "",
@@ -499,8 +542,13 @@ struct EAInstalledGame: Codable, Sendable {
             handle(error, context: "launch token id=\(id)", report: false)
         }
         let launchID = UUID().uuidString.lowercased()
+        // Local test build: a game bought on Steam names Steam as its source (the EA app's
+        // values for it are not verified; EASteamProxyIpcPort stays 0, there is no Steam proxy).
+        // Tried on NFS Heat (29 Nov): no change, so EA stays the default; MADEIRA_EA_STEAM_SOURCE=1 turns it on.
+        let source = game(id)?.steam == true && MadeiraConfig.flag("MADEIRA_EA_STEAM_SOURCE", fallback: false) ? "STEAM" : "EA"
+        EALog.event("[ea-launch] id=\(id) entitlement-source=\(source)")
         let environment: [String: String] = [
-            "EAAuthCode": "unavailable", "EAEgsProxyIpcPort": "0", "EAEntitlementSource": "EA", "EAExternalSource": "EA", "EAFreeTrialGame": "false",
+            "EAAuthCode": "unavailable", "EAEgsProxyIpcPort": "0", "EAEntitlementSource": source, "EAExternalSource": source, "EAFreeTrialGame": "false",
             "EAGameLocale": "en_US", "EAGenericAuthToken": session.accessToken, "EALaunchCode": "unavailable", "EALaunchOwner": "EA",
             "EALaunchEAID": session.displayName, "EALaunchEnv": "production", "EALaunchOfflineMode": "false", "EALsxPort": String(EAService.port),
             "EARtPLaunchCode": String(EALSXCrypto.launchCode()), "EASecureLaunchTokenTemp": session.userID, "EASteamProxyIpcPort": "0",
@@ -508,10 +556,11 @@ struct EAInstalledGame: Codable, Sendable {
             "EALaunchUserAuthToken": opaque, "EAAccessTokenJWS": session.accessToken,
         ]
         Self.clearEnvironment()
-        for (name, value) in environment { setenv(name, value, 1) }
         try EAService.shared.start(EAServiceContext(
             offerID: id, contentID: record.contentID, title: record.title, version: record.version, multiplayerID: record.multiplayerID,
             userID: session.userID, personaID: session.personaID, displayName: session.displayName, profile: profile, hashVersion: activation.hashVersion))
+        // A failed local listener must not leave launch tokens in the process.
+        for (name, value) in environment { setenv(name, value, 1) }
         launched = id
         startTimer()
         let hasUserToken = !opaque.isEmpty

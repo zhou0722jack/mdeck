@@ -43,7 +43,11 @@ assert "bounds.width / client.width" in overlay and "bounds.height / client.heig
 assert "* kx" in overlay and "* ky" in overlay
 
 harness = r'''
+func L(_ s: String) -> String { s }
+struct UIScreen { static let main = UIScreen(); let scale: CGFloat = 1 }
+struct UIWindow { let screen = UIScreen.main }
 class UIView {
+    var window: UIWindow? = nil
     var bounds = CGRect(x: 0, y: 0, width: 1180, height: 820)
 }
 final class MetalBackedView: UIView {
@@ -79,6 +83,13 @@ final class HardwareInput {
     ABSOLUTE
     RELATIVE
 }
+struct ObeliskLinuxSession { static let shared = Self(); var isGameSession = false }
+func winios_post_key(_ key: Int32, _ down: Int32) {}
+func winios_post_touch_down(_ x: Int32, _ y: Int32) {}
+func winios_post_touch_move(_ x: Int32, _ y: Int32) {}
+func winios_post_touch_up(_ x: Int32, _ y: Int32) {}
+func winios_try_post_text(_ scalar: UInt32, _ vk: Int32, _ shift: Int32, _ interval: Int32) -> Int32 { 1 }
+func winios_cancel_text() {}
 var posts: [(Int32, Int32, UInt32, UInt32)] = []
 func winios_pointer(_ x: Int32, _ y: Int32, _ flags: UInt32, _ data: UInt32) {
     posts.append((x, y, flags, data))
@@ -258,7 +269,7 @@ print("PASS: live guest sizes, hardware/touch corners, centre, Fit/Fill/Stretch/
 with tempfile.TemporaryDirectory(prefix="madeira-pointer-geometry-") as temp:
     source, binary = Path(temp) / "main.swift", Path(temp) / "check"
     source.write_text("import Foundation\n#if canImport(CoreGraphics)\nimport CoreGraphics\n#endif\n" + display + harness)
-    subprocess.run([os.environ.get("SWIFTC", "swiftc"), str(source), "-o", str(binary)], check=True)
+    subprocess.run([os.environ.get("SWIFTC", "swiftc"), str(app / "SessionInput.swift"), str(source), "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
     negative = subprocess.run([str(binary), "legacy"], capture_output=True)
     assert negative.returncode != 0, "negative control: old fixed mapping unexpectedly passed"

@@ -221,8 +221,33 @@ __pycache__/
 /app/Madeira/arm64ec-windows/winevulkan.dll
 /app/Madeira/legal/LICENSE-MoltenVK.txt
 
-# Python host-check caches
-__pycache__/
-
 # Verified runtime component caches
 .runtime-cache/
+/.direct-runtime/
+# Exact-source GitHub Actions host-check pass receipts
+.ci-checks/
+app/Madeira/BundledInstallers/SteamBootstrap.exe
+
+# Local build outputs and experiment artifacts (IPAs, repack dirs, extracted DLLs)
+/dist/
+/outputs/
+
+# Optional, privately supplied Wine Linux payloads
+/.local/obelisk/
+/app/Madeira/obelisk-guestfiles*/
+
+# Sources and manifests are tracked. The following are staged by runtime owners.
+/app/Madeira/openal/*
+!/app/Madeira/openal/.gitkeep
+/app/Madeira/gl/libwinemetalgl.*
+/app/Madeira/licenses/WineMetalGL-*
+/app/Madeira/licenses/OpenAL-Soft-*
+/app/Madeira/arm64ec-windows/extra-modules/
+/app/Madeira/arm64ec-windows/sdl3-notices.txt
+/app/Madeira/arm64ec-windows/*.dll
+/app/Madeira/arm64ec-windows/*.exe
+/app/Madeira/arm64ec-windows/*.com
+/app/Madeira/aarch64-windows/*.dll
+/app/Madeira/nls/extra/*.nls
+/app/Madeira/vulkan/aarch64-windows/
+/build/sdl3/work/

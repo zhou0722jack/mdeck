@@ -87,6 +87,8 @@ harness = r'''
 typedef uint32_t UINT32; typedef unsigned UINT; typedef long LONG; typedef uint64_t UINT64; typedef int64_t LONG64;
 typedef uint8_t UINT8; typedef uint16_t UINT16;
 typedef unsigned long long obj_handle_t;
+static int mad_drop_log_on(void) { return 1; }
+static LONG InterlockedExchangeAdd(volatile LONG *p, LONG delta) { return __atomic_fetch_add(p, delta, __ATOMIC_RELAXED); }
 static LONG InterlockedIncrement(volatile LONG *p) { return ++*p; }
 static char logbuf[8192]; static size_t loglen;
 static void d3d12_log(const char *fmt, ...) {

@@ -81,6 +81,13 @@ assert 'funcs64 = (const void *)winevulkan_unix_call_funcs;' in vulkan[0]
 assert 'funcs_wow64 = NULL;' in vulkan[0]
 branches.remove(vulkan[0])
 print("PASS: WineVulkan binds only its native 64-bit Unix table; WoW64 is not advertised")
+# 11.22 moved bcrypt entirely into its PE. Verify that both sides
+# agree instead of treating a stale Unix table as a legitimate fallback.
+bcrypt_make = (root / "wine/dlls/bcrypt/Makefile.in").read_text()
+if "$(SYMCRYPT_PE_LIBS)" in bcrypt_make:
+    assert "UNIXLIB" not in bcrypt_make and "bcrypt_unix_call" not in src
+    assert 'strstr(match, "bcrypt")' not in chain
+    upstream.remove(('strstr(match, "bcrypt")', "bcrypt_unix_call_funcs"))
 assert len(branches) == len(upstream) + 1, len(branches)
 for (test, table), body in zip(upstream, branches):
     assert test in body.split("\n")[0], (test, body.split("\n")[0])

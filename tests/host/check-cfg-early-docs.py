@@ -35,10 +35,11 @@ def between(text, start, end, include_end=False):
 madsync = read("build/madsync/madsync.c")
 bridge = read("app/Madeira/WineProcessBridge.m")
 f_enabled = between(madsync, "int madsync_enabled(void)", "\n}\n", include_end=True)
-f_early = between(bridge, "static const char *g_madeira_docs_early", "__attribute__((constructor))")
+f_early = 'static const char *g_madeira_docs_early = "not-run";\n' + between(bridge, "static int madeira_cfg_off_word", "extern void madeira_metal_validation_opt_in")
 assert "madeira_cfg_sync_engine() == MADEIRA_SYNC_MADSYNC" in f_enabled, "madsync only when madeira.cfg selects it"
 assert "[madsync] config inproc-sync=" in f_enabled
-assert "__attribute__((constructor)) static void madeira_docs_dir_ctor" in bridge
+startup = read('app/Madeira/MadeiraApp.swift')
+assert startup.index('try SettingsFile.shared.install') < startup.index('madeira_config_ready()') < startup.index('AppEntryJIT.shared')
 assert "[config-dir] early MADEIRA_DOCS_DIR=" in bridge
 
 harness_c = r'''
@@ -119,7 +120,7 @@ with tempfile.TemporaryDirectory(prefix="madeira-cfg-early-") as tmp:
     check(r["madsync"] == 1, "inproc-sync = 1 honoured", r)
     home = container("legacy", legacy="1\n")
     r = launch(home)
-    check(r["madsync"] == 1, "no madeira.cfg: legacy madeira-inproc-sync.txt still honoured", r)
+    check(r["madsync"] == 0, "no madeira.cfg: legacy madeira-inproc-sync.txt ignored", r)
 
     # -- the bug: the old order (HOME = prefix, no MADEIRA_DOCS_DIR) misses the file --
     home = container("old-order", cfg=b"inproc-sync = 1\n")

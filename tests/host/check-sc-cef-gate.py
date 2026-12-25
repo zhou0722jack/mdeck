@@ -21,7 +21,7 @@ Compiles the production code and checks:
   - virtual_ios.c (ios_sc_name_is, ios_sc_path_is_helper, ios_sc_refused_name, ios_sc_cef_refuse):
     libcef.dll and nvngx_dlss(g).dll are refused only in a Social Club client that is not the
     helper, with the switch on (log 21:26: nvngx_dlss.dll's 28 MB left libcef 1.8 MB short);
-  - virtual_ios.c ios_sc2_reported_highest: in layout 2, SocialClubHelper.exe alone (64-bit,
+  - virtual_ios.c ios_sc2_reported_highest: in layout 2, CEF hosts only (64-bit,
     limit not already wider) is told HighestUserAddress 2 TB - 1; a model of V8 14's
     DetermineAddressSpaceLimit (FEX's CPUID: 48 bits) then passes its CHECK (1 TB sandbox <
     limit), which the clamped 512 GB fails, and plans a partially reserved sandbox of
@@ -95,20 +95,23 @@ hinted = native[native.index('/* task#29 CEF plan C: a HINTED jumbo reserve that
 glue = hinted[hinted.index('ios_sc_glued_pools( &pick, &sz, type, protect )') - 200:]
 assert '*size_ptr == 0x800000000ULL && !((ULONG_PTR)hint & (0x800000000ULL - 1))' in glue
 assert '!sc2 && sc_helper && *size_ptr == 0x800000000ULL' in glue, 'layout 2 routes instead (check-sc-layout)'
-assert 'int sc_helper = ios_sc_cef_enabled() && ios_sc_current_is_helper();' in hinted
+host = function(native, 'static int ios_sc_current_is_cef_host(void)')
+assert 'if (!pp || !pp->ImagePathName.Buffer) return 0;' in host
+assert 'return ios_sc_path_is_helper( pp->ImagePathName.Buffer, n ) || ios_cef_pa_listed( pp->ImagePathName.Buffer, n );' in host
+assert 'int sc_helper = ios_sc_cef_enabled() && ios_sc_current_is_cef_host();' in hinted
 assert 'if (st2 && off)' in hinted and 'else if (st2) for (slot = 0x7C00000000ULL;' in hinted
 arena = function(native, 'void ios_reserve_fex_arena(void)')
 assert 'if (i == 0 && ios_sc_pa_hold_arena( &addr, &size )) goto sc_arena_placed;' in arena
 assert arena.index('goto sc_arena_placed;') < arena.index('    sc_arena_placed:\n        base = (void *)(ULONG_PTR)addr;')
 assert 'if (ios_sc_brp_layout) { ios_sc_pa_drop_hold(); i--; }' in arena
 assert 'ios_soft' not in function(native, 'static NTSTATUS ios_sc_glued_pools('), 'no soft entry over FEX\'s arena'
-print('PASS: only SocialClubHelper.exe\'s 32 GB-aligned 32 GB reserve takes the glued-pools path; '
-      'the FEX arena moves only with env.MADEIRA_SC_PA_POOLS = 1')
+print('PASS: only a 32 GB-aligned 32 GB reserve from a CEF host takes the glued-pools path; '
+      'layout 1 moves the arena and holds the regular pool')
 
 sysinfo = function(native, 'void virtual_get_system_info( SYSTEM_BASIC_INFORMATION *info, BOOL wow64 )')
 real_expr = ('    if (wow64) info->HighestUserAddress = (char *)get_wow_user_space_limit() - 1;\n'
              '    else info->HighestUserAddress = (char *)user_space_limit - 1;\n')
-widen = sysinfo.index('ios_sc2_reported_highest( real, wow64, ios_sc_layout_mode, ios_sc_current_is_helper() );')
+widen = sysinfo.index('ios_sc2_reported_highest( real, wow64, ios_sc_layout_mode, ios_sc_current_is_cef_host() );')
 assert sysinfo.index(real_expr) < widen < sysinfo.index('/* ml991: report, once,'), 'widened after the real value, logged by ml991'
 assert 'if (!wow64 && ios_sc_layout_mode == 2 && ios_sc_cef_enabled())' in sysinfo
 assert 'user_space_limit =' not in sysinfo, 'only the report changes'
@@ -139,6 +142,7 @@ virt_helpers = ''.join(function(native, sig) for sig in (
     'static int ios_sc_cef_refuse(',
     'static int ios_resource_only_map(',
 ))
+virt_helpers += native[native.index('#define IOS_CEF_PA_MAX'):native.index('/* Does the calling pseudo-process get the CEF address space?')]
 sc_decl = native[native.index('#define IOS_SC_GLUED_BASE'):]
 sc_decl = sc_decl[:sc_decl.index('static int ios_sc_brp_layout;')] + 'static int ios_sc_brp_layout;\n'
 sc_decl += ''.join(m.group(0) + '\n' for m in re.finditer(r'^#define IOS_SC2_\w+\s+\S+', native, re.M))
@@ -153,6 +157,17 @@ sc_decl += ('static void ios_sc_grant_add( uint64_t v, uint64_t r, uint64_t real
 sc_decl += '#define IOS_POOL_LOW_MIN (16u * 1024 * 1024)\n'
 sc_decl += function(native, 'static int ios_pool_low_parse(') + function(native, 'static void ios_pool_alias_extent(')
 sc_decl += function(native, 'static int ios_sc_layout_pick(') + function(native, 'static int ios_sc_layout(void)')
+sc_decl += r'''
+static int ios_sc2_arena_top_live;
+static void mmap_add_reserved_area(void *base, size_t size) {
+    fprintf(stderr, "unexpected partial arena %p+%zu\n", base, size);
+    abort();
+}
+static const char *ios_sc_host_name(char *buf, size_t cap) {
+    (void)buf; (void)cap; return "SocialClubHelper.exe";
+}
+'''
+sc_decl += function(native, 'static uint64_t ios_sc2_arena_top_bytes(')
 glued = function(native, 'static ULONG_PTR ios_sc2_reported_highest(') + \
     function(native, 'static int ios_sc_pa_hold_arena(') + \
     function(native, 'static void ios_sc_pa_drop_hold(void)') + \
@@ -162,6 +177,7 @@ harness = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
+#include <pthread.h>
 #include <string.h>
 typedef uint16_t WCHAR;
 typedef unsigned int NTSTATUS, ULONG;
@@ -174,7 +190,7 @@ typedef uintptr_t ULONG_PTR;
 #define FAIL(...) do { fprintf(stderr, __VA_ARGS__); exit(1); } while (0)
 ''' + proc_helpers + virt_helpers + r'''
 /* --- a model of the Mach map: a list of ranges --- */
-typedef uint64_t mach_vm_address_t, mach_vm_size_t;
+typedef unsigned long long mach_vm_address_t, mach_vm_size_t;
 typedef int kern_return_t;
 #define KERN_SUCCESS 0
 #define KERN_NO_SPACE 3
@@ -503,7 +519,7 @@ static void address_limit( void )
     /* InitializeAsPartiallyReservedSandbox keeps a base <= limit / 2 (else frees it and retries) */
     if (IOS_SC2_CAGE_BASE > limit / 2) FAIL("V8 would free the cage: it wants a base <= 0x%llx\n",
                                             (unsigned long long)(limit / 2));
-    printf("PASS: layout 2 tells SocialClubHelper.exe alone HighestUserAddress 0x%llx: V8's limit 2^%d passes its 1 TB "
+    printf("PASS: layout 2 tells CEF hosts only HighestUserAddress 0x%llx: V8's limit 2^%d passes its 1 TB "
            "CHECK (the clamped 512 GB fails it); partially reserved sandbox 512 GB -> 8 GB in 7 steps\n",
            (unsigned long long)told, 64 - __builtin_clzll( limit ) - 1);
 }
@@ -581,6 +597,16 @@ int main( int argc, char **argv )
 {
     const char *mode = argc > 1 ? argv[1] : "";
     if (!strcmp( mode, "gate" )) { gate_and_cmdline(); address_limit(); }
+    else if (!strcmp( mode, "listed" )) {
+        int len;
+        WCHAR *path = w("C:\\game\\Listed.exe", &len);
+        if (!ios_cef_pa_listed(path, len) || ios_sc_path_is_helper(path, len)) FAIL("CEF-only host\n");
+        path = w("C:\\Listed.exe\\Other.exe", &len);
+        if (ios_cef_pa_listed(path, len)) FAIL("directory is not a host\n");
+        path = w("Listed.exe.bak", &len);
+        if (ios_cef_pa_listed(path, len)) FAIL("name is not a prefix\n");
+        puts("PASS: configured CEF host differs from the helper, directory and suffix lookalikes");
+    }
     else if (!strcmp( mode, "off" )) not_opted_in();
     else if (!strcmp( mode, "move-fails" )) move_fails();
     else if (!strcmp( mode, "on" )) opted_in();
@@ -595,11 +621,13 @@ with tempfile.TemporaryDirectory() as t:
     c.write_text(harness)
     exe = Path(t) / 'sc'
     subprocess.run(['cc', '-std=gnu11', '-O1', '-Wall', '-Wno-unused-function', '-fsanitize=address,undefined',
-                    '-fno-sanitize-recover=all', str(c), '-o', str(exe)], check=True)
+                    '-fno-sanitize-recover=all', '-pthread', str(c), '-o', str(exe)], check=True)
     base_env = {k: v for k, v in os.environ.items() if not k.startswith('MADEIRA_')}
-    for mode, pools in (('gate', None), ('off', None), ('off', '0'), ('move-fails', '1'), ('on', '1'),
+    for mode, pools in (('gate', None), ('listed', None), ('off', None), ('off', '0'), ('move-fails', '1'), ('on', '1'),
                         ('on2', '2'), ('on', '2-alias-elsewhere'), ('on2', '2-pool-low')):
         env = {k: v for k, v in base_env.items() if not k.startswith('WINE_IOS_JIT_')}
+        if mode == 'listed':
+            env['MADEIRA_CEF_PA_EXES'] = 'demo.exe; LISTED.EXE '
         if pools == '2':
             env['WINE_IOS_JIT_RW'] = '7900000000'
             env['WINE_IOS_JIT_SIZE'] = '38000000'

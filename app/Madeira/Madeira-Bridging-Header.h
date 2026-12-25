@@ -1,4 +1,5 @@
 #import "JITAllocator.h"
+#import "AddressSpaceScan.h"
 #import "FEXBridge.h"
 #import "WineServerBridge.h"
 #import "WineProcessBridge.h"
@@ -40,6 +41,10 @@ void madeira_bg_cpu_stats(double *cpu_s, double *wall_s, double *held_s);
 // Metal command buffers off the main thread wait while Madeira is inactive
 // (Winios/MetalBackgroundGate.m). Returns the number of classes wrapped.
 int madeira_metal_gate_install(void);
+void madeira_metal_gate_skip_system(int on);
+void MadeiraMemoryPressureMonitorStart(void);
+void madeira_mem_policy_session_reset(void);
+unsigned long long ObeliskLinuxDonorStart(long megabytes, unsigned long long *base);
 
 // DXMT present counter (winemetal_unix.c) — for SwiftUI FPS overlay
 #include <stdint.h>
@@ -65,6 +70,27 @@ void madeira_capture_request(int frames);
 // low QoS class (efficiency cores, lower clocks) to save the SoC burst budget.
 void madeira_set_eco(int on);
 int madeira_get_eco(void);
+// Per-process P-core / E-core QoS scheduling (build/ntdll-unix/proc_qos_ios.c).
+// Modes: 0 = automatic, 1 = P-core (interactive), 2 = E-core (utility),
+//        3 = background (strict E-core lock), 4 = P-core (user-initiated).
+typedef struct MadeiraProcQosInfo {
+    uint32_t pid;
+    char name[64];
+    int32_t thread_count;
+    int32_t is_active_game;
+    int32_t is_companion;
+    int32_t effective_mode;
+    int32_t override_mode;
+    int32_t rule_mode;
+    uint32_t recent_presents;
+} MadeiraProcQosInfo;
+int madeira_proc_qos_list(MadeiraProcQosInfo *out, int max_count);
+int madeira_proc_qos_set_override(uint32_t pid, int mode);
+void madeira_proc_qos_clear_overrides(void);
+void madeira_proc_qos_set_auto_companion(int enabled);
+int madeira_proc_qos_get_auto_companion(void);
+void madeira_proc_qos_reload_rules(void);
+void madeira_proc_qos_reset_session(void);
 // ml1136: live GPU encoder-sync mode (winemetal_unix.c): 1, 5, 6; 7 = mode 0 (no fences).
 // The D3D12 runtime applies it at the next Present, for lists that start after that.
 void madeira_set_fence_mode(int mode);
@@ -84,6 +110,38 @@ int madeira_get_vsync_locked(void);
 // Defined by DXMT from willfaust/dxmt#1 on; IOSDisplayShim.m carries a weak
 // no-op fallback, so the app links and runs against main's DXMT too.
 void madeira_set_display_max_fps(int panel_hz, int intent_hz);
+int madeira_fg_is_supported(void);
+int madeira_fg_is_vt_supported(void);
+void madeira_fg_set_live_enabled(int enabled);
+int madeira_fg_hook_enabled(void);
+void madeira_fg_reset_session(void);
+void madeira_fg_set_panel_hz(int panel_hz);
+void madeira_fg_set_overlay_gpu_meter(int enabled);
+int madeira_fg_auto_active_submode(void);
+typedef struct {
+    uint64_t hijacked_raw;
+    uint64_t presented;
+    uint64_t generated;
+    int requested_mode;
+    int active_engine;
+    int auto_submode;
+} MadeiraFGHUDStats;
+void madeira_fg_hud_stats(MadeiraFGHUDStats *out);
+void madeira_vrr_set_live_mode(int mode);
+int madeira_vrr_active_rate_pct(void);
+typedef struct {
+    int mode;
+    int rate_pct;
+    int sleeping;
+    int active_passes;
+    int supported;
+} MadeiraVRRHUDStatus;
+void madeira_vrr_hud_status(MadeiraVRRHUDStatus *out);
+int madeira_vrr_is_supported(void);
+void madeira_vrr_reset_session(void);
+int madeira_fsr_hud_resolution(uint32_t *in_w, uint32_t *in_h,
+                               uint32_t *out_w, uint32_t *out_h,
+                               int *out_backend);
 // 1 when DXMT's own madeira_set_display_max_fps (and with it the 30 FPS cap,
 // vsync mode 3) is linked; valid after the first madeira_set_display_max_fps call.
 int madeira_dxmt_has_display_pacing(void);
@@ -111,3 +169,5 @@ int madeira_d3d12_canary_run_log(const char *fixture_dir, const char *dylib_path
  * what was applied, for the [hwinput] log. */
 void madeira_phone_pointer_setup(void);
 const char *madeira_phone_pointer_status(void);
+
+#import "SwiftWCP/wcp_untar.h"

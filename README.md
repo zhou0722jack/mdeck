@@ -1,193 +1,59 @@
-<p align="center">
-  <img src="docs/assets/banner.png" alt="Madeira — Bringing PC gaming to your iPhone." width="100%">
-</p>
+# mdeck · 原生前端
 
-<p align="center">
-  <a href="https://discord.gg/4t5mNjwCn7"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fdiscord.com%2Fapi%2Finvites%2F4t5mNjwCn7%3Fwith_counts%3Dtrue&query=%24.approximate_member_count&suffix=%20members&label=Discord&logo=discord&logoColor=white&color=5865F2&style=for-the-badge" alt="Join the Madeira Discord"></a>
-  &nbsp;&nbsp;&nbsp;
-  <a href="https://github.com/willfaust/Madeira/releases"><img src="https://img.shields.io/github/v/release/willfaust/Madeira?label=Release&style=for-the-badge&color=brightgreen" alt="Latest release"></a>
-  &nbsp;&nbsp;&nbsp;
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--or--later-yellow?style=for-the-badge" alt="License: GPL-3.0-or-later"></a>
-</p>
+当前分支 `codex/droiddeck-ui` 使用前一版 DroidDeck 0.6.9 移植稿的视觉设计，
+以 SwiftUI 原生组件重做 mdeck 前端。主界面不使用 WebView 或网页包装层。
 
-Madeira runs Windows PC games on an iPhone, with no jailbreak. Games run as they
-are, unmodified, inside a single iOS app.
+Steam、游戏库、商店、桌面、组件、应用、设置、更新均使用原来的 mdeck
+数据和功能入口。没有对应新设计的页面、开关和按钮继续保留。
 
-> [!NOTE]
-> Madeira is an active research project. Many games start and some play well,
-> but performance and compatibility vary from game to game, and things change
-> quickly. Expect rough edges.
+本轮加入 DroidDeck 原版启动动画。首次打开只选择“脚本 JIT / 内置 JIT”，
+播放动画后进入主界面；点击“启动 Steam”时，统一检查 Wine Mono、Visual C++、Wine Gecko 和 Madeira Dock，
+并行下载缺失组件，全部就绪后自动进入原有 JIT 和 Steam 启动流程。
+Steam 启动加载层使用 DroidDeck 原生变形标志、倾斜封面墙和三段进度，贯穿组件准备、启动与等待首帧；
+只有目标客户端窗口收到可见图像后才自动关闭，桌面和控制台帧不会提前结束加载。
+JIT 方式已选择后，进入 App 即请求/等待该方式；就绪时立即探测一次，之后前台每 5 秒使用独立 16 KiB 缓冲区执行并回收。
+启动 Wine/Steam 前停止定时器并等待正在执行的一轮回收，主 JIT 池仍按原启动流程分配。
+Steam 首页只保留“启动 Steam”；原来的多页新手引导已移除。
+流程说明见 [首次启动与组件准备](docs/STARTUP_ZH_CN.md)。
 
-## How it works
+覆盖安装保留已有 `Documents/madeira.cfg`，只补充新版本首次引入的默认项。
+备份位置、手动重置和新增项登记方法见[配置更新说明](docs/mdeck-runtime-defaults.md)。
 
-| Layer | What it does |
-|---|---|
-| **[FEX-Emu](https://github.com/FEX-Emu/FEX)** | Translates the game's x86 and x86-64 code to ARM64 as it runs. |
-| **[Wine](https://www.winehq.org/)** 11.4 | Provides Windows. It is built for ARM64EC, so Wine itself runs natively and only the game's own code is translated. 32-bit games run through WoW64. |
-| **[DXMT](https://github.com/3Shain/DXMT)** | Draws Direct3D 9, 10 and 11 with Metal. |
-| **[madeira-d3d12](madeira-d3d12)** | Madeira's own Direct3D 12 implementation on Metal, converting DXIL shaders at run time with Apple's Metal Shader Converter. |
+Build 146 的原生 Steam 游戏下载默认「仅使用中国大陆内容节点」。在设置 › Steam › 下载中选择下载地区和内容下载模式。
+无可信清单或合规分块来源时会暂停。仅 HTTP 的节点要求令牌时不能下载。详见 [146 交付、限制与复测](docs/BUILD146_DELIVERY_ZH_CN.md)。
 
-iOS apps cannot start other programs, so everything runs in one process: even
-Wine's server runs as a thread instead of a separate program.
+详细映射、源码检查和验证限制见
+[原生前端重构说明](docs/NATIVE_FRONTEND_ZH_CN.md)。
 
-## Features
-
-- **Game library** with artwork, search and a Windows desktop session.
-- **Steam**: sign in, browse the games you own, install and update them, and
-  start them through Valve's own Windows Steam client (Madeira Dock).
-- **Steam Cloud saves**: saves sync with Steam Cloud when Madeira starts and
-  before a game starts, and **Upload saves and close Madeira** in the game
-  menu sends them when you stop playing. Saves that
-  changed on both sides are never overwritten without asking, and anything a
-  sync replaces is backed up.
-- **Controllers**: Bluetooth controllers through XInput, plus customisable
-  on-screen touch controls.
-- **Keyboard, mouse and trackpad** passed through to games as real input.
-- **Video and audio** for cutscenes and music, through FFmpeg, VideoToolbox and AudioToolbox.
-- **Japanese locale** per game, for Japanese games and visual novels whose text
-  shows as squares or gibberish or that do not start: Shift-JIS (code page 932)
-  and a bundled Japanese font ([details](docs/JAPANESE.md)).
-
-## Requirements
-
-- An iPhone on **iOS 26 or later**, the only version Madeira currently runs
-  on reliably. Development happens on recent Pro iPhones.
-- **JIT**, which iOS only allows while a debugger is attached. Madeira can use
-  [StikDebug](https://github.com/StikDebug/StikDebug) or its built-in StikJIT
-  helper. On iOS 27 the built-in helper can pair the iPhone itself, without a
-  computer.
-- An **Apple ID** to sideload the app. A free account works; its signing
-  expires after 7 days, so the app needs refreshing weekly with the installer
-  that signed it. Madeira's own refresh is off by default
-  ([details](docs/JIT.md#refreshing-the-signing)).
-  Your games and saves are kept across reinstalls.
-
-Because JIT needs a debugger, Madeira cannot be offered on the App Store.
-
-## Installing
-
-1. Download the IPA from the [latest release](https://github.com/willfaust/Madeira/releases).
-2. Sideload it with your own Apple ID using SideStore, AltStore, Sideloadly,
-   Plume or a similar tool.
-3. Open Madeira and enable JIT. Automatic mode uses StikDebug when installed,
-   otherwise it guides you through the built-in setup; see
-   [JIT setup](docs/JIT.md).
-4. In **Settings**, check that **JIT** and **Memory+** both show a green check:
-   Madeira then says **Ready to play**.
-5. Add a game. Steam games come from **Sign in to Steam** in the library. For
-   a Windows game you already have, copy its whole folder into
-   **Madeira › wine › drive_c** with the Files app, then tap **+** in the
-   library and choose its `.exe`, `.bat` or `.cmd`; see
-   [Adding games](docs/LIBRARY.md#adding-games).
-
-Some 64-bit games need Microsoft's Visual C++ runtime, which is not included
-(see [Licensing](#licensing)).
-
-## Building from source
+## 源码检查（不构建）
 
 ```sh
-git clone --recurse-submodules https://github.com/willfaust/Madeira.git
+python3 tests/host/check-native-deck.py
+python3 tests/host/check-localization.py --static-only
+python3 tests/host/check-jit-method.py
+python3 tests/host/check-jit-network.py --static-only
+python3 tests/host/check-deck-startup.py --static-only
 ```
 
-`FEX`, `wine`, `dxmt` and `madeira-dock` are submodules that point at Madeira's
-own forks; upstream checkouts will not build here. The build has several parts
-(the Wine unix libraries, the ARM64EC Windows modules, FEX, DXMT and the app)
-and some inputs that are not in the repository, such as the toolchains.
-[`docs/BUILDING.md`](docs/BUILDING.md) walks through all of it.
-git clone --recurse-submodules <this repo>
-cd Madeira
-./tools/build-ipa.sh   # produces dist/Madeira.ipa
+Xcode 工程为 `app/Madeira.xcodeproj`，应用目标为 `Madeira`。
+本轮应用与 JIT 助手的构建号为 **13**，IPA 通过 GitHub Actions 的 `Build IPA` 工作流生成。
+此前的 `dist/native-build8/Madeira.ipa` 包含前一轮原生界面，不包含本次启动流程。
+Build 10 改为双击启动动画跳过，并直接运行 Steam 安装器，避免先启动 explorer 桌面。
+Build 11 加入受“扩展日志”控制的运行库调用来源诊断，以及异常处理的线程状态检查。
+它用于继续定位 Steam 初始化故障，不代表安装器已经修复。
+当前源码另已修正子按钮查询顶层窗口时对无客户端对象桌面的识别，加入 Noto Sans SC 中文字体与旧环境字体回退迁移，
+并将“附加代码页”设为默认开启（显式设为 0 仍可关闭）。这些改动从 Build 12 起打包，尚未在 iPad 上验收。
+针对性检查：`python3 tests/host/check-desktop-button-click.py`、
+`python3 tests/host/check-chinese-fonts.py`、`python3 tests/host/check-nls-extra-switch.py`。
+Build 13 加入点击 Steam 时四组件并行准备、持续到目标首帧的 DroidDeck 原生加载动画，
+以及进入 App 请求 JIT、前台每五秒独立 16 KiB 探测并在 Wine 启动前等待回收的流程。
+新启动流程的模型行为测试与 iOS 视图类型检查可运行
+`DEVELOPER_DIR=/Applications/Xcode-beta.app/Contents/Developer python3 tests/host/check-deck-startup.py --typecheck-ios`。
 
-See [`BUILDING.md`](BUILDING.md) for prerequisites, timing, and re-run notes.
+## 视觉参考
 
-Note that `FEX`, `wine` and `research/dxmt` are submodules pointing at forks
-containing the iOS work; upstream clones will not build here.
+前一版 `DroidDeckUI` 的 HTML/CSS/JavaScript 与截图保留为设计参考，
+不属于当前应用资源或运行代码。浏览器预览不能代表本轮原生界面的验证结果。
 
-### Repository layout
-
-| Path | Contents |
-|---|---|
-| [`app/`](app) | The iOS app: SwiftUI front end, Wine bridge and bundled resources |
-| [`wine/`](https://github.com/willfaust/wine), [`FEX/`](https://github.com/willfaust/FEX), [`dxmt/`](https://github.com/willfaust/dxmt), [`madeira-dock/`](https://github.com/willfaust/madeira-dock) | Madeira's forks and the Steam client launcher (submodules) |
-| [`madeira-d3d12/`](madeira-d3d12) | The native Direct3D 12 runtime |
-| [`build/`](build) | Build scripts and iOS-side sources, one folder per component |
-| [`tests/`](tests) | Host checks and x86, x86-64 and DXMT test programs |
-| [`tools/`](tools) | Helper scripts |
-| [`docs/`](docs) | Documentation |
-| [`research/`](research) | Experiments that are not part of the app |
-
-## Documentation
-
-| Topic | Document |
-|---|---|
-| Building from a clean checkout | [`docs/BUILDING.md`](docs/BUILDING.md) |
-| StikDebug and built-in JIT setup | [`docs/JIT.md`](docs/JIT.md) |
-| The game library | [`docs/LIBRARY.md`](docs/LIBRARY.md) |
-| Steam sign-in, library and downloads | [`docs/STEAM_SIGNIN.md`](docs/STEAM_SIGNIN.md), [`docs/STEAM_LIBRARY.md`](docs/STEAM_LIBRARY.md) |
-| Steam Cloud saves | [`docs/STEAM_CLOUD.md`](docs/STEAM_CLOUD.md) |
-| Madeira Dock (the Steam client) | [`docs/MADEIRA_DOCK.md`](docs/MADEIRA_DOCK.md) |
-| 32-bit games (WoW64) | [`docs/WOW64.md`](docs/WOW64.md) |
-| Controllers and touch controls | [`docs/CONTROLLERS.md`](docs/CONTROLLERS.md) |
-| Keyboard, mouse and trackpad | [`docs/KEYBOARD_MOUSE.md`](docs/KEYBOARD_MOUSE.md) |
-| Audio and video | [`docs/MEDIA.md`](docs/MEDIA.md) |
-| Licensing in detail | [`docs/LICENSING.md`](docs/LICENSING.md) |
-
-## Licensing
-
-Madeira is licensed under **GPL-3.0-or-later** ([`LICENSE`](LICENSE)) with
-the **Madeira Converter Exception** ([`LICENSE-EXCEPTION.md`](LICENSE-EXCEPTION.md)),
-an additional permission that allows it to work with Apple's Metal Shader
-Converter.
-
-The projects it builds on keep their own licenses upstream, but Madeira's forks
-are not all licensed the same way as their upstreams:
-
-| Component | License |
-|---|---|
-| [Wine fork](https://github.com/willfaust/wine) | LGPL-2.1-or-later, like upstream Wine |
-| [FEX-Emu fork](https://github.com/willfaust/FEX), [DXMT fork](https://github.com/willfaust/dxmt) | Upstream code stays MIT; Madeira's changes are GPL-3.0-or-later with the exception |
-| [rpmalloc fork](https://github.com/willfaust/rpmalloc) | Upstream code stays 0BSD; Madeira's changes are GPL-3.0-or-later with the exception |
-| [Madeira Dock](https://github.com/willfaust/madeira-dock) | GPL-3.0-or-later with the exception |
-
-Anything obtained earlier under a permissive license stays available under it.
-Per-component details, including GnuTLS, Nettle, GMP, FFmpeg and LLVM, are in
-[`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md); the license texts are in
-[`LICENSES/`](LICENSES).
-
-Microsoft's Visual C++ runtime DLLs are **not** distributed with Madeira. To
-build with them, supply them yourself as described in
-[`tools/fetch-vcruntime.md`](tools/fetch-vcruntime.md).
-
-## Contributing
-
-Contributions are welcome under GPL-3.0-or-later; see
-[`CONTRIBUTING.md`](CONTRIBUTING.md).
-
-Madeira's forks contain a lot of AI-assisted work. FEX-Emu does not accept
-AI-generated code, so please **do not send changes from these forks upstream**
-to FEX-Emu, and check each upstream project's contribution policy before
-proposing anything to it.
-
-## Credits
-
-- **Will Faust** ([@willfaust](https://github.com/willfaust)): created Madeira
-- **Nick** ([@125hz](https://github.com/125hz)): 32-bit game support, the game library and Madeira Dock
-- **Jfishin** ([@Jfishin](https://github.com/Jfishin)): the original native Steam sign-in, library and downloads
-- **Jesse** ([@JesseLovelace](https://github.com/JesseLovelace)): Steam Cloud saves, faster game launches, and fixes that let more games run
-- **Dan Perks** ([@danperks](https://github.com/danperks)): in-app JIT without StikDebug, and pairing without a computer
-- **bahacan16** ([@bahacan16](https://github.com/bahacan16)): Direct3D 12 and DXMT fixes, game launcher windows, per-game settings, PlayStation controllers, and save backups
-- **thebcd69 / BCD** ([@thebcd69](https://github.com/thebcd69), also bahacan16 above): engine memory, exception, WoW64, win32u and D3D12 fixes, the memory-host extension experiment, host tests and tested game lists, taken from his [bcd-games](https://github.com/thebcd69/bcd-games) fork and from his pull requests #337 to #346 (credited late; see `THIRD-PARTY-NOTICES.md`)
-- **spitefulowl** ([@spitefulowl](https://github.com/spitefulowl)): Wine and FEX runtime fixes, DXMT texture and memory fixes, audio, the swap tier, and library launch options
-- **meshoklv** ([@meshoklv](https://github.com/meshoklv)): controller fixes for games that ship their own XInput or need focus, touch taps that stay off the mouse, and a crash-guard fix
-- **TheHadesc** ([@TheHadesc](https://github.com/TheHadesc)): Madeira Dock starts for games whose Steam launch entries do not start at zero, and a touch gamepad that survives the in-game keyboard
-
-Madeira is built on [Wine](https://www.winehq.org/), [FEX-Emu](https://github.com/FEX-Emu/FEX),
-[DXMT](https://github.com/3Shain/DXMT) by Feifan He (3Shain) with the Direct3D 9
-frontend by David Acevedo (dacevedo12), [rpmalloc](https://github.com/mjansson/rpmalloc)
-by Mattias Jansson, [StikDebug](https://github.com/StikDebug/StikDebug),
-[StikJIT](https://github.com/StikDebug/StikJIT) and
-[idevice](https://github.com/jkcoxson/idevice) for enabling JIT. Thank you to everyone who contributes to them.
-
-<p align="center">
-  <a href="https://discord.gg/4t5mNjwCn7"><b>Join the community on Discord</b></a>
-</p>
+参考源为 [DroidDeck 0.6.9](https://github.com/Droid-Deck/DroidDeck/tree/0.6.9)。
+相关许可与资源来源见 [参考移植稿说明](app/Madeira/DroidDeckUI/NOTICE.md)。

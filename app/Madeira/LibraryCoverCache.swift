@@ -46,6 +46,31 @@ final class LibraryCoverCache {
     private var sizes: [String: Set<Int>] = [:]
     private var inFlight = Set<String>()
     private var failed: [String: Date] = [:]
+    private var recentSteamViews: [String] = []
+
+    /// Only a user action can create a network-capable job. Refresh a
+    /// bounded batch of recent views, including the first load of an empty list.
+    func refreshMissingArtwork() {
+        let first = SteamOwnedLibrary.shared.owned.prefix(24).map { $0.id }
+        var ids = Set<Int>()
+        for key in recentSteamViews.reversed() {
+            if let component = key.split(separator: "-").last, let id = Int(component),
+               SteamOwnedLibrary.shared.game(id) != nil { ids.insert(id) }
+        }
+        for id in ids.union(first) { requestArtwork(id, backdrop: false) }
+    }
+
+    func requestArtwork(_ appID: Int, backdrop: Bool) {
+        let source: Source = backdrop ? .steamBackdrop(appID) : .steam(appID)
+        if let job = loading[source.key] {
+            job.allowNetwork = true
+            job.remaining = source.urls
+            promote(job)
+            return
+        }
+        failed[source.key] = nil
+        load(source, bucket: Self.bucket(backdrop ? 960 : 384), online: true)
+    }
     static let retryAfter: TimeInterval = 60
     private let queue: OperationQueue = {
         let queue = OperationQueue()
@@ -137,9 +162,13 @@ final class LibraryCoverCache {
     // MARK: Lookups
 
     func image(for source: Source, pixelWidth: Int) -> (image: UIImage, exact: Bool)? {
+        if source.key.hasPrefix("steam-"), recentSteamViews.last != source.key {
+            recentSteamViews.removeAll { $0 == source.key }
+            recentSteamViews.append(source.key)
+            if recentSteamViews.count > 32 { recentSteamViews.removeFirst() }
+        }
         let want = Self.bucket(pixelWidth)
         if let hit = memory.object(forKey: name(source.variant, want)) {
-            if source.file == nil { reconsider(source) }
             return (hit.image, true)
         }
         load(source, bucket: want)
@@ -223,13 +252,13 @@ final class LibraryCoverCache {
         var cancelled = false
         /// The op in `op` decodes a download (not the local copy): it is not re-made on another queue.
         var decodingDownload = false
-        var reconsider = false
+        var allowNetwork = false
         init(source: Source, bucket: Int, priority: Operation.QueuePriority, lane: Lane, rank: Int) {
             self.source = source; self.bucket = bucket; self.priority = priority; self.lane = lane; self.rank = rank
             demanded = priority == .high
             remaining = source.urls
         }
-        var cancelable: Bool { !demanded && !reconsider && !(op?.isExecuting ?? false) }
+        var cancelable: Bool { !demanded && !allowNetwork && !(op?.isExecuting ?? false) }
     }
 
     private var loading: [String: Job] = [:]
@@ -237,7 +266,7 @@ final class LibraryCoverCache {
     /// The candidate each game's bitmaps came from (nil: a cover file, or a disk copy from before the record was kept).
     private var origin: [String: String] = [:]
 
-    private func load(_ source: Source, bucket: Int, priority: Operation.QueuePriority = .high, rank: Int = 0, lane: Lane = .demand) {
+    private func load(_ source: Source, bucket: Int, priority: Operation.QueuePriority = .high, rank: Int = 0, lane: Lane = .demand, online: Bool = false) {
         let key = source.key
         let id = "\(source.variant)#\(bucket)"
         guard !inFlight.contains(id) else {
@@ -258,6 +287,7 @@ final class LibraryCoverCache {
             return
         }
         let job = Job(source: source, bucket: bucket, priority: priority, lane: lane, rank: rank)
+        job.allowNetwork = online
         loading[key] = job
         enqueue(job)
     }
@@ -305,7 +335,7 @@ final class LibraryCoverCache {
 
     private func needsNetwork(_ job: Job) {
         guard loading[job.source.key] === job, !job.cancelled else { return }
-        guard !job.remaining.isEmpty else { landed(job, image: nil, from: nil); return }
+        guard job.allowNetwork, !job.remaining.isEmpty else { landed(job, image: nil, from: nil); return }
         netSeq += 1
         job.seq = netSeq
         netPending.append(job)
@@ -419,15 +449,6 @@ final class LibraryCoverCache {
         loading[key] = nil
         let next = waiting.removeValue(forKey: key) ?? []
         for (waiter, size, _) in next { inFlight.remove("\(waiter.variant)#\(size)") }
-        if job.reconsider {
-            if let image, let from {
-                dropResident(source)
-                origin[key] = from
-                store(image, source: source, bucket: job.bucket)
-            }
-            for (waiter, size, priority) in next { load(waiter, bucket: size, priority: priority) }
-            return
-        }
         guard let image else {
             failed[key] = Date()
             return
@@ -440,7 +461,6 @@ final class LibraryCoverCache {
         if let from { origin[key] = from }
         store(image, source: source, bucket: job.bucket)
         for (waiter, size, priority) in next { load(waiter, bucket: size, priority: priority) }
-        if source.file == nil { reconsider(source) }
     }
 
     private func store(_ image: UIImage, source: Source, bucket: Int) {
@@ -477,23 +497,6 @@ final class LibraryCoverCache {
         for key in keys { updates.send(key) }
     }
 
-    /// A cover that came from a later candidate (an earlier one failed for a moment, or was not known yet: the owned library's
-    /// capsule arrives after the install records) is asked for again from the top, once per app run and candidate list, as the
-    /// original grid does. The resident art stays until a better one answers.
-    private var reconsidered = Set<String>()
-    private func reconsider(_ source: Source) {
-        guard let first = source.urls.first?.absoluteString, origin[source.key] != first,
-              loading[source.key] == nil, reconsidered.insert(source.key + "|" + first).inserted else { return }
-        let ranked = source.urls.map(\.absoluteString)
-        let better = Array(source.urls.prefix(origin[source.key].flatMap { ranked.firstIndex(of: $0) } ?? ranked.count))
-        guard !better.isEmpty, let bucket = sizes[source.variant]?.max() else { return }
-        let job = Job(source: source, bucket: bucket, priority: .veryLow, lane: .demand, rank: 2_000_000)
-        job.reconsider = true
-        job.remaining = better
-        loading[source.key] = job
-        needsNetwork(job)
-    }
-
     nonisolated static func diskURL(_ key: String) -> URL {
         let safe = key.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) || $0 == "-" ? String($0) : "_" }.joined()
         return folder.appendingPathComponent(safe + ".img", isDirectory: false)
@@ -503,12 +506,20 @@ final class LibraryCoverCache {
 
     /// Off the main thread: the cover file or the disk copy, downsampled, and the candidate the disk copy came from (nil for a file, or a copy kept before the record was).
     nonisolated private static func decodeLocal(source: Source, disk: URL, pixelWidth: Int) -> (UIImage, String?)? {
-        if source.spot { return decodeSpot(source: source, disk: disk, pixelWidth: pixelWidth) }
+        if source.spot, let spot = decodeSpot(source: source, disk: disk, pixelWidth: pixelWidth) { return spot }
         if let file = source.file, let image = downsample(url: file, pixelWidth: pixelWidth) { return (image, nil) }
         if FileManager.default.fileExists(atPath: disk.path), let image = downsample(url: disk, pixelWidth: pixelWidth) {
             try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: disk.path)
             return (image, try? String(contentsOf: originURL(disk), encoding: .utf8))
         }
+        for url in source.urls {
+            guard let data = URLCache.shared.cachedResponse(for: URLRequest(url: url))?.data,
+                  data.count < 20_000_000, let image = downsample(data: data, pixelWidth: pixelWidth) else { continue }
+            return (image, url.absoluteString)
+        }
+        if source.key.hasPrefix("steam-backdrop-"),
+           let cover = downsample(url: diskURL(source.key.replacingOccurrences(of: "steam-backdrop-", with: "steam-")),
+                                  pixelWidth: pixelWidth) { return (cover, nil) }
         return nil
     }
 
@@ -596,6 +607,18 @@ extension LibraryCoverCache.Source {
         let urls = SteamGamesRules.artwork(appID: appID) { account.game($0) }
         artworkMemo[appID] = urls
         return Self(key: "steam-\(appID)", urls: urls)
+    }
+
+    @MainActor private static var backdropMemo: [Int: [URL]] = [:]
+    @MainActor private static var backdropMemoRevision = -1
+
+    @MainActor static func steamBackdrop(_ appID: Int) -> Self {
+        let account = SteamOwnedLibrary.shared
+        if backdropMemoRevision != account.ownedRevision { backdropMemo.removeAll(); backdropMemoRevision = account.ownedRevision }
+        if let known = backdropMemo[appID] { return Self(key: "steam-backdrop-\(appID)", urls: known) }
+        let urls = SteamGamesRules.backdrops(appID: appID) { account.game($0) }
+        backdropMemo[appID] = urls
+        return Self(key: "steam-backdrop-\(appID)", urls: urls)
     }
 
     /// A game you added: its chosen cover file, else its store match's. A cover file that cannot be read falls back to the store match's candidates.

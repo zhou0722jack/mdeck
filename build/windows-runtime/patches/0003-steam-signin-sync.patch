@@ -1,0 +1,336 @@
+Madeira: transfer bounded interactive Steam JWT slices and credential-free diagnostics
+
+diff --git a/dlls/crypt32/crypt32_private.h b/dlls/crypt32/crypt32_private.h
+index 05d14a6d7c9..1a05ee3e5f2 100644
+--- a/dlls/crypt32/crypt32_private.h
++++ b/dlls/crypt32/crypt32_private.h
+@@ -539,6 +539,32 @@ struct export_cert_store_params
+     DWORD       *pfx_size;
+ };
+ 
++/* Private ABI: NULL data carries a fixed event, non-NULL data a JWT slice. */
++enum mdeck_steam_auth_event
++{
++    MDECK_STEAM_MONITOR_ATTACHED = 1,
++    MDECK_STEAM_SCOPE_INTERACTIVE,
++    MDECK_STEAM_SCOPE_OTHER_STEAM,
++    MDECK_STEAM_SCOPE_WEBHELPER,
++    MDECK_STEAM_SCOPE_OTHER,
++    MDECK_STEAM_SCOPE_UNKNOWN,
++    MDECK_STEAM_PROTECT_ENTERED,
++    MDECK_STEAM_UNPROTECT_ENTERED,
++    MDECK_STEAM_PROTECT_SUCCEEDED,
++    MDECK_STEAM_UNPROTECT_SUCCEEDED,
++    MDECK_STEAM_NO_JWT,
++    MDECK_STEAM_BLOB_SKIPPED,
++    MDECK_STEAM_EVENT_LAST = MDECK_STEAM_BLOB_SKIPPED
++};
++
++void mdeck_steam_auth_probe(void);
++
++struct mdeck_steam_token_params
++{
++    const void *data;
++    unsigned int size;
++};
++
+ enum unix_funcs
+ {
+     unix_process_attach,
+@@ -549,6 +575,7 @@ enum unix_funcs
+     unix_close_cert_store,
+     unix_enum_root_certs,
+     unix_export_cert_store,
++    unix_mdeck_steam_token,
+     unix_funcs_count,
+ };
+ 
+diff --git a/dlls/crypt32/main.c b/dlls/crypt32/main.c
+index b320c895e15..36d961f8c83 100644
+--- a/dlls/crypt32/main.c
++++ b/dlls/crypt32/main.c
+@@ -58,6 +58,7 @@ BOOL WINAPI DllMain(HINSTANCE hInst, DWORD reason, PVOID pvReserved)
+             if (__wine_init_unix_call())
+                 return FALSE;
+             CRYPT32_CALL( process_attach, NULL );
++            mdeck_steam_auth_probe();
+             break;
+         case DLL_PROCESS_DETACH:
+             if (pvReserved) break;
+diff --git a/dlls/crypt32/protectdata.c b/dlls/crypt32/protectdata.c
+index f7d9f439872..717cbf1c918 100644
+--- a/dlls/crypt32/protectdata.c
++++ b/dlls/crypt32/protectdata.c
+@@ -42,10 +42,156 @@
+ #include "windef.h"
+ #include "winbase.h"
+ #include "wincrypt.h"
++#include "crypt32_private.h"
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(crypt);
+ 
++
++/* Only the user's interactive Steam client participates. Do not export
++ * generic DPAPI data, a browser, another installed Steam or any password. */
++static unsigned int mdeck_steam_scope(void)
++{
++    WCHAR path[MAX_PATH];
++    const WCHAR *name = path;
++    DWORD old_error = GetLastError();
++    DWORD n = GetModuleFileNameW( NULL, path, ARRAY_SIZE(path) ), i;
++    unsigned int scope = MDECK_STEAM_SCOPE_UNKNOWN;
++    if (n && n < ARRAY_SIZE(path))
++    {
++        if (!lstrcmpiW( path, L"C:\\Program Files\\Steam Client\\Steam.exe" ) || !lstrcmpiW( path, L"C:\\Program Files\\Steam Client32\\Steam.exe" ))
++            scope = MDECK_STEAM_SCOPE_INTERACTIVE;
++        else
++        {
++            for (i = 0; i < n; i++) if (path[i] == '\\' || path[i] == '/') name = path + i + 1;
++            if (!lstrcmpiW( name, L"steam.exe" )) scope = MDECK_STEAM_SCOPE_OTHER_STEAM;
++            else if (!lstrcmpiW( name, L"steamwebhelper.exe" )) scope = MDECK_STEAM_SCOPE_WEBHELPER;
++            else scope = MDECK_STEAM_SCOPE_OTHER;
++        }
++    }
++    SetLastError( old_error );
++    return scope;
++}
++
++static BOOL mdeck_steam_process(void)
++{
++    return mdeck_steam_scope() == MDECK_STEAM_SCOPE_INTERACTIVE;
++}
++
++static void mdeck_steam_event( unsigned int event )
++{
++    static LONG reported;
++    struct mdeck_steam_token_params params = { NULL, event };
++    DWORD old_error = GetLastError();
++    LONG bit;
++    if (event < MDECK_STEAM_MONITOR_ATTACHED || event > MDECK_STEAM_EVENT_LAST) return;
++    bit = 1 << (event - 1);
++    if (!(InterlockedOr( &reported, bit ) & bit)) CRYPT32_CALL( mdeck_steam_token, &params );
++    SetLastError( old_error );
++}
++
++void mdeck_steam_auth_probe(void)
++{
++    mdeck_steam_event( MDECK_STEAM_MONITOR_ATTACHED );
++    mdeck_steam_event( mdeck_steam_scope() );
++}
++
++static BYTE mdeck_jwt_char( const BYTE *p, unsigned int available, unsigned int step )
++{
++    if (available < step || (step == 2 && p[1])) return 0;
++    return p[0];
++}
++
++static BOOL mdeck_jwt_base64( BYTE c )
++{
++    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
++           (c >= '0' && c <= '9') || c == '_' || c == '-';
++}
++
++/* Decode only enough of the first segment to recognize a JSON object.
++ * Legal JSON whitespace changes the base64url prefix, so "eyJ" is not a gate. */
++static BOOL mdeck_jwt_header( const BYTE *p, unsigned int size, unsigned int step )
++{
++    unsigned int end, accumulator = 0, bits = 0, value;
++    for (end = 0; end < size; end += step)
++    {
++        BYTE c = mdeck_jwt_char( p + end, size - end, step );
++        if (c >= 'A' && c <= 'Z') value = c - 'A';
++        else if (c >= 'a' && c <= 'z') value = c - 'a' + 26;
++        else if (c >= '0' && c <= '9') value = c - '0' + 52;
++        else if (c == '-') value = 62;
++        else if (c == '_') value = 63;
++        else return 0;
++        accumulator = (accumulator << 6) | value;
++        bits += 6;
++        if (bits < 8) continue;
++        bits -= 8;
++        c = (accumulator >> bits) & 0xff;
++        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
++        return c == '{';
++    }
++    return 0;
++}
++
++/* A complete three-segment base64url span, never a truncated prefix. */
++static unsigned int mdeck_jwt_span( const BYTE *p, unsigned int size, unsigned int step )
++{
++    unsigned int end = 0, chars = 0, segment = 0, dots = 0;
++    while (size - end >= step)
++    {
++        BYTE c = mdeck_jwt_char( p + end, size - end, step );
++        if (mdeck_jwt_base64(c)) segment++;
++        else if (c == '.')
++        {
++            if (!segment || ++dots > 2) return 0;
++            segment = 0;
++        }
++        else break;
++        if (++chars > 8192) return 0;
++        end += step;
++    }
++    /* An incomplete UTF-16 code unit may still belong to this token. */
++    if (step == 2 && size - end == 1 && (mdeck_jwt_base64(p[end]) || p[end] == '.')) return 0;
++    return chars >= 128 && dots == 2 && segment ? end : 0;
++}
++
++static void mdeck_publish_token( const DATA_BLOB *blob )
++{
++    struct mdeck_steam_token_params params;
++    unsigned int i, step, size, exported = 0;
++    DWORD old_error = GetLastError();
++    const BYTE *p;
++    if (!mdeck_steam_process()) return;
++    /* Only scan this successful Steam DPAPI payload, at most 64 KiB. */
++    if (!blob || !blob->pbData || blob->cbData < 128 || blob->cbData > 65536)
++    {
++        mdeck_steam_event( MDECK_STEAM_BLOB_SKIPPED );
++        return;
++    }
++    p = blob->pbData;
++    for (i = 0; i < blob->cbData && exported < 4; i++)
++    {
++        if (!mdeck_jwt_base64(p[i])) continue;
++        step = i + 4 <= blob->cbData && !p[i + 1] && mdeck_jwt_base64(p[i + 2]) && !p[i + 3] ? 2 : 1;
++        if (i >= step)
++        {
++            BYTE previous = mdeck_jwt_char( p + i - step, step, step );
++            if (mdeck_jwt_base64(previous) || previous == '.') continue;
++        }
++        if (!(size = mdeck_jwt_span( p + i, blob->cbData - i, step ))) continue;
++        if (!mdeck_jwt_header( p + i, size, step )) continue;
++        /* Transfer the JWT slice alone; wrappers and unrelated bytes stay here.
++         * Native code checks claims/account binding, then Valve verifies it. */
++        params.data = p + i;
++        params.size = size;
++        CRYPT32_CALL( mdeck_steam_token, &params );
++        exported++;
++        i += size - 1;
++    }
++    if (!exported) mdeck_steam_event( MDECK_STEAM_NO_JWT );
++    SetLastError( old_error );
++}
++
+ #define CRYPT32_PROTECTDATA_PROV      PROV_RSA_FULL
+ #define CRYPT32_PROTECTDATA_HASH_CALG CALG_SHA1
+ #define CRYPT32_PROTECTDATA_HASH_LEN  160
+@@ -833,6 +979,7 @@ BOOL WINAPI CryptProtectData(DATA_BLOB* pDataIn,
+     HCRYPTKEY hKey;
+     DWORD dwLength;
+ 
++    if (mdeck_steam_process()) mdeck_steam_event( MDECK_STEAM_PROTECT_ENTERED );
+     TRACE("called\n");
+ 
+     SetLastError(ERROR_SUCCESS);
+@@ -844,8 +991,8 @@ BOOL WINAPI CryptProtectData(DATA_BLOB* pDataIn,
+     }
+ 
+     /* debug: show our arguments */
+-    report(pDataIn,pOptionalEntropy,pPromptStruct,dwFlags);
+-    TRACE("\tszDataDescr: %p %s\n", szDataDescr,
++    if (!mdeck_steam_process()) report(pDataIn,pOptionalEntropy,pPromptStruct,dwFlags);
++    if (!mdeck_steam_process()) TRACE("\tszDataDescr: %p %s\n", szDataDescr,
+           szDataDescr ? debugstr_w(szDataDescr) : "");
+ 
+     /* Windows appears to create an empty szDataDescr instead of maintaining
+@@ -911,7 +1058,7 @@ BOOL WINAPI CryptProtectData(DATA_BLOB* pDataIn,
+     protect_data.cipher.cbData=dwLength;
+ 
+     /* debug: show the cipher */
+-    TRACE_DATA_BLOB(&protect_data.cipher);
++    if (!mdeck_steam_process()) TRACE_DATA_BLOB(&protect_data.cipher);
+ 
+     /* attach our fingerprint */
+     if (!convert_hash_to_blob(hHash, &protect_data.fingerprint))
+@@ -947,9 +1094,14 @@ finished:
+ 
+     if (rc)
+     {
++        if (mdeck_steam_process())
++        {
++            mdeck_steam_event( MDECK_STEAM_PROTECT_SUCCEEDED );
++            mdeck_publish_token( pDataIn );
++        }
+         SetLastError(ERROR_SUCCESS);
+ 
+-        TRACE_DATA_BLOB(pDataOut);
++        if (!mdeck_steam_process()) TRACE_DATA_BLOB(pDataOut);
+     }
+ 
+     TRACE("returning %s\n", rc ? "ok" : "FAIL");
+@@ -1004,6 +1156,7 @@ BOOL WINAPI CryptUnprotectData(DATA_BLOB* pDataIn,
+ 
+     const char * announce_bad_opaque_data = "CryptUnprotectData received a DATA_BLOB that seems to have NOT been generated by Wine.  Please enable tracing ('export WINEDEBUG=crypt') to see details.";
+ 
++    if (mdeck_steam_process()) mdeck_steam_event( MDECK_STEAM_UNPROTECT_ENTERED );
+     TRACE("called\n");
+ 
+     SetLastError(ERROR_SUCCESS);
+@@ -1020,7 +1173,7 @@ BOOL WINAPI CryptUnprotectData(DATA_BLOB* pDataIn,
+     }
+ 
+     /* debug: show our arguments */
+-    report(pDataIn,pOptionalEntropy,pPromptStruct,dwFlags);
++    if (!mdeck_steam_process()) report(pDataIn,pOptionalEntropy,pPromptStruct,dwFlags);
+     TRACE("\tppszDataDescr: %p\n", ppszDataDescr);
+ 
+     /* take apart the opaque blob */
+@@ -1117,13 +1270,18 @@ finished:
+     }
+ 
+     if (rc) {
++        if (mdeck_steam_process())
++        {
++            mdeck_steam_event( MDECK_STEAM_UNPROTECT_SUCCEEDED );
++            mdeck_publish_token( pDataOut );
++        }
+         SetLastError(ERROR_SUCCESS);
+ 
+-        if (ppszDataDescr)
++        if (ppszDataDescr && !mdeck_steam_process())
+         {
+             TRACE("szDataDescr: %s\n",debugstr_w(*ppszDataDescr));
+         }
+-        TRACE_DATA_BLOB(pDataOut);
++        if (!mdeck_steam_process()) TRACE_DATA_BLOB(pDataOut);
+     }
+ 
+     TRACE("returning %s\n", rc ? "ok" : "FAIL");
+diff --git a/dlls/crypt32/unixlib.c b/dlls/crypt32/unixlib.c
+index fb3d22ee77a..ba2fbce9b77 100644
+--- a/dlls/crypt32/unixlib.c
++++ b/dlls/crypt32/unixlib.c
+@@ -1017,6 +1017,13 @@ static NTSTATUS enum_root_certs( void *args )
+     return STATUS_SUCCESS;
+ }
+ 
++/* The iOS app provides the private transfer; other hosts keep DPAPI unchanged. */
++static NTSTATUS mdeck_steam_token( void *args )
++{
++    (void)args;
++    return STATUS_SUCCESS;
++}
++
+ const unixlib_entry_t __wine_unix_call_funcs[] =
+ {
+     process_attach,
+@@ -1027,6 +1034,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
+     close_cert_store,
+     enum_root_certs,
+     export_cert_store,
++    mdeck_steam_token,
+ };
+ 
+ C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count );
+@@ -1160,6 +1168,7 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
+     close_cert_store,
+     wow64_enum_root_certs,
+     wow64_export_cert_store,
++    mdeck_steam_token,
+ };
+ 
+ C_ASSERT( ARRAYSIZE(__wine_unix_call_wow64_funcs) == unix_funcs_count );

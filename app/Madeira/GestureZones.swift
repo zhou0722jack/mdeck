@@ -28,7 +28,10 @@ final class GestureZonesModel: ObservableObject {
     @Published var zones: [GestureZone] = [] { didSet { scheduleSave() } }
     /// The zones that feed the controller; the overlay reconfigures the pad
     /// only when this changes, not on every move.
-    var padZoneIDs: Set<UUID> { Set(zones.filter(\.feedsPad).map(\.id)) }
+    var padZoneIDs: Set<UUID> {
+        let enabled = MadeiraConfig.flag("MADEIRA_STICK_THRESHOLD")
+        return Set(zones.filter { $0.feedsPad(thresholdEnabled: enabled) }.map(\.id))
+    }
     private var saveWork: DispatchWorkItem?
     private func scheduleSave() {
         guard !loading else { return }
@@ -40,19 +43,18 @@ final class GestureZonesModel: ObservableObject {
     @Published var selected: UUID?
 
     private var loading = false
-    private static var url: URL {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("madeira-gesture-zones.json")
-    }
-    private init() {
+    private init() { reload() }
+    func reload() {
         loading = true
-        if let d = try? Data(contentsOf: Self.url),
+        saveWork?.cancel(); zones = []
+        if let d = ConfigPreferences.standard.data("zones"),
            let z = try? JSONDecoder().decode([GestureZone].self, from: d) { zones = z }
         loading = false
     }
     private func save() {
         guard !loading, let d = try? JSONEncoder().encode(zones) else { return }
-        try? d.write(to: Self.url, options: .atomic)
+        guard LibraryModel.shared.current == nil else { return }
+        SettingsFile.shared.update("ui", [("zones", String(decoding: d, as: UTF8.self))])
     }
 
     func index(of id: UUID?) -> Int? { id.flatMap { id in zones.firstIndex { $0.id == id } } }
@@ -95,8 +97,11 @@ final class GestureZoneView: UIView {
         var origin: CGPoint
         var last: CGPoint
         var began: TimeInterval
+        var lookEpoch: UInt32
         var swiped = false
         var stickDir = -1
+        var thresholdOn = false
+        var thresholdOwner = UUID()
     }
     private var fingers: [ObjectIdentifier: Finger] = [:]
     /// The one finger that drives a stick or look zone; later fingers are ignored.
@@ -110,12 +115,15 @@ final class GestureZoneView: UIView {
         backgroundColor = .clear
         NotificationCenter.default.addObserver(self, selector: #selector(interrupted),
             name: UIApplication.willResignActiveNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(interrupted),
+            name: GamepadInput.sessionEnding, object: nil)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-    deinit { NotificationCenter.default.removeObserver(self) }
+    deinit { NotificationCenter.default.removeObserver(self); stickTimer?.invalidate() }
 
     func configure(_ z: GestureZone) {
-        if z.kind != zone.kind || z.stick != zone.stick { releaseAll() }
+        if z.id != zone.id || z.kind != zone.kind || z.stick != zone.stick ||
+            z.mouseStick != zone.mouseStick || z.thresholdAction != zone.thresholdAction { releaseAll() }
         zone = z
     }
     override func didMoveToWindow() { super.didMoveToWindow(); if window == nil { releaseAll() } }
@@ -125,13 +133,15 @@ final class GestureZoneView: UIView {
         for f in fingers.values { release(f) }
         fingers.removeAll()
         driver = nil
+        stopMouseStick()
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         for t in touches {
             let p = t.location(in: self)
             let key = ObjectIdentifier(t)
-            fingers[key] = Finger(origin: p, last: p, began: t.timestamp)
+            fingers[key] = Finger(origin: p, last: p, began: t.timestamp,
+                                  lookEpoch: HardwareInput.shared.lookEpoch)
             if zone.kind != .swipe, driver == nil { driver = key }
         }
     }
@@ -159,49 +169,149 @@ final class GestureZoneView: UIView {
     private func finish(_ touches: Set<UITouch>, tapAllowed: Bool) {
         for t in touches {
             let key = ObjectIdentifier(t)
-            guard let f = fingers.removeValue(forKey: key) else { continue }
+            guard var f = fingers.removeValue(forKey: key) else { continue }
+            if zone.kind == .look, f.lookEpoch != 0, key == driver, tapAllowed {
+                look(&f, t.location(in: self))
+            }
             if zone.kind == .swipe, tapAllowed, !f.swiped,
                hypot(f.last.x - f.origin.x, f.last.y - f.origin.y) < 12, t.timestamp - f.began < 0.3 {
                 pulse(zone.tap)
             }
             release(f)
-            if key == driver { driver = nil; carryX = 0; carryY = 0 }
+            if key == driver { driver = nil; stopMouseStick() }
         }
     }
 
     private func release(_ f: Finger) {
-        if zone.kind == .stick {
+        if zone.kind == .stick, zone.mouseStick != true {
             if zone.stick.isPad { GamepadInput.shared.touch(owner: f.owner, control: zone.id, value: nil) }
-            if let q = zone.stick.stickKeys { for vk in PadKeyboardMouse.sectorKeys(f.stickDir, q) { winios_post_key(vk, 0) } }
+            if let q = zone.stick.stickKeys { for vk in PadKeyboardMouse.sectorKeys(f.stickDir, q) { SessionInput.key(vk, 0) } }
         }
+        if f.thresholdOn, let a = zone.thresholdAction { holdThreshold(a, f, down: false) }
     }
 
     // ---- stick ----
 
     private func moveStick(_ f: inout Finger, _ p: CGPoint) {
-        let radius = 70 / max(0.25, zone.sensitivity)
+        let radius = 70 / min(3, max(0.25, zone.sensitivity))
         let x = Double(p.x - f.origin.x) / radius, y = Double(f.origin.y - p.y) / radius
-        if let name = zone.stick.padName {
+        updateThreshold(&f, hypot(x, y))
+        if zone.mouseStick == true {
+            if Self.mouseStickEnabled { startMouseStick(x, y) }
+        } else if let name = zone.stick.padName {
             GamepadInput.shared.touch(owner: f.owner, control: zone.id,
                                       value: TouchPadAction.sample(name, x: x, y: y))
         } else if let q = zone.stick.stickKeys {
             let next = PadKeyboardMouse.sector(min(1, x), min(1, y))
             guard next != f.stickDir else { return }
             let old = Set(PadKeyboardMouse.sectorKeys(f.stickDir, q)), new = Set(PadKeyboardMouse.sectorKeys(next, q))
-            for vk in old.subtracting(new) { winios_post_key(vk, 0) }
-            for vk in new.subtracting(old) { winios_post_key(vk, 1) }
+            for vk in old.subtracting(new) { SessionInput.key(vk, 0) }
+            for vk in new.subtracting(old) { SessionInput.key(vk, 1) }
             f.stickDir = next
         }
+    }
+
+    // ---- threshold action ----
+    // Past `thresholdAt` of full push the zone also holds one more action; it lets go
+    // 0.05 below that, so a thumb resting on the edge does not flicker it.
+
+    /// env.MADEIRA_STICK_THRESHOLD = 0: no threshold action is offered or sent.
+    static var thresholdEnabled: Bool { MadeiraConfig.flag("MADEIRA_STICK_THRESHOLD") }
+
+    private func updateThreshold(_ f: inout Finger, _ deflection: Double) {
+        guard let a = zone.thresholdAction, a != .none, Self.thresholdEnabled else { return }
+        let at = min(1, max(0.5, zone.thresholdAt ?? 0.9))
+        if !f.thresholdOn, deflection >= at {
+            f.thresholdOn = true; holdThreshold(a, f, down: true)
+        } else if f.thresholdOn, deflection < at - 0.05 {
+            f.thresholdOn = false; holdThreshold(a, f, down: false)
+        }
+    }
+
+    /// Presses or releases `a` the way a held button would. Scroll and the keyboard toggle
+    /// have no held state: they fire once when the stick crosses the point.
+    private func holdThreshold(_ a: ControlAction, _ f: Finger, down: Bool) {
+        switch a {
+        case .pad(let name):
+            // The zone's id is the control the pad surface allows; the owner is separate from the stick's.
+            GamepadInput.shared.touch(owner: f.thresholdOwner, control: zone.id,
+                                      value: down ? TouchPadAction.sample(name) : nil)
+        case .key(let vk): SessionInput.key(vk, down ? 1 : 0)
+        case .mouseLeft:   SessionInput.pointer(0, 0, MouseTuning.current.swapped(down ? 0x0002 : 0x0004), 0)
+        case .mouseRight:  SessionInput.pointer(0, 0, MouseTuning.current.swapped(down ? 0x0008 : 0x0010), 0)
+        case .mouseMiddle: SessionInput.pointer(0, 0, down ? 0x0020 : 0x0040, 0)
+        case .scrollUp, .scrollDown, .keyboardToggle: if down { pulse(a) }
+        case .none, .joystickWASD, .joystickArrows: break
+        }
+    }
+
+    // ---- mouse stick ----
+    // The stick moves the mouse for as long as it is held off centre: speed follows
+    // how far it is pushed. A timer keeps it going while the finger rests.
+
+    /// env.MADEIRA_MOUSE_STICK = 0: a Mouse stick zone sends nothing and the Output menu
+    /// does not offer Mouse.
+    static var mouseStickEnabled: Bool { MadeiraConfig.flag("MADEIRA_MOUSE_STICK") }
+    /// Mouse counts per second at full deflection and speed 1.
+    private static let mouseStickRate = 900.0
+    private static let deadZone = 0.12
+    private var stickVec = (x: 0.0, y: 0.0)
+    private var stickTimer: Timer?
+    private var stickTime = 0.0
+    /// MouseTuning read once per touch, not 120 times a second (it reads the environment).
+    private var stickTuning = MouseTuning()
+
+    private func startMouseStick(_ x: Double, _ y: Double) {
+        let m = hypot(x, y)
+        guard m > Self.deadZone else { stopMouseStick(); return }
+        // Rescale past the dead zone, cap at full, and ease the low end for fine aim.
+        let t = min(1, (m - Self.deadZone) / (1 - Self.deadZone))
+        let k = t * t / m
+        stickVec = (x * k, y * k)
+        guard stickTimer == nil else { return }
+        stickTuning = MouseTuning.current
+        stickTime = ProcessInfo.processInfo.systemUptime
+        let timer = Timer(timeInterval: 1.0 / 120, repeats: true) { [weak self] _ in self?.mouseStickTick() }
+        RunLoop.main.add(timer, forMode: .common)
+        stickTimer = timer
+    }
+
+    private func mouseStickTick() {
+        let now = ProcessInfo.processInfo.systemUptime
+        let dt = min(0.05, now - stickTime); stickTime = now
+        guard stickVec.x != 0 || stickVec.y != 0 else { return }
+        let tuning = stickTuning
+        let gain = Self.mouseStickRate * min(3, max(0.25, zone.mouseStickSpeed ?? 1)) * tuning.stickSpeed * dt
+        let xSign = zone.mouseInvertX == true ? -1.0 : 1.0
+        let ySign = (zone.mouseInvertY ?? tuning.invertY) ? -1.0 : 1.0
+        carryX += stickVec.x * gain * xSign
+        carryY -= stickVec.y * gain * ySign   // stick up is positive; screen down is positive
+        let dx = carryX.rounded(.towardZero), dy = carryY.rounded(.towardZero)
+        carryX -= dx; carryY -= dy
+        if dx != 0 || dy != 0 { HardwareInput.shared.postRelative(Int32(dx), Int32(dy)) }
+    }
+
+    private func stopMouseStick() {
+        stickTimer?.invalidate(); stickTimer = nil
+        stickVec = (0, 0)
+        carryX = 0; carryY = 0
     }
 
     // ---- look ----
 
     private func look(_ f: inout Finger, _ p: CGPoint) {
-        carryX += Double(p.x - f.last.x) * 2 * zone.sensitivity
-        carryY += Double(p.y - f.last.y) * 2 * zone.sensitivity
+        guard f.lookEpoch == HardwareInput.shared.lookEpoch else { return }
+        let tuning = MouseTuning.current
+        let gain = 2 * min(3, max(0.25, zone.sensitivity)) * tuning.speed
+        carryX += Double(p.x - f.last.x) * gain
+        carryY += Double(p.y - f.last.y) * gain * tuning.yFactor
         let dx = carryX.rounded(.towardZero), dy = carryY.rounded(.towardZero)
         carryX -= dx; carryY -= dy
-        if dx != 0 || dy != 0 { HardwareInput.shared.postRelative(Int32(dx), Int32(dy)) }
+        if f.lookEpoch != 0 {
+            winios_look_move(f.lookEpoch, Int32(dx), Int32(dy), 0)
+        } else if dx != 0 || dy != 0 {
+            HardwareInput.shared.postRelative(Int32(dx), Int32(dy))
+        }
     }
 
     // ---- swipe ----
@@ -237,14 +347,18 @@ final class GestureZoneView: UIView {
                 GamepadInput.shared.touch(owner: owner, control: control, value: nil)
             }
         case .key(let vk):
-            winios_post_key(vk, 1)
-            DispatchQueue.main.asyncAfter(deadline: .now() + hold) { winios_post_key(vk, 0) }
-        case .mouseLeft:
-            winios_pointer(0, 0, 0x0002, 0)
-            DispatchQueue.main.asyncAfter(deadline: .now() + hold) { winios_pointer(0, 0, 0x0004, 0) }
-        case .mouseRight:
-            winios_pointer(0, 0, 0x0008, 0)
-            DispatchQueue.main.asyncAfter(deadline: .now() + hold) { winios_pointer(0, 0, 0x0010, 0) }
+            SessionInput.key(vk, 1)
+            DispatchQueue.main.asyncAfter(deadline: .now() + hold) { SessionInput.key(vk, 0) }
+        case .mouseLeft, .mouseRight:
+            let tuning = MouseTuning.current
+            let down = tuning.swapped(action == .mouseLeft ? 0x0002 : 0x0008), up = tuning.swapped(action == .mouseLeft ? 0x0004 : 0x0010)
+            SessionInput.pointer(0, 0, down, 0)
+            DispatchQueue.main.asyncAfter(deadline: .now() + hold) { SessionInput.pointer(0, 0, up, 0) }
+        case .mouseMiddle:
+            SessionInput.pointer(0, 0, 0x0020, 0)
+            DispatchQueue.main.asyncAfter(deadline: .now() + hold) { SessionInput.pointer(0, 0, 0x0040, 0) }
+        case .scrollUp, .scrollDown:
+            SessionInput.pointer(0, 0, 0x0800, action.wheelDelta)
         case .keyboardToggle:
             MetalBackedView.toggleKeyboard()
         case .none, .joystickWASD, .joystickArrows:
@@ -347,7 +461,7 @@ private struct GestureZoneEditBox: View {
 
     private var caption: String {
         switch zone.kind {
-        case .stick: return L("Stick: ") + GestureZonePanel.name(zone.stick)
+        case .stick: return L("Stick: ") + (zone.mouseStick == true ? L("Mouse") : GestureZonePanel.name(zone.stick))
         case .look:  return L("Look")
         case .swipe: return L("Swipe: ") + zone.directions.title
         }
@@ -366,7 +480,8 @@ struct GestureZonePanel: View {
         .pad("A"), .pad("B"), .pad("X"), .pad("Y"), .pad("LB"), .pad("RB"), .pad("LT"), .pad("RT"),
         .pad("L3"), .pad("R3"), .pad("Menu"), .pad("View"),
         .key(0x26), .key(0x28), .key(0x25), .key(0x27), .key(0x20), .key(0x0D), .key(0x1B), .key(0x09),
-        .key(0x10), .key(0x45), .key(0x51), .key(0x46), .mouseLeft, .mouseRight]
+        .key(0x10), .key(0x45), .key(0x51), .key(0x46), .mouseLeft, .mouseRight,
+        .mouseMiddle, .scrollUp, .scrollDown]
 
     static func name(_ a: ControlAction) -> String {
         switch a {
@@ -374,7 +489,7 @@ struct GestureZonePanel: View {
         case .joystickWASD: return "WASD"
         case .joystickArrows: return L("Arrows")
         case .none: return L("None")
-        default: return a.label
+        default: return L(a.label)
         }
     }
 
@@ -400,9 +515,27 @@ struct GestureZonePanel: View {
             Picker("Kind", selection: binding(\.kind)) {
                 ForEach(GestureZoneKind.allCases, id: \.self) { Text($0.title) }
             }.pickerStyle(.segmented)
+            ScrollView {
+                options
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }
+        .padding(14)
+        .frame(width: min(340, screen.width - 32), height: min(600, max(180, screen.height - 24)))
+        .foregroundStyle(.white)
+        .background(GlassShape())
+        .clipShape(RoundedRectangle(cornerRadius: 18))
+        .overlay(RoundedRectangle(cornerRadius: 18).stroke(.white.opacity(0.18), lineWidth: 1))
+        .contentShape(Rectangle())
+        .onTapGesture { }
+        .position(x: panelX, y: screen.height / 2)
+    }
+
+    private var options: some View {
+        VStack(alignment: .leading, spacing: 10) {
             switch zone.kind {
             case .stick:
-                row("Output", menu(binding(\.stick), Self.stickChoices))
+                stickOptions
             case .look:
                 EmptyView()
             case .swipe:
@@ -418,18 +551,9 @@ struct GestureZonePanel: View {
             Text("Zones always sit under buttons.").font(.caption).foregroundStyle(.white.opacity(0.6))
             HStack {
                 Text(zone.kind == .swipe ? L("Swipe length") : L("Sensitivity")).font(.subheadline)
-                Slider(value: binding(\.sensitivity), in: 0.25...3)
+                DeckLiquidGlassSlider(value: binding(\.sensitivity), in: 0.25...3)
             }
         }
-        .padding(14)
-        .frame(width: min(340, screen.width - 32))
-        .foregroundStyle(.white)
-        .background(GlassShape())
-        .clipShape(RoundedRectangle(cornerRadius: 18))
-        .overlay(RoundedRectangle(cornerRadius: 18).stroke(.white.opacity(0.18), lineWidth: 1))
-        .contentShape(Rectangle())
-        .onTapGesture { } // Panel gaps must not dismiss the selection beneath them.
-        .position(x: panelX, y: screen.height / 2)
     }
 
     /// The side of the screen the zone covers less of.
@@ -443,6 +567,67 @@ struct GestureZonePanel: View {
         case .four: return GestureZone.directionNames
         case .horizontal: return ["left", "right"]
         case .vertical: return ["up", "down"]
+        }
+    }
+
+    @ViewBuilder private var stickOptions: some View {
+        row("Stick acts as", stickMenu)
+        if zone.mouseStick == true && GestureZoneView.mouseStickEnabled {
+            hint("Moves the pointer or camera like a mouse. Push further to go faster.")
+        }
+        if GestureZoneView.thresholdEnabled {
+            row("When pushed far", menu(Binding(get: { zone.thresholdAction ?? .none },
+                                         set: { v in if let i { z.zones[i].thresholdAction = v == .none ? nil : v } }),
+                                 Self.pressChoices))
+            hint("Also presses this when the stick is pushed all the way. For example Shift to sprint.")
+            if zone.thresholdAction != nil {
+                HStack {
+                    Text("Push point").font(.subheadline)
+                    DeckLiquidGlassSlider(value: Binding(get: { zone.thresholdAt ?? 0.9 },
+                                          set: { v in if let i { z.zones[i].thresholdAt = v } }), in: 0.5...1)
+                    percent(zone.thresholdAt ?? 0.9)
+                }
+            }
+        }
+        if zone.mouseStick == true && GestureZoneView.mouseStickEnabled {
+            HStack {
+                Text("Mouse speed").font(.subheadline)
+                DeckLiquidGlassSlider(value: Binding(get: { zone.mouseStickSpeed ?? 1 },
+                                      set: { v in if let i { z.zones[i].mouseStickSpeed = v } }), in: 0.25...3)
+                percent(zone.mouseStickSpeed ?? 1)
+            }
+            Toggle("Invert X", isOn: Binding(get: { zone.mouseInvertX ?? false },
+                                             set: { v in if let i { z.zones[i].mouseInvertX = v ? true : nil } }))
+                .font(.subheadline)
+            Toggle("Invert Y", isOn: Binding(get: { zone.mouseInvertY ?? MouseTuning.current.invertY },
+                                             set: { v in if let i { z.zones[i].mouseInvertY = v == MouseTuning.current.invertY ? nil : v } }))
+                .font(.subheadline)
+        }
+    }
+
+    /// One line of plain-words help under a setting.
+    private func hint(_ text: String) -> some View {
+        Text(L(text)).font(.caption).foregroundStyle(.white.opacity(0.6))
+            .fixedSize(horizontal: false, vertical: true)
+    }
+    private func percent(_ v: Double) -> some View {
+        Text("\(Int((min(3, max(0, v)) * 100).rounded()))%").font(.caption.monospacedDigit())
+            .foregroundStyle(.white.opacity(0.7)).frame(width: 44, alignment: .trailing)
+    }
+
+    /// The stick Output menu: the usual choices plus Mouse (unless MADEIRA_MOUSE_STICK = 0).
+    private var stickMenu: some View {
+        Menu {
+            ForEach(Self.stickChoices, id: \.self) { a in
+                Button(Self.name(a)) { if let i { z.zones[i].stick = a; z.zones[i].mouseStick = nil } }
+            }
+            if GestureZoneView.mouseStickEnabled {
+                Button("Mouse") { if let i { z.zones[i].mouseStick = true } }
+            }
+        } label: {
+            Text(zone.mouseStick == true ? L("Mouse") : Self.name(zone.stick)).font(.subheadline.weight(.semibold))
+                .padding(.horizontal, 10).padding(.vertical, 4)
+                .background(Capsule().fill(.white.opacity(0.15)))
         }
     }
 

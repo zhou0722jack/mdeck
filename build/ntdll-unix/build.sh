@@ -9,7 +9,12 @@ SDK=$(xcrun --sdk iphoneos --show-sdk-path)
 OBJ_DIR="$BUILD_DIR/obj"
 APP_LIB="$REPO_ROOT/app/Madeira/libntdll_unix.a"
 
+bash "$BUILD_DIR/apply-patches.sh"
 mkdir -p "$OBJ_DIR"
+# ml-er1: start from an empty obj/. Every object the archive below lists is
+# compiled again in this run, so an old one can no longer stand in for a file
+# that failed, and a fresh archive drops members of sources that are gone.
+rm -f "$OBJ_DIR"/*.o "$OBJ_DIR"/*.err "$OBJ_DIR/libntdll_unix.a"
 
 # Optional Vulkan route; do not change the normal native build.
 VULKAN_FLAGS=()
@@ -73,6 +78,36 @@ compile_one() {
 # load_builtin_unixlib. GnuTLS-backed libs add ios_gnutls_shim.h to
 # route dlopen/dlsym at the static symtab (gnutls_symtab_ios.c).
 CRYPTO_DIR="$REPO_ROOT/build/crypto-unix"
+compile_one "$BUILD_DIR/steam_cef_guard.c" "steam_cef_guard"
+compile_one "$BUILD_DIR/steam_cef_pools.c" "steam_cef_pools"
+compile_one "$BUILD_DIR/steam_hotspot.c" "steam_hotspot"
+compile_one "$BUILD_DIR/steam_compile_log.c" "steam_compile_log"
+compile_one "$BUILD_DIR/cs2_crash.c" "cs2_crash"
+echo -n "  proc_qos_ios... "
+if xcrun -sdk iphoneos clang \
+    -arch arm64 -isysroot "$SDK" -miphoneos-version-min=17.0 \
+    -O2 -fPIC -fvisibility=hidden -fno-stack-protector -fno-strict-aliasing -Wall -Wextra -Werror \
+    -c "$BUILD_DIR/proc_qos_ios.c" -o "$OBJ_DIR/proc_qos_ios.o" 2>"$OBJ_DIR/proc_qos_ios.err"; then
+    echo "OK"
+    SUCCEEDED=$((SUCCEEDED + 1))
+else
+    echo "FAILED"
+    FAILED=$((FAILED + 1))
+    FAILED_FILES="$FAILED_FILES proc_qos_ios"
+fi
+echo -n "  memory_policy_ios... "
+if xcrun -sdk iphoneos clang \
+    -arch arm64 -isysroot "$SDK" -miphoneos-version-min=17.0 \
+    -O2 -fPIC -fvisibility=hidden -fno-stack-protector -fno-strict-aliasing -Wall -Wextra -Werror \
+    -DWINE_IOS=1 \
+    -c "$BUILD_DIR/memory_policy_ios.c" -o "$OBJ_DIR/memory_policy_ios.o" 2>"$OBJ_DIR/memory_policy_ios.err"; then
+    echo "OK"
+    SUCCEEDED=$((SUCCEEDED + 1))
+else
+    echo "FAILED"
+    FAILED=$((FAILED + 1))
+    FAILED_FILES="$FAILED_FILES memory_policy_ios"
+fi
 GNUTLS_PREFIX="$REPO_ROOT/toolchains/gnutls-ios"
 compile_unixlib() {
     local src=$1 name=$2 prefix=$3
@@ -131,15 +166,13 @@ GNUTLS_DEFS=()
 if [ -f "$GNUTLS_PREFIX/lib/libgnutls.a" ]; then
     GNUTLS_DEFS=(-DHAVE_GNUTLS_CIPHER_INIT '-DSONAME_LIBGNUTLS="libgnutls.so.30"')
 else
-    echo "WARNING: $GNUTLS_PREFIX/lib/libgnutls.a is missing, so bcrypt," >&2
+    echo "WARNING: $GNUTLS_PREFIX/lib/libgnutls.a is missing, so" >&2
     echo "         secur32 and crypt32 compile to empty objects and guest-side" >&2
     echo "         TLS will not work. Run build/gnutls-ios/build.sh to fix." >&2
 fi
 
-compile_unixlib "$WINE_SRC/dlls/bcrypt/gnutls.c" "bcrypt_unixlib" "bcrypt" \
-    -I"$WINE_SRC/dlls/bcrypt" -I"$GNUTLS_PREFIX/include" \
-    -include "$CRYPTO_DIR/ios_gnutls_shim.h" \
-    "${GNUTLS_DEFS[@]}"
+# Wine 11.22: bcrypt has no unix library any more (it is all Windows-side code on
+# libs/symcrypt), so there is no bcrypt_unixlib to compile or to register.
 compile_unixlib "$WINE_SRC/dlls/secur32/schannel_gnutls.c" "secur32_unixlib" "secur32" \
     -I"$WINE_SRC/dlls/secur32" -I"$GNUTLS_PREFIX/include" \
     -include "$CRYPTO_DIR/ios_gnutls_shim.h" \
@@ -158,17 +191,51 @@ compile_unixlib "$CRYPTO_DIR/crypt32_unixlib_ios.c" "crypt32_unixlib" "crypt32" 
     -include "$CRYPTO_DIR/ios_gnutls_shim.h" \
     "${GNUTLS_DEFS[@]}"
 if [ ${#GNUTLS_DEFS[@]} -gt 0 ]; then
-    for module in bcrypt secur32 crypt32; do
-        for table in unix_call_funcs unix_call_wow64_funcs; do
-            xcrun nm -gU "$OBJ_DIR/${module}_unixlib.o" | grep -Eq "[[:space:]]_${module}_${table}$" || {
-                echo "ERROR: $module did not build its $table table" >&2
-                exit 1
-            }
+    if [ "${MADEIRA_BUILD_ONLY:-0}" != 1 ]; then
+        for module in secur32 crypt32; do
+            for table in unix_call_funcs unix_call_wow64_funcs; do
+                xcrun nm -gU "$OBJ_DIR/${module}_unixlib.o" | grep -Eq "[[:space:]]_${module}_${table}$" || {
+                    echo "ERROR: $module did not build its $table table" >&2
+                    exit 1
+                }
+            done
         done
-    done
+    fi
 fi
 # OpenGL: opengl32's unix side (wrappers + generated thunks). It dispatches to
 # win32u's WGL layer, whose iOS driver is build/win32u-unix/opengl_ios.c.
+#
+# [gl-wow64-patch] The wine pin's opengl32 thunks pass a 32-bit program's
+# pointers straight through (ULongToPtr). Here a 32-bit program's memory sits
+# in a window at a high base, so those raw values point at nothing: every
+# 32-bit OpenGL game (Binding of Isaac, Escapists 2, Mafia, Inscryption) died
+# while OPENGL32.dll attached its first thread, reading TEB32+0xfdc at a bare
+# address like 0x302fdc ("OPENGL32.dll failed to initialize", c0000142).
+# patches/wine-opengl-winios.patch has the converted thunks, but it was a
+# manual step (docs/BUILDING.md), so a build from a clean wine tree left it
+# out. Apply it here when the tree does not have it yet.
+# MADEIRA_WINE_OPENGL_PATCH=0 builds the tree as it is.
+OPENGL_PATCH="$REPO_ROOT/patches/wine-opengl-winios.patch"
+if [ "${MADEIRA_WINE_OPENGL_PATCH:-1}" != 0 ]; then
+    if grep -Eq 'ios_wow_host_ptr\([[:space:]]*(\(ULONG\))?teb32[[:space:]]*\)' "$WINE_SRC/dlls/opengl32/unix_private.h"; then
+        echo "  [gl-wow64-patch] opengl32 WoW64 pointer conversion already present in the wine tree"
+    elif git -C "$WINE_SRC" apply --reverse --check "$OPENGL_PATCH" >/dev/null 2>&1; then
+        echo "  [gl-wow64-patch] wine-opengl-winios.patch already in the wine tree"
+    elif git -C "$WINE_SRC" apply --check "$OPENGL_PATCH"; then
+        git -C "$WINE_SRC" apply "$OPENGL_PATCH"
+        echo "  [gl-wow64-patch] applied wine-opengl-winios.patch to the wine tree"
+    else
+        echo "ERROR: [gl-wow64-patch] patches/wine-opengl-winios.patch neither applies to nor is in the wine tree" >&2
+        echo "       (32-bit OpenGL games would crash at start). MADEIRA_WINE_OPENGL_PATCH=0 builds without it." >&2
+        exit 1
+    fi
+    grep -Eq 'ios_wow_host_ptr\([[:space:]]*(\(ULONG\))?teb32[[:space:]]*\)' "$WINE_SRC/dlls/opengl32/unix_private.h" || {
+        echo "ERROR: [gl-wow64-patch] dlls/opengl32/unix_private.h still converts the 32-bit TEB with ULongToPtr" >&2
+        exit 1
+    }
+else
+    echo "  [gl-wow64-patch] MADEIRA_WINE_OPENGL_PATCH=0: opengl32 built from the wine tree as it is"
+fi
 compile_unixlib "$WINE_SRC/dlls/opengl32/unix_wgl.c" "opengl32_wgl" "opengl32" \
     -I"$WINE_SRC/dlls/opengl32"
 compile_unixlib "$WINE_SRC/dlls/opengl32/unix_thunks.c" "opengl32_thunks" "opengl32" \
@@ -250,9 +317,6 @@ for src in $WINE_SRC/dlls/ntdll/unix/*.c; do
         env)
             compile_one "$BUILD_DIR/env_ios.c" "env"
             ;;
-        cdrom)
-            compile_one "$BUILD_DIR/cdrom_stub.c" "cdrom"
-            ;;
         virtual)
             compile_one "$BUILD_DIR/virtual_ios.c" "virtual"
             ;;
@@ -290,23 +354,70 @@ echo "Results: $SUCCEEDED succeeded, $FAILED failed"
 if [ -n "$FAILED_FILES" ]; then
     echo "Failed:$FAILED_FILES"
 fi
+# ml-er1: a failed file must stop the build, not ship without its object.
+if [ $FAILED -gt 0 ]; then
+    echo ""
+    echo "(not linking — errors in $OBJ_DIR/<name>.err)"
+    exit 1
+fi
 
 echo ""
 echo "=== Building libntdll_unix.a ==="
 ar rcs "$OBJ_DIR/libntdll_unix.a" \
+    "$OBJ_DIR/steam_cef_guard.o" "$OBJ_DIR/steam_cef_pools.o" "$OBJ_DIR/steam_hotspot.o" "$OBJ_DIR/steam_compile_log.o" \
+    "$OBJ_DIR/proc_qos_ios.o" "$OBJ_DIR/memory_policy_ios.o" "$OBJ_DIR/cs2_crash.o" \
     "$OBJ_DIR/audio_null_ios.o" "$OBJ_DIR/madsync.o" "$OBJ_DIR/nsi_unixlib_ios.o" \
     "$OBJ_DIR/nsi_network_ios.o" "$OBJ_DIR/nsi_ndis.o" "$OBJ_DIR/nsi_ip.o" \
     "$OBJ_DIR/gnutls_symtab_ios.o" "$OBJ_DIR/ws2_32_unixlib.o" \
-    "$OBJ_DIR/bcrypt_unixlib.o" "$OBJ_DIR/secur32_unixlib.o" "$OBJ_DIR/crypt32_unixlib.o" \
+    "$OBJ_DIR/secur32_unixlib.o" "$OBJ_DIR/crypt32_unixlib.o" \
     "$OBJ_DIR/dwrite_unixlib.o" "$OBJ_DIR/dnsapi_unixlib.o" "$OBJ_DIR/opengl32_wgl.o" "$OBJ_DIR/opengl32_thunks.o" \
     "$OBJ_DIR/winevulkan_vulkan.o" "$OBJ_DIR/winevulkan_thunks.o" \
     "$OBJ_DIR/winegstreamer_unixlib.o" "$OBJ_DIR/wg_parser_apple_ios.o" \
-    "$OBJ_DIR/cdrom.o" "$OBJ_DIR/debug.o" "$OBJ_DIR/env.o" "$OBJ_DIR/file.o" \
+    "$OBJ_DIR/alpc.o" "$OBJ_DIR/debug.o" "$OBJ_DIR/env.o" "$OBJ_DIR/file.o" \
     "$OBJ_DIR/loader.o" "$OBJ_DIR/loadorder.o" "$OBJ_DIR/process.o" "$OBJ_DIR/registry.o" \
     "$OBJ_DIR/security.o" "$OBJ_DIR/serial.o" "$OBJ_DIR/server.o" \
     "$OBJ_DIR/signal_arm.o" "$OBJ_DIR/signal_arm64.o" "$OBJ_DIR/signal_i386.o" "$OBJ_DIR/signal_x86_64.o" \
     "$OBJ_DIR/socket.o" "$OBJ_DIR/sync.o" "$OBJ_DIR/syscall.o" "$OBJ_DIR/system.o" \
     "$OBJ_DIR/tape.o" "$OBJ_DIR/thread.o" "$OBJ_DIR/virtual.o"
+
+if [ "${MADEIRA_BUILD_ONLY:-0}" != 1 ]; then
+    # Verify CEF APIs in the archive, not only their standalone object files.
+    cef_symbols=$(xcrun nm -gU "$OBJ_DIR/libntdll_unix.a")
+    for symbol in ios_steam_cef_allocation_result ios_steam_cef_process_exit ios_steam_cef_spawn_blocked \
+                  ios_steam_cef_pool_forget ios_steam_cef_pool_image ios_steam_cef_pool_reserve \
+                  ios_steam_cef_pool_take_early ios_steam_cef_pool_validate_hold \
+                  ios_steam_cef_grants_mark_dead ios_steam_cef_reap_dead ios_steam_cef_reap_dead_wait \
+                  ios_steam_cef_has_va_footprint ios_steam_cef_pool_release_early ios_steam_cef_reap_dead_for_game \
+                  madeira_steam_cef_prepare_pools madeira_steam_cef_prepare_pools_logged madeira_steam_cef_prepared_pool_count \
+                  ios_steam_hotspot_set_main ios_steam_hotspot_set_active ios_steam_hotspot_configure \
+                  ios_steam_compile_log_configure ios_steam_compile_log_set_active \
+                  madeira_proc_qos_register madeira_proc_qos_register_utf16 madeira_proc_qos_unregister \
+                  madeira_proc_qos_thread_enter madeira_proc_qos_thread_exit \
+                  madeira_proc_qos_note_present madeira_proc_qos_resolve_for_peb \
+                  madeira_proc_qos_list madeira_proc_qos_set_override madeira_proc_qos_clear_overrides \
+                  madeira_proc_qos_set_auto_companion madeira_proc_qos_get_auto_companion \
+                  madeira_proc_qos_reload_rules madeira_proc_qos_reset_session \
+                  madeira_proc_qos_has_active_game madeira_proc_qos_cef_note_alloc_fail \
+                  madeira_proc_qos_cef_note_exit madeira_proc_qos_cef_spawn_blocked \
+                  madeira_proc_qos_cef_retire_for_game madeira_proc_qos_cef_is_retired_for_game \
+                  madeira_mem_policy_session_reset madeira_mem_policy_on_dispatch_pressure \
+                  madeira_mem_policy_on_ui_warning madeira_mem_policy_tick \
+                  madeira_mem_policy_desired_state madeira_mem_policy_should_steer_x64 \
+                  madeira_mem_policy_gpu_rearm_blocked madeira_mem_policy_should_reclaim_gpu \
+                  madeira_mem_policy_dxmt_coordinate \
+                  madeira_mem_policy_set_steam_launcher_session madeira_mem_policy_clear_steam_launcher_session \
+                  madeira_mem_policy_steam_launcher_swap_active madeira_mem_policy_steam_launcher_min_bytes \
+                  madeira_mem_policy_register_process_utf16 madeira_mem_policy_unregister_process \
+                  madeira_mem_policy_lookup_steam_proc madeira_mem_policy_steam_launcher_try_file_first \
+                  madeira_mem_policy_steam_launcher_note_outcome madeira_mem_policy_steam_launcher_snapshot \
+                  ios_dead_reclaim_register_peb ios_dead_reclaim_peb_gen; do
+        if ! grep -Eq "[[:space:]]_${symbol}$" <<<"$cef_symbols"; then
+            echo "ERROR: libntdll_unix.a is missing $symbol" >&2
+            exit 1
+        fi
+    done
+    # End CEF export check.
+fi
 
 echo "Copying to app..."
 cp "$OBJ_DIR/libntdll_unix.a" "$APP_LIB"

@@ -3,20 +3,20 @@
 # Copyright 2026 ft7t8drgwf-wq
 # Madeira Converter Exception: see LICENSE-EXCEPTION.md
 """Indexed Direct3D 9 draws store only the index bytes they read
-(build/dxmt-patches/0001-d3d9-index-range-per-draw.patch).
+(integrated into dxmt@7435a905, formerly build/dxmt-patches/0001-d3d9-index-range-per-draw.patch).
 
 DXMT's 32-bit Direct3D 9 path hands the game a host mirror of each index
 buffer and, before every draw after a write lock (and before every draw while
 a lock is held), renamed the buffer and copied the whole mirror into it. An
 engine that keeps one big index buffer mapped while it draws, or locks a little
-of it before each draw, spends its render thread in that copy. The patch makes
+of it before each draw, spends its render thread in that copy. The change makes
 the draw store only its StartIndex .. StartIndex + count bytes, renaming only
 after a write lock without NOOVERWRITE.
 
-Checks the patch's text, that every dxmt patch applies in order on the pinned
-dxmt, and then compiles the patched refreshRange, renameBeforeStore,
-indexRangeEnabled/noteIndexRangeStore and the Lock bookkeeping out of the
-patched source against fakes and runs them:
+Checks the pinned dxmt d3d9 source invariants, that every dxmt patch applies
+cleanly, idempotently, and reverses cleanly on the pinned dxmt, and compiles
+the actual refreshRange, renameBeforeStore, indexRangeEnabled/noteIndexRangeStore
+and Lock/Unlock bookkeeping out of the patched source against fakes:
 - random lock / write / draw sequences in which the GPU runs every recorded
   draw only at the very end: each draw must then read exactly the bytes the
   mirror held when it was recorded, as long as the application keeps
@@ -34,8 +34,7 @@ import shutil, subprocess, sys, tempfile
 
 root = Path(__file__).resolve().parents[2]
 patches = root / 'build/dxmt-patches'
-patch_path = patches / '0001-d3d9-index-range-per-draw.patch'
-patch = patch_path.read_text(encoding='utf-8')
+readme = (patches / 'README.md').read_text(encoding='utf-8')
 catalog = (root / 'app/Madeira/ConfigCatalog.generated.swift').read_text(encoding='utf-8')
 gen = (root / 'build/tools/gen-config-catalog.py').read_text(encoding='utf-8')
 failures = 0
@@ -48,24 +47,25 @@ def check(condition, label):
         failures += 1
 
 
-files = sorted(l.split(' b/')[-1] for l in patch.splitlines() if l.startswith('diff --git'))
-check(files == ['src/d3d9/d3d9_buffer.cpp', 'src/d3d9/d3d9_buffer.hpp',
-                'src/d3d9/d3d9_device.cpp', 'src/d3d9/d3d9_device.hpp'],
-      'touches the d3d9 buffer and device files only')
-added = '\n'.join(l[1:] for l in patch.splitlines() if l.startswith('+') and not l.startswith('+++'))
-removed = '\n'.join(l[1:] for l in patch.splitlines() if l.startswith('-') and not l.startswith('---'))
-check('env::getEnvVar("MADEIRA_D3D9_INDEX_RANGE") != "0"' in added, 'MADEIRA_D3D9_INDEX_RANGE=0 turns it off, on by default')
-check('void refreshRange(UINT begin, UINT end);' in added and 'MTLD3D9IndexBuffer::refreshRange(UINT begin, UINT end)' in added,
-      'the index buffer gets refreshRange')
-check('BuildDrawCapture(UINT ib_begin = 0, UINT ib_end = UINT_MAX);' in added,
-      'BuildDrawCapture refreshes everything by default, as before')
-check(added.count('draw.cap = BuildDrawCapture(0, 0);') == 8,
-      'the eight draws that read no bound index buffer store none of it')
-check('draw.cap = BuildDrawCapture(static_cast<UINT>(ib_begin), static_cast<UINT>(ib_end));' in added
-      and 'uint64_t(StartIndex) * ib_index_size' in added and 'uint64_t(index_count) * ib_index_size' in added,
-      'DrawIndexedPrimitive passes the bytes it reads, in 64-bit arithmetic')
-check('if (ib_begin == 0 && ib_end == UINT_MAX)\n      m_indexBuffer->refreshWholeMirror();\n    else\n      m_indexBuffer->refreshRange(ib_begin, ib_end);' in added,
-      'BuildDrawCapture picks whole or range')
+def find_submodule(name):
+    direct = root / name
+    if (direct / '.git').exists() or (direct / 'src').exists():
+        return direct
+    try:
+        common = Path(subprocess.check_output(
+            ['git', '-C', str(root), 'rev-parse', '--git-common-dir'], text=True).strip())
+        if not common.is_absolute():
+            common = (root / common).resolve()
+        cand = common.parent / name
+        if (cand / '.git').exists() or (cand / 'src').exists():
+            return cand
+    except Exception:
+        pass
+    return None
+
+
+check('0001-d3d9-index-range-per-draw.patch' in readme and '7435a905' in readme,
+      'build/dxmt-patches/README.md documents built-in d3d9 index range in dxmt@7435a905')
 check('ConfigOption(key: "env.MADEIRA_D3D9_INDEX_RANGE"' in catalog and '"env.MADEIRA_D3D9_INDEX_RANGE": {' in gen,
       'catalog lists env.MADEIRA_D3D9_INDEX_RANGE')
 
@@ -173,7 +173,6 @@ struct Model {
     draws.push_back({ib.m_dynamic.d.gens.size() - 1, begin, end,
                      std::vector<uint8_t>(mirror.begin() + begin, mirror.begin() + end)});
   }
-  // The GPU runs every recorded draw now, against the generation it was recorded with.
   void verify() {
     for (auto &d : draws) {
       auto &bytes = ib.m_dynamic.d.gens[d.gen]->bytes;
@@ -193,17 +192,11 @@ static bool overlaps(UINT b, UINT e, const std::vector<std::pair<UINT, UINT>> &r
 static void random_run(uint32_t seed, UINT size) {
   std::mt19937 rng(seed);
   Model m(size);
-  // A DEFAULT buffer's contents are undefined until the application writes
-  // them, so the run starts with one plain lock over random contents.
   for (auto &b : m.mirror) b = (uint8_t)rng();
   m.ib.lockWrite(0);
   m.ib.unlock();
-  // What draws recorded since the last plain or DISCARD write lock read: the
-  // bytes NOOVERWRITE promises not to change.
   std::vector<std::pair<UINT, UINT>> in_use;
   bool locked = false, writable = false, nooverwrite = false;
-  // Renames: one per plain or DISCARD write lock, and one per draw while such
-  // a lock is held (each of those draws keeps its own copy).
   int rename_budget = 1;
   for (int step = 0; step < 600; ++step) {
     unsigned op = rng() % 10;
@@ -227,7 +220,7 @@ static void random_run(uint32_t seed, UINT size) {
       m.ib.unlock();
       locked = false;
     } else {
-      UINT b = rng() % size, e = b + 1 + rng() % 128;   // may run past the end: clamped
+      UINT b = rng() % size, e = b + 1 + rng() % 128;
       if (locked && writable && !nooverwrite) ++rename_budget;
       m.draw(b, e);
       in_use.push_back({b, std::min<UINT>(e, size)});
@@ -241,8 +234,6 @@ int main() {
   reset_counters();
   for (uint32_t seed = 1; seed <= 400; ++seed) random_run(seed, 64 + seed % 7 * 512 + seed % 5);
 
-  // Held mapped across many draws (NOOVERWRITE): each draw stores its own
-  // bytes, nothing else, and nothing renames.
   { reset_counters(); Model m(1 << 21);
     m.ib.lockWrite(D3DLOCK_NOOVERWRITE);
     for (UINT i = 0; i < 200; ++i) { for (UINT k = 0; k < 6144; ++k) m.mirror[i * 6144 + k] = (uint8_t)(i + k); m.draw(i * 6144, (i + 1) * 6144); }
@@ -250,7 +241,6 @@ int main() {
     m.ib.unlock();
     m.verify(); }
 
-  // A NOOVERWRITE lock before each draw: the same.
   { reset_counters(); Model m(1 << 21);
     for (UINT i = 0; i < 200; ++i) {
       m.ib.lockWrite(D3DLOCK_NOOVERWRITE);
@@ -259,9 +249,7 @@ int main() {
       m.draw(i * 6144, (i + 1) * 6144);
     }
     assert(g_stored == 200u * 6144 && g_rename_calls == 0);
-    // A draw whose bytes are current stores nothing.
     m.draw(199 * 6144, 200 * 6144); assert(g_stored == 200u * 6144);
-    // DISCARD at the wrap renames once; the earlier draws keep their bytes.
     m.ib.lockWrite(D3DLOCK_DISCARD);
     std::memset(m.mirror.data(), 0x5a, 6144);
     m.ib.unlock();
@@ -269,8 +257,6 @@ int main() {
     assert(g_rename_calls == 1 && m.ib.m_dynamic.d.gens.size() == 2);
     m.verify(); }
 
-  // Held under a plain or DISCARD lock, a draw keeps its bytes even when the
-  // application rewrites them before unlocking: every store renames then.
   { reset_counters(); Model m(4096);
     m.ib.lockWrite(D3DLOCK_DISCARD);
     std::memset(m.mirror.data(), 1, 256); m.draw(0, 256);
@@ -281,13 +267,11 @@ int main() {
     assert(g_rename_calls == 3 && g_stored == 3 * 256);
     m.verify(); }
 
-  // A plain lock (what every lock outside the DEFAULT pool becomes) renames once.
   { reset_counters(); Model m(4096);
     m.ib.lockWrite(0); m.ib.unlock(); m.draw(0, 100); m.draw(100, 200);
     assert(g_rename_calls == 1);
     m.verify(); }
 
-  // A static buffer drawn piece by piece is stored once, then left alone.
   { reset_counters(); Model m(8192);
     m.ib.lockWrite(0); m.ib.unlock();
     for (UINT i = 0; i < 8; ++i) m.draw(i * 1024, (i + 1) * 1024);
@@ -296,24 +280,18 @@ int main() {
     assert(g_stored == 8192 && g_rename_calls == 1);
     m.verify(); }
 
-  // A gap no larger than the new range is stored with it, so the current
-  // bytes stay one interval; a far range does not drag the gap in.
   { reset_counters(); Model m(65536);
     m.ib.lockWrite(0); m.ib.unlock();
     m.draw(0, 1000); m.draw(1500, 2500); assert(g_stored == 2500);
     m.draw(60000, 60100); assert(g_stored == 2600);
     m.verify(); }
 
-  // Empty and out-of-range draws store nothing; a direct-mapped or clean buffer neither.
   { reset_counters(); Model m(4096);
     m.ib.lockWrite(D3DLOCK_NOOVERWRITE); m.ib.unlock();
     m.draw(100, 100); m.draw(5000, 6000); assert(g_store_calls == 0);
     m.ib.m_direct = true; m.draw(0, 64); assert(g_store_calls == 0);
     m.ib.m_direct = false; m.ib.m_dirty = false; m.draw(0, 64); assert(g_store_calls == 0); }
 
-  // Out of video memory: refreshWholeMirror's order. Wait for the GPU and try
-  // again; a second failure stores into the current generation (GPU idle); a
-  // failed wait skips the store and keeps the rename due.
   { reset_counters(); Model m(4096);
     m.ib.lockWrite(0); m.ib.unlock();
     g_rename_failures = 1; m.draw(0, 64);
@@ -328,7 +306,6 @@ int main() {
     m.ib.lockWrite(0); m.ib.unlock();
     g_rename_failures = 1; g_drain_ok = false; m.draw(0, 64);
     assert(g_drains == 1 && g_store_calls == 0 && m.ib.m_renameDue && g_warns == 1);
-    // The skipped draw read stale contents, as refreshWholeMirror's would; the next one is current.
     g_drain_ok = true; m.draw(0, 64);
     assert(g_stored == 64 && !m.ib.m_renameDue);
     auto &last = m.draws.back();
@@ -368,10 +345,17 @@ def unlock_block(source):
     return source[begin:source.index('\n  }\n', begin) + 5]
 
 
-def compile_and_run(folder, name, text):
+def has_cxx_stdlib(cxx, folder):
+    probe = folder / 'probe.cpp'
+    probe.write_text('#include <vector>\n#include <random>\nint main(){std::vector<int> v{1};return v[0]-1;}\n')
+    r = subprocess.run([cxx, '-std=c++20', str(probe), '-o', str(folder / 'probe')],
+                       capture_output=True, text=True)
+    return r.returncode == 0
+
+
+def compile_and_run(cxx, folder, name, text):
     src = folder / (name + '.cpp')
     src.write_text(text)
-    cxx = shutil.which('c++') or shutil.which('clang++') or shutil.which('g++')
     flags = ['-std=c++20', '-O1', '-g', '-Wall', '-Wextra', '-Werror']
     if sys.platform != 'win32':
         flags += ['-fsanitize=address,undefined', '-fno-sanitize-recover=all']
@@ -385,49 +369,71 @@ def compile_and_run(folder, name, text):
     return run.returncode == 0 and run.stdout.strip() == 'ok'
 
 
-dxmt = root / 'dxmt'
-if not (dxmt / 'src/d3d9/d3d9_buffer.cpp').exists() or not shutil.which('git'):
+dxmt = find_submodule('dxmt')
+if dxmt is None or not shutil.which('git'):
     print('SKIP: dxmt submodule not checked out, patch not applied or run')
 else:
-    with tempfile.TemporaryDirectory() as tmp:
-        work = Path(tmp) / 'dxmt'
-        subprocess.run(['git', 'worktree', 'add', '--detach', '-q', str(work), 'HEAD'], cwd=dxmt, check=True)
-        try:
-            ok = True
-            for p in sorted(patches.glob('*.patch')):
-                if subprocess.run(['git', 'apply', '--reverse', '--check', str(p)], cwd=work,
-                                  capture_output=True).returncode == 0:
-                    continue
-                r = subprocess.run(['git', 'apply', str(p)], cwd=work, capture_output=True, text=True)
-                if r.returncode != 0:
-                    print(r.stderr)
-                    ok = False
-                    break
-            check(ok, 'every dxmt patch applies in order on the pinned dxmt')
-            if ok:
-                source = (work / 'src/d3d9/d3d9_buffer.cpp').read_text(encoding='utf-8')
-                helpers_start = source.index('bool\nindexRangeEnabled() {')
-                helpers = source[helpers_start:source.index('IndexRangeStats g_indexRangeStats;\n') +
-                                 len('IndexRangeStats g_indexRangeStats;\n')]
-                body = (helpers + '\n' +
-                        extract(source, 'bool\nMTLD3D9IndexBuffer::renameBeforeStore() {') + '\n' +
-                        extract(source, 'void\nMTLD3D9IndexBuffer::refreshRange(UINT begin, UINT end) {') + '\n' +
-                        'void\nMTLD3D9IndexBuffer::lockWrite(DWORD Flags) {\n' + lock_block(source) +
-                        '  m_lockCount.increment();\n}\n' +
-                        'void\nMTLD3D9IndexBuffer::unlock() {\n' + unlock_block(source) + '}\n')
-                # The pinned file from git: the build may have patched the checkout already.
-                pinned = subprocess.run(['git', 'show', 'HEAD:src/d3d9/d3d9_buffer.cpp'], cwd=dxmt, check=True,
-                                        capture_output=True, text=True).stdout
-                for name in ['MTLD3D9VertexBuffer', 'MTLD3D9IndexBuffer']:
-                    head = 'void\n' + name + '::refreshWholeMirror() {'
-                    check(extract(source, head) == extract(pinned, head), name + '::refreshWholeMirror is unchanged')
-                folder = Path(tmp)
-                check(compile_and_run(folder, 'range', FIXTURE_HEAD + body + FIXTURE_TAIL),
-                      'every recorded draw reads the bytes it was recorded with; stores stay per draw')
-                check(compile_and_run(folder, 'off', FIXTURE_HEAD + body + OFF_MAIN),
-                      'MADEIRA_D3D9_INDEX_RANGE=0 refreshes the whole buffer instead')
-        finally:
-            subprocess.run(['git', 'worktree', 'remove', '--force', str(work)], cwd=dxmt, capture_output=True)
+    with tempfile.TemporaryDirectory(prefix='mdeck-d3d9-idx-') as tmp:
+        base = Path(tmp)
+        work = base / 'dxmt'
+        work.mkdir()
+        archive = subprocess.check_output(['git', '-C', str(dxmt), 'archive', 'HEAD'])
+        subprocess.run(['tar', '-xf', '-', '-C', str(work)], input=archive, check=True)
+        subprocess.run(['git', '-C', str(work), 'init', '-q'], check=True)
+        patch_copy = base / 'build/dxmt-patches'
+        shutil.copytree(patches, patch_copy)
+
+        r1 = subprocess.run(['bash', str(patch_copy / 'apply.sh')], capture_output=True, text=True)
+        r2 = subprocess.run(['bash', str(patch_copy / 'apply.sh')], capture_output=True, text=True)
+        check(r1.returncode == 0 and r2.returncode == 0 and 'already applied' in r2.stdout,
+              'every dxmt patch applies in order and is idempotent on pinned dxmt')
+
+        buf_cpp = (work / 'src/d3d9/d3d9_buffer.cpp').read_text(encoding='utf-8')
+        buf_hpp = (work / 'src/d3d9/d3d9_buffer.hpp').read_text(encoding='utf-8')
+        dev_cpp = (work / 'src/d3d9/d3d9_device.cpp').read_text(encoding='utf-8')
+        dev_hpp = (work / 'src/d3d9/d3d9_device.hpp').read_text(encoding='utf-8')
+
+        check('env::getEnvVar("MADEIRA_D3D9_INDEX_RANGE") != "0"' in buf_cpp,
+              'MADEIRA_D3D9_INDEX_RANGE=0 turns it off, on by default')
+        check('void refreshRange(UINT begin, UINT end);' in buf_hpp
+              and 'MTLD3D9IndexBuffer::refreshRange(UINT begin, UINT end)' in buf_cpp,
+              'the index buffer defines refreshRange')
+        check('BuildDrawCapture(UINT ib_begin = 0, UINT ib_end = UINT_MAX);' in dev_hpp,
+              'BuildDrawCapture refreshes everything by default, as before')
+        check(dev_cpp.count('draw.cap = BuildDrawCapture(0, 0);') == 8,
+              'the eight draws that read no bound index buffer store none of it')
+        check('draw.cap = BuildDrawCapture(static_cast<UINT>(ib_begin), static_cast<UINT>(ib_end));' in dev_cpp
+              and 'uint64_t(StartIndex) * ib_index_size' in dev_cpp
+              and 'uint64_t(index_count) * ib_index_size' in dev_cpp,
+              'DrawIndexedPrimitive passes the bytes it reads, in 64-bit arithmetic')
+        check('if (ib_begin == 0 && ib_end == UINT_MAX)\n      m_indexBuffer->refreshWholeMirror();\n    else\n      m_indexBuffer->refreshRange(ib_begin, ib_end);' in dev_cpp,
+              'BuildDrawCapture picks whole or range')
+
+        pinned = subprocess.check_output(['git', '-C', str(dxmt), 'show', 'HEAD:src/d3d9/d3d9_buffer.cpp'], text=True)
+        for name in ['MTLD3D9VertexBuffer', 'MTLD3D9IndexBuffer']:
+            head = 'void\n' + name + '::refreshWholeMirror() {'
+            check(extract(buf_cpp, head) == extract(pinned, head), name + '::refreshWholeMirror is unchanged')
+
+        cxx = shutil.which('c++') or shutil.which('clang++') or shutil.which('g++')
+        if cxx and has_cxx_stdlib(cxx, base):
+            helpers_start = buf_cpp.index('bool\nindexRangeEnabled() {')
+            helpers = buf_cpp[helpers_start:buf_cpp.index('IndexRangeStats g_indexRangeStats;\n') +
+                              len('IndexRangeStats g_indexRangeStats;\n')]
+            body = (helpers + '\n' +
+                    extract(buf_cpp, 'bool\nMTLD3D9IndexBuffer::renameBeforeStore() {') + '\n' +
+                    extract(buf_cpp, 'void\nMTLD3D9IndexBuffer::refreshRange(UINT begin, UINT end) {') + '\n' +
+                    'void\nMTLD3D9IndexBuffer::lockWrite(DWORD Flags) {\n' + lock_block(buf_cpp) +
+                    '  m_lockCount.increment();\n}\n' +
+                    'void\nMTLD3D9IndexBuffer::unlock() {\n' + unlock_block(buf_cpp) + '}\n')
+            check(compile_and_run(cxx, base, 'range', FIXTURE_HEAD + body + FIXTURE_TAIL),
+                  'every recorded draw reads the bytes it was recorded with; stores stay per draw')
+            check(compile_and_run(cxx, base, 'off', FIXTURE_HEAD + body + OFF_MAIN),
+                  'MADEIRA_D3D9_INDEX_RANGE=0 refreshes the whole buffer instead')
+        else:
+            print('SKIP: host C++ standard library unavailable; skipped C++ fixture execution')
+
+        r_rev = subprocess.run(['bash', str(patch_copy / 'apply.sh'), '--revert'], capture_output=True, text=True)
+        check(r_rev.returncode == 0, 'every dxmt patch reverts cleanly')
 
 print('PASS' if failures == 0 else 'FAILED (%d)' % failures)
 sys.exit(1 if failures else 0)

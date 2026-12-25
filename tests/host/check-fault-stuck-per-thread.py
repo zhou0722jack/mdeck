@@ -92,7 +92,7 @@ require(breaker.startswith('{\n                        static struct { uint64_t 
         and 'const int ss = ios_fault_slot( (uint64_t)thread );' in breaker,
         'the breaker state is chosen by the faulting thread')
 require(before(raise_fn, 'ios_note_guest_delivery( (uint64_t)pthread_mach_thread_np( pthread_self() ) );',
-               'send_debug_event( rec, context, TRUE, TRUE );'),
+               'send_debug_event( get_thread_data(), rec, context, TRUE );'),
         'setup_raise_exception restarts the count of the thread it raises on')
 require(deliver_fn.count('ios_note_guest_delivery(') == 1
         and '*state = mc.__ss;\n    ios_note_guest_delivery( (uint64_t)thread );' in deliver_fn

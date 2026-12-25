@@ -26,8 +26,30 @@ if [ "${1:-}" = --revert ]; then
     done
     exit 0
 fi
-for p in "${patches[@]}"; do
-    if git -C "$S" apply --reverse --check "$p" 2>/dev/null; then
+# Patches stack on the same files, so a lower one cannot be reverse-checked while a
+# later one is in (204: 0009 and 0010 change lines of 0001). Test from the top down
+# in a scratch copy of the touched files, reversing each one found there.
+scratch="$(mktemp -d)"
+trap 'rm -rf "$scratch"' EXIT
+git -C "$scratch" init -q
+# Patch headers separate timestamps with a tab. BSD sed treats \t in a
+# bracket expression as a literal t, truncating paths such as context.cpp.
+while IFS= read -r f; do
+    [ -f "$S/$f" ] || continue
+    mkdir -p "$scratch/$(dirname "$f")"
+    cp "$S/$f" "$scratch/$f"
+done < <(awk -F '\t' 'substr($1,1,6) == "+++ b/" { print substr($1,7) }' "${patches[@]}" | sort -u)
+applied=()
+for ((i = ${#patches[@]} - 1; i >= 0; i--)); do
+    applied[$i]=0
+    if git -C "$scratch" apply --reverse --check "${patches[$i]}" 2>/dev/null; then
+        git -C "$scratch" apply --reverse "${patches[$i]}"
+        applied[$i]=1
+    fi
+done
+for i in "${!patches[@]}"; do
+    p="${patches[$i]}"
+    if [ "${applied[$i]}" = 1 ]; then
         echo "dxmt-patches: $(basename "$p") already applied"
     elif git -C "$S" apply --check "$p" 2>/dev/null; then
         git -C "$S" apply "$p"

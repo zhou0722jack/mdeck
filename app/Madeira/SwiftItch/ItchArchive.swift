@@ -107,6 +107,7 @@ enum ItchArchive {
         var entries: [Entry] = []
         var seen = Set<String>()
         for _ in 0..<count {
+            try Task.checkCancellation()
             guard cursor + 46 <= directory.count, u32(directory, cursor) == 0x02014b50 else { throw ItchArchiveError.damaged("entry") }
             let flags = u16(directory, cursor + 8), method = Int(u16(directory, cursor + 10))
             let crc = UInt32(u32(directory, cursor + 16))
@@ -152,7 +153,34 @@ enum ItchArchive {
         return entries
     }
 
-    /// Unpacks `archive` into `destination`, replacing what was there only once every
+    /// Commit a validated directory and its record together. Only same-volume
+    /// renames happen here. Keep the old tree until the record has been saved.
+    static func publish(_ staged: URL, to destination: URL, replacing: Bool, save: () throws -> Void) throws {
+        let fm = FileManager.default
+        let backup = destination.deletingLastPathComponent().appendingPathComponent(".itch-old-" + UUID().uuidString)
+        try Task.checkCancellation()
+        let exists = fm.fileExists(atPath: destination.path)
+        if exists {
+            guard replacing else { throw CocoaError(.fileWriteFileExists) }
+            try fm.moveItem(at: destination, to: backup)
+        }
+        do {
+            try fm.moveItem(at: staged, to: destination)
+            do {
+                try Task.checkCancellation()
+                try save()
+            } catch {
+                try fm.moveItem(at: destination, to: staged)
+                throw error
+            }
+        } catch {
+            if exists { try fm.moveItem(at: backup, to: destination) }
+            throw error
+        }
+        if exists { Task.detached(priority: .utility) { try? fm.removeItem(at: backup) } }
+    }
+
+    /// Unpacks `archive` into a fresh `destination` once every
     /// entry is in. `progress` gets the bytes written so far and the total.
     @discardableResult
     static func unpack(_ archive: URL, to destination: URL,
@@ -161,8 +189,7 @@ enum ItchArchive {
         let total = list.reduce(UInt64(0)) { $0 + $1.size }
         let fm = FileManager.default
         let staging = destination.deletingLastPathComponent()
-            .appendingPathComponent("." + destination.lastPathComponent + ".unpacking", isDirectory: true)
-        try? fm.removeItem(at: staging)
+            .appendingPathComponent(".unpacking-" + UUID().uuidString, isDirectory: true)
         try fm.createDirectory(at: staging, withIntermediateDirectories: true)
         let handle = try FileHandle(forReadingFrom: archive)
         defer { try? handle.close() }
@@ -185,8 +212,7 @@ enum ItchArchive {
                 done += entry.size
                 progress(done, total)
             }
-            if fm.fileExists(atPath: destination.path) { try fm.removeItem(at: destination) }
-            try fm.moveItem(at: staging, to: destination)
+            try publish(staging, to: destination, replacing: false) {}
         } catch {
             try? fm.removeItem(at: staging)
             throw error
@@ -335,7 +361,7 @@ extension ItchArchive {
         return Unmanaged<SevenZipOutput>.fromOpaque(context).takeUnretainedValue().handle(event, item, data, length)
     }
 
-    /// Unpacks the .7z `archive` into `destination`, replacing what was there only once
+    /// Unpacks the .7z `archive` into a fresh `destination` once
     /// every file is in. `progress` gets the bytes written so far and the total.
     @discardableResult
     static func unpack7z(_ archive: URL, to destination: URL,
@@ -349,6 +375,7 @@ extension ItchArchive {
         var names: [String?] = []
         var seen = Set<String>()
         for item in 0..<i7z_count(z) {
+            try Task.checkCancellation()
             let flags = Int(i7z_flags(z, item))
             let raw = String(cString: i7z_name(z, item))
             if flags & I7Z_ITEM_ANTI != 0 { names.append(nil); continue }
@@ -361,12 +388,12 @@ extension ItchArchive {
         let total = i7z_total(z)
         let fm = FileManager.default
         let staging = destination.deletingLastPathComponent()
-            .appendingPathComponent("." + destination.lastPathComponent + ".unpacking", isDirectory: true)
-        try? fm.removeItem(at: staging)
+            .appendingPathComponent(".unpacking-" + UUID().uuidString, isDirectory: true)
         try fm.createDirectory(at: staging, withIntermediateDirectories: true)
         do {
             // Folders and empty files first: they have no data in the archive.
             for (item, name) in names.enumerated() {
+                try Task.checkCancellation()
                 guard let name else { continue }
                 let flags = Int(i7z_flags(z, UInt32(item)))
                 let target = staging.appendingPathComponent(name)
@@ -384,8 +411,7 @@ extension ItchArchive {
             if let failure = output.failure { throw failure }
             guard result == Int32(I7Z_OK) else { throw sevenZipError(result, String(cString: reason)) }
             progress(total, total)
-            if fm.fileExists(atPath: destination.path) { try fm.removeItem(at: destination) }
-            try fm.moveItem(at: staging, to: destination)
+            try publish(staging, to: destination, replacing: false) {}
         } catch {
             try? fm.removeItem(at: staging)
             throw error
@@ -434,6 +460,7 @@ extension ItchArchive {
                 let existing = Dictionary(((try? fm.contentsOfDirectory(atPath: parent.path)) ?? []).map { ($0.lowercased(), $0) },
                                           uniquingKeysWith: { first, _ in first })
                 for name in try fm.contentsOfDirectory(atPath: inner.path) {
+                    try Task.checkCancellation()
                     if let old = existing[name.lowercased()], old != inner.lastPathComponent {
                         try fm.removeItem(at: parent.appendingPathComponent(old))
                     }

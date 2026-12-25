@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Madeira Converter Exception: see LICENSE-EXCEPTION.md
-"""Execute the production foreground refresh gate with synthetic session state."""
+"""Production lifecycle and actual download pipeline with isolated defaults and fake transports."""
 from pathlib import Path
 import subprocess
-import tempfile
+import sys
+import os
 
 root = Path(__file__).resolve().parents[2]
 source = (root / 'app/Madeira/SteamOwnedLibrary.swift').read_text()
@@ -21,79 +22,32 @@ def block(text, header):
     return text[start:end]
 
 
-method = block(source, '    func refreshAfterForeground()')
-assert 'steam.reconcileSession(); steam.refreshAfterForeground()' in games
-refresh = block(source, '    func refreshLibrary(interactive:')
-assert refresh.index('guard Self.enabled') < refresh.index('lastLibraryRefreshAttempt = Date()') < refresh.index('refreshing = true')
-swift = '''import Foundation
-@MainActor final class Library {
-    static var enabled = true
-    var signedIn = true
-    var refreshing = false
-    var inSession = false
-    var libraryUpdated: Date?
-    var lastLibraryRefreshAttempt: Date?
-    var attempts = 0
-    var fail = true
-    func refreshLibrary(interactive: Bool) async {
-        precondition(!interactive, "foreground recovery must stay non-interactive")
-        guard Self.enabled, signedIn, !refreshing, !inSession else { return }
-        attempts += 1
-        if !fail { libraryUpdated = Date() }
-    }
-''' + method + '''
-}
-@main struct Test {
-    @MainActor static func settle() async {
-        for _ in 0..<10 { await Task.yield() }
-    }
-    @MainActor static func main() async {
-        let library = Library()
-        library.refreshAfterForeground()
-        library.refreshAfterForeground()
-        await settle()
-        precondition(library.attempts == 1, "unloaded cache schedules one attempt, even before its task starts")
-        library.refreshAfterForeground()
-        await settle()
-        precondition(library.attempts == 1, "failed attempt has a cooldown")
-        library.lastLibraryRefreshAttempt = Date().addingTimeInterval(-70)
-        library.refreshAfterForeground()
-        await settle()
-        precondition(library.attempts == 2, "failure retries after cooldown")
-        library.lastLibraryRefreshAttempt = Date().addingTimeInterval(-70)
-        library.fail = false
-        library.refreshAfterForeground()
-        await settle()
-        precondition(library.attempts == 3 && library.libraryUpdated != nil, "later successful retry loads the library")
-        library.lastLibraryRefreshAttempt = nil
-        library.refreshAfterForeground()
-        await settle()
-        precondition(library.attempts == 3, "fresh cache does not fetch again")
-        library.libraryUpdated = Date().addingTimeInterval(-7 * 3600)
-        library.refreshAfterForeground()
-        await settle()
-        precondition(library.attempts == 4, "stale cache refreshes")
-        for gate in 0..<4 {
-            let blocked = Library()
-            if gate == 0 { Library.enabled = false }
-            if gate == 1 { blocked.signedIn = false }
-            if gate == 2 { blocked.refreshing = true }
-            if gate == 3 { blocked.inSession = true }
-            blocked.refreshAfterForeground()
-            await settle()
-            precondition(blocked.attempts == 0 && blocked.lastLibraryRefreshAttempt == nil,
-                         "disabled, signed-out, refreshing and active-game states do not reserve an attempt")
-            Library.enabled = true
-        }
-        print("PASS: unloaded/failure recovery, cooldown, coalescing, successful cache, stale cache and four blocking states")
-    }
-}
-'''
-with tempfile.TemporaryDirectory(prefix='madeira-steam-retry-') as tmp:
-    directory = Path(tmp)
-    program = directory / 'retry.swift'
-    executable = directory / 'retry'
-    program.write_text(swift)
-    subprocess.run(['swiftc', '-j', '1', '-parse-as-library', str(program), '-o', str(executable)], check=True)
-    subprocess.run([str(executable)], check=True)
+app = root / 'app/Madeira'
+for screen in ('SteamGames', 'LibraryGridPage', 'DeckSteamCatalog', 'Library'):
+    text = (app / (screen + '.swift')).read_text()
+    assert 'steam.reconcileSession()' in text and 'refreshAfterForeground' not in text, screen
+for signature in ('    func start()', '    func reconcileSession()', '    func sessionChanged(active running: Bool)'):
+    code = block(source, signature)
+    assert not any(action in code for action in ('refreshLibrary(', 'refreshPlaytime(', 'auditCloudSaves(', 'session.ensureConnected('))
+assert 'refreshIfStale' not in source
+assert 'Task { await steam.syncCloud(' in games and '.task { await steam.syncCloud' not in games
+assert 'await steam.refreshBranches(' in games and '.task(id: appID) { await steam.refreshBranches' not in games
+assert 'allowNetwork: Bool = false' in source and 'guard allowNetwork' in block(source, '    func launchOptions(')
+art = (app / 'LibraryCoverCache.swift').read_text()
+assert 'online: Bool = false' in art and 'guard job.allowNetwork' in block(art, '    private func needsNetwork(')
+assert 'online: true' not in block(art, '    func prefetchAhead(')
+assert 'URLCache.shared.cachedResponse' in art
+assert 'await model.refresh(appID)' not in '\n'.join(line for line in (app/'SteamWorkshop.swift').read_text().splitlines() if '.task(' in line)
+assert 'allowNetwork: true' in (app/'ContentView.swift').read_text()
+assert 'loadCaches()' in block(source, '    func start()')
+assert 'LibraryCoverCache.shared.refreshMissingArtwork()' in block(source, '    func refreshLibrary(interactive:')
+print('PASS: regular and Deck lifecycle, cover prefetch, game details and explicit controls')
+# Same synthetic production pipeline as the full host run, with the startup/retry phase selected.
+run = subprocess.run([sys.executable, str(root / 'tests/host/check-steam-library.py')],
+                     cwd=root, env=dict(os.environ, MADEIRA_DEMAND_ONLY='1'), capture_output=True, text=True)
+if run.returncode:
+    print(run.stdout[-4800:], run.stderr[-2400:])
+    sys.exit(run.returncode)
+assert 'PASS: demand phase' in run.stdout
+print(run.stdout.split('PASS: Swift phase "units" ran clean under AddressSanitizer')[-1])
 print('check-steam-library-retry: PASS')

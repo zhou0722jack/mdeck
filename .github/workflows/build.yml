@@ -5,59 +5,152 @@ on:
     branches: [main, 'codex/pr-build-*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      build_ipa:
+        description: 'Compile and package an IPA (only when explicitly requested)'
+        type: boolean
+        required: false
+        default: false
+      verify_components:
+        description: 'Build all runtimes and link the iOS application without packaging an IPA'
+        type: boolean
+        required: false
+        default: false
+      verify_voile:
+        description: 'Verify the public Voile archive with the Swift installer without running the guest'
+        type: boolean
+        required: false
+        default: false
+      rerun_checks:
+        description: 'Run all checks even when this exact source and environment already passed'
+        type: boolean
+        required: false
+        default: false
+      runner:
+        description: 'macOS runner image (xcode-27 default; macos-26 uses Xcode 26)'
+        type: choice
+        required: false
+        default: 'xcode-27'
+        options:
+          - xcode-27
+          - macos-26
 
 permissions:
   contents: read
 
 concurrency:
-  group: ipa-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ipa-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name == 'workflow_dispatch' && inputs.build_ipa && 'build' || 'check' }}-${{ inputs.runner || 'xcode-27' }}-${{ github.event_name == 'workflow_dispatch' && inputs.verify_components && !inputs.build_ipa && 'verify' || 'normal' }}
   cancel-in-progress: true
 
-# A complete IPA cache is scoped by the checked-out tree and build environment.
+# Keep recursive checkout on the pinned rpmalloc commit even if the original
+# remote drops its unreferenced object. Local builds use rpmalloc-mirror.sh.
+env:
+  MADEIRA_RPMALLOC_MIRROR: ${{ vars.MADEIRA_RPMALLOC_MIRROR || '1' }}
+  GIT_CONFIG_COUNT: ${{ vars.MADEIRA_RPMALLOC_MIRROR == '0' && '0' || '1' }}
+  GIT_CONFIG_KEY_0: url.https://github.com/camhoc/Madeira.git.insteadOf
+  GIT_CONFIG_VALUE_0: https://github.com/willfaust/rpmalloc.git
+
+# Cache only universal IPAs, scoped by the checked-out tree and build environment.
 # Native libraries and runtime components have separate source/SDK caches.
-# xcode-27: the ntdll unix side uses iOS 27 SDK fields (rusage_info_v6.ri_page_wait_time_mach).
+# Default runner is xcode-27; macos-26 is selectable via workflow_dispatch because
+# build/ntdll-unix/build.sh probes rusage_info_v6.ri_page_wait_time_mach from the SDK
+# and degrades cleanly when absent.
 
 jobs:
   plan:
-    runs-on: xcode-27
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
     outputs:
+      build: ${{ github.event_name == 'workflow_dispatch' && inputs.build_ipa && 'true' || 'false' }}
+      compile: ${{ github.event_name == 'workflow_dispatch' && (inputs.build_ipa || inputs.verify_components) && 'true' || 'false' }}
       ipa: ${{ steps.key.outputs.ipa }}
       reuse: ${{ steps.ipa.outputs.cache-hit }}
       sdk: ${{ steps.sdk.outputs.key }}
       ipaenv: ${{ steps.sdk.outputs.ipa }}
     steps:
       - uses: actions/checkout@v4
-      - name: Check Simplified Chinese localization
-        run: python3 tests/host/check-localization.py
-      - name: Check build reuse rules
-        run: |
-          python3 tests/host/check-build-inputs.py
-          python3 tests/host/check-ci-component-keys.py
-          python3 tests/host/check-ci-llvm-cache.py
-          python3 tests/host/check-clean-bootstrap.py
-          python3 tests/host/check-app-link-inputs.py
-          python3 tests/host/check-runtime-components.py
-      - name: Check touch control layouts and editor
-        run: python3 tests/host/check-control-presets.py
-      - name: Check Steam connection recovery
-        if: hashFiles('tests/host/check-steam-cm-transport.py') != ''
-        run: python3 tests/host/check-steam-cm-transport.py
       - id: sdk
         run: bash tools/build/ci-input-key.sh
       - id: key
         run: echo "ipa=ipa-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.sdk.outputs.ipa }}-$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
       - id: ipa
+        if: github.event_name == 'workflow_dispatch' && inputs.build_ipa && steps.sdk.outputs.ipa_cacheable == 'true'
         uses: actions/cache/restore@v4
         with:
           key: ${{ steps.key.outputs.ipa }}
           path: dist/Madeira.ipa
           lookup-only: true
 
-  reuse:
+  # Checks and component compilation can start together. Both IPA delivery paths
+  # still require every check group to succeed (or restore an exact pass receipt).
+  checks:
     needs: plan
-    if: needs.plan.outputs.reuse == 'true'
-    runs-on: xcode-27
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
+    strategy:
+      fail-fast: false
+      # Three checks plus LLVM and FEX fit five standard macOS runners.
+      max-parallel: 3
+      matrix:
+        group: [frontend, runtime, build]
     env:
+      MADEIRA_PLANNED_SDK: ${{ needs.plan.outputs.sdk }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: sdk
+        run: bash tools/build/ci-input-key.sh
+      - id: check-key
+        run: |
+          environment=$( { sw_vers; xcrun swiftc --version; python3 --version; } | shasum -a 256 | cut -c1-20)
+          echo "key=checks-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.sdk.outputs.ipa }}-${environment}-$(git rev-parse 'HEAD^{tree}')-${{ matrix.group }}" >> "$GITHUB_OUTPUT"
+      - id: checked
+        if: ${{ !inputs.rerun_checks }}
+        uses: actions/cache/restore@v4
+        with:
+          key: ${{ steps.check-key.outputs.key }}
+          path: .ci-checks/${{ matrix.group }}.json
+      # The generated settings scan all three trees, including FEX and DXMT.
+      - name: Fetch pinned sources for runtime and frontend checks
+        if: steps.checked.outputs.cache-hit != 'true' && (matrix.group == 'runtime' || matrix.group == 'frontend')
+        run: git submodule update --init --depth 1 wine FEX dxmt
+      - name: Fetch the pinned Dock for the launch contract
+        if: steps.checked.outputs.cache-hit != 'true' && matrix.group == 'frontend'
+        run: git submodule update --init --depth 1 madeira-dock
+      - name: Verify directory cache refresh and spelling on macOS
+        if: steps.checked.outputs.cache-hit != 'true' && matrix.group == 'runtime'
+        run: python3 tests/host/check-dircache.py
+      - name: Exercise ARM64 JIT alias handling on the native Mac
+        if: matrix.group == 'runtime'
+        run: |
+          uname -m
+          xcrun --sdk macosx --show-sdk-version
+          test "$(uname -m)" = arm64
+          CC=clang python3 tests/host/check-jit-alias-write-fault.py
+          echo 'Native ARM64 CASPAL and alias checks exited 0'
+      - name: Exercise the Swift installer on the pinned public Voile archive
+        if: github.event_name == 'workflow_dispatch' && inputs.verify_voile && matrix.group == 'runtime'
+        run: |
+          url="$(python3 -c 'import json; print(json.load(open("runtime/linux-runtime.json"))["url"])')"
+          archive="$RUNNER_TEMP/voile.tar.xz"
+          curl --fail --silent --show-error --location --retry 3 --max-time 450 --proto '=https' --proto-redir '=https' -o "$archive" "$url"
+          python3 tests/host/check-linux-runtime.py "$archive"
+      - name: Validate cached check receipt
+        if: steps.checked.outputs.cache-hit == 'true'
+        run: python3 tools/build/ci-checks.py '${{ matrix.group }}' --verify
+      - name: Run check group
+        if: steps.checked.outputs.cache-hit != 'true'
+        run: python3 tools/build/ci-checks.py '${{ matrix.group }}'
+      - name: Retain successful check receipt
+        if: steps.checked.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          key: ${{ steps.check-key.outputs.key }}
+          path: .ci-checks/${{ matrix.group }}.json
+
+  reuse:
+    needs: [plan, checks]
+    if: needs.plan.outputs.build == 'true' && needs.plan.outputs.reuse == 'true'
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
+    env:
+      MADEIRA_PLANNED_IPA: ${{ needs.plan.outputs.ipaenv }}
       MADEIRA_PLANNED_SDK: ${{ needs.plan.outputs.sdk }}
       MADEIRA_RUNTIME_SDK: ${{ needs.plan.outputs.sdk }}
     steps:
@@ -65,6 +158,7 @@ jobs:
       - id: sdk
         run: bash tools/build/ci-input-key.sh
       - uses: actions/cache/restore@v4
+        if: steps.sdk.outputs.ipa_cacheable == 'true'
         with:
           key: ${{ needs.plan.outputs.ipa }}
           path: dist/Madeira.ipa
@@ -84,8 +178,8 @@ jobs:
 
   llvm:
     needs: plan
-    if: needs.plan.outputs.reuse != 'true'
-    runs-on: xcode-27
+    if: needs.plan.outputs.compile == 'true' && needs.plan.outputs.reuse != 'true'
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
     env:
       MADEIRA_PLANNED_SDK: ${{ needs.plan.outputs.sdk }}
     timeout-minutes: 360
@@ -124,8 +218,8 @@ jobs:
 
   fex:
     needs: plan
-    if: needs.plan.outputs.reuse != 'true'
-    runs-on: xcode-27
+    if: needs.plan.outputs.compile == 'true' && needs.plan.outputs.reuse != 'true'
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
     env:
       MADEIRA_PLANNED_SDK: ${{ needs.plan.outputs.sdk }}
     timeout-minutes: 360
@@ -136,7 +230,7 @@ jobs:
       - id: sdk
         run: bash tools/build/ci-input-key.sh
       - id: key
-        run: echo "key=fex-ios-$(git rev-parse HEAD:FEX)-${{ hashFiles('tools/build/build-fex-ios.sh', 'build/fex-ios/build.sh') }}" >> "$GITHUB_OUTPUT"
+        run: echo "key=fex-ios-$(git rev-parse HEAD:FEX)-${{ hashFiles('tools/build/build-fex-ios.sh', 'build/fex-ios/build.sh', 'build/fex-patches/**') }}" >> "$GITHUB_OUTPUT"
       - id: cache
         uses: actions/cache@v4
         with:
@@ -163,9 +257,10 @@ jobs:
           retention-days: 1
 
   i386:
-    needs: plan
-    if: needs.plan.outputs.reuse != 'true'
-    runs-on: xcode-27
+    # Take over the LLVM slot while checks and FEX can still run.
+    needs: [plan, llvm]
+    if: needs.plan.outputs.compile == 'true' && needs.plan.outputs.reuse != 'true'
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
     env:
       MADEIRA_PLANNED_SDK: ${{ needs.plan.outputs.sdk }}
     timeout-minutes: 360
@@ -176,7 +271,7 @@ jobs:
       - id: sdk
         run: bash tools/build/ci-input-key.sh
       - id: key
-        run: echo "key=i386-windows-$(git rev-parse HEAD:wine)-$(git rev-parse HEAD:dxmt)-${{ hashFiles('build/wine-i386/**', 'build/dxmt-patches/**', 'tools/build/setup-llvm-mingw.sh', 'tools/build/build-shader-headers.sh') }}" >> "$GITHUB_OUTPUT"
+        run: echo "key=i386-windows-$(git rev-parse HEAD:wine)-$(git rev-parse HEAD:dxmt)-${{ hashFiles('build/wine-i386/**', 'build/dxmt-patches/**', 'build/windows-runtime/apply-patches.sh', 'build/windows-runtime/patches/**', 'tools/build/setup-llvm-mingw.sh', 'tools/build/build-shader-headers.sh') }}" >> "$GITHUB_OUTPUT"
       - id: cache
         uses: actions/cache@v4
         with:
@@ -196,7 +291,7 @@ jobs:
           git submodule update --init --recursive --depth 1 dxmt
           tools/build/setup-llvm-mingw.sh
           # DXMT's i386 build compiles Metal shaders: it needs the Metal toolchain
-          # and the Xcode 27 atomic fix that build-shader-headers.sh applies.
+          # and the public Metal atomic patch that build-shader-headers.sh applies.
           xcodebuild -downloadComponent MetalToolchain
           tools/build/build-shader-headers.sh
           build/wine-i386/build.sh
@@ -213,12 +308,14 @@ jobs:
           retention-days: 1
 
   runtime:
-    needs: [plan, llvm]
-    if: needs.plan.outputs.reuse != 'true'
-    runs-on: xcode-27
+    # Only i386 can still be running when this matrix starts.
+    needs: [plan, checks, llvm, fex]
+    if: needs.plan.outputs.compile == 'true' && needs.plan.outputs.reuse != 'true'
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
     timeout-minutes: 360
     strategy:
       fail-fast: false
+      max-parallel: 4
       matrix:
         component: [dock, windows, moltenvk, zink, mesa-d3d12, vulkan-pe, kosmickrisp]
     env:
@@ -231,7 +328,8 @@ jobs:
         run: bash tools/build/ci-input-key.sh
       - id: key
         run: python3 tools/build/runtime-components.py key '${{ matrix.component }}' >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v4
+      - id: runtime-cache
+        uses: actions/cache@v4
         with:
           key: ${{ steps.key.outputs.key }}
           path: .runtime-cache/${{ matrix.component }}
@@ -246,7 +344,147 @@ jobs:
           name: native-llvm-${{ needs.plan.outputs.sdk }}
           path: toolchains
       - name: Build or verify runtime component
+        if: matrix.component != 'windows'
+        # Windows restores each source owner independently before assembling.
         run: python3 tools/build/runtime-components.py build '${{ matrix.component }}'
+      - id: windows-parts
+        if: matrix.component == 'windows'
+        run: python3 build/windows-runtime/parts.py keys >> "$GITHUB_OUTPUT"
+      - name: Prepare Windows runtime tools and pinned sources
+        if: matrix.component == 'windows' && steps.runtime-cache.outputs.cache-hit != 'true'
+        run: bash build/windows-runtime/prepare.sh
+      - name: Restore Wine runtime and link support
+        id: cache-win-wine
+        if: matrix.component == 'windows'
+        uses: actions/cache/restore@v4
+        with:
+          key: ${{ steps.windows-parts.outputs.wine }}
+          path: .runtime-cache/windows-parts/wine
+      - name: Restore 32-bit FEX runtime
+        # Source owners below do not invalidate the base Wine cache.
+        id: cache-win-fex32
+        if: matrix.component == 'windows'
+        uses: actions/cache/restore@v4
+        with:
+          key: ${{ steps.windows-parts.outputs.fex32 }}
+          path: .runtime-cache/windows-parts/fex32
+      - name: Restore 64-bit FEX runtime
+        id: cache-win-fex64
+        if: matrix.component == 'windows'
+        uses: actions/cache/restore@v4
+        with:
+          key: ${{ steps.windows-parts.outputs.fex64 }}
+          path: .runtime-cache/windows-parts/fex64
+      - name: Restore DXMT runtime and link support
+        id: cache-win-dxmt
+        if: matrix.component == 'windows'
+        uses: actions/cache/restore@v4
+        with:
+          key: ${{ steps.windows-parts.outputs.dxmt }}
+          path: .runtime-cache/windows-parts/dxmt
+      - name: Restore D3D12 runtime
+        id: cache-win-d3d12
+        if: matrix.component == 'windows'
+        uses: actions/cache/restore@v4
+        with:
+          key: ${{ steps.windows-parts.outputs.d3d12 }}
+          path: .runtime-cache/windows-parts/d3d12
+      - name: Restore auxiliary runtime DLLs
+        id: cache-win-helpers
+        if: matrix.component == 'windows'
+        uses: actions/cache/restore@v4
+        with:
+          key: ${{ steps.windows-parts.outputs.helpers }}
+          path: .runtime-cache/windows-parts/helpers
+      - name: Restore LuaJIT compatibility runtime
+        id: cache-win-luajit
+        if: matrix.component == 'windows'
+        uses: actions/cache/restore@v4
+        with:
+          key: ${{ steps.windows-parts.outputs.luajit }}
+          path: .runtime-cache/windows-parts/luajit
+      - name: Restore supplemental Wine imports
+        id: cache-win-wine-imports
+        if: matrix.component == 'windows'
+        uses: actions/cache/restore@v4
+        with:
+          key: ${{ steps.windows-parts.outputs.wine_imports }}
+          path: .runtime-cache/windows-parts/wine_imports
+      - name: Build or reuse Wine
+        if: matrix.component == 'windows' && steps.runtime-cache.outputs.cache-hit != 'true'
+        run: python3 build/windows-runtime/parts.py build wine
+      - name: Save completed Wine
+        if: matrix.component == 'windows' && steps.runtime-cache.outputs.cache-hit != 'true' && steps.cache-win-wine.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          key: ${{ steps.windows-parts.outputs.wine }}
+          path: .runtime-cache/windows-parts/wine
+      - name: Build or reuse supplemental Wine imports
+        if: matrix.component == 'windows' && steps.runtime-cache.outputs.cache-hit != 'true'
+        run: python3 build/windows-runtime/parts.py build wine_imports
+      - name: Save completed supplemental Wine imports
+        if: matrix.component == 'windows' && steps.runtime-cache.outputs.cache-hit != 'true' && steps.cache-win-wine-imports.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          key: ${{ steps.windows-parts.outputs.wine_imports }}
+          path: .runtime-cache/windows-parts/wine_imports
+      - name: Build or reuse 32-bit FEX
+        if: matrix.component == 'windows' && steps.runtime-cache.outputs.cache-hit != 'true'
+        run: python3 build/windows-runtime/parts.py build fex32
+      - name: Save completed 32-bit FEX
+        if: matrix.component == 'windows' && steps.runtime-cache.outputs.cache-hit != 'true' && steps.cache-win-fex32.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          key: ${{ steps.windows-parts.outputs.fex32 }}
+          path: .runtime-cache/windows-parts/fex32
+      - name: Build or reuse 64-bit FEX
+        if: matrix.component == 'windows' && steps.runtime-cache.outputs.cache-hit != 'true'
+        run: python3 build/windows-runtime/parts.py build fex64
+      - name: Save completed 64-bit FEX
+        if: matrix.component == 'windows' && steps.runtime-cache.outputs.cache-hit != 'true' && steps.cache-win-fex64.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          key: ${{ steps.windows-parts.outputs.fex64 }}
+          path: .runtime-cache/windows-parts/fex64
+      - name: Build or reuse DXMT
+        if: matrix.component == 'windows' && steps.runtime-cache.outputs.cache-hit != 'true'
+        run: python3 build/windows-runtime/parts.py build dxmt
+      - name: Save completed DXMT
+        if: matrix.component == 'windows' && steps.runtime-cache.outputs.cache-hit != 'true' && steps.cache-win-dxmt.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          key: ${{ steps.windows-parts.outputs.dxmt }}
+          path: .runtime-cache/windows-parts/dxmt
+      - name: Build or reuse D3D12
+        if: matrix.component == 'windows' && steps.runtime-cache.outputs.cache-hit != 'true'
+        run: python3 build/windows-runtime/parts.py build d3d12
+      - name: Save completed D3D12
+        if: matrix.component == 'windows' && steps.runtime-cache.outputs.cache-hit != 'true' && steps.cache-win-d3d12.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          key: ${{ steps.windows-parts.outputs.d3d12 }}
+          path: .runtime-cache/windows-parts/d3d12
+      - name: Build or reuse auxiliary DLLs
+        if: matrix.component == 'windows' && steps.runtime-cache.outputs.cache-hit != 'true'
+        run: python3 build/windows-runtime/parts.py build helpers
+      - name: Save completed auxiliary DLLs
+        if: matrix.component == 'windows' && steps.runtime-cache.outputs.cache-hit != 'true' && steps.cache-win-helpers.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          key: ${{ steps.windows-parts.outputs.helpers }}
+          path: .runtime-cache/windows-parts/helpers
+      - name: Build or reuse LuaJIT
+        if: matrix.component == 'windows' && steps.runtime-cache.outputs.cache-hit != 'true'
+        run: python3 build/windows-runtime/parts.py build luajit
+      - name: Save completed LuaJIT
+        if: matrix.component == 'windows' && steps.runtime-cache.outputs.cache-hit != 'true' && steps.cache-win-luajit.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          key: ${{ steps.windows-parts.outputs.luajit }}
+          path: .runtime-cache/windows-parts/luajit
+      - name: Build or assemble Windows runtime owners
+        if: matrix.component == 'windows'
+        run: python3 tools/build/runtime-components.py build windows
       # Each completed component survives a failure in another component or app.
       - uses: actions/upload-artifact@v4
         with:
@@ -258,9 +496,9 @@ jobs:
           retention-days: 1
 
   app:
-    needs: [plan, llvm, fex, i386, runtime]
-    if: needs.plan.outputs.reuse != 'true'
-    runs-on: xcode-27
+    needs: [plan, checks, llvm, fex, i386, runtime]
+    if: needs.plan.outputs.compile == 'true' && needs.plan.outputs.reuse != 'true'
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
     env:
       MADEIRA_PLANNED_SDK: ${{ needs.plan.outputs.sdk }}
       MADEIRA_PLANNED_IPA: ${{ needs.plan.outputs.ipaenv }}
@@ -369,13 +607,13 @@ jobs:
             app/Madeira/legal/LICENSES-rppairing-crates.txt
       - uses: actions/cache@v4
         with:
-          key: plan19-${{ steps.sdk.outputs.key }}-wine-host-${{ steps.pins.outputs.wine }}-${{ hashFiles('tools/build/build-wine.sh', 'tools/build/setup-llvm-mingw.sh') }}
+          key: plan19-${{ steps.sdk.outputs.key }}-wine-host-${{ steps.pins.outputs.wine }}-${{ hashFiles('tools/build/build-wine.sh', 'tools/build/setup-llvm-mingw.sh', 'build/windows-runtime/apply-patches.sh', 'build/windows-runtime/patches/**') }}
           path: |
             wine/build-macos
             wine/build-arm64ec
       - uses: actions/cache@v4
         with:
-          key: plan19-${{ steps.sdk.outputs.graphics }}-dxmt-ios-${{ steps.pins.outputs.dxmt }}-${{ steps.pins.outputs.wine }}-${{ hashFiles('build/dxmt-ios/build.sh', 'build/dxmt-patches/**', 'tools/build/build-dxmt-ios.sh', 'tools/build/build-shader-headers.sh', 'tools/build/build-llvm-ios.sh', 'build/madeira-d3d12/deps.sh', 'madeira-d3d12/src/**', 'madeira-d3d12/tests/native/**', 'madeira-d3d12/third_party/**', 'app/Madeira/d3d12/**') }}
+          key: plan19-${{ steps.sdk.outputs.graphics }}-dxmt-ios-${{ steps.pins.outputs.dxmt }}-${{ steps.pins.outputs.wine }}-${{ hashFiles('build/dxmt-ios/build.sh', 'build/dxmt-patches/**', 'research/remote-metal/**/*.h', 'research/remote-metal/*.h', 'tools/build/build-dxmt-ios.sh', 'tools/build/build-shader-headers.sh', 'tools/build/build-llvm-ios.sh', 'build/madeira-d3d12/deps.sh', 'madeira-d3d12/src/**', 'madeira-d3d12/tests/native/**', 'madeira-d3d12/third_party/**', 'app/Madeira/d3d12/**') }}
           path: |
             app/Madeira/libdxmt_combined.a
             build/dxmt-ios/shader-headers
@@ -395,13 +633,27 @@ jobs:
           pattern: runtime-*
           path: .runtime-cache
           merge-multiple: true
+      - name: Verify iOS link and assembled runtime resources
+        if: needs.plan.outputs.build != 'true'
+        env:
+          MADEIRA_CHECK_RECLAIM: "1"
+          MADEIRA_VERIFY_ONLY: "1"
+        run: |
+          tools/build-ipa.sh
+          test ! -e dist/Madeira.ipa
       - name: Build IPA
+        if: needs.plan.outputs.build == 'true'
+        id: package
+        env:
+          MADEIRA_CHECK_RECLAIM: "1"
         run: tools/build-ipa.sh
       - uses: actions/cache/save@v4
+        if: steps.sdk.outputs.ipa_cacheable == 'true' && steps.package.outputs.ipa_cacheable == 'true'
         with:
           key: ${{ needs.plan.outputs.ipa }}
           path: dist/Madeira.ipa
       - uses: actions/upload-artifact@v4
+        if: needs.plan.outputs.build == 'true'
         with:
           name: Madeira-ipa
           path: dist/Madeira.ipa

@@ -73,9 +73,10 @@ else:
     print('SKIP: dxmt submodule not checked out here')
 
 # --- the overlay ----------------------------------------------------------------------
-check('static let fields = ["FPS", "Frame time", "1% lows", "0.1% lows", "Frame graph", "CPU", "GPU", "RAM", "JIT memory", "Swap & donor", "Battery", "Thermal"]' in lib
+check('"FPS", "Resolution", "Frame generation", "VRR"' in lib
+      and '"Frame time", "1% lows", "0.1% lows", "Frame graph"' in lib
       and 'ForEach(OverlayStyle.fields, id: \\.self) { field in' in lib,
-      'the menu offers 1% lows and the frame graph among the overlay\'s figures')
+      'the menu offers pipeline HUD fields, 1% lows and the frame graph among the overlay\'s figures')
 one = lib[lib.index('static func onePercent(_ ms: [Double]) -> (low: Double, high: Double)? {'):lib.index('struct FrameTimeGraph: View {')]
 check('let sorted = ms.sorted(), k = max(1, sorted.count / 100)' in one
       and 'sorted.suffix(k).reduce(0, +)' in one and 'sorted.prefix(k).reduce(0, +)' in one,

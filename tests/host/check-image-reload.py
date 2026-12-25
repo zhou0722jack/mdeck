@@ -58,7 +58,7 @@ assert 'ios_jit_mappings[slot].owner_peb = child_peb;' in child
 assert child.index('ios_jit_mappings[slot].unmapped = 0;') < child.index('ios_jit_mappings[slot].pe_base = m->pe_base;')
 
 early = native[native.index('/* Check if this image was already copied to JIT pool */'):]
-early = early[:early.index('/* Scan backward to find MZ header')]
+early = early[:early.index('if (ios_exec_image_view( base, size, &image_base, &image_size ) < 0)')]
 # the reload test runs only for an entry that passed ml352's MZ/SizeOfImage check
 assert early.index('STALE containment rev=ml352') < early.index('if (ios_jit_mappings[i].unmapped)') \
     < early.index('ERR("iOS JIT: %p already in mapping')
@@ -73,7 +73,8 @@ assert re.search(r'if \(reload_jit && reload_pe == image_base && reload_size == 
                  r'image_alloc \+ tramp_prealloc, ios_jit_current_peb\(\) \)\)', alloc), \
     'in place only inside this process\'s own ledger record'
 assert 'offset = (size_t)((char *)reload_jit - (char *)jit_rx_base);' in alloc
-assert alloc.index('reload_jit = NULL;') < alloc.index('offset = ios_pool_alloc_range_tagged(')
+assert alloc.index('reload_jit = NULL;') < alloc.index('offset = ios_pool_alloc_range_vm(alloc_size, jit_pool_size - ios_jit_tail_reserved, image_tag)')
+assert 'ios_pool_alloc_range_tagged( alloc_size, pool_limit, tag )' in function(native, 'static size_t ios_pool_alloc_range_vm(')
 assert 'if (!reload_jit && offset != (size_t)-1 && data_delta)' in alloc, 'no second data-align shift'
 
 # --- behaviour ----------------------------------------------------------------

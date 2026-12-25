@@ -46,6 +46,7 @@
 #include "process.h"
 #include "request.h"
 #include "user.h"
+#include "../cs2_motion.h"
 
 #define QS_DRIVER       0x80000000
 #define QS_HARDWARE     0x40000000
@@ -93,6 +94,7 @@ struct message
     unsigned int           data_size; /* size of message data */
     unsigned int           unique_id; /* unique id for nested hw message waits */
     struct message_result *result;    /* result in sender queue */
+    bool                   mergeable; /* message can be coalesced if eligible for that */
 };
 
 struct timer
@@ -106,6 +108,13 @@ struct timer
     lparam_t        lparam;    /* lparam for message */
 };
 
+struct attachment
+{
+    struct list entry;
+    struct msg_queue *queue_from;
+    struct msg_queue *queue_to;
+};
+
 struct thread_input
 {
     struct object          obj;           /* object header */
@@ -113,6 +122,7 @@ struct thread_input
     int                    caret_hide;    /* caret hide count */
     int                    caret_state;   /* caret on/off state */
     struct list            msg_list;      /* list of hardware messages */
+    struct list            attachments;
     timeout_t              user_time;     /* time of last user input */
     unsigned char          desktop_keystate[256]; /* desktop keystate when keystate was synced */
     input_shm_t           *shared;        /* thread input in session shared memory */
@@ -162,65 +172,25 @@ static void timer_callback( void *private );
 
 static const struct object_ops msg_queue_ops =
 {
-    sizeof(struct msg_queue),  /* size */
-    &no_type,                  /* type */
-    msg_queue_dump,            /* dump */
-    NULL,                      /* add_queue */
-    NULL,                      /* remove_queue */
-    NULL,                      /* signaled */
-    NULL,                      /* satisfied */
-    no_signal,                 /* signal */
-    no_get_fd,                 /* get_fd */
-    msg_queue_get_sync,        /* get_sync */
-    default_map_access,        /* map_access */
-    default_get_sd,            /* get_sd */
-    default_set_sd,            /* set_sd */
-    no_get_full_name,          /* get_full_name */
-    no_lookup_name,            /* lookup_name */
-    no_link_name,              /* link_name */
-    NULL,                      /* unlink_name */
-    no_open_file,              /* open_file */
-    no_kernel_obj_list,        /* get_kernel_obj_list */
-    no_close_handle,           /* close_handle */
-    msg_queue_destroy          /* destroy */
+    .size     = sizeof(struct msg_queue),
+    .type     = &no_type,
+    .dump     = msg_queue_dump,
+    .get_sync = msg_queue_get_sync,
+    .destroy  = msg_queue_destroy,
 };
 
 static const struct fd_ops msg_queue_fd_ops =
 {
-    NULL,                        /* get_poll_events */
-    msg_queue_poll_event,        /* poll_event */
-    NULL,                        /* flush */
-    NULL,                        /* get_fd_type */
-    NULL,                        /* ioctl */
-    NULL,                        /* queue_async */
-    NULL,                        /* reselect_async */
-    NULL                         /* cancel async */
+    .poll_event = msg_queue_poll_event,
 };
 
 
 static const struct object_ops thread_input_ops =
 {
-    sizeof(struct thread_input),  /* size */
-    &no_type,                     /* type */
-    thread_input_dump,            /* dump */
-    no_add_queue,                 /* add_queue */
-    NULL,                         /* remove_queue */
-    NULL,                         /* signaled */
-    NULL,                         /* satisfied */
-    no_signal,                    /* signal */
-    no_get_fd,                    /* get_fd */
-    default_get_sync,             /* get_sync */
-    default_map_access,           /* map_access */
-    default_get_sd,               /* get_sd */
-    default_set_sd,               /* set_sd */
-    no_get_full_name,             /* get_full_name */
-    no_lookup_name,               /* lookup_name */
-    no_link_name,                 /* link_name */
-    NULL,                         /* unlink_name */
-    no_open_file,                 /* open_file */
-    no_kernel_obj_list,           /* get_kernel_obj_list */
-    no_close_handle,              /* close_handle */
-    thread_input_destroy          /* destroy */
+    .size    = sizeof(struct thread_input),
+    .type    = &no_type,
+    .dump    = thread_input_dump,
+    .destroy = thread_input_destroy,
 };
 
 /* pointer to input structure of foreground thread */
@@ -248,21 +218,18 @@ static void set_caret_window( struct thread_input *input, input_shm_t *shared, u
 }
 
 /* create a thread input object */
-static struct thread_input *create_thread_input( struct thread *thread )
+static struct thread_input *create_thread_input( struct desktop *desktop )
 {
     struct thread_input *input;
 
     if ((input = alloc_object( &thread_input_ops )))
     {
+        input->desktop = (struct desktop *)grab_object( desktop );
         list_init( &input->msg_list );
+        list_init( &input->attachments );
         input->user_time = 0;
         input->shared = NULL;
 
-        if (!(input->desktop = get_thread_desktop( thread, 0 /* FIXME: access rights */ )))
-        {
-            release_object( input );
-            return NULL;
-        }
         memcpy( input->desktop_keystate, (const void *)input->desktop->shared->keystate,
                 sizeof(input->desktop_keystate) );
 
@@ -300,9 +267,11 @@ static struct msg_queue *create_msg_queue( struct thread *thread, struct thread_
     struct desktop *desktop;
     int i;
 
+    if (!(desktop = get_thread_desktop( thread, 0 /* FIXME: access rights */ ))) return NULL;
+
     if (!input)
     {
-        if (!(new_input = create_thread_input( thread ))) return NULL;
+        if (!(new_input = create_thread_input( desktop ))) return NULL;
         input = new_input;
     }
 
@@ -346,14 +315,11 @@ static struct msg_queue *create_msg_queue( struct thread *thread, struct thread_
         SHARED_WRITE_END;
 
         thread->queue = queue;
-
-        if ((desktop = get_thread_desktop( thread, 0 )))
-        {
-            add_desktop_hook_count( desktop, thread, 1 );
-            release_object( desktop );
-        }
+        add_desktop_hook_count( desktop, thread, 1 );
     }
+
     if (new_input) release_object( new_input );
+    release_object( desktop );
     return queue;
 
 error:
@@ -419,43 +385,59 @@ static void unlock_input_keystate( struct thread_input *input )
 }
 
 /* change the thread input data of a given thread */
-static int assign_thread_input( struct thread *thread, struct thread_input *new_input )
+static void assign_thread_input( struct msg_queue *queue, struct thread_input *new_input )
 {
-    struct msg_queue *queue = thread->queue;
-    input_shm_t *input_shm;
+    struct thread_input *old_input = queue->input;
+    user_handle_t new_focus = 0, new_active = 0;
+    struct thread *owner;
 
-    if (!queue)
+    if (old_input == new_input) return;
+
+    if (old_input->shared->focus && (owner = get_window_thread( old_input->shared->focus )))
     {
-        thread->queue = create_msg_queue( thread, new_input );
-        return thread->queue != NULL;
+        new_focus = owner->queue == queue ? old_input->shared->focus : 0;
+        release_object( owner );
     }
-    if (queue->input)
+    if (old_input->shared->active && (owner = get_window_thread( old_input->shared->active )))
     {
-        input_shm = queue->input->shared;
+        new_active = owner->queue == queue ? old_input->shared->active : 0;
+        release_object( owner );
+    }
 
-        SHARED_WRITE_BEGIN( input_shm, input_shm_t )
+    SHARED_WRITE_BEGIN( old_input->shared, input_shm_t )
+    {
+        input_shm_t *old_shared = shared;
+
+        SHARED_WRITE_BEGIN( new_input->shared, input_shm_t )
         {
-            shared->cursor_count -= queue->cursor_count;
+            input_shm_t *new_shared = shared;
+
+            if (!new_shared->focus) new_shared->focus = new_focus;
+            if (new_focus) old_shared->focus = 0;
+            if (!new_shared->active) new_shared->active = new_active;
+            if (new_active) old_shared->active = 0;
+
+            new_shared->cursor_count += queue->cursor_count;
+            old_shared->cursor_count -= queue->cursor_count;
+
+            memset( (void *)new_shared->keystate, 0, sizeof(new_shared->keystate) );
+            new_shared->keystate_serial = 1;
         }
         SHARED_WRITE_END;
-
-        if (queue->keystate_lock) unlock_input_keystate( queue->input );
-
-        /* invalidate the old object to force clients to refresh their cached thread input */
-        invalidate_shared_object( queue->input->shared );
-        release_object( queue->input );
-    }
-    queue->input = (struct thread_input *)grab_object( new_input );
-    if (queue->keystate_lock) lock_input_keystate( queue->input );
-
-    input_shm = new_input->shared;
-    SHARED_WRITE_BEGIN( input_shm, input_shm_t )
-    {
-        shared->cursor_count += queue->cursor_count;
     }
     SHARED_WRITE_END;
 
-    return 1;
+    if (queue->keystate_lock)
+    {
+        unlock_input_keystate( old_input );
+        lock_input_keystate( new_input );
+    }
+
+    /* invalidate the old object to force clients to refresh their cached thread input */
+    invalidate_shared_object( old_input->shared );
+    release_object( old_input );
+
+    queue->input = (struct thread_input *)grab_object( new_input );
 }
 
 /* allocate a hardware message and its data */
@@ -474,6 +456,7 @@ static struct message *alloc_hardware_message( lparam_t info, struct hw_msg_sour
     memset( msg, 0, sizeof(*msg) );
     msg->type      = MSG_HARDWARE;
     msg->time      = time;
+    msg->mergeable = true;
     msg->data      = msg_data;
     msg->data_size = sizeof(*msg_data) + extra_size;
 
@@ -592,7 +575,7 @@ static void set_cursor_pos( struct desktop *desktop, int x, int y )
         return;
     }
 
-    if (!(msg = alloc_hardware_message( 0, source, get_tick_count(), 0 ))) return;
+    if (!(msg = alloc_hardware_message( 0xff515700, source, get_tick_count(), 0 ))) return;
 
     msg->msg = WM_MOUSEMOVE;
     msg->x   = x;
@@ -910,12 +893,16 @@ static int merge_mousemove( struct thread_input *input, const struct message *ms
     struct message *prev;
 
     if (!(prev = find_mouse_message( input, msg ))) return 0;
+    if (!prev->mergeable) return 0;
+    /* Never replace a captured position by a desktop update, or vice versa. */
+    if (prev->lparam != msg->lparam) return 0;
 
     prev->wparam  = msg->wparam;
     prev->lparam  = msg->lparam;
     prev->x       = msg->x;
     prev->y       = msg->y;
     prev->time    = msg->time;
+    prev->mergeable = msg->mergeable;
     if (msg->type == MSG_HARDWARE && prev->data && msg->data)
     {
         struct hardware_msg_data *prev_data = prev->data;
@@ -1338,6 +1325,7 @@ static void msg_queue_destroy( struct object *obj )
     struct list *ptr;
     struct hotkey *hotkey, *hotkey2;
     input_shm_t *input_shm = queue->input->shared;
+    struct attachment *attach, *next;
     int i;
 
     cleanup_results( queue );
@@ -1350,6 +1338,13 @@ static void msg_queue_destroy( struct object *obj )
             list_remove( &hotkey->entry );
             free( hotkey );
         }
+    }
+
+    LIST_FOR_EACH_ENTRY_SAFE( attach, next, &queue->input->attachments, struct attachment, entry )
+    {
+        if (attach->queue_from != queue && attach->queue_to != queue) continue;
+        list_remove( &attach->entry );
+        free( attach );
     }
 
     while ((ptr = list_head( &queue->pending_timers )))
@@ -1399,7 +1394,14 @@ static void thread_input_dump( struct object *obj, int verbose )
 static void thread_input_destroy( struct object *obj )
 {
     struct thread_input *input = (struct thread_input *)obj;
+    struct attachment *attach, *next;
     struct desktop *desktop;
+
+    LIST_FOR_EACH_ENTRY_SAFE( attach, next, &input->attachments, struct attachment, entry )
+    {
+        list_remove( &attach->entry );
+        free( attach );
+    }
 
     empty_msg_list( &input->msg_list );
     if ((desktop = input->desktop))
@@ -1460,105 +1462,53 @@ int init_thread_queue( struct thread *thread )
 }
 
 /* attach two thread input data structures */
-int attach_thread_input( struct thread *thread_from, struct thread *thread_to )
+void attach_thread_input( struct msg_queue *queue_from, struct msg_queue *queue_to )
 {
-    struct desktop *desktop;
-    struct thread_input *input, *old_input;
-    int ret;
+    struct thread_input *old_input, *new_input = queue_to->input;
+    struct attachment *attach;
 
-    if (!thread_to->queue && !(thread_to->queue = create_msg_queue( thread_to, NULL ))) return 0;
-    if (!(desktop = get_thread_desktop( thread_from, 0 ))) return 0;
-    input = (struct thread_input *)grab_object( thread_to->queue->input );
-    if (input->desktop != desktop)
+    if (!(attach = mem_alloc( sizeof(*attach) ))) return;
+    attach->queue_from = queue_from;
+    attach->queue_to = queue_to;
+
+    old_input = (struct thread_input *)grab_object( queue_from->input );
+    list_add_tail( &old_input->attachments, &attach->entry );
+
+    LIST_FOR_EACH_ENTRY( attach, &old_input->attachments, struct attachment, entry )
     {
-        set_error( STATUS_ACCESS_DENIED );
-        release_object( input );
-        release_object( desktop );
-        return 0;
+        assign_thread_input( attach->queue_from, new_input );
+        assign_thread_input( attach->queue_to, new_input );
     }
-    release_object( desktop );
+    if (old_input != new_input) list_move_tail( &new_input->attachments, &old_input->attachments );
 
-    if (thread_from->queue)
-    {
-        input_shm_t *old_input_shm, *input_shm;
-        old_input = thread_from->queue->input;
-        old_input_shm = old_input->shared;
-        input_shm = input->shared;
-
-        SHARED_WRITE_BEGIN( input_shm, input_shm_t )
-        {
-            if (!shared->active) shared->active = old_input_shm->active;
-            if (!shared->focus) shared->focus = old_input_shm->focus;
-        }
-        SHARED_WRITE_END;
-    }
-
-    ret = assign_thread_input( thread_from, input );
-    if (ret)
-    {
-        input_shm_t *input_shm = input->shared;
-        SHARED_WRITE_BEGIN( input_shm, input_shm_t )
-        {
-            memset( (void *)shared->keystate, 0, sizeof(shared->keystate) );
-            shared->keystate_serial = 1;
-        }
-        SHARED_WRITE_END;
-    }
-    release_object( input );
-    return ret;
+    release_object( old_input );
 }
 
 /* detach two thread input data structures */
-void detach_thread_input( struct thread *thread_from )
+void detach_thread_input( struct msg_queue *queue_from, struct msg_queue *queue_to, struct desktop *desktop )
 {
-    struct thread *thread;
-    struct thread_input *input, *old_input = thread_from->queue->input;
+    struct thread_input *old_input = queue_from->input, *new_input;
+    struct attachment *attach, *next;
+    int count = 0;
 
-    if ((input = create_thread_input( thread_from )))
+    LIST_FOR_EACH_ENTRY_SAFE( attach, next, &old_input->attachments, struct attachment, entry )
     {
-        input_shm_t *old_input_shm, *input_shm;
-        old_input_shm = old_input->shared;
-        input_shm = input->shared;
-
-        if (old_input_shm->focus && (thread = get_window_thread( old_input_shm->focus )))
-        {
-            if (thread == thread_from)
-            {
-                SHARED_WRITE_BEGIN( old_input_shm, input_shm_t )
-                {
-                    input_shm_t *old_shared = shared;
-                    SHARED_WRITE_BEGIN( input_shm, input_shm_t )
-                    {
-                        shared->focus = old_shared->focus;
-                        old_shared->focus = 0;
-                    }
-                    SHARED_WRITE_END;
-                }
-                SHARED_WRITE_END;
-            }
-            release_object( thread );
-        }
-        if (old_input_shm->active && (thread = get_window_thread( old_input_shm->active )))
-        {
-            if (thread == thread_from)
-            {
-                SHARED_WRITE_BEGIN( old_input_shm, input_shm_t )
-                {
-                    input_shm_t *old_shared = shared;
-                    SHARED_WRITE_BEGIN( input_shm, input_shm_t )
-                    {
-                        shared->active = old_shared->active;
-                        old_shared->active = 0;
-                    }
-                    SHARED_WRITE_END;
-                }
-                SHARED_WRITE_END;
-            }
-            release_object( thread );
-        }
-        assign_thread_input( thread_from, input );
-        release_object( input );
+        if (attach->queue_from != queue_from && (!queue_to || attach->queue_from != queue_to)) continue;
+        if (attach->queue_to != queue_from && (!queue_to || attach->queue_to != queue_to)) continue;
+        if (count++ && queue_to) break;
+        list_remove( &attach->entry );
+        free( attach );
     }
+    if (queue_to)
+    {
+        if (!count) return set_error( STATUS_INVALID_PARAMETER );
+        if (count > 1) return;
+    }
+    /* TODO: detaching a thread may create two separate thread input graphs */
+
+    if (!(new_input = create_thread_input( desktop ))) return;
+    assign_thread_input( queue_from, new_input );
+    release_object( new_input );
 }
 
 
@@ -1864,6 +1814,8 @@ found:
     return 1;
 }
 
+extern user_handle_t ios_tap_route_fallback( struct desktop *desktop, user_handle_t hit, user_handle_t addressed, int x, int y );   /* window_ios.c [tap-route] */
+
 /* find the window that should receive a given hardware message */
 static user_handle_t find_hardware_message_window( struct desktop *desktop, struct thread_input *input,
                                                    struct message *msg, unsigned int *msg_code,
@@ -1890,10 +1842,22 @@ static user_handle_t find_hardware_message_window( struct desktop *desktop, stru
         break;
     case QS_MOUSEMOVE:
     case QS_MOUSEBUTTON:
+        if (msg->msg == WM_MOUSEMOVE && msg->lparam && msg->type == MSG_HARDWARE &&
+            (((struct hardware_msg_data *)msg->data)->flags & CS2_LOOK_PACKET))
+        {
+            win = msg->win; /* virtual position can be outside every window */
+            break;
+        }
         if (!input || !(win = input_shm->capture))
         {
             if (is_window_visible( msg->win ) && !is_window_transparent( msg->win )) win = msg->win;
             else win = shallow_window_from_point( desktop, msg->x, msg->y );
+            /* [tap-route]: a button press that found no top-level window */
+            if (get_hardware_msg_bit( msg->msg ) == QS_MOUSEBUTTON)
+            {
+                user_handle_t alt = ios_tap_route_fallback( desktop, win, msg->win, msg->x, msg->y );
+                if (alt) win = alt;
+            }
             *thread = window_thread_from_point( win, msg->x, msg->y );
             /* iOS S2 diag: trace button routing (spammy for moves — buttons only) */
             if (get_hardware_msg_bit( msg->msg ) == QS_MOUSEBUTTON)
@@ -1948,6 +1912,16 @@ static unsigned int get_rawinput_device_flags( struct process *process, struct m
     return 0;
 }
 
+static int look_foreground(struct desktop *desktop, unsigned epoch, unsigned pid)
+{
+    struct thread_input *input = desktop->foreground_input;
+    input_shm_t *s = input ? input->shared : NULL;
+    return s && s->active && s->focus && !s->menu_owner && !s->move_size &&
+           (s->focus == s->active || is_child_window(s->active, s->focus)) &&
+           (!s->capture || s->capture == s->active || is_child_window(s->active, s->capture)) &&
+           winios_look_active(epoch, pid, s->active);
+}
+
 /* queue a hardware message into a given thread input */
 static void queue_hardware_message( struct desktop *desktop, struct message *msg, int always_queue )
 {
@@ -1958,6 +1932,8 @@ static void queue_hardware_message( struct desktop *desktop, struct message *msg
     struct hardware_msg_data *msg_data = msg->data;
     unsigned int msg_code;
     int flags, msg_bit;
+    int look = (msg->msg == WM_MOUSEMOVE || msg->msg == WM_INPUT) &&
+               msg->lparam && (msg_data->flags & CS2_LOOK_PACKET);
 
     update_desktop_key_state( desktop, msg->msg, msg->wparam );
     last_input_time = get_tick_count();
@@ -1972,10 +1948,11 @@ static void queue_hardware_message( struct desktop *desktop, struct message *msg
             msg->lparam &= ~(KF_EXTENDED << 16);
         break;
     case QS_MOUSEMOVE:
-        prepend_cursor_history( msg->x, msg->y, msg->time, msg_data->info );
+        if (look) always_queue = 1;
+        else prepend_cursor_history( msg->x, msg->y, msg->time, msg_data->info );
         /* fallthrough */
     case QS_MOUSEBUTTON:
-        if (update_desktop_cursor_pos( desktop, msg->win, msg->x, msg->y )) always_queue = 1;
+        if (!look && update_desktop_cursor_pos( desktop, msg->win, msg->x, msg->y )) always_queue = 1;
         if (desktop_shm->keystate[VK_LBUTTON] & 0x80)  msg->wparam |= MK_LBUTTON;
         if (desktop_shm->keystate[VK_MBUTTON] & 0x80)  msg->wparam |= MK_MBUTTON;
         if (desktop_shm->keystate[VK_RBUTTON] & 0x80)  msg->wparam |= MK_RBUTTON;
@@ -1985,8 +1962,11 @@ static void queue_hardware_message( struct desktop *desktop, struct message *msg
         if (desktop_shm->keystate[VK_XBUTTON2] & 0x80) msg->wparam |= MK_XBUTTON2;
         break;
     }
-    msg->x = desktop_shm->cursor.x;
-    msg->y = desktop_shm->cursor.y;
+    if (!look || msg->msg != WM_MOUSEMOVE)
+    {
+        msg->x = desktop_shm->cursor.x;
+        msg->y = desktop_shm->cursor.y;
+    }
 
     if (msg->win && (thread = get_window_thread( msg->win )))
     {
@@ -2001,8 +1981,11 @@ static void queue_hardware_message( struct desktop *desktop, struct message *msg
     if (input && (get_hardware_msg_bit( msg->msg ) & (QS_KEY | QS_MOUSEBUTTON)))
         input->user_time = monotonic_time;
 
-    if (!win || !thread || (flags & RIDEV_NOLEGACY))
+    if (look && (flags & RIDEV_NOLEGACY) != RIDEV_NOLEGACY) flags &= ~RIDEV_NOLEGACY;
+    if (!win || !thread || (flags & RIDEV_NOLEGACY) ||
+        (look && !look_foreground(desktop, msg->lparam, thread->process->id)))
     {
+        if (look) winios_look_count(LOOK_DROP);
         if (input && !(flags & RIDEV_NOLEGACY)) update_thread_input_key_state( input, msg->msg, msg->wparam );
         free_message( msg );
         if (thread) release_object( thread );
@@ -2013,6 +1996,7 @@ static void queue_hardware_message( struct desktop *desktop, struct message *msg
     if (!always_queue || merge_message( input, msg )) free_message( msg );
     else
     {
+        if (look) winios_look_count(msg->msg == WM_INPUT ? LOOK_RAW_QUEUE : LOOK_MOVE_QUEUE);
         msg->unique_id = 0;  /* will be set once we return it to the app */
         list_add_tail( &input->msg_list, &msg->entry );
         set_queue_bits( thread->queue, msg_bit );
@@ -2083,7 +2067,7 @@ static int is_current_process_foreground( struct desktop *desktop )
 #define WINE_MOUSE_HANDLE 1
 #define WINE_KEYBOARD_HANDLE 2
 
-static void rawmouse_init( struct rawinput *header, RAWMOUSE *rawmouse, int x, int y, unsigned int flags,
+static bool rawmouse_init( struct rawinput *header, RAWMOUSE *rawmouse, int x, int y, unsigned int flags,
                            unsigned int buttons, lparam_t info )
 {
     static const unsigned int button_flags[] =
@@ -2135,6 +2119,8 @@ static void rawmouse_init( struct rawinput *header, RAWMOUSE *rawmouse, int x, i
     rawmouse->lLastX             = x;
     rawmouse->lLastY             = y;
     rawmouse->ulExtraInformation = info;
+
+    return x || y || rawmouse->usButtonFlags;
 }
 
 static void rawkeyboard_init( struct rawinput *rawinput, RAWKEYBOARD *keyboard, unsigned short scan, unsigned short vkey,
@@ -2187,8 +2173,30 @@ static void rawhid_init( struct rawinput *rawinput, RAWHID *hid, const union hw_
     hid->dwSizeHid = input->hw.hid.length;
 }
 
+/* Exact registrations take precedence. Generic desktop PAGEONLY includes
+ * mice unless the process explicitly excluded them. NOLEGACY uses both bits.
+ * Keep this resolution local to captured motion. */
+static const struct rawinput_device *look_mouse_device(struct process *process)
+{
+    const struct rawinput_device *device = process->rawinput_mouse;
+    if (device)
+    {
+        unsigned mode = device->flags & RIDEV_NOLEGACY;
+        if (mode == RIDEV_EXCLUDE || mode == RIDEV_PAGEONLY) return NULL;
+    }
+    else
+    {
+        if (!process->rawinput_device_count) return NULL;
+        device = find_rawinput_device(process, MAKELONG(0, HID_USAGE_PAGE_GENERIC));
+        if (!device || (device->flags & RIDEV_NOLEGACY) != RIDEV_PAGEONLY) return NULL;
+    }
+    if ((device->flags & RIDEV_REMOVE) || (!device->target && (device->flags & RIDEV_INPUTSINK))) return NULL;
+    return device;
+}
+
 struct rawinput_message
 {
+    unsigned int             look_epoch;
     struct thread           *foreground;
     struct hw_msg_source     source;
     unsigned int             time;
@@ -2205,9 +2213,9 @@ struct rawinput_message
 };
 
 /* check if process is supposed to receive a WM_INPUT message and eventually queue it */
-static void queue_rawinput_message( struct desktop *desktop, struct process *process, void *args )
+static void queue_rawinput_message( struct desktop *desktop, struct process *process,
+                                    const struct rawinput_message *raw_msg )
 {
-    const struct rawinput_message *raw_msg = args;
     const struct rawinput_device *device;
     struct hardware_msg_data *msg_data;
     struct message *msg;
@@ -2218,7 +2226,7 @@ static void queue_rawinput_message( struct desktop *desktop, struct process *pro
 
     if (raw_msg->rawinput.type == RIM_TYPEMOUSE)
     {
-        device = process->rawinput_mouse;
+        device = raw_msg->look_epoch ? look_mouse_device(process) : process->rawinput_mouse;
         data_size = sizeof(raw_msg->data.mouse);
         info = raw_msg->data.mouse.ulExtraInformation;
     }
@@ -2243,14 +2251,19 @@ static void queue_rawinput_message( struct desktop *desktop, struct process *pro
         wparam = RIM_INPUTSINK;
     }
 
-    if (!(msg = alloc_hardware_message( info, raw_msg->source, raw_msg->time, data_size + report_size ))) return;
+    if (!(msg = alloc_hardware_message( info, raw_msg->source, raw_msg->time, data_size + report_size )))
+    {
+        if (raw_msg->look_epoch) winios_look_count(LOOK_DROP);
+        return;
+    }
     msg->win    = device->target;
+    if (raw_msg->look_epoch && !msg->win) msg->win = desktop->foreground_input->shared->focus;
     msg->msg    = raw_msg->message;
     msg->wparam = wparam;
-    msg->lparam = 0;
+    msg->lparam = raw_msg->look_epoch;
 
     msg_data = msg->data;
-    msg_data->flags = raw_msg->flags;
+    msg_data->flags = raw_msg->flags | (raw_msg->look_epoch ? CS2_LOOK_PACKET : 0);
     msg_data->rawinput = raw_msg->rawinput;
     ptr = mem_append( msg_data + 1, &raw_msg->data, data_size );
     mem_append( ptr, raw_msg->hid_report, report_size );
@@ -2264,7 +2277,7 @@ static void queue_rawinput_message( struct desktop *desktop, struct process *pro
     queue_hardware_message( desktop, msg, 1 );
 }
 
-static void dispatch_rawinput_message( struct desktop *desktop, struct rawinput_message *raw_msg )
+static void dispatch_rawinput_message( struct desktop *desktop, const struct rawinput_message *raw_msg )
 {
     struct process *process;
 
@@ -2278,10 +2291,33 @@ static void dispatch_rawinput_message( struct desktop *desktop, struct rawinput_
  * it (DirectInput 8 in exclusive mode), or that installed a low-level mouse hook
  * (older DirectInput), reads MOTION: on an iPad whose pointer iPadOS does not
  * lock, the app keeps giving it relative moves. A program that draws its own
- * cursor at Wine's cursor gets the pointer's position instead. Reporting only;
+ * cursor at Wine's cursor gets the pointer's position instead. Any raw mouse
+ * registration is reported too (WINIOS_READER_RAW): SDL registers one only
+ * while its relative (mouse-look) mode is on and removes it when it ends, but
+ * other engines may keep one registered in their menus too, so the app uses
+ * that flag only for a game whose config opts in (MADEIRA_POINTER_RAW_LOOK). Reporting only;
  * nothing here changes what any program receives. The app function is weak: a
  * build without it reports nothing. */
 extern void winios_direct_cursor_reader( unsigned int flags ) __attribute__((weak));
+
+/* Report facts only. Bind them to the foreground client that requested
+ * them, even when Steam and the game share a virtual desktop. */
+static void look_report_reader(struct desktop *desktop, struct process *process)
+{
+    if (!winios_look_enabled() || !desktop->foreground_input) return;
+    const struct rawinput_device *raw = look_mouse_device(process);
+    if (raw && raw->target)
+    {
+        struct thread *owner = get_window_thread(raw->target);
+        if (!owner || owner->process != process) raw = NULL;
+        if (owner) release_object(owner);
+    }
+    int exclusive = raw && ((raw->flags & RIDEV_NOLEGACY) == RIDEV_NOLEGACY ||
+                            (raw->flags & RIDEV_CAPTUREMOUSE));
+    int clip = (desktop->clip_flags & (SET_CURSOR_CLIP | SET_CURSOR_FSCLIP)) == SET_CURSOR_CLIP;
+    winios_look_signal(process->id, desktop->foreground_input->shared->active,
+                       exclusive ? 1 : raw && clip ? 2 : 0, 0, 0, 0);
+}
 
 static void madeira_report_mouse_reader( struct desktop *desktop, struct thread *foreground )
 {
@@ -2289,28 +2325,89 @@ static void madeira_report_mouse_reader( struct desktop *desktop, struct thread 
     struct thread *hook;
     unsigned int flags = 0;
 
-    if (!winios_direct_cursor_reader) return;
     /* RIDEV_NOLEGACY is two bits (RIDEV_EXCLUDE | RIDEV_PAGEONLY): both must be set. */
     if ((raw = foreground->process->rawinput_mouse) &&
         ((raw->flags & RIDEV_NOLEGACY) == RIDEV_NOLEGACY || (raw->flags & RIDEV_CAPTUREMOUSE)))
         flags |= 1;   /* WINIOS_READER_RAW_CAPTURE */
+    if (raw) flags |= 4;   /* WINIOS_READER_RAW */
     if ((hook = get_first_global_hook( desktop, WH_MOUSE_LL )) && hook->process == foreground->process)
         flags |= 2;   /* WINIOS_READER_LL_HOOK */
-    winios_direct_cursor_reader( flags );
+    if (winios_direct_cursor_reader) winios_direct_cursor_reader( flags );
+    look_report_reader(desktop, foreground->process);
+}
+
+/* Capture is confined to the sampled foreground process. Use Wine's
+ * existing registration and target, including a dedicated raw input thread.
+ * Do not change the shared desktop cursor or broadcast to background sinks. */
+static void queue_look_motion(struct desktop *desktop, const union hw_input *input)
+{
+    struct thread *fg = get_foreground_thread(desktop, 0);
+    unsigned epoch = input->mouse.data;
+    struct rawinput_message raw = {0};
+    const struct rawinput_device *device;
+    struct message *msg;
+    int x = desktop->shared->cursor.x, y = desktop->shared->cursor.y;
+    int dx = input->mouse.x, dy = input->mouse.y;
+
+    if (!fg || !epoch || input->mouse.flags != MOUSEEVENTF_MOVE ||
+        !look_foreground(desktop, epoch, fg->process->id) ||
+        !winios_look_position(epoch, fg->process->id, desktop->foreground_input->shared->active,
+                              &x, &y, dx, dy, 0))
+    {
+        winios_look_count(LOOK_DROP);
+        if (fg) release_object(fg);
+        return;
+    }
+    winios_look_count(LOOK_SERVER);
+    raw.time = get_tick_count();
+    raw.source = (struct hw_msg_source){ IMDT_MOUSE, IMO_HARDWARE };
+    madeira_report_mouse_reader(desktop, fg);
+    if ((device = look_mouse_device(fg->process)))
+    {
+        winios_look_count(LOOK_REGISTERED);
+        if (device->target) winios_look_count(LOOK_TARGET);
+        raw.foreground = fg;
+        raw.message = WM_INPUT;
+        raw.flags = MOUSEEVENTF_MOVE;
+        raw.look_epoch = epoch;
+        if (rawmouse_init(&raw.rawinput, &raw.data.mouse, dx, dy, raw.flags, 0, 0))
+            queue_rawinput_message(desktop, fg->process, &raw);
+    }
+    if (device && (device->flags & RIDEV_NOLEGACY) == RIDEV_NOLEGACY)
+        winios_look_count(LOOK_EXCLUSIVE);
+    else if ((msg = alloc_hardware_message(0, raw.source, raw.time, 0)))
+    {
+        msg->win = desktop->foreground_input->shared->active;
+        msg->msg = WM_MOUSEMOVE;
+        msg->lparam = epoch;
+        msg->x = x;
+        msg->y = y;
+        msg->mergeable = true;
+        ((struct hardware_msg_data *)msg->data)->flags = CS2_LOOK_PACKET;
+        queue_hardware_message(desktop, msg, 1);
+    }
+    else winios_look_count(LOOK_DROP);
+    release_object(fg);
 }
 
 /* queue a hardware message for a mouse event */
 static int queue_mouse_message( struct desktop *desktop, user_handle_t win, const union hw_input *input,
-                                unsigned int origin, struct msg_queue *sender )
+                                unsigned int origin, struct msg_queue *sender, bool rawinput )
 {
+    static const POINT empty_raw = {0};
+
     desktop_shm_t *desktop_shm = desktop->shared;
+    unsigned char state = desktop_shm->keystate[VK_LBUTTON] | desktop_shm->keystate[VK_MBUTTON] |
+                          desktop_shm->keystate[VK_RBUTTON] | desktop_shm->keystate[VK_XBUTTON1] |
+                          desktop_shm->keystate[VK_XBUTTON2];
     struct hardware_msg_data *msg_data;
     struct rawinput_message raw_msg;
     struct message *msg;
-    struct thread *foreground;
+    struct thread *foreground, *thread;
     unsigned int i, time = get_tick_count(), flags;
     struct hw_msg_source source = { IMDT_MOUSE, origin };
     lparam_t wparam = input->mouse.data << 16;
+    const POINT *raw = &empty_raw;
     int wait = 0, x, y;
 
     static const unsigned int messages[] =
@@ -2330,6 +2427,13 @@ static int queue_mouse_message( struct desktop *desktop, user_handle_t win, cons
         WM_MOUSEHWHEEL   /* 0x1000 = MOUSEEVENTF_HWHEEL */
     };
 
+    if (input->mouse.raw_count != get_req_data_size() / sizeof(*raw))
+    {
+        set_error( STATUS_INVALID_PARAMETER );
+        return 0;
+    }
+    if (input->mouse.raw_count) raw = get_req_data();
+
     SHARED_WRITE_BEGIN( desktop_shm, desktop_shm_t )
     {
         shared->cursor.last_change = time;
@@ -2339,6 +2443,15 @@ static int queue_mouse_message( struct desktop *desktop, user_handle_t win, cons
     flags = input->mouse.flags;
     time  = input->mouse.time;
     if (!time) time = desktop_shm->cursor.last_change;
+
+    if (win && origin == IMO_HARDWARE && flags == (MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE) &&
+        !(state & 0x80) && (thread = get_window_thread( win )))
+    {
+        struct rectangle rect = { input->mouse.x, input->mouse.y, input->mouse.x + 1, input->mouse.y + 1 };
+        struct thread_input *input = thread->queue->input;
+        if (!input->shared->capture) set_window_rect_visible( win, rect );
+        release_object( thread );
+    }
 
     if (flags & MOUSEEVENTF_MOVE)
     {
@@ -2369,10 +2482,18 @@ static int queue_mouse_message( struct desktop *desktop, user_handle_t win, cons
         raw_msg.time       = time;
         raw_msg.message    = WM_INPUT;
         raw_msg.flags      = flags;
-        rawmouse_init( &raw_msg.rawinput, &raw_msg.data.mouse, x - desktop_shm->cursor.x, y - desktop_shm->cursor.y,
-                       raw_msg.flags, input->mouse.data, input->mouse.info );
 
-        dispatch_rawinput_message( desktop, &raw_msg );
+        for (int i = 0, count = max( 1, input->mouse.raw_count ); i < count; i++)
+        {
+            int raw_x, raw_y;
+
+            raw_x = rawinput ? raw[i].x : x - desktop_shm->cursor.x;
+            raw_y = rawinput ? raw[i].y : y - desktop_shm->cursor.y;
+
+            if (rawmouse_init( &raw_msg.rawinput, &raw_msg.data.mouse, raw_x, raw_y,
+                               raw_msg.flags, input->mouse.data, input->mouse.info ))
+                dispatch_rawinput_message( desktop, &raw_msg );
+        }
         madeira_report_mouse_reader( desktop, foreground );   /* mouse-reader: reporting only, see above */
         release_object( foreground );
     }
@@ -2392,6 +2513,7 @@ static int queue_mouse_message( struct desktop *desktop, user_handle_t win, cons
         msg->lparam    = 0;
         msg->x         = x;
         msg->y         = y;
+        msg->mergeable = !(flags & MOUSEEVENTF_MOVE_NOCOALESCE);
         if (origin == IMO_INJECTED) msg_data->flags = LLMHF_INJECTED;
 
         /* specify a sender only when sending the last message */
@@ -2510,24 +2632,24 @@ static int queue_keyboard_message( struct desktop *desktop, user_handle_t win, c
     }
 
     /* send numpad vkeys if NumLock is active */
-    if ((input->kbd.vkey & KBDNUMPAD) && (desktop->keystate[VK_NUMLOCK] & 0x01) &&
-        !(desktop->keystate[VK_SHIFT] & 0x80))
+    if ((input->kbd.vkey & KBDNUMPAD) && (desktop_shm->keystate[VK_NUMLOCK] & 0x01) &&
+        !(desktop_shm->keystate[VK_SHIFT] & 0x80))
     {
-       switch (vkey)
-       {
-       case VK_INSERT: hook_vkey = vkey = VK_NUMPAD0; break;
-       case VK_END:    hook_vkey = vkey = VK_NUMPAD1; break;
-       case VK_DOWN:   hook_vkey = vkey = VK_NUMPAD2; break;
-       case VK_NEXT:   hook_vkey = vkey = VK_NUMPAD3; break;
-       case VK_LEFT:   hook_vkey = vkey = VK_NUMPAD4; break;
-       case VK_CLEAR:  hook_vkey = vkey = VK_NUMPAD5; break;
-       case VK_RIGHT:  hook_vkey = vkey = VK_NUMPAD6; break;
-       case VK_HOME:   hook_vkey = vkey = VK_NUMPAD7; break;
-       case VK_UP:     hook_vkey = vkey = VK_NUMPAD8; break;
-       case VK_PRIOR:  hook_vkey = vkey = VK_NUMPAD9; break;
-       case VK_DELETE: hook_vkey = vkey = VK_DECIMAL; break;
-       default: break;
-       }
+        switch (vkey)
+        {
+        case VK_INSERT: hook_vkey = vkey = VK_NUMPAD0; break;
+        case VK_END:    hook_vkey = vkey = VK_NUMPAD1; break;
+        case VK_DOWN:   hook_vkey = vkey = VK_NUMPAD2; break;
+        case VK_NEXT:   hook_vkey = vkey = VK_NUMPAD3; break;
+        case VK_LEFT:   hook_vkey = vkey = VK_NUMPAD4; break;
+        case VK_CLEAR:  hook_vkey = vkey = VK_NUMPAD5; break;
+        case VK_RIGHT:  hook_vkey = vkey = VK_NUMPAD6; break;
+        case VK_HOME:   hook_vkey = vkey = VK_NUMPAD7; break;
+        case VK_UP:     hook_vkey = vkey = VK_NUMPAD8; break;
+        case VK_PRIOR:  hook_vkey = vkey = VK_NUMPAD9; break;
+        case VK_DELETE: hook_vkey = vkey = VK_DECIMAL; break;
+        default: break;
+        }
     }
 
     if (origin == IMO_HARDWARE)
@@ -2787,6 +2909,23 @@ static int check_hw_message_filter( user_handle_t win, unsigned int msg_code,
     }
 }
 
+static int stale_look(struct desktop *desktop, struct message *msg, struct process *process)
+{
+    if ((msg->msg != WM_INPUT && msg->msg != WM_MOUSEMOVE) || !msg->lparam ||
+        !(((struct hardware_msg_data *)msg->data)->flags & CS2_LOOK_PACKET)) return 0;
+    if (look_foreground(desktop, msg->lparam, process->id))
+    {
+        if (msg->msg != WM_INPUT) return 0;
+        const struct rawinput_device *device = look_mouse_device(process);
+        if (device && msg->win == (device->target ? device->target : desktop->foreground_input->shared->focus))
+            return 0;
+    }
+    winios_look_count(LOOK_DROP);
+    list_remove(&msg->entry);
+    free_message(msg);
+    return 1;
+}
+
 /* find a hardware message for the given queue */
 static int get_hardware_message( struct thread *thread, unsigned int hw_id, user_handle_t filter_win,
                                  unsigned int first, unsigned int last, unsigned int flags,
@@ -2828,7 +2967,9 @@ static int get_hardware_message( struct thread *thread, unsigned int hw_id, user
         struct hardware_msg_data *data = msg->data;
 
         ptr = list_next( &input->msg_list, ptr );
-        if (no_legacy && msg->msg == WM_MOUSEMOVE && msg->type == MSG_HARDWARE)
+        if (stale_look(input->desktop, msg, thread->process)) continue;
+        if (no_legacy && msg->msg == WM_MOUSEMOVE && msg->type == MSG_HARDWARE &&
+            (!(data->flags & CS2_LOOK_PACKET) || (device->flags & RIDEV_NOLEGACY) == RIDEV_NOLEGACY))
         {
             list_remove( &msg->entry );
             free_message( msg );
@@ -3171,6 +3312,11 @@ DECL_HANDLER(set_queue_fd)
     struct file *file;
     int unix_fd;
 
+    if (!queue)
+    {
+        if (!get_error()) set_error( STATUS_NO_MEMORY );
+        return;
+    }
     if (queue->fd)  /* fd can only be set once */
     {
         set_error( STATUS_ACCESS_DENIED );
@@ -3332,6 +3478,7 @@ DECL_HANDLER(send_hardware_message)
     struct desktop *desktop;
     unsigned int origin = (req->flags & SEND_HWMSG_INJECTED ? IMO_INJECTED : IMO_HARDWARE);
     struct msg_queue *sender = req->flags & SEND_HWMSG_INJECTED ? get_current_queue() : NULL;
+    bool rawinput = !!(req->flags & SEND_HWMSG_RAWINPUT);
     desktop_shm_t *desktop_shm;
     int wait = 0;
 
@@ -3351,7 +3498,15 @@ DECL_HANDLER(send_hardware_message)
     switch (req->input.type)
     {
     case INPUT_MOUSE:
-        wait = queue_mouse_message( desktop, req->win, &req->input, origin, sender );
+        /* Disambiguate CS2_LOOK (0x02) from Wine 11.22 SEND_HWMSG_RAWINPUT (0x02):
+         * CS2_LOOK is always win==0, pure MOUSEEVENTF_MOVE with non-zero epoch in
+         * mouse.data and zero raw_count/vararg data. */
+        if (req->flags == SEND_HWMSG_CS2_LOOK && !req->win &&
+            req->input.mouse.flags == MOUSEEVENTF_MOVE && req->input.mouse.data &&
+            !req->input.mouse.raw_count && !get_req_data_size())
+            queue_look_motion(desktop, &req->input);
+        else
+            wait = queue_mouse_message( desktop, req->win, &req->input, origin, sender, rawinput );
         break;
     case INPUT_KEYBOARD:
         wait = queue_keyboard_message( desktop, req->win, &req->input, origin, sender, 0 );
@@ -3614,12 +3769,26 @@ DECL_HANDLER(set_win_timer)
             return;
         }
         queue = thread->queue;
+        if (!queue)
+        {
+            release_object( thread );
+            set_error( STATUS_INVALID_HANDLE );
+            return;
+        }
         /* remove it if it existed already */
         if ((timer = find_timer( queue, win, req->msg, id ))) free_timer( queue, timer );
     }
     else
     {
-        queue = get_current_queue();
+        if (!(queue = get_current_queue()))
+        {
+            /* Desktop/input creation can fail during process handoff. Keep
+             * that status and return failure instead of dereferencing NULL. */
+            if (!get_error()) set_error( STATUS_NO_MEMORY );
+            fprintf( stderr, "[win-timer] message queue unavailable tid=%04x desktop=%04x status=%08x\n",
+                     current->id, (unsigned)current->desktop, get_error() );
+            return;
+        }
         /* look for a timer with this id */
         if (id && (timer = find_timer( queue, 0, req->msg, id )))
         {
@@ -3809,6 +3978,7 @@ DECL_HANDLER(attach_thread_input)
 {
     struct thread *thread_from = get_thread_from_id( req->tid_from );
     struct thread *thread_to = get_thread_from_id( req->tid_to );
+    struct desktop *desktop_from = NULL, *desktop_to = NULL;
 
     if (!thread_from || !thread_to)
     {
@@ -3816,26 +3986,22 @@ DECL_HANDLER(attach_thread_input)
         if (thread_to) release_object( thread_to );
         return;
     }
-    if (thread_from != thread_to)
-    {
-        if (req->attach)
-        {
-            if ((thread_to->queue || thread_to == current) &&
-                (thread_from->queue || thread_from == current))
-                attach_thread_input( thread_from, thread_to );
-            else
-                set_error( STATUS_INVALID_PARAMETER );
-        }
-        else
-        {
-            if (thread_from->queue && thread_to->queue &&
-                thread_from->queue->input == thread_to->queue->input)
-                detach_thread_input( thread_from );
-            else
-                set_error( STATUS_ACCESS_DENIED );
-        }
-    }
-    else set_error( STATUS_ACCESS_DENIED );
+    if (!(desktop_from = get_thread_desktop( thread_from, 0 ))) goto failed;
+    if (!(desktop_to = get_thread_desktop( thread_to, 0 ))) goto failed;
+
+    if ((thread_to == current || thread_from == current) &&
+        !current->queue && !init_thread_queue( current ))
+        goto failed;
+
+    if (desktop_from != desktop_to) set_error( STATUS_INVALID_PARAMETER );
+    else if (!thread_to->queue || !thread_from->queue) set_error( STATUS_INVALID_PARAMETER );
+    else if (thread_from == thread_to) set_error( STATUS_ACCESS_DENIED );
+    else if (req->attach) attach_thread_input( thread_from->queue, thread_to->queue );
+    else detach_thread_input( thread_from->queue, thread_to->queue, desktop_from );
+
+failed:
+    if (desktop_to) release_object( desktop_to );
+    if (desktop_from) release_object( desktop_from );
     release_object( thread_from );
     release_object( thread_to );
 }
@@ -4115,9 +4281,17 @@ DECL_HANDLER(set_caret_info)
 }
 
 
-/* get the time of the last input event */
-DECL_HANDLER(get_last_input_time)
+/* get/set the time of the last user input event */
+DECL_HANDLER(set_user_input_time)
 {
+    struct msg_queue *queue;
+
+    if (req->set && (queue = current->queue))
+    {
+        queue->input->user_time = monotonic_time;
+        last_input_time = get_tick_count();
+    }
+
     reply->time = last_input_time;
 }
 
@@ -4136,6 +4310,16 @@ DECL_HANDLER(set_cursor)
     input_shm = input->shared;
     desktop = input->desktop;
     desktop_shm = desktop->shared;
+    if (req->flags == CS2_LOOK_READER)
+    {
+        /* Read only. A registration can predate the first foreground
+         * sample, and a stationary mouse generates no reader reports. */
+        struct thread *fg = get_foreground_thread(desktop, 0);
+        if (fg && desktop->foreground_input->shared->active == req->handle)
+            look_report_reader(desktop, fg->process);
+        if (fg) release_object(fg);
+        return;
+    }
     prev_cursor = input_shm->cursor_count < 0 ? 0 : input_shm->cursor;
 
     reply->prev_handle = input_shm->cursor;
@@ -4162,7 +4346,14 @@ DECL_HANDLER(set_cursor)
     }
     SHARED_WRITE_END;
 
-    if (req->flags & SET_CURSOR_POS) set_cursor_pos( desktop, req->x, req->y );
+    if (req->flags & SET_CURSOR_POS)
+    {
+        int x = req->x, y = req->y;
+        if (desktop->foreground_input == input && look_foreground(desktop, 0, current->process->id) &&
+            winios_look_position(0, current->process->id, input_shm->active, &x, &y, 0, 0, 1))
+            winios_look_count(LOOK_WARP);
+        else set_cursor_pos( desktop, req->x, req->y );
+    }
     if (req->flags & SET_CURSOR_CLIP) set_clip_rectangle( desktop, &req->clip, req->flags, 0 );
     if (req->flags & SET_CURSOR_NOCLIP) set_clip_rectangle( desktop, NULL, SET_CURSOR_NOCLIP, 0 );
 
@@ -4172,6 +4363,17 @@ DECL_HANDLER(set_cursor)
     reply->new_x       = desktop_shm->cursor.x;
     reply->new_y       = desktop_shm->cursor.y;
     reply->new_clip    = desktop_shm->cursor.clip;
+    if (winios_look_enabled() && desktop->foreground_input == input)
+    {
+        if (req->flags & SET_CURSOR_POS)
+            winios_look_signal(current->process->id, input_shm->active, -1, 1, req->x, req->y);
+        if (req->flags & (SET_CURSOR_CLIP | SET_CURSOR_NOCLIP))
+        {
+            if (!(req->flags & SET_CURSOR_FSCLIP))
+                winios_look_clip(current->process->id, input_shm->active, !!(req->flags & SET_CURSOR_NOCLIP));
+            look_report_reader(desktop, current->process);
+        }
+    }
     reply->last_change = desktop_shm->cursor.last_change;
 }
 
@@ -4223,6 +4425,7 @@ DECL_HANDLER(get_rawinput_buffer)
 
         LIST_FOR_EACH_ENTRY_SAFE( msg, next_msg, &queue->input->msg_list, struct message, entry )
         {
+            if (stale_look(queue->input->desktop, msg, current->process)) continue;
             if (msg->msg == WM_INPUT)
             {
                 RAWINPUT *rawinput = (RAWINPUT *)(buffer + total_size);
@@ -4240,6 +4443,7 @@ DECL_HANDLER(get_rawinput_buffer)
                 rawinput->header.hDevice = UlongToHandle(msg_data->rawinput.device);
                 rawinput->header.wParam  = msg_data->rawinput.wparam;
                 memcpy( &rawinput->header + 1, msg_data + 1, data_size );
+                if (msg_data->flags & CS2_LOOK_PACKET) winios_look_count(LOOK_RAW_BUFFER);
 
                 total_size += (rawinput->header.dwSize + align) & ~align;
                 reply->time = msg->time;
@@ -4282,6 +4486,11 @@ DECL_HANDLER(update_rawinput_devices)
         process->rawinput_mouse = NULL;
         process->rawinput_kbd = NULL;
         set_rawinput_process( process, 0 );
+        if (winios_look_enabled() && (desktop = get_hardware_input_desktop(0)))
+        {
+            look_report_reader(desktop, process);
+            release_object(desktop);
+        }
         return;
     }
 
@@ -4305,6 +4514,7 @@ DECL_HANDLER(update_rawinput_devices)
         LIST_FOR_EACH_ENTRY( thread, &desktop->threads, struct thread, desktop_entry )
             set_rawinput_process( thread->process, 1 );
 
+        look_report_reader(desktop, process);
         release_object( desktop );
     }
 }
@@ -4340,7 +4550,9 @@ DECL_HANDLER(set_keyboard_repeat)
 struct ios_qdump_ctx
 {
     int            count;
-    struct thread *threads[64];
+    int            cap;      /* ml-erE148: 512, or 64 with env.MADEIRA_SRV_QUEUES_ALL = 0 (as before) */
+    int            missed;   /* ml-erE148: threads past the cap, named in the header line */
+    struct thread *threads[512];
 };
 
 static int ios_qdump_collect( struct process *process, void *arg )
@@ -4348,7 +4560,8 @@ static int ios_qdump_collect( struct process *process, void *arg )
     struct ios_qdump_ctx *ctx = arg;
     struct thread *thread;
     LIST_FOR_EACH_ENTRY( thread, &process->thread_list, struct thread, proc_entry )
-        if (ctx->count < 64) ctx->threads[ctx->count++] = thread;
+        if (ctx->count < ctx->cap) ctx->threads[ctx->count++] = thread;
+        else ctx->missed++;
     return 0;
 }
 
@@ -4365,9 +4578,18 @@ void ios_dump_msg_queues(void)
 {
     struct ios_qdump_ctx ctx = { 0 };
     int i;
+    /* ml-erE148: Battle.net/Agent and OW2 run 100+ threads; the 64 cap could leave the stuck one out of the
+     * dump (OW2 0.2.91 log: "---- 64 threads ----"). Read once. */
+    static int all = -1;
+    if (all < 0) { const char *e = getenv( "MADEIRA_SRV_QUEUES_ALL" ); all = !(e && e[0] == '0' && !e[1]);  /* "0" only */ }
+    ctx.cap = all ? (int)ARRAY_SIZE( ctx.threads ) : 64;
 
     enum_processes( ios_qdump_collect, &ctx );
-    fprintf( stderr, "[srv-queues] ---- %d threads ----\n", ctx.count );
+    if (ctx.missed && all)   /* "0": the header as before */
+        fprintf( stderr, "[srv-queues] ---- %d threads (ml-erE148: %d more not shown, cap %d) ----\n",
+                 ctx.count, ctx.missed, ctx.cap );
+    else
+        fprintf( stderr, "[srv-queues] ---- %d threads ----\n", ctx.count );
     for (i = 0; i < ctx.count; i++)
     {
         struct thread *t = ctx.threads[i];
@@ -4430,7 +4652,7 @@ void ios_dump_msg_queues(void)
  * that lasts minutes cannot flood the log it is being diagnosed in.
  * ============================================================ */
 
-#define IOS_WAITREG_SLOTS 512
+#define IOS_WAITREG_SLOTS 4096   /* bnet-waitreg-claim: must match server_ios.c */
 struct ios_wait_entry
 {
     volatile unsigned int  seq;
@@ -4460,7 +4682,15 @@ static int ios_stuck_match( struct process *process, void *arg )
 void ios_dump_stuck_waits(void)
 {
     static int thresh_s = -1;
-    static unsigned reports;
+    static unsigned reports, max_reports;
+    /* bnet-stuck-once: report each wait ONCE (slot + start time). Before this a
+     * few Wine service threads that wait forever were re-reported on every
+     * call and used up the 400-report ceiling in the first minute, so the
+     * Battle.net threads that freeze later were never reported (bnettest12
+     * logs 47b57947 / e2cdc90a, 2026-11-15). MADEIRA_STUCK_WAIT_ONCE=0 restores
+     * the old repeat; MADEIRA_STUCK_WAIT_MAX sets the ceiling (default 400). */
+    static unsigned long long last_t0[IOS_WAITREG_SLOTS];
+    static int once = -1;
     struct timespec now;
     unsigned long long now_ns;
     int i;
@@ -4470,8 +4700,12 @@ void ios_dump_stuck_waits(void)
         const char *e = getenv("MADEIRA_STUCK_WAIT_SECS");
         thresh_s = e && *e ? atoi(e) : 5;
         if (thresh_s < 1) thresh_s = 1;
+        e = getenv("MADEIRA_STUCK_WAIT_ONCE");
+        once = !(e && e[0] == '0');
+        e = getenv("MADEIRA_STUCK_WAIT_MAX");
+        max_reports = e && atoi(e) > 0 ? (unsigned)atoi(e) : 400;
     }
-    if (reports > 400) return;              /* hard ceiling for the run */
+    if (reports > max_reports) return;      /* hard ceiling for the run */
 
     clock_gettime( CLOCK_MONOTONIC, &now );
     now_ns = (unsigned long long)now.tv_sec * 1000000000ull + now.tv_nsec;
@@ -4492,6 +4726,8 @@ void ios_dump_stuck_waits(void)
         __sync_synchronize();
         s1 = e->seq;
         if (s1 != s0) continue;             /* torn read: it moved, skip */
+        if (once && last_t0[i] == e->t0_ns) continue;   /* bnet-stuck-once: already reported */
+        last_t0[i] = e->t0_ns;
 
         reports++;
         fprintf( stderr, "[srv-stuck] tid=%04x teb=%p age=%llums op=%d flags=%08x "

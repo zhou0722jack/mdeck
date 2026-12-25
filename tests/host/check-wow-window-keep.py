@@ -93,7 +93,10 @@ check('if (!(view = find_view( base, 0 ))) return 0;' in img
       and 'ROUND_SIZE( view->base, view->size, host_page_mask )' in img
       and 'return (view->protect & SEC_IMAGE) != 0;' in img,
       "a range past an image view only within its last host page is still the image's (host data)")
-check("(uintptr_t)base + size > (uintptr_t)image_base + ROUND_SIZE( image_base, image_size, host_page_mask )" in src,
+view = body('static int ios_exec_image_view( const void *base, size_t size, void **image_base, size_t *image_size )')
+check('request < start || size > UINTPTR_MAX - request' in view
+      and 'rounded = ROUND_SIZE( view->base, nt.OptionalHeader.SizeOfImage, host_page_mask );' in view
+      and 'if (request - start > rounded || size > rounded - (request - start)) return -1;' in view,
       'the nearest-image test rounds the image end to the host page too')
 
 catalog = ROOT / 'app/Madeira/ConfigCatalog.generated.swift'

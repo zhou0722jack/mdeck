@@ -25,7 +25,13 @@ struct PadAssistSettings: Codable, Equatable, Sendable {
     enum Source: String, Codable, CaseIterable, Sendable { case auto, controller, device }
     /// When gyro aim moves the stick: always, or only while a button is held
     /// (LT is the usual aim-down-sights trigger).
-    enum When: String, Codable, CaseIterable, Sendable { case always, lt = "LT", lb = "LB", rb = "RB" }
+    enum When: String, Codable, CaseIterable, Sendable {
+        case always, lt = "LT", lb = "LB", rb = "RB"
+        /// More buttons (env.MADEIRA_GYRO_BUTTONS = 0 turns these off: they act as Always, as before them).
+        case rt = "RT", a = "A", b = "B", x = "X", y = "Y", l3 = "L3", r3 = "R3"
+        /// A touch control marked "Gyro button" is held (TouchControl.gyroHold).
+        case touch = "Touch"
+    }
     /// What turns the view left and right: twisting the pad flat (yaw) or
     /// tilting it like a wheel (roll).
     enum Turn: String, Codable, CaseIterable, Sendable { case yaw, roll }
@@ -86,6 +92,22 @@ struct AssistPad: Equatable, Sendable {
     var rx: Int16 = 0, ry: Int16 = 0
 }
 
+/// Which touch controls marked "Gyro button" are held right now (read by GyroAim.held on the sampling thread).
+final class GyroTouchGate: @unchecked Sendable {
+    static let shared = GyroTouchGate()
+    private let lock = NSLock()
+    private var ids = Set<UUID>()
+    var held: Bool { lock.lock(); defer { lock.unlock() }; return !ids.isEmpty }
+    func set(_ id: UUID, _ down: Bool) {
+        lock.lock()
+        let before = !ids.isEmpty
+        if down { ids.insert(id) } else { ids.remove(id) }
+        let after = !ids.isEmpty
+        lock.unlock()
+        if before != after { LogStore.shared.log("[ctl-gyro-button] \(after ? "held" : "released")") }
+    }
+}
+
 enum GyroAim {
     /// Rotation slower than this (degrees a second) is sensor noise and hand
     /// tremor: no stick movement, so the anti-dead zone cannot turn it into drift.
@@ -95,12 +117,35 @@ enum GyroAim {
     /// A trigger counts as held past 25 of 255, as the HID controller's L2/R2 bits do.
     static let triggerHeld: UInt8 = 25
 
+    /// With no controller at all (touch keys and mouse only): Always, a touch Gyro button
+    /// while one is held, and the new choices as Always when env.MADEIRA_GYRO_BUTTONS = 0.
+    static func heldWithoutPad(_ when: PadAssistSettings.When) -> Bool {
+        switch when {
+        case .always: return true
+        case .touch: return held(AssistPad(), .touch)
+        case .rt, .a, .b, .x, .y, .l3, .r3: return !MadeiraConfig.flag("MADEIRA_GYRO_BUTTONS")
+        default: return false
+        }
+    }
+
     static func held(_ pad: AssistPad, _ when: PadAssistSettings.When) -> Bool {
         switch when {
         case .always: return true
         case .lt: return pad.lt > triggerHeld
         case .lb: return pad.buttons & 0x0100 != 0
         case .rb: return pad.buttons & 0x0200 != 0
+        case .rt, .a, .b, .x, .y, .l3, .r3, .touch:
+            guard MadeiraConfig.flag("MADEIRA_GYRO_BUTTONS") else { return true }
+            switch when {
+            case .rt: return pad.rt > triggerHeld
+            case .a: return pad.buttons & 0x1000 != 0
+            case .b: return pad.buttons & 0x2000 != 0
+            case .x: return pad.buttons & 0x4000 != 0
+            case .y: return pad.buttons & 0x8000 != 0
+            case .l3: return pad.buttons & 0x0040 != 0
+            case .r3: return pad.buttons & 0x0080 != 0
+            default: return GyroTouchGate.shared.held
+            }
         }
     }
 
@@ -296,6 +341,16 @@ struct PadAssistPage: View {
                     Text("While holding LT").tag(PadAssistSettings.When.lt)
                     Text("While holding LB").tag(PadAssistSettings.When.lb)
                     Text("While holding RB").tag(PadAssistSettings.When.rb)
+                    if MadeiraConfig.flag("MADEIRA_GYRO_BUTTONS") {
+                        Text("While holding RT").tag(PadAssistSettings.When.rt)
+                        Text("While holding A").tag(PadAssistSettings.When.a)
+                        Text("While holding B").tag(PadAssistSettings.When.b)
+                        Text("While holding X").tag(PadAssistSettings.When.x)
+                        Text("While holding Y").tag(PadAssistSettings.When.y)
+                        Text("While holding L3").tag(PadAssistSettings.When.l3)
+                        Text("While holding R3").tag(PadAssistSettings.When.r3)
+                        Text("While holding a touch Gyro button").tag(PadAssistSettings.When.touch)
+                    }
                 }
                 Picker("Moves", selection: bind(\.output)) {
                     Text("Automatic").tag(PadAssistSettings.Output.auto)
@@ -308,13 +363,13 @@ struct PadAssistPage: View {
                 }
                 LabeledContent("Sensitivity") {
                     HStack {
-                        Slider(value: bind(\.sensitivity), in: 0.25...4)
+                        DeckLiquidGlassSlider(value: bind(\.sensitivity), in: 0.25...4)
                         Text(String(format: "%.2g×", settings?.sensitivity ?? 1)).monospacedDigit().frame(width: 44, alignment: .trailing)
                     }
                 }
                 LabeledContent("Anti-dead zone") {
                     HStack {
-                        Slider(value: bind(\.antiDeadzone), in: 0...0.5)
+                        DeckLiquidGlassSlider(value: bind(\.antiDeadzone), in: 0...0.5)
                         Text("\(Int(((settings?.antiDeadzone ?? 0.25) * 100).rounded()))%").monospacedDigit().frame(width: 44, alignment: .trailing)
                     }
                 }
@@ -336,7 +391,7 @@ struct PadAssistPage: View {
             if settings?.turbo.isEmpty == false {
                 LabeledContent("Presses a second") {
                     HStack {
-                        Slider(value: bind(\.turboRate), in: 5...30, step: 1)
+                        DeckLiquidGlassSlider(value: bind(\.turboRate), in: 5...30, step: 1)
                         Text("\(Int(settings?.turboRate ?? 10))").monospacedDigit().frame(width: 44, alignment: .trailing)
                     }
                 }

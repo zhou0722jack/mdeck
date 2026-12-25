@@ -52,7 +52,7 @@ def function(head):
 
 start = src.index('#ifdef WINE_IOS\n/* A thread killed inside an uninterrupted section')
 helpers = src[start:src.index('#endif\n', start) + len('#endif\n')]
-send_request = function('static unsigned int send_request( const struct __server_request_info *req )')
+send_request = function('static unsigned int send_request( int request_fd, const struct __server_request_info *req )')
 read_reply = function('static BOOL read_reply_data( void *buffer, size_t size )')
 wait_reply = function('static inline unsigned int wait_reply( struct __server_request_info *req )')
 call_unlocked = function('unsigned int server_call_unlocked( void *req_ptr )')
@@ -62,7 +62,7 @@ leave = function('void server_leave_uninterrupted_section( pthread_mutex_t *mute
 # ------------------------------------------------------------------ static
 # ml1183 adds a third: wine_server_receive_fd's dead fd socket, read inside the
 # fd_cache_mutex section of server_get_unix_fd.
-require(src.count('ios_defer_section_abort()') == 3, 'three deferral points: the EPIPE write, the EOF read and the fd read')
+require(src.count('ios_defer_section_abort()') == 4, 'four deferral points: EPIPE, EOF, fd read and killed wait')
 receive_fd = function('int wine_server_receive_fd( obj_handle_t *handle )')
 require('if (ios_defer_section_abort()) return -1;' in receive_fd
         and receive_fd.index('ios_defer_section_abort()') < receive_fd.rindex('abort_thread(0)'),
@@ -71,15 +71,17 @@ require('if (ios_defer_section_abort()) return STATUS_THREAD_IS_TERMINATING;\n#e
         'send_request: EPIPE outside a section still exits at once')
 require('if (ios_defer_section_abort()) return FALSE;\n#endif\n    /* the server closed the connection; time to die... */\n    abort_thread(0);' in read_reply,
         'read_reply_data: EOF outside a section still exits at once')
-require(call_unlocked.index('IOS_SECTION_ABORT') < call_unlocked.index('send_request( req )'),
+require(call_unlocked.index('IOS_SECTION_ABORT') < call_unlocked.index('send_request( get_thread_data()->request_fd, req )'),
         'server_call_unlocked: a killed thread sends nothing more')
 require(leave.index('mutex_unlock( mutex );') < leave.index('pthread_sigmask( SIG_SETMASK, sigset, NULL );') < leave.index('abort_thread( 0 );'),
         'leave: unlock, restore the mask, then exit (where Linux delivers SIGQUIT)')
 require(src.count('server_enter_uninterrupted_section( &fd_cache_mutex') == 4 ==
         src.count('server_leave_uninterrupted_section( &fd_cache_mutex'),
         'the four fd_cache_mutex sections themselves are unchanged')
-require('wait_select_reply' not in helpers and src.count('if (!reply.cookie) abort_thread( reply.signaled );') == 1,
-        'a thread woken as killed in a server wait still exits at once')
+wait = function('static int wait_select_reply( int wait_fd[2], void *cookie )')
+require(wait.index('if (!reply.cookie)') < wait.index('if (ios_defer_section_abort()) return STATUS_THREAD_IS_TERMINATING;')
+        < wait.index('abort_thread( reply.signaled );') < wait.index('wine_server_get_ptr(reply.cookie)'),
+        'a killed wait defers inside a section and otherwise exits immediately')
 log_line = helpers[helpers.index('dprintf( 2, "[section-abort]'):helpers.index(');', helpers.index('dprintf( 2, "[section-abort]'))]
 require('%s' not in log_line, 'the log line prints numbers only')
 require('_Thread_local' not in helpers.split('*/', 1)[1], 'no thread-local variable (first touch allocates on Darwin)')
@@ -136,7 +138,7 @@ struct __server_request_info
 
 struct thread_data { int request_fd, reply_fd; };
 static __thread struct thread_data tdata;
-static struct thread_data *ntdll_get_thread_data(void) { return &tdata; }
+static struct thread_data *get_thread_data(void) { return &tdata; }
 struct fake_teb { struct { void *UniqueProcess, *UniqueThread; } ClientId; };
 static __thread struct fake_teb fteb;
 static struct fake_teb *NtCurrentTeb(void) { return &fteb; }
@@ -150,6 +152,14 @@ static void mutex_lock( pthread_mutex_t *m ) { pthread_mutex_lock( m ); }
 static void mutex_unlock( pthread_mutex_t *m ) { pthread_mutex_unlock( m ); }
 static void ios_fdt_autopsy( const char *what, int fd, int ret, int err ) { (void)what; (void)fd; (void)ret; (void)err; }
 static void ios_bg_qos_check(void) {}   /* [bg-qos]: check-bg-qos.py */
+#ifndef __APPLE__
+#define CLOCK_UPTIME_RAW CLOCK_MONOTONIC
+static uint64_t clock_gettime_nsec_np(clockid_t id) {
+    struct timespec t;
+    clock_gettime(id, &t);
+    return t.tv_sec * 1000000000ULL + t.tv_nsec;
+}
+#endif
 volatile int ios_srv_req_count;
 void ios_wineserver_wake(void) {}
 void ios_wineserver_ring( unsigned int tid ) { (void)tid; }
@@ -322,7 +332,7 @@ int main( int argc, char **argv )
 with tempfile.TemporaryDirectory() as tmp:
     c = Path(tmp) / 'section_abort.c'
     exe = Path(tmp) / 'section_abort'
-    c.write_text(harness + helpers + send_request + read_reply + reply_guest + wait_reply + call_unlocked + enter + leave + harness_main)
+    c.write_text(harness + src[src.index('struct ios_inflight_entry {'):src.index('unsigned int server_call_unlocked( void *req_ptr )')] + helpers + send_request + read_reply + reply_guest + wait_reply + call_unlocked + enter + leave + harness_main)
     build = subprocess.run([CC, '-std=gnu11', '-g', '-O1', '-Wall', '-Wno-unused-function', '-Werror=implicit-function-declaration',
                             '-fsanitize=address,undefined', '-fno-sanitize-recover=undefined', '-pthread', str(c), '-o', str(exe)],
                            capture_output=True, text=True)

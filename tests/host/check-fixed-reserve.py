@@ -14,7 +14,9 @@ import tempfile
 root = Path(__file__).resolve().parents[2]
 source = (root / "build/ntdll-unix/virtual_ios.c").read_text()
 start = source.index("            if (!ios_steered)\n")
-end = source.index("        if (is_jumbo) ios_jumbo_census", start)
+# Stop before the independent Steam error-observer tail. The production
+# allocation/retry branch under test remains unchanged.
+end = source.index("steam_cef_allocated:", start)
 tail = source[start:end]
 
 prefix = r'''
@@ -55,8 +57,11 @@ static uintptr_t ios_furniture_ceiling, ios_steer_slot;
 static int ios_sc_layout_mode, ios_cage_holdback_live, ios_soft_n;
 static struct { uint64_t base, size, committed, commits, collisions; int cage; } ios_soft[IOS_SOFT_MAX];
 static int compatibility_enabled = 1, helper_process;
+/* The fixed-address fixture does not request a FEX emergency allocation. */
+static const uint64_t ios_req_hint = 0;
+static NTSTATUS ios_fex_spill_try(void **r, SIZE_T *s, ULONG t, ULONG p, NTSTATUS failure) { return failure; }
 static int ios_sc_cef_enabled(void) { return compatibility_enabled; }
-static int ios_sc_current_is_helper(void) { return helper_process; }
+static int ios_sc_current_is_cef_host(void) { return helper_process; }
 static int ios_sc2_route(void *h, SIZE_T s, ULONG t, ULONG p, void **r, SIZE_T *z, NTSTATUS *st) { return 0; }
 static NTSTATUS ios_sc_glued_pools(void **p, SIZE_T *s, ULONG t, ULONG f) { return STATUS_NO_MEMORY; }
 static uintptr_t ios_jumbo_holdback_take(SIZE_T size) { return 0; }

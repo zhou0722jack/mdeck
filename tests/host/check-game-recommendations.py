@@ -4,9 +4,9 @@
 Source checks (every host): the lists in app/Madeira/GameRecommendations.swift
 match the working lists they were taken from (Red Dead Redemption 2's line for
 line), every key that is not env.NAME is one Madeira reads (the generated
-settings catalog), no list overrides Social Club's DLLs, and the app applies them where the owner asked: a game's first sight (library
-start-up, saving an entry, Game details, a start) and Reset to Recommended at
-the bottom of Game details. Every game's own list ends with madeira-bcd's
+settings catalog), no list overrides Social Club's DLLs, and the app seeds Steam defaults at
+startup and offers Reset to Recommended at
+the bottom of Game details > Advanced. Every game's own list ends with madeira-bcd's
 defaults where upstream's differ, because madeira-bcd's games ran with them: MADEIRA_FREE_DELAY_MS = 2000, MADEIRA_CTX_CPU_AREA = 2 (madeira-bcd's
 fuller GetThreadContext; 1 is the control-only form) and MADEIRA_WAIT_CHILDREN = 1
 (opt-in here) and MADEIRA_JIT_DUMP = 0 (here the JIT-pool dump is on by
@@ -44,9 +44,7 @@ lists_src = (app / 'GameRecommendations.swift').read_text()
 lists_src = re.sub(r'\bL\(("(?:[^"\\]|\\.)*")\)', r'\1', lists_src)
 apply_src = (app / 'GameRecommendationsApply.swift').read_text()
 library = (app / 'Library.swift').read_text()
-prefs = (app / 'LibraryPrefs.swift').read_text()
 content = (app / 'ContentView.swift').read_text()
-profiles = (app / 'GameProfiles.swift').read_text()
 catalog = (app / 'ConfigCatalog.generated.swift').read_text()
 project = (root / 'app/Madeira.xcodeproj/project.pbxproj').read_text()
 
@@ -70,24 +68,26 @@ for m in re.finditer(r'static let (\w+) = GameRecommendation\(\n\s*id: "([^"]+)"
 # The Steam titles merged on 2026-10-26 from community tested lists (GameRecommendations.steamTitles); Dark Souls III
 # has its own tested list (darkSoulsIII), which replaced the community one.
 MERGED = {'msfs-2024', 'counter-strike-2', 'breakneck', 'spelunky-2', 'albion-online', 'hogwarts-legacy',
-          'metal-gear-solid-v', 'stellar-blade-demo', 'star-wars-galactic-racer', 'minecraft-dungeons-2', 'denshattack', 'final-fantasy-resonance-demo',
+          'metal-gear-solid-v', 'stellar-blade-demo', 'star-wars-galactic-racer', 'minecraft-dungeons-2', 'minecraft-dungeons', 'sbox', 'denshattack', 'portal', 'yume-nikki', 'hades-ii', 'la-noire', 'final-fantasy-resonance-demo', 'metaphor-refantazio', 'dying-light-2', 'baldurs-gate-3',
           'no-rest-for-the-wicked', 'quaver', 'dying-light', 'beamng-drive', 'monster-hunter-stories-3-trial', 'pwaat',
           'american-truck-simulator', 'marvels-spider-man-miles-morales', 'diablo-ii-resurrected', 'clair-obscur-expedition-33', 'gtasa-de-steam', 'unrailed-2-back-on-track',
           'blazblue-entropy-effect', 'marvels-spider-man-remastered', 'marvels-spider-man-2', 'raidou-remastered', 'yakuza-like-a-dragon',
-          'batman-arkham-city-goty', 'trails-in-the-sky-1st-chapter', 'subnautica-2', 'rdr1-steam', 'resident-evil-requiem', 'resident-evil-requiem-demo',
+          'batman-arkham-city-goty', 'batman-arkham-asylum', 'hollow-knight-silksong', 'terraria', 'rimworld', 'supermarket-simulator', 'mewgenics', 'trails-in-the-sky-1st-chapter', 'subnautica-2', 'rdr1-steam', 'resident-evil-requiem', 'resident-evil-requiem-demo',
           'life-is-strange-remastered', 'life-is-strange-2', 'project-zomboid', 'spiderheck', 'rounds', 'plateup',
-          'final-fantasy-tactics-ivalice-chronicles', 'jetboard-joust', 'dead-as-disco', 'tung', 'sekiro-shadows-die-twice', 'stardew-valley',
-          'glyphica-typing-survival', 'the-adventures-of-elliot', 'the-escapists-2', 'garrys-mod', 'persona-3-reload'}
+          'final-fantasy-tactics-ivalice-chronicles', 'jetboard-joust', 'dead-as-disco', 'tung', 'sekiro-shadows-die-twice', 'stardew-valley', 'slay-the-spire-2',
+          'glyphica-typing-survival', 'football-manager-27', 'the-adventures-of-elliot', 'the-escapists-2', 'garrys-mod', 'persona-3-reload', 'grounded', 'innerspace', 'satisfactory-steam', 'tekken-8', 'blue-prince', 'the-forest', 'steep', 'just-cause-2', 'goals', 'dotnet-large-heap', 'cyberpunk-2077', 'resident-evil-5', 'euro-truck-simulator-2', 'welcome-to-elderfield', 'dawn-of-defiance'}
 assert set(presets) == {'rdr2-steam', 'rdr2-other', 'gta5e-steam', 'gta5e-other', 'gta5l-steam', 'gta5l-other', 'gta4-steam',
                         'ghost-of-tsushima', 'god-of-war', 'horizon-zero-dawn', 'horizon-forbidden-west', 'ratchet-clank-rift-apart',
                         'crysis-remastered', 'crysis-2-remastered', 'crysis-3-remastered', 'rockstar-launcher', 'rockstar-launcher-setup',
-                        'steam-big-picture', 'dark-souls-remastered', 'dark-souls-iii', 'fallout-new-vegas', 'fallout-3', 'black-ops-1', 'black-ops-2', 'borderlands-2',
-                        'standard'} | MERGED, \
+                        'battle-net', 'battle-net-setup', 'steam-big-picture', 'rocket-league', 'dark-souls-remastered', 'dark-souls-iii', 'fallout-new-vegas', 'fallout-3', 'black-ops-1', 'black-ops-2', 'borderlands-2',
+                        'standard', 'melonloader', 'avicii-invector', 'planet-crafter', 'final-fantasy-resonance', 'sonic-generations', 'detroit-become-human', 'halo-mcc', 'deep-rock-galactic',
+                        'black-ops-3', 'aau-black-site', 'hollow-knight', 'library-of-ruina', 'white-knuckle', 'lunar-eclipse'} | MERGED, \
     sorted(presets)
 assert ('static let all = [rdr2Steam, rdr2Other, gta5EnhancedSteam, gta5EnhancedOther, gta5LegacySteam, gta5LegacyOther, gta4Steam,\n'
         '                      ghostOfTsushima, godOfWar, horizonZeroDawn, horizonForbiddenWest, ratchetClankRiftApart, crysisRemastered,\n'
-        '                      crysis2Remastered, crysis3Remastered, rockstarLauncher, rockstarLauncherSetup, steamBigPicture,\n'
-        '                      darkSoulsRemastered, darkSoulsIII, falloutNewVegas, fallout3, blackOps1, blackOps2, borderlands2, standard]\n'
+        '                      crysis2Remastered, crysis3Remastered, rockstarLauncher, rockstarLauncherSetup, battleNet, battleNetSetup,\n'
+        '                      steamBigPicture, rocketLeague,\n'
+        '                      darkSoulsRemastered, darkSoulsIII, falloutNewVegas, fallout3, blackOps1, blackOps2, blackOps3, borderlands2, standard, melonLoader]\n'
         '        + steamTitles.map(\\.list)') in lists_src
 # The Rockstar Games Launcher outside Steam (logs 91-93, 2026-10-28): Launcher.exe in its own folder gets the
 # launcher chain's lines, its installer the standard line; both start in the Wine desktop with Windows services.
@@ -107,11 +107,12 @@ assert not any(l.startswith('env.MADEIRA_SPAWN_BLOCK') for l in presets['rocksta
     'the installer runs its embedded vc_redist'
 assert 'if let mode = rec.launchMode { entry.launchMode = mode == "desktop" ? mode : nil }' in apply_src
 assert 'if let on = rec.startServices { entry.startServices = on ? true : nil }' in apply_src
-# Every merged list is in the recognition table, once.
+# Each list in the Steam title table is recognised once.
 titles_src = block(lists_src, '    static let steamTitles: [SteamTitle] = [', '\n    ]\n')
-for ident in MERGED:
+for ident in MERGED | {'avicii-invector', 'planet-crafter', 'halo-mcc'}:
     assert titles_src.count('list: %s)' % presets[ident]['name']) == 1, ident
-assert titles_src.count('SteamTitle(') == len(MERGED)
+assert titles_src.count('list: finalFantasyResonance)') == 1
+assert titles_src.count('SteamTitle(') == len(MERGED) + 12   # AVICII Invector, The Planet Crafter, Halo MCC, FINAL FANTASY RESONANCE, Sonic Generations, Detroit: Become Human, Deep Rock Galactic (drg-dx11-recommended)
 # ml2021: the Big Picture entry (C:\big-picture.bat) is recognised by its batch name and gets the Steam Big Picture list
 assert 'if last == "big-picture.bat" { return steamBigPicture }' in lists_src
 assert 'static var bigPictureEntry: LibraryEntry' in library and 'relativePath: "big-picture.bat"' in library \
@@ -125,9 +126,39 @@ assert 'if bigPicture == true { Self.writeBigPictureBatch() }' in library \
 # ml2230 (version 4, logs 111-112): CEF's verbose log is off. Version 5 (logs 113-114): V8 is interpreted again
 # (version 4's MADEIRA_JITLESS = 0 froze the UI: every store to its pool-aliased code space was emulated).
 bp = presets['steam-big-picture']
-assert bp['version'] == 6 and 'env.MADEIRA_STEAM_ALLOW_CRASHPAD = 1' in bp['lines'] and 'env.MADEIRA_SRW_HANG_KILL_S = 40' in bp['lines'] \
+assert bp['version'] == 8 and 'env.MADEIRA_STEAM_ALLOW_CRASHPAD = 1' in bp['lines'] and 'env.MADEIRA_SRW_HANG_KILL_S = 40' in bp['lines'] \
     and not any(l.startswith('env.MADEIRA_JITLESS') for l in bp['lines']) and 'env.MADEIRA_CEF_VERBOSE = 0' in bp['lines'] \
-    and not any(l.startswith('env.MADEIRA_SC_PA_POOLS') for l in bp['lines']), bp
+    and 'env.MADEIRA_SC_PA_POOLS = 2' in bp['lines'], bp
+assert bp['lines'][2:] == '''pool-low = 1
+pool-page-fit = 1
+pool-split = 1
+env.MADEIRA_POOL_HEAD_RESERVE_MB = 48
+env.MADEIRA_POOL_LOW_IMAGES = 1
+env.MADEIRA_POOL_RECYCLE_IMAGES = 1
+env.MADEIRA_X64_IMAGE_NOCOPY = 1
+env.MADEIRA_LOCK_ORPHAN = stamped
+env.MADEIRA_GDI_SHARED_SECTION = 1
+env.MADEIRA_STEAM_ALLOW_CRASHPAD = 1
+env.MADEIRA_SC_PA_POOLS = 2
+env.MADEIRA_CEF_PA_EXES = steamwebhelper.exe
+env.MADEIRA_WOW_PLACEHOLDER_KEEP = 1
+env.MADEIRA_CEF_VERBOSE = 0
+env.MADEIRA_SRW_HANG_KILL_S = 40
+env.MADEIRA_TOUCH_MOUSE = 1
+env.MADEIRA_WOW_MIN_FREE_GB = 2
+env.MADEIRA_WOW_PLACEHOLDERS = 1
+env.MADEIRA_FREE_DELAY_MS = 0
+env.MADEIRA_EC_HOOK_TRACE = 0
+# The defaults this list was tested with (upstream's differ).
+env.MADEIRA_CTX_CPU_AREA = 2
+env.MADEIRA_WAIT_CHILDREN = 1
+env.MADEIRA_JIT_DUMP = 0'''.splitlines(), bp['lines']
+app_init = (app / 'MadeiraApp.swift').read_text()
+install = re.search(r'try SettingsFile\.shared\.install\(build: [^,]+,\s*support: support,\s*'
+                    r'defaults: MadeiraConfig\.defaults\(steam: GameRecommendations\.steamBigPicture\.fileText\),\s*'
+                    r'legacy: legacy\)', app_init)
+assert install and install.end() < app_init.index('madeira_config_ready()') < app_init.index('ProfileUnification.run()'), \
+    'Install Steam defaults in madeira.cfg before runtime and profile initialization'
 # ml2230: Big Picture's libraryfolders.vdf (config/ and steamapps/) gets Madeira's Steam library and the drives'
 # libraries beside its own entries, before each start (env.MADEIRA_BIG_PICTURE_LIBRARIES = 0 leaves them alone).
 assert 'listMadeiraLibraries(in: folder)' in library \
@@ -146,13 +177,15 @@ assert 'MadeiraConfig.flag("MADEIRA_BIG_PICTURE_DOCK_LIBRARIES", fallback: true)
 assert 'MadeiraConfig.flag("MADEIRA_BIG_PICTURE_PIN", fallback: true)' in library \
     and 'fm.fileExists(atPath: "\\(folder.unix)/bin/cef/cef.win7/steamwebhelper.exe")' in library \
     and '(pinned ? " -nobootstrapperupdate -skipinitialbootstrap" : "")' in library
-# Big Picture is compiled out of every build without the MADEIRA_BIG_PICTURE_UI condition (no IPA build sets it).
+# The legacy toolbar gates Big Picture. The Deck desktop has its own settings shortcut.
 bp_button = library[library.index('#if MADEIRA_BIG_PICTURE_UI\n            if LibraryEntry.steamClientInstalled {'):]
 bp_button = bp_button[:bp_button.index('#endif')]
 assert 'Label("Big Picture", systemImage: "gamecontroller")' in bp_button and '.id(LibraryEntry.bigPictureID)' in bp_button, \
-    'the Big Picture button exists only under MADEIRA_BIG_PICTURE_UI'
-assert library.count('Label("Big Picture", systemImage: "gamecontroller")') == bp_button.count('Label("Big Picture", systemImage: "gamecontroller")'), \
-    'no Big Picture button outside that block'
+    'the legacy toolbar button is gated by MADEIRA_BIG_PICTURE_UI'
+desktop = block(library, '    private var desktopHeroCopy:', '\n    }\n')
+assert 'selected = model.entries.first { $0.bigPicture == true } ?? .bigPictureEntry' in desktop
+label = 'Label("Big Picture", systemImage: "gamecontroller")'
+assert library.count(label) == bp_button.count(label) + desktop.count(label)
 assert '#if MADEIRA_BIG_PICTURE_UI\n    static let bigPictureShown = true\n#else\n    static let bigPictureShown = false\n#endif' in library \
     and 'MADEIRA_BIG_PICTURE"' not in library \
     and library.count('$0.desktop != true && $0.listedInLibrary') == 2 and 'entry.desktop != true && entry.listedInLibrary' in library, \
@@ -166,12 +199,17 @@ FORK_DEFAULTS = ["# The defaults this list was tested with (upstream's differ)."
                  'env.MADEIRA_FREE_DELAY_MS = 2000', 'env.MADEIRA_CTX_CPU_AREA = 2', 'env.MADEIRA_WAIT_CHILDREN = 1',
                  'env.MADEIRA_JIT_DUMP = 0']
 for ident, p in presets.items():
-    if ident in ('dark-souls-remastered', 'dark-souls-iii'):
+    # battle-net v8 is the proven try10 config as it ran: its defaults sit inside the list, with no "tested defaults" comment line.
+    if ident in ('dark-souls-remastered', 'dark-souls-iii', 'battle-net'):
         p['tested'], p['fork'] = [line for line in p['lines'][2:] if not line.startswith('#')], []
         continue
-    # The Fallout lists are the standard one plus a switch: the games ran with it. Persona 3 Reload's is the list as it ran.
-    if ident in ('standard', 'fallout-new-vegas', 'fallout-3', 'black-ops-1', 'black-ops-2', 'borderlands-2', 'persona-3-reload'):
-        assert not set(FORK_DEFAULTS) & set(p['lines']), (ident, "the standard list has none of madeira-bcd's defaults")
+    # These lists were tested without madeira-bcd's defaults.
+    if ident in ('standard', 'fallout-new-vegas', 'fallout-3', 'black-ops-1', 'black-ops-2', 'borderlands-2', 'persona-3-reload', 'avicii-invector', 'planet-crafter', 'halo-mcc', 'rocket-league',
+                  'satisfactory-steam', 'melonloader', 'final-fantasy-resonance', 'metaphor-refantazio', 'dying-light-2', 'baldurs-gate-3', 'blue-prince', 'the-forest', 'steep', 'resident-evil-5', 'euro-truck-simulator-2', 'welcome-to-elderfield', 'just-cause-2', 'sonic-generations', 'detroit-become-human', 'minecraft-dungeons', 'sbox', 'cyberpunk-2077', 'football-manager-27', 'batman-arkham-asylum', 'hollow-knight-silksong', 'terraria', 'rimworld', 'supermarket-simulator', 'mewgenics', 'tekken-8', 'dawn-of-defiance',
+                  'black-ops-3', 'aau-black-site', 'hollow-knight', 'library-of-ruina', 'white-knuckle', 'lunar-eclipse'):
+        # steep-epic-launcher-wait: Steep's own fix IS the wait-for-children rule, not the community defaults
+        own_fix = {'env.MADEIRA_WAIT_CHILDREN = 1'} if ident == 'steep' else set()
+        assert not (set(FORK_DEFAULTS) - own_fix) & set(p['lines']), (ident, "the standard list has none of madeira-bcd's defaults")
         p['tested'], p['fork'] = p['lines'][2:], []
         continue
     assert FORK_DEFAULTS[0] in p['lines'], (ident, "the list ends with the tested defaults")
@@ -180,6 +218,20 @@ for ident, p in presets.items():
     tail = [FORK_DEFAULTS[0]] + [line for line in FORK_DEFAULTS[1:] if line.partition(' = ')[0] not in own]
     assert p['lines'][c:] == tail, (ident, "the list ends with the community build's defaults it does not set itself")
     p['tested'], p['fork'] = p['lines'][2:c], tail[1:]
+
+# Only the intended recommendations enable each game-specific workaround.
+for key, games in {
+    'MADEIRA_ARIAL_FONT': {'rimworld'},
+    'MADEIRA_RAW_ABS_DELTA': {'batman-arkham-asylum'},
+    'MADEIRA_ROCKSTAR_PIPE_TIMEOUT': {'gta4-steam', 'gta5e-other', 'gta5l-other',
+                                      'rockstar-launcher', 'rockstar-launcher-setup'},
+}.items():
+    assert {i for i, p in presets.items() if f'env.{key} = 1' in p['lines']} == games, key
+assert [i for i, p in presets.items() if any(line.startswith('env.MADEIRA_UE_INI_SEED = Subnautica2:')
+        for line in p['lines'])] == ['subnautica-2']
+
+# Just Cause 2 turns the input-desktop keep switch off (Steam code 55); no other list does (Counter-Strike 2 needs it on).
+assert [i for i, p in presets.items() if any(l.startswith('env.MADEIRA_KEEP_INPUT_DESKTOP') for l in p['lines'])] == ['just-cause-2']
 
 catalog_keys = set(re.findall(r'ConfigOption\(key: "([^"]+)"', catalog))
 for ident, p in presets.items():
@@ -205,7 +257,7 @@ for ident, p in presets.items():
         assert 'socialclub' not in named and 'MADEIRA_DLL_LOCAL' not in line, (ident, line)
 for ident in ('fallout-new-vegas', 'fallout-3'):
     assert presets[ident]['tested'] == presets['standard']['tested'] and presets[ident]['switches'] == 'olderNvidia: true', presets[ident]
-print('PASS: seventy-seven lists (twenty-six plus 51 merged Steam titles), two comment lines each, every game list but Dark Souls ends with the four fork defaults and the standard, Fallout and Black Ops II ones have none, no key twice, '
+print(f'PASS: {len(presets)} lists, two comment lines each, tested fork defaults where applicable, no key twice, '
       'every non-env key in the settings catalog, no Social Club DLL lines, no variant DLL switches')
 
 # Red Dead Redemption 2 from Steam: the owner's list of 2026-10-09 (build 463), line for line,
@@ -250,7 +302,6 @@ env.DXMT_WSI_MONITOR_IDENTITY = 1
 env.DXMT_WSI_MODE_TABLE = 1
 env.DXMT_SMALL_RINGS = Launcher.exe;SocialClubHelper.exe
 env.MADEIRA_EXECREQ_LEAVE = 1
-env.MADEIRA_LOCK_ORPHAN = stamped
 env.MADEIRA_PIN_GRAPHICS_DLLS = 1
 env.MADEIRA_PRELOAD_DLLS = xinput1_4.dll
 env.MADEIRA_POOL_HEAD_RESERVE_MB = 128
@@ -315,7 +366,14 @@ gta_other = presets['gta5e-other']
 dock_lines = {'env.MADEIRA_DOCK_GAME_SCM = 1', 'env.MADEIRA_DOCK_KEEP_ALIVE = Launcher.exe;GTA5_Enhanced.exe'}
 def settings(lines):
     return {l for l in lines if not l.startswith('#')}
-assert settings(gta_other['lines']) == (settings(gta['lines']) - dock_lines) | {'env.SteamDeck = 1', 'env.MADEIRA_EC_HOOK_TRACE = 0'}, \
+# Version 11 (the old line's device-tested Epic config): dxcore off (SocialClubHelper.exe crashed in DXCore.dll,
+# in-game error 17), the launcher installer's VCRed\\vc_redist not started, small argument rings for the launcher.
+epic_v11 = {'env.WINEDLLOVERRIDES = dxcore=;video64=', 'env.MADEIRA_SPAWN_BLOCK = RockstarErrorHandler;VCRed\\vc_redist;.be\\vc_redist',
+            'env.DXMT_SMALL_RINGS = Launcher.exe;SocialClubHelper.exe',
+            'env.MADEIRA_ROCKSTAR_PIPE_TIMEOUT = 1'}   # version 12: the launcher service's pipe wait (pending-prs/rockstar-pipe-timeout)
+epic_steam_only = {'env.WINEDLLOVERRIDES = video64=', 'env.MADEIRA_SPAWN_BLOCK = RockstarErrorHandler;.be\\vc_redist'}
+assert settings(gta_other['lines']) == ((settings(gta['lines']) - dock_lines - epic_steam_only)
+                                        | {'env.SteamDeck = 1', 'env.MADEIRA_EC_HOOK_TRACE = 0'} | epic_v11), \
     sorted(settings(gta_other['lines']) ^ settings(gta['lines']))
 assert 'env.MADEIRA_FASTSYNC_SEM = 1' not in gta_other['lines']
 # Version 10 (ml2280): it starts in the Wine desktop, an aarch64 session, so the launcher installer's
@@ -324,8 +382,9 @@ assert gta_other['switches'] == gta['switches'].replace(
     'display: "fit"', 'resolution: "1280x720", display: "fit", launchMode: "desktop"'), gta_other['switches']
 # Version 2 of both GTA lists (2026-10-12): the orphan-lock reaper's stamped mode, as RDR2 and
 # Horizon Zero Dawn have. The default mode released a busy SocialClubHelper.exe lock at Story Mode.
-for ident in ('gta5e-steam', 'gta5e-other', 'rdr2-steam', 'rdr2-other', 'horizon-zero-dawn'):
-    assert 'env.MADEIRA_LOCK_ORPHAN = stamped' in presets[ident]['lines'], ident
+# ml-er9 (engine review 2026-11-28): stamped is now the reaper's default (sync.c tests only for "0"),
+# The explicit value remains in the DroidDeck Steam defaults only.
+assert [k for k, p in presets.items() if "env.MADEIRA_LOCK_ORPHAN = stamped" in p["lines"]] == ["steam-big-picture"]
 # Version 3 of the Steam list (build 514): the VC++ setup's elevated engine is not started, as for RDR2.
 # Version 4 / 3 (2026-10-26): new pipelines are built off the render thread (pso-async).
 # Version 5 / 4: compiled pipelines kept in archives of our own (pso-archive).
@@ -333,7 +392,7 @@ for ident in ('gta5e-steam', 'gta5e-other', 'rdr2-steam', 'rdr2-other', 'horizon
 # chunks, and under 12 GB of RAM the video budget's trim starts 3584 MB below the limit.
 # Versions 9 / 8 (logs 103-106): the small-device memory guard; version 8 / 7's semaphore cells and lean
 # diagnostics are gone again (the game's loading stalled with them).
-assert presets['gta5e-steam']['version'] == 10 and presets['gta5e-other']['version'] == 10, \
+assert presets['gta5e-steam']['version'] == 10 and presets['gta5e-other']['version'] == 12, \
     (presets['gta5e-steam']['version'], presets['gta5e-other']['version'])
 for ident in ('gta5e-steam', 'gta5e-other'):
     assert 'pso-async = 1' in presets[ident]['lines'], ident
@@ -390,7 +449,7 @@ assert hzd['tested'] == ['dxbc-register-spaces = 1', 'msc-unbounded-retry = 1', 
                             'swap-mb = 6144', 'swap-mode = 2', 'swap-min-mb = 1',
                             'env.DXMT_WSI_MONITOR_IDENTITY = 1', 'env.DXMT_WSI_MODE_TABLE = 1',
                             'env.MADEIRA_INPUT_FOREGROUND = 1', 'env.MADEIRA_WGI_HOST_PADS = 1',
-                            'env.MADEIRA_LOCK_ORPHAN = stamped', 'env.MADEIRA_SRV_FGETPATH = 1',
+                            'env.MADEIRA_SRV_FGETPATH = 1',
                             'env.WINEDEBUG = fixme-input'], hzd['lines']
 hfw = presets['horizon-forbidden-west']
 rca = presets['ratchet-clank-rift-apart']
@@ -431,7 +490,7 @@ assert not any(line.startswith(('view-census', 'typed-view-align', 'typed-view-s
 HFW_GENERAL = ['vram-mb = 3072', 'swap-mb = 8192', 'swap-mode = 2', 'swap-min-mb = 1', 'swap-images = 1']
 HFW_ENV = ['env.MADEIRA_DXGI_BUDGET_EVENTS = 1', 'env.MADEIRA_SWAP_MIN_KB = 64',
            'env.MADEIRA_SWAP_RESERVE_MAX_MB = 9216', 'env.MADEIRA_INPUT_FOREGROUND = 1',
-           'env.MADEIRA_WGI_HOST_PADS = 1', 'env.MADEIRA_LOCK_ORPHAN = stamped', 'env.MADEIRA_SRV_FGETPATH = 1',
+           'env.MADEIRA_WGI_HOST_PADS = 1', 'env.MADEIRA_SRV_FGETPATH = 1',
            'env.MADEIRA_EC_HOOK_TRACE = 0', 'env.MADEIRA_FREE_DELAY_MS = 0', 'env.MADEIRA_X64_IMAGE_NOCOPY = 1',
            'env.MADEIRA_PAD_MODE = hid', 'env.MADEIRA_LEAN_DIAG = 1', 'env.WINEDEBUG = err+all,err-virtual,fixme-all']
 assert hfw['tested'] == HFW_GENERAL + ['typed-view-align = 16', 'typed-view-shadow = 1', 'typed-view-rgb32 = 1',
@@ -454,18 +513,38 @@ assert not any(line.startswith('typed-view-rgb32') for p in presets.values() if 
 assert not any(line.startswith('mip0-full') for ident, p in presets.items() if p not in (hfw, rca) and ident not in MERGED
                for line in p['lines']), 'mip0-full is HFW\'s, Rift Apart\'s and some merged titles\' only'
 # GTA IV, version 3: AVX pinned off (a community list for the same launcher chain).
-assert presets['gta4-steam']['version'] == 3 and presets['gta4-steam']['switches'] == \
+assert presets['gta4-steam']['version'] == 4 and presets['gta4-steam']['switches'] == \
     'avx: false, fastSync: true, semaphoreFastPath: true, display: "fit"', presets['gta4-steam']
-# The merged lists: version 1 (Arkham City 2, with the switch the owner's test found), none of the community
+# The merged lists: version 1 (Arkham City 2, with the switch the owner's test found; Counter-Strike 2 2, with
+# mouse-look at the iPad screen edge, MADEIRA_POINTER_RAW_LOOK; BeamNG.drive 2, its device-tested
+# single-process CEF lines), none of the community
 # variant or app-side switches, and no MADEIRA_SPAWN_SWAP (its engine code is not in this tree).
 for ident in MERGED:
     p = presets[ident]
-    assert p['version'] == (2 if ident == 'batman-arkham-city-goty' else 1), ident
-    assert not any(line.startswith(('env.MADEIRA_WINTYPES', 'env.MADEIRA_OPTIN_DLLS', 'env.MADEIRA_D3D8 ',
+    assert p['version'] == (2 if ident == 'minecraft-dungeons' else 4 if ident in ('baldurs-gate-3', 'project-zomboid') else 3 if ident in ('subnautica-2', 'resident-evil-requiem', 'beamng-drive', 'counter-strike-2') else 2 if ident in ('batman-arkham-city-goty', 'counter-strike-2', 'metaphor-refantazio', 'goals', 'dotnet-large-heap', 'cyberpunk-2077', 'slay-the-spire-2', 'the-escapists-2', 'grounded', 'hades-ii') else 1), ident
+    # mcd-list-v2: Minecraft Dungeons alone lists mfplay.
+    assert not any(line.startswith((() if ident == 'minecraft-dungeons' else ('env.MADEIRA_OPTIN_DLLS',)) + ('env.MADEIRA_WINTYPES', 'env.MADEIRA_D3D8 ',
                                     'env.MADEIRA_STEAM_IDENTITY', 'env.MADEIRA_MFC_DOCK', 'pool-split-retry'))
                    for line in p['lines']), (ident, p['lines'])
 assert [ident for ident, p in presets.items() if any(line.startswith('env.MADEIRA_SPAWN_SWAP') for line in p['lines'])] == []
-print('PASS: RDR2 (Steam) is the owner\'s 463 list plus the 466, 467, 470, 472, 475, 476, 480 and 514 test lines (v10), line for line with its switches (720 lines of this screen), and outside Steam the same without the Dock lines, with the ec-hook reporter off (v1); GTA V Enhanced keeps its tested lines plus the stamped orphan-lock mode (v2) and, from Steam, the VC++ engine block (v3), GoW its tested lines; Horizon Zero Dawn has build 491\'s proven list plus build 494\'s frame-rate switches (v16), GoT the owner\'s build 515 list (v3); every other game and the Desktop the standard list (v3)')
+# zomboid-swap-v4 (Dec 18): Project Zomboid's world load ends at the iOS memory limit with "swap file 0 MB" (202 and
+# 212 iPhone logs), so its list carries a 4 GB swap file over whole reservations; the Java and RWX lines stay.
+assert {'swap-mb = 4096', 'swap-mode = 2', 'env.MADEIRA_X64_RWX_PLAIN = 1'} <= set(presets['project-zomboid']['lines']), presets['project-zomboid']['lines']
+# cyberpunk-oversize-2gb: Cyberpunk 2077 is the standard line plus a 2 GB real part for its 64 GB reservation (the
+# 8 GB real part of the first reports left no room for its later 4 GB one). No other list sets the size.
+assert presets['cyberpunk-2077']['tested'] == ['env.MADEIRA_EC_HOOK_TRACE = 0', 'oversize-reserve = 1', 'oversize-reserve-mb = 2048',
+                                                'pool-split = 1', 'pool-low = 1', 'pool-page-fit = 1', 'env.MADEIRA_POOL_LOW_IMAGES = 1',
+                                                'env.MADEIRA_POOL_RECYCLE_IMAGES = 1', 'arena-mb = 4096', 'env.MADEIRA_FEX_ARENA_GROW = 1',
+                                                'env.MADEIRA_JIT_POOL_AUTO = 0'] \
+    and presets['cyberpunk-2077']['switches'] == '', presets['cyberpunk-2077']
+assert [i for i, p in presets.items() if any(l.startswith('oversize-reserve-mb') for l in p['lines'])] == ['cyberpunk-2077']
+assert ('        case "redprelauncher.exe":\n' in lists_src
+        and 'return fileExists(folder + "\\\\bin\\\\x64\\\\Cyberpunk2077.exe") ? cyberpunk2077 : nil\n' in lists_src)
+assert presets['beamng-drive']['tested'][-4:] == [
+    'env.MADEIRA_SC_PA_POOLS = 2', 'env.MADEIRA_CEF_PA_EXES = BeamNG.drive.x64.exe',
+    'env.MADEIRA_CHILD_ARGS = BeamNG.drive.x64.exe -gfx dx11 --single-process --js-flags=--jitless '
+    '--disable-features=PartitionAllocBackupRefPtr', 'env.MADEIRA_CEF_CMDLINE = 1'], presets['beamng-drive']['lines']
+print('PASS: RDR2 (Steam) is the owner\'s 463 list plus the 466, 467, 470, 472, 475, 476, 480 and 514 test lines (v10), line for line with its switches (720 lines of this screen), and outside Steam the same without the Dock lines, with the ec-hook reporter off (v1); GTA V Enhanced keeps its tested lines (the v2 stamped orphan-lock line is the default now, ml-er9) and, from Steam, the VC++ engine block (v3), GoW its tested lines; Horizon Zero Dawn has build 491\'s proven list plus build 494\'s frame-rate switches (v16), GoT the owner\'s build 515 list (v3); every other game and the Desktop the standard list (v3)')
 
 # Crysis Remastered, version 1 (community build 528, 2026-10-13 22:08, it ran perfectly): the
 # standard list's line and the fork defaults it ran with, every switch off, at Fit.
@@ -530,7 +609,9 @@ assert 'case "gta5.exe":\n            // GTA V Legacy\'s game program, inside or
        '            return inSteam ? gta5LegacySteam : gta5LegacyOther' in match
 # The merged Steam titles: by App ID or folder after the lists above, by program in the switch's default.
 assert 'return steamTitles.first { title in\n' in match
-assert 'default:\n            return steamTitles.first { $0.programs.contains(last) || (inSteam && $0.steamPrograms.contains(last)) }?.list' in match
+assert 'default:\n            if let list = steamTitles.first(where: { $0.programs.contains(last) || (inSteam && $0.steamPrograms.contains(last)) })?.list {\n                return list\n            }' in match
+# [melonloader] a MelonLoader game with no list of its own: version.dll and the MelonLoader folder beside the program.
+assert 'fileExists(folder + "\\\\version.dll"), fileExists(folder + "\\\\MelonLoader") {\n                return melonLoader\n            }\n            return nil\n' in match
 # GTA V Legacy (Steam) v1 (community build 547): DirectX 11, so no D3D12 lines and no DualSense mode; no vram-mb or
 # swap-mb in the list; a device under 12 GB of RAM gets the 3 GB RAM swap after it.
 legacy = presets['gta5l-steam']
@@ -544,70 +625,86 @@ assert 'static let smallRAMSwapLines = "swap-mb = 3072"' in lists_src
 assert 'static var smallRAMDevice: Bool { deviceRAMBytes < 10 << 30 }' in lists_src
 assert lists_src.count('smallRAMConfig: smallRAMSwapLines') == 2   # GTA V Legacy inside and outside Steam
 other_legacy = presets['gta5l-other']
-assert other_legacy['tested'] == [line for line in legacy['tested'] if not line.startswith('env.MADEIRA_DOCK_')], other_legacy
-assert other_legacy['switches'] == legacy['switches'] and other_legacy['version'] == 1, other_legacy
+# Version 2: env.MADEIRA_ROCKSTAR_PIPE_TIMEOUT = 1 (pending-prs/rockstar-pipe-timeout), only outside Steam.
+assert [l for l in other_legacy['tested'] if l != 'env.MADEIRA_ROCKSTAR_PIPE_TIMEOUT = 1'] == [line for line in legacy['tested'] if not line.startswith('env.MADEIRA_DOCK_')], other_legacy
+assert 'env.MADEIRA_ROCKSTAR_PIPE_TIMEOUT = 1' in other_legacy['tested'], other_legacy
+# Version 2 also starts in the Wine desktop (owner's Epic log, services.exe refused in the default session), as gta5e-other does.
+assert other_legacy['switches'] == legacy['switches'].replace(
+    'display: "fit"', 'resolution: "1280x720", display: "fit", launchMode: "desktop"') and other_legacy['version'] == 2, other_legacy
 
-# Where the app applies them.
+# The unified settings file preserves existing profiles until an explicit reset.
 save = block(library, '    func save(_ entry: LibraryEntry, metadata: Bool = false) {', '\n    }\n')
-assert save.index('let isNew = !next.contains { $0.id == entry.id || (entry.steamAppID != nil && $0.steamAppID == entry.steamAppID) }') \
-    < save.index('GameRecommendations.prepare(&entry, new: isNew)') < save.index('persist(next, metadata:')
-init = block(library, '    private init() {\n        refreshFlag()', '\n    }\n')
-assert init.index('resetPhoneResolution()') < init.index('applyRecommendations()')
-apply_all = block(library, '    private func applyRecommendations() {', '\n    }\n')
-# The new grid writes Steam metadata results itself (applySteamMetadata); it asks for the same recommendations.
-steam_apply = block(library, '    private func applySteamMetadata() {', '\n    }\n')
-assert 'GameRecommendations.prepare(&fresh, new: true)' in steam_apply and 'GameRecommendations.prepare(&next[i])' in steam_apply
-assert 'guard !readOnly' in apply_all and 'GameRecommendations.prepare(&next[i])' in apply_all and 'persist(next)' in apply_all
+assert save.index('entry = try entry.saveSettings()') < save.index('persist(next, metadata:')
 detail = block(library, 'struct LibraryDetail: View {', '\n/// madeira-bcd: a game\'s own options as the fork stores them')
-assert '.onAppear {\n                migrateEntryOptions()\n                prepareRecommendation()\n                reloadBCD()\n            }' in detail
-assert 'let isNew = !model.entries.contains { $0.id == entry.id }' in detail
-assert 'if GameRecommendations.prepare(&entry, new: isNew) { model.save(entry) }' in detail
+assert '.onAppear {\n                if !isSteamGlobal { prepareRecommendation() }\n                reloadBCD()\n            }' in detail
+assert 'recommended = GameRecommendations.recommendation(for: entry)' in detail
+reset = block(detail, '    private func resetToRecommended()', '\n    }\n')
+assert reset.index('entry.steamUseGlobalSettings = false') < reset.index('GameRecommendations.reset(&entry)') \
+    < reset.index('model.save(entry)') < reset.index('reloadBCD()')
 # Adding a game by hand opens its page with the entry the library stored.
 assert 'model.save(entry); browser = false; selected = model.entries.first { $0.id == entry.id } ?? entry' in library
-assert 'recommended = GameRecommendations.reset(&entry)' in detail
 reset_section = detail[detail.index('Button("Reset to Recommended", systemImage: "arrow.counterclockwise")'):]
 assert reset_section.index('Button("Reset", role: .destructive) { resetToRecommended() }') \
     < reset_section.index('Text(GameRecommendations.note(recommended, desktop: entry.desktop == true))')
 assert 'GameRecommendations.question(recommended, desktop: entry.desktop == true)' in reset_section
-# For every entry, the Desktop too: the section is not gated off.
-assert ('// madeira-bcd: always last, for every entry, the Desktop too (GameRecommendationsApply.swift).\n'
-        '                Section {\n') in detail
-assert detail.index('// madeira-bcd: always last,') < detail.index('Button("Reset to Recommended"')
-# Last in the form, after the Executable section and Remove from library (the error line is
-# shown with the page's other sections since the Game details pages).
-assert detail.index('Button("Remove from library"') < detail.index('Button("Reset to Recommended"')
+# The tabbed editor keeps one reset section in Advanced for every scope,
+# including the Desktop. It stays outside the inherited-profile disabled block.
+advanced = block(detail, '    @ViewBuilder private var advancedPage:', '\n    }\n')
+assert advanced.rstrip().endswith('setupActions\n    }')
+assert advanced.index('.disabled(inheritsSteamSettings)') < advanced.index('setupActions')
+actions = block(detail, '    @ViewBuilder private var setupActions:', '\n    }\n')
+assert actions.count('Button("Reset to Recommended"') == 1
+assert not re.search(r'\bif\b[^\n]*(?:entry\.desktop|isSteamGlobal|inheritsSteamSettings)', actions)
+groups = block(detail, '    private var pageGroups:', '\n    }\n')
+assert 'if isSteamGlobal { return [[.display, .controls, .launch, .compatibility], [.advanced]] }' in groups
+assert 'entry.desktop == true ? [.advanced] : [.library, .iniFiles, .advanced]' in groups
 assert 'if let error { Section' in detail
 assert '!remove, !confirmReset else { return }' in detail
-launch = block(content, '    private func launchLibraryEntry(_ entry: LibraryEntry) {', '\n    }\n')
-assert launch.index('if GameRecommendations.prepare(&entry, new: isNew) { library.save(entry) }') < launch.index('BCDLaunch.applyLibrary(entry)')
+launch = block(content, '    private func launchPreparedLibraryEntry(_ entry: LibraryEntry, steamRequest: UUID? = nil) {', '\n    }\n')
+assert launch.index('entry.reloaded()') < launch.index('startLibraryEntry(entry, steamRequest: steamRequest)')
+start_library = block(content, '    private func startLibraryEntry(', '\n    }\n')
+assert start_library.index('BCDLaunch.applyLibrary(entry)') < start_library.index('runWineFullSequence(profile: entry)')
 for name in ('GameRecommendations.swift', 'GameRecommendationsApply.swift'):
     assert project.count(f'/* {name} in Sources */') == 2, name   # PBXBuildFile and the Sources phase
     assert project.count(f'/* {name} */') == 3, name              # fileRef, PBXFileReference and the group
 # The rules: first sight only for a game with nothing of its own; switches only on first sight or a reset.
 due = block(apply_src, '    private static func due(', '\n    }\n')
-assert due.index('guard mark != "", let rec = found else { return nil }') < due.index('let text = GameProfile(windowsPath: windowsPath).text')
-assert 'guard mark != stamp(rec), mark.hasSuffix("#" + fileHash(text)) else { return nil }' in due
-assert '!(text + (ownLines ?? "")).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty' in due and 'setMark("", windowsPath)' in due
+assert due.index('guard let rec = found else { return nil }') < due.index('let text = GameProfile(windowsPath: windowsPath).text')
+assert 'guard mark != stamp(rec), mark.hasSuffix("#" + fileHash(base)) else {' in due   # recommended-merge: the else branch merges the missing lines, then returns nil   # (recommended-after-get-help) compared without the additions
+assert '!(base + (ownLines ?? "")).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty' in due and 'setMark("", windowsPath)' in due
 # The standard list for every other game and the Desktop, and later a game's own list over it as on first sight.
 fallback = block(apply_src, '    static func recommendation(windowsPath: String, steamAppID: Int?) -> GameRecommendation? {', '\n    }\n')
-assert 'if let rec = match(windowsPath: windowsPath, steamAppID: steamAppID, fileExists: driveFileExists) { return rec }' in fallback
-assert 'return parts.count > 1 ? standard : nil' in fallback
-assert 'let fromStandard = mark.hasPrefix(standard.id + "#") && rec.id != standard.id' in due
-assert 'entry.desktop == true ? standard : recommendation(windowsPath: entry.windowsPath, steamAppID: entry.steamAppID)' in apply_src
+assert 'var base = match(windowsPath: windowsPath, steamAppID: steamAppID, fileExists: driveFileExists)' in fallback   # (remote-recs) then the remote list over it
+assert 'if parts.count > 1 { base = enginePreset(windowsPath: windowsPath, fileExists: driveFileExists) ?? standard }' in fallback
+assert 'return RemoteRecs.replacement(base: base, steamAppID: steamAppID) ?? base' in fallback
+assert 'let fromStandard = (mark.hasPrefix(standard.id + "#") || mark.hasPrefix("engine-"))' in due
+assert 'if entry.desktop == true { return standard }' in apply_src  # the Desktop's is the standard list (shared-configs: never a shared one)
 assert 'if let found = due(entry.windowsPath, recommendation(for: entry), ownLines: entry.config, title: entry.title),' in apply_src
 assert 'guard entry.desktop != true' not in apply_src, 'prepare takes the Desktop too'
 put = block(apply_src, '    private static func put(', '\n    }\n')
-assert 'guard file.text == rec.fileText' in put and 'if kind != .updated && switches {' in put
+assert 'guard file.text == want' in put and 'if kind != .updated && switches {' in put
 assert ('if let on = rec.avx { LibraryPrefs.setAVX(on, for: windowsPath) }' in put
         and 'if let on = rec.nvidia { LibraryPrefs.setNvidia(on, for: windowsPath) }' in put
         and 'if let on = rec.olderNvidia { LibraryPrefs.setOlderNvidia(on, for: windowsPath) }' in put
         and 'if let on = rec.wineVCRT { LibraryPrefs.setWineVCRT(on, for: windowsPath) }' in put)
 print('PASS: first sight in the library (start-up, save, Game details, start); Reset to Recommended last in Game details')
 
+# [engine-presets] Engine presets are built by a function (not a static list), so they are not in `presets` above.
+assert 'static func enginePreset(_ engine: Engine) -> GameRecommendation' in lists_src
+assert 'guard mark == nil || mark?.hasPrefix("engine-") == true else { return nil }' in apply_src, 'only a game nothing was written for'
+assert 'MadeiraConfig.flag("MADEIRA_ENGINE_PRESETS")' in apply_src and 'MadeiraConfig.flag(engine.switchName)' in apply_src
+assert 'enginePreset(windowsPath: windowsPath, fileExists: driveFileExists) ?? standard' in apply_src, 'falls back to the standard list'
+assert 'rec?.id.hasPrefix("engine-") == true' in apply_src, 'a shared list for the game still wins'
+for key in ('env.MADEIRA_EC_HOOK_TRACE',):
+    assert 'ConfigOption(key: "%s"' % key in catalog, ('engine preset key not read by Madeira', key)
+for name in ('MADEIRA_ENGINE_PRESETS', 'MADEIRA_ENGINE_PRESET_'):
+    assert name in lists_src + apply_src, name
+print("PASS: engine presets: function-built, only for a game nothing was written for, shared lists win, switches named")
 # The Swift fixture: the real files with small stand-ins for the app types they use.
-stable_hash = block(prefs, '    static func stableHash(_ s: String) -> UInt64 {', '\n    }\n')
-profile_text = block(profiles, '    var text: String {', '\n    }\n')
-profile_parse = block(profiles, '    static func parse(_ text: String) -> [String: String] {', '\n    }\n')
+config = (app / 'MadeiraConfig.swift').read_text()
+documents = 'FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first'
+assert documents in config
+config = config.replace(documents, 'URL(fileURLWithPath: ProcessInfo.processInfo.environment["MADEIRA_TEST_CONFIGS"]!)')
 stubs = r'''import Foundation
 
 enum DisplayMode: String { case fit, fill, stretch, aspect }
@@ -621,6 +718,24 @@ final class LibraryModel {
         if let i = entries.firstIndex(where: { $0.windowsPath == entry.windowsPath }) { entries[i] = entry } else { entries.append(entry) }
     }
     static var drive: URL { URL(fileURLWithPath: ProcessInfo.processInfo.environment["MADEIRA_TEST_DRIVE"]!, isDirectory: true) }
+}
+
+// (shared-configs) SharedConfigs.swift has its own check (check-shared-configs.py); here only what Apply asks.
+enum RecommendedMerge {   // recommended-merge: the real one (RecommendedMerge.swift) merges missing lines; its own check lives elsewhere
+    static func merge(_ rec: GameRecommendation, windowsPath: String, title: String, ownLines: String?, alreadyAtThisVersion: Bool) {}
+    static func forget(windowsPath: String) {}
+}
+enum SharedConfigs {
+    static var table: [String: GameRecommendation] = [:]
+    static func recommendation(title: String) -> GameRecommendation? { table[title] }
+    static func isShared(_ rec: GameRecommendation?) -> Bool { rec?.id.hasPrefix("shared-") == true }
+    static var asked: [String] = []
+    static func applied(title: String, windowsPath: String) { asked.append(title) }
+}
+
+// (remote-recs) RemoteRecs.swift has its own check (check-remote-recs.py); here no signed list is ever kept.
+enum RemoteRecs {
+    static func replacement(base: GameRecommendation?, steamAppID: Int?) -> GameRecommendation? { nil }
 }
 
 final class LogStore {
@@ -643,32 +758,26 @@ struct LibraryEntry {
     var semaphoreFastPath: Bool? = nil
     var launchMode: String? = nil
     var startServices: Bool? = nil
+    var arguments: String? = nil
+    var steamStart: String? = nil
+    var steamProgram: String? = nil
+    var steamProgramSource: String? = nil
+    var steamProgramArguments: String? = nil
+    var steamProgramFolder: String? = nil
+    // (grounded-direct-start) stand-ins: no install folder on the host, so the program is never "on disk".
+    static func hostURL(ofWindowsPath path: String) -> URL? { nil }
+}
+enum SteamSignIn {
+    static func flag(_ name: String, default value: Bool) -> Bool { value }
+}
+enum SteamDirectStart {
+    static let mode = "game"
+    static func onDisk(_ relative: String, in root: URL, directory: Bool) -> String? { nil }
 }
 
-final class PrefStore {
-    static let shared = PrefStore()
-    var flags: [String: Bool] = [:]
-}
 
-enum LibraryPrefs {
-''' + stable_hash + r'''
-    static func avx(_ path: String) -> Bool { PrefStore.shared.flags["avx|" + path] ?? false }
-    static func setAVX(_ on: Bool, for path: String) { PrefStore.shared.flags["avx|" + path] = on ? true : nil }
-    static func nvidia(_ path: String) -> Bool { PrefStore.shared.flags["nvidia|" + path] ?? false }
-    static func setNvidia(_ on: Bool, for path: String) { PrefStore.shared.flags["nvidia|" + path] = on ? true : nil }
-    static func olderNvidia(_ path: String) -> Bool { PrefStore.shared.flags["older|" + path] ?? false }
-    static func setOlderNvidia(_ on: Bool, for path: String) { PrefStore.shared.flags["older|" + path] = on ? true : nil }
-    static func wineVCRT(_ path: String) -> Bool { PrefStore.shared.flags["vcrt|" + path] ?? false }
-    static func setWineVCRT(_ on: Bool, for path: String) { PrefStore.shared.flags["vcrt|" + path] = on ? true : nil }
-}
-
-struct GameProfile {
-    let windowsPath: String
-    var url: URL? {
-        URL(fileURLWithPath: ProcessInfo.processInfo.environment["MADEIRA_TEST_CONFIGS"]!, isDirectory: true)
-            .appendingPathComponent(String(format: "%016llx.cfg", LibraryPrefs.stableHash(windowsPath.lowercased())))
-    }
-''' + profile_text + profile_parse + '}\n'
+enum SteamClient { static let settingsWindowsExecutable = #"C:\Program Files\Steam Client\Steam.exe"# }
+''' + config
 
 main = r'''import Foundation
 
@@ -677,11 +786,48 @@ func check(_ ok: Bool, _ what: String, line: Int = #line) {
 }
 
 let R = GameRecommendations.self
+let steamPath = SteamClient.settingsWindowsExecutable
+let support = MadeiraConfig.documents!.appendingPathComponent("Support")
+func install() throws {
+    try SettingsFile.shared.install(build: "135/137", support: support,
+        defaults: MadeiraConfig.defaults(steam: GameRecommendations.steamBigPicture.fileText), legacy: [:])
+}
+// An unreadable settings path must survive a failed install, which can be retried.
+let cfg = MadeiraConfig.url!
+try FileManager.default.createDirectory(at: cfg, withIntermediateDirectories: true)
+do {
+    try install()
+    check(false, "an invalid settings path must block installation")
+} catch {
+    check(FileManager.default.fileExists(atPath: cfg.path), "failed install preserves the original path")
+}
+try FileManager.default.removeItem(at: cfg)
+try install()
+check(GameProfile(windowsPath: steamPath).values == GameProfile.parse(R.steamBigPicture.fileText), "new install seeds Steam runtime defaults")
 let steam = #"C:\Program Files (x86)\Steam\steamapps\common"#
 
 func id(_ path: String, _ app: Int? = nil, files: [String] = []) -> String {
     let have = Set(files.map { $0.lowercased() })
     return R.match(windowsPath: path, steamAppID: app, fileExists: { have.contains($0.lowercased()) })?.id ?? "none"
+}
+
+// Exercise the actual Steam matcher and exported switches. The runtime and
+// pointer fixtures exercise the resulting prefix and mouse behavior.
+for (appID, expected, key) in [(294100, "rimworld", "env.MADEIRA_ARIAL_FONT"),
+                              (35140, "batman-arkham-asylum", "env.MADEIRA_RAW_ABS_DELTA"),
+                              (1962700, "subnautica-2", "env.MADEIRA_UE_INI_SEED")] {
+    let path = steam + "\\Game \(appID)"
+    var candidate = LibraryEntry(title: expected, windowsPath: path, steamAppID: appID)
+    check(R.reset(&candidate)?.id == expected, "matched \(expected)")
+    let profile = GameProfile(windowsPath: path)
+    let value = profile.values[key] ?? ""
+    check(appID == 1962700 ? value.hasPrefix("Subnautica2:") : value == "1", "reset wrote \(key)")
+    profile.text += "\n\(key) = 0\n"
+    MadeiraConfig.stage(profile: profile.text)
+    _ = try MadeiraConfig.applyGame(nil)
+    check(MadeiraConfig.gameValue(key) == "0", "explicit off wins for \(expected)")
+    _ = try MadeiraConfig.applyGame(nil)
+    check(MadeiraConfig.gameValue(key) == nil, "unrelated launch clears \(key)")
 }
 
 // How a game is recognised.
@@ -730,6 +876,8 @@ check(id(#"C:\Games\GTA IV\GTAIV.exe"#) == "none", "GTA IV outside Steam has no 
 // The device's RAM: GTA V Legacy's 3 GB RAM swap only under 12 GB; every other list the same everywhere.
 R.deviceRAMBytes = 11_695 << 20
 let onTwelve = R.all.map { $0.fileText }
+check(!R.satisfactorySteam.fileText.contains("swap-mb") && R.satisfactorySteam.fileText.hasSuffix("rp-discard = 1\n"),
+      "a 12 GB phone: Satisfactory (Steam) is the tested Epic list alone")
 check(!R.gta5LegacySteam.fileText.contains("swap-mb") && !R.gta5LegacySteam.fileText.contains("vram-mb"),
       "a 12 GB phone: no RAM swap in GTA V Legacy's list")
 R.deviceRAMBytes = 16 << 30
@@ -739,6 +887,8 @@ check(R.gta5LegacySteam.fileText.hasSuffix("env.MADEIRA_JIT_DUMP = 0\nswap-mb = 
       "an 8 GB phone: the 3 GB RAM swap after GTA V Legacy's list")
 check(R.gta5LegacyOther.fileText.hasSuffix("env.MADEIRA_JIT_DUMP = 0\nswap-mb = 3072\n"),
       "an 8 GB phone: the 3 GB RAM swap after GTA V Legacy's list outside Steam too")
+check(R.satisfactorySteam.fileText.hasSuffix("rp-discard = 1\nswap-mb = 8192\nswap-mode = 2\nswap-images = 1\nvram-mb = 768\nenv.MADEIRA_SWAP_MIN_KB = 64\nenv.MADEIRA_D3D12_RG32_APPLE9 = 1\nenv.MADEIRA_D3D12_CAPS_BY_FAMILY = 1\n"),
+      "a 6-8 GB device: the swap file and 768 MB of video memory after Satisfactory (Steam)'s list")
 check(zip(R.all, onTwelve).allSatisfy { $0.0.smallRAMConfig != nil || $0.0.fileText == $0.1 },
       "every list without small-device lines is the same on an 8 GB phone")
 R.deviceRAMBytes = 11_695 << 20
@@ -787,6 +937,7 @@ check(id(#"D:\Games\FS\FlightSimulator2024.exe"#) == "msfs-2024", "a merged titl
 check(id(steam + #"\GTA San Andreas - The Definitive Edition\Gameface\Binaries\Win64\PlayGTASanAndreas.exe"#) == "gtasa-de-steam",
       "a Steam-only program inside Steam")
 check(id(#"C:\Games\GTASA\PlayGTASanAndreas.exe"#) == "none", "a Steam-only program outside Steam")
+check(id(#"C:\Project Zomboid\ProjectZomboid64.exe"#) == "project-zomboid", "Project Zomboid by its program outside Steam (zomboid-any-store)")
 check(id(steam + #"\Dead as Disco"#, 3404260) == "dead-as-disco" && id(steam + #"\TUNG"#) == "tung", "App ID only, folder only")
 check(id(steam + #"\Red Dead Redemption"#) == "rdr1-steam" && id(steam + #"\Red Dead Redemption 2"#) == "rdr2-steam",
       "folders match whole names")
@@ -803,11 +954,15 @@ check(id(steam + #"\Call of Duty Black Ops"#, 42710) == "none" && id(steam + #"\
       "the first Black Ops' multiplayer shares the folder and has no list")
 check(id(steam + #"\The Escapists 2"#, 641990) == "the-escapists-2" && id(steam + #"\The Escapists 2\TheEscapists2.exe"#) == "the-escapists-2",
       "The Escapists 2 by App ID, folder and program")
+check(id(steam + #"\Resident Evil 5"#) == "resident-evil-5" && id(steam + #"\Resident Evil 5\re5dx9.exe"#) == "resident-evil-5",
+      "Resident Evil 5 by folder and program (no App ID)")
+check(id(steam + #"\Euro Truck Simulator 2"#) == "euro-truck-simulator-2" && id(steam + #"\Euro Truck Simulator 2\bin\win_x64\eurotrucks2.exe"#) == "euro-truck-simulator-2",
+      "Euro Truck Simulator 2 by folder and program (no App ID)")
 check(id(steam + #"\GarrysMod"#, 4000) == "garrys-mod" && id(steam + #"\GarrysMod\bin\win64\gmod.exe"#) == "garrys-mod",
       "Garry's Mod by App ID and folder (either branch) and by its 64-bit program")
 check(id(steam + #"\P3R"#, 2161700) == "persona-3-reload" && id(steam + #"\P3R\P3R\Binaries\Win64\P3R.exe"#) == "persona-3-reload",
       "Persona 3 Reload by App ID, folder and program")
-check(R.steamTitles.count == 52 && R.all.count == 78, "52 merged titles, 78 lists")
+check(R.steamTitles.count == 96 && R.all.count == 127, "96 Steam titles, 127 lists")
 check(id(#"C:\Games\Foo\foo.exe"#) == "none" && id(steam + #"\Portal 2"#, 620) == "none", "other games")
 check(id("") == "none" && id("C:\\") == "none", "no path")
 print("PASS: Steam games by App ID or steamapps\\common folder, GTA V Enhanced and RDR2 inside and outside Steam, GoT, GoW, the Horizon games, Rift Apart and the three Crysis Remastered games by their programs, GTA V Legacy outside Steam, the 51 merged Steam titles, others none")
@@ -841,8 +996,8 @@ check(R.note(R.standard, desktop: true).hasPrefix("Madeira recommends its standa
 
 // First sight, the player's changes, newer lists and Reset to Recommended.
 let key = "madeira.recommended.applied"
-UserDefaults.standard.removeObject(forKey: key)
-func mark(_ path: String) -> String? { (UserDefaults.standard.dictionary(forKey: key) as? [String: String])?[path.lowercased()] }
+ConfigPreferences.standard.removeObject(forKey: key)
+func mark(_ path: String) -> String? { (ConfigPreferences.standard.dictionary(forKey: key) as? [String: String])?[path.lowercased()] }
 func file(_ path: String) -> String { GameProfile(windowsPath: path).text }
 
 var red = LibraryEntry(title: "Red Dead Redemption 2", windowsPath: rdr2, steamAppID: 1174180)
@@ -855,7 +1010,7 @@ check(file(rdr2) == R.rdr2Steam.fileText, "first sight writes the list")
 check(red.display == "fill" && red.fpsMode == 2 && LibraryPrefs.nvidia(rdr2), "a library entry keeps its fields and switches")
 check(mark(rdr2)?.hasPrefix("rdr2-steam#\(R.rdr2Steam.version)#") == true, "what was written is recorded")
 // A game new to the library takes the whole list.
-UserDefaults.standard.removeObject(forKey: key)
+ConfigPreferences.standard.removeObject(forKey: key)
 GameProfile(windowsPath: rdr2).text = ""
 red = LibraryEntry(title: "Red Dead Redemption 2", windowsPath: rdr2, steamAppID: 1174180)
 red.display = "fill"
@@ -877,9 +1032,9 @@ check(!LibraryPrefs.nvidia(rdr2) && red.fpsMode == 2, "Reset writes the list's s
 // A list Madeira wrote that nobody changed follows a newer version: the config file only.
 let older = "# an older list\nvram-mb = 2048\n"
 GameProfile(windowsPath: rdr2).text = older
-var marks = (UserDefaults.standard.dictionary(forKey: key) as? [String: String]) ?? [:]
+var marks = (ConfigPreferences.standard.dictionary(forKey: key) as? [String: String]) ?? [:]
 marks[rdr2.lowercased()] = "rdr2-steam#0#" + String(LibraryPrefs.stableHash(older), radix: 16)
-UserDefaults.standard.set(marks, forKey: key)
+ConfigPreferences.standard.set(marks, forKey: key)
 LibraryPrefs.setAVX(true, for: rdr2)
 check(!R.prepare(&red) && file(rdr2) == R.rdr2Steam.fileText, "an untouched older list is updated")
 check(LibraryPrefs.avx(rdr2) && !R.prepare(&red), "an update leaves the switches, once")
@@ -922,18 +1077,18 @@ check(R.prepare(&bar, new: true) && file(barExe) == R.standard.fileText && bar.r
 // file for a game already in the library, the switches and fields too for a new entry.
 let laterExe = #"C:\Later\GoW.exe"#
 GameProfile(windowsPath: laterExe).text = R.standard.fileText
-marks = (UserDefaults.standard.dictionary(forKey: key) as? [String: String]) ?? [:]
+marks = (ConfigPreferences.standard.dictionary(forKey: key) as? [String: String]) ?? [:]
 marks[laterExe.lowercased()] = "standard#\(R.standard.version)#" + String(LibraryPrefs.stableHash(R.standard.fileText), radix: 16)
-UserDefaults.standard.set(marks, forKey: key)
+ConfigPreferences.standard.set(marks, forKey: key)
 var later = LibraryEntry(title: "God of War", windowsPath: laterExe)
 later.resolution = "1280x720"
 LibraryPrefs.setAVX(true, for: laterExe)
 check(!R.prepare(&later) && file(laterExe) == R.godOfWar.fileText && later.resolution == "1280x720"
       && LibraryPrefs.avx(laterExe), "an untouched standard list gives way to the game's list; a library entry keeps its fields")
 GameProfile(windowsPath: laterExe).text = R.standard.fileText
-marks = (UserDefaults.standard.dictionary(forKey: key) as? [String: String]) ?? [:]
+marks = (ConfigPreferences.standard.dictionary(forKey: key) as? [String: String]) ?? [:]
 marks[laterExe.lowercased()] = "standard#\(R.standard.version)#" + String(LibraryPrefs.stableHash(R.standard.fileText), radix: 16)
-UserDefaults.standard.set(marks, forKey: key)
+ConfigPreferences.standard.set(marks, forKey: key)
 check(R.prepare(&later, new: true) && file(laterExe) == R.godOfWar.fileText && later.resolution == "1920x1080"
       && !LibraryPrefs.avx(laterExe), "for a new entry, switches and fields too")
 print("PASS: own configs (the file or upstream's field) stay until Reset; Reset writes every switch of the list; no list of its own, and the Desktop: the standard list")
@@ -960,9 +1115,9 @@ check(R.prepare(&page, new: true) && page.display == nil && page.fastSync == tru
 let gotSteam = steam + #"\Ghost of Tsushima DIRECTOR'S CUT"#
 let olderGoT = "# an older list\nswap-mb = 2048\n"
 GameProfile(windowsPath: gotSteam).text = olderGoT
-marks = (UserDefaults.standard.dictionary(forKey: key) as? [String: String]) ?? [:]
+marks = (ConfigPreferences.standard.dictionary(forKey: key) as? [String: String]) ?? [:]
 marks[gotSteam.lowercased()] = "ghost-of-tsushima#0#" + String(LibraryPrefs.stableHash(olderGoT), radix: 16)
-UserDefaults.standard.set(marks, forKey: key)
+ConfigPreferences.standard.set(marks, forKey: key)
 var gotEntry = LibraryEntry(title: "Ghost of Tsushima", windowsPath: gotSteam, steamAppID: 2215430)
 check(R.prepare(&gotEntry, new: true) && file(gotSteam) == R.ghostOfTsushima.fileText && gotEntry.resolution == "1280x720",
       "a new entry whose untouched older list is updated takes the list's fields too")
@@ -975,8 +1130,21 @@ let got = #"C:\GoT\GhostOfTsushima.exe"#
 var gotOwn = LibraryEntry(title: "Ghost of Tsushima", windowsPath: got)
 check(R.prepare(&gotOwn, new: true) && LibraryPrefs.avx(got) && LibraryPrefs.nvidia(got) && gotOwn.resolution == "1280x720", "GoT by its program")
 check(LogStore.shared.lines.contains { $0.hasPrefix("[recommended] Red Dead Redemption 2: rdr2-steam v\(R.rdr2Steam.version) written (first sight)") }, "log line")
-UserDefaults.standard.removeObject(forKey: key)
+ConfigPreferences.standard.removeObject(forKey: key)
 print("PASS: drive_c is looked up for a program's list; a new entry takes the fields of a list written for its path before")
+
+// Relaunching keeps user sections intact. Only an explicit reset replaces Steam defaults.
+let laterSteam = file(steamPath) + "# later user edit\nenv.MADEIRA_POOL_HEAD_RESERVE_MB = 64\n"
+GameProfile(windowsPath: steamPath).text = laterSteam
+LibraryPrefs.setAVX(true, for: steamPath)
+let existingGame = file(rdr2)
+try install()
+check(file(steamPath) == laterSteam && LibraryPrefs.avx(steamPath), "later Steam runtime edits survive app restarts")
+check(file(rdr2) == existingGame, "install preserves other games")
+var steamEntry = LibraryEntry(title: "Steam", windowsPath: steamPath)
+_ = R.reset(&steamEntry)
+check(file(steamPath) == R.steamBigPicture.fileText, "Reset to Recommended restores the same requested Steam runtime config")
+print("PASS: Steam runtime installation, exact template, later user edits and Reset to Recommended")
 '''
 
 with tempfile.TemporaryDirectory(prefix='madeira-recommended-') as directory:
@@ -991,10 +1159,17 @@ with tempfile.TemporaryDirectory(prefix='madeira-recommended-') as directory:
         (temporary / 'drive').mkdir()
         (temporary / 'configs').mkdir()
         binary = temporary / 'recommended'
-        subprocess.run([compiler, str(app / 'GameRecommendations.swift'), str(app / 'GameRecommendationsApply.swift'),
-                        str(app / 'Localization.swift'), str(temporary / 'Stubs.swift'), str(temporary / 'main.swift'), '-o', str(binary)], check=True)
+        sources = [app / 'GameRecommendations.swift', app / 'GameRecommendationsApply.swift',
+                   app / 'LibraryPrefs.swift', app / 'GameProfiles.swift', app / 'Localization.swift',
+                   temporary / 'Stubs.swift']
+        subprocess.run([compiler, *sources, temporary / 'main.swift', '-o', binary], check=True)
         env = dict(os.environ, MADEIRA_TEST_DRIVE=str(temporary / 'drive'), MADEIRA_TEST_CONFIGS=str(temporary / 'configs'))
         subprocess.run([str(binary)], check=True, env=env)
+        if shutil.which('xcrun'):
+            sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
+            subprocess.run(['xcrun', 'swiftc', '-typecheck', '-sdk', sdk, '-target', 'arm64-apple-ios18.0',
+                            *sources], check=True)
+            print('PASS: recommendation template and Steam defaults typecheck for iOS')
     elif args.require_swift:
         raise SystemExit('Swift compiler required for the recommended-settings fixture')
     else:

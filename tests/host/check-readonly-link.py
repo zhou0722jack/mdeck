@@ -41,17 +41,18 @@ def require(condition, label):
 
 start = fd.index('#ifdef WINE_IOS\n/* An overwrite of a file that is a symbolic link')
 helpers = fd[start:fd.index('#endif\n', start) + len('#endif\n')]
-retry_start = fd.index('        if (ios_replace_readonly_link( name, flags, access, options ) &&')
+retry_start = fd.index('        if (fd->unix_fd == -1 &&\n            (disposition == FILE_SUPERSEDE')
+opening = fd[fd.index("static int open_file_or_dir("):start]
 retry = fd[retry_start:fd.index('#endif\n', retry_start)]
 open_fd = fd[fd.index('struct fd *open_fd('):]
 open_fd = open_fd[:open_fd.index('\n}\n')]
 
 # ------------------------------------------------------------------ static
-require('if ((fd->unix_fd = open( name, rw_mode | (flags & ~O_TRUNC), *mode )) == -1)\n    {\n#ifdef WINE_IOS\n'
-        '        if (ios_replace_readonly_link( name, flags, access, options ) &&' in open_fd,
-        'open_fd: the replacement runs only inside the failed-open branch, first')
-require(open_fd.index('ios_replace_readonly_link(') < open_fd.index('if (errno == EISDIR)'),
-        "open_fd: upstream's directory retry and error mapping follow unchanged")
+require(retry in open_fd and open_fd.index("case FILE_OVERWRITE_IF:") < open_fd.index(retry)
+        and "disposition == FILE_SUPERSEDE || disposition == FILE_OVERWRITE || disposition == FILE_OVERWRITE_IF" in retry,
+        'only failed supersede, overwrite and overwrite-if opens enter the retry')
+require("errno == EISDIR" in opening and open_fd.index(retry) < open_fd.index('file_set_error();', open_fd.index(retry)),
+        'Wine 11.22 open_file_or_dir handles directory retries before the fallback and final error mapping')
 require(fd.count('ios_replace_readonly_link(') == 2 and helpers.count('unlink( name )') == 1,
         'one caller, one unlink')
 log_line = helpers[helpers.index('fprintf( stderr, "[readonly-link]'):helpers.index(');', helpers.index('fprintf( stderr, "[readonly-link]'))]
@@ -82,6 +83,10 @@ static void list_add_head( struct list *l, struct list *e ) { e->next = l->next;
 #define FILE_UNIX_WRITE_ACCESS 0x2
 #define FILE_UNIX_READ_ACCESS 0x1
 #define FILE_DIRECTORY_FILE 0x1
+#define FILE_WRITE_DATA FILE_UNIX_WRITE_ACCESS
+#define FILE_READ_DATA FILE_UNIX_READ_ACCESS
+#define FILE_APPEND_DATA 4
+enum { FILE_SUPERSEDE, FILE_OVERWRITE, FILE_OVERWRITE_IF, FILE_OPEN, FILE_OPEN_IF };
 struct device { dev_t dev; struct list inode_hash[INODE_HASH_SIZE]; };
 struct inode { struct list entry; ino_t ino; struct list open; };
 static struct device test_device;
@@ -106,9 +111,11 @@ static int attempt( const char *name, int flags, unsigned int access, unsigned i
 {
     struct { int unix_fd; } fdobj, *fd = &fdobj;
     mode_t m = 0666, *mode = &m;
-    int rw_mode = (access & FILE_UNIX_WRITE_ACCESS) ? O_WRONLY : O_RDONLY;
+    int disposition = flags & O_TRUNC ?
+        (!(flags & O_CREAT) ? FILE_OVERWRITE : (access & FILE_READ_DATA ? FILE_SUPERSEDE : FILE_OVERWRITE_IF)) :
+        (flags & O_CREAT ? FILE_OPEN_IF : FILE_OPEN);
 
-    if ((fd->unix_fd = open( name, rw_mode | (flags & ~O_TRUNC), *mode )) == -1 || forced_errno)
+    if ((fd->unix_fd = open_file_or_dir( name, access, flags & ~O_TRUNC, *mode )) == -1 || forced_errno)
     {
         if (forced_errno) { if (fd->unix_fd != -1) close( fd->unix_fd ); fd->unix_fd = -1; errno = forced_errno; }
 RETRY
@@ -147,7 +154,7 @@ int main( int argc, char **argv )
         snprintf( link_, sizeof(link_), "%s/farm%d.dll", dir, i );
         r = attempt( link_, trunc_flags[i], FILE_UNIX_WRITE_ACCESS | FILE_UNIX_READ_ACCESS, 0, EACCES );
         fails += check( r == 0 && is_empty_file( link_ ), i ? "FILE_OVERWRITE through a link: new empty regular file"
-                                                            : "FILE_OVERWRITE_IF through a link: new empty regular file" );
+                                                            : "FILE_SUPERSEDE through a link: new empty regular file" );
     }
     fails += check( !stat( target, &st ) && st.st_size == 7, "the link target (bundle file) is untouched" );
     for (i = 0; i < 2; i++)
@@ -202,7 +209,7 @@ int main( int argc, char **argv )
 with tempfile.TemporaryDirectory(prefix='madeira-readonly-link-') as tmp:
     tmp = Path(tmp)
     src = tmp / 'check.c'
-    src.write_text(harness + helpers + harness_main.replace('RETRY', retry))
+    src.write_text(harness + opening + helpers + harness_main.replace('RETRY', retry))
     exe = tmp / 'check'
     build = subprocess.run([CC, '-std=gnu11', '-Wall', '-Wno-unused-function', '-fsanitize=address,undefined', '-g',
                             '-o', str(exe), str(src)], capture_output=True, text=True)

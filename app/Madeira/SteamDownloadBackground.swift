@@ -183,12 +183,22 @@ import UserNotifications
         continuedPending = false
         continued = task
         task.progress.totalUnitCount = 1
-        task.expirationHandler = { [weak self] in
+        task.expirationHandler = { [weak self, weak task] in
             DispatchQueue.main.async {
-                self?.log("continued-processing expired; pausing downloads")
-                self?.pauseDownloads?()
-                self?.notify(L("Download paused"), body: L("Open Madeira to continue downloading."))
-                self?.finishContinued(success: false)
+                // A delayed expiry must not cancel the next transfer or a foreground download.
+                guard let self, let task, self.continued === task else { return }
+                self.finishContinued(success: false)
+                guard self.isBackground, self.activeDownload?() == true else { return }
+                if MadeiraConfig.flag("MADEIRA_BG_EXPIRY_FALLBACK") {
+                    self.beginGrace()
+                    if self.graceTask != nil {
+                        self.log("continued-processing expired; continuing under background grace")
+                        return
+                    }
+                }
+                self.log("continued-processing expired; pausing downloads")
+                self.pauseDownloads?()
+                self.notify(L("Download paused"), body: L("Open Madeira to continue downloading."))
             }
         }
         log("continued-processing running")

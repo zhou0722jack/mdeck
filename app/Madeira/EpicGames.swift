@@ -63,8 +63,8 @@ struct EpicGamesSection: View {
     let open: (LibraryEntry) -> Void
     @ObservedObject private var epic = EpicLibrary.shared
     @ObservedObject private var library = LibraryModel.shared
-    @AppStorage("madeiraLibraryHideEpic") private var hidden = false
-    @AppStorage("madeiraEpicShowUninstalled") private var showUninstalled = true
+    @ConfigStorage("madeiraLibraryHideEpic") private var hidden = false
+    @ConfigStorage("madeiraEpicShowUninstalled") private var showUninstalled = true
     /// In the zoomable grid the section sits in a collection view cell: the grid's page attaches EpicSheets (LibraryGridPage.swift).
     var inGrid = false
     @ObservedObject private var sheets = LibraryStoreSheets.shared
@@ -169,7 +169,7 @@ struct EpicSignInCard: View {
                 Spacer(minLength: 0)
                 Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
             }.padding(14)
-                .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
+                .background(DeckAppearance.shared.palette().surface, in: RoundedRectangle(cornerRadius: 16))
         }.buttonStyle(.plain)
     }
 }
@@ -213,7 +213,7 @@ struct EpicGameCell: View {
                     Spacer(minLength: 6)
                     pills(download, entry).fixedSize()
                 }.padding(.horizontal, 8).padding(.vertical, 5)
-                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
+                    .background(DeckAppearance.shared.palette().surface, in: RoundedRectangle(cornerRadius: 10))
             } else if list {
                 HStack(spacing: 14) {
                     EpicGameArtwork(item: item).frame(width: 48, height: 72)
@@ -224,7 +224,7 @@ struct EpicGameCell: View {
                     }
                     Spacer(minLength: 0)
                     Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
-                }.padding(10).background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
+                }.padding(10).background(DeckAppearance.shared.palette().surface, in: RoundedRectangle(cornerRadius: 16))
             } else {
                 VStack(alignment: .leading, spacing: 6) {
                     EpicGameArtwork(item: item).aspectRatio(2.0 / 3.0, contentMode: .fit)
@@ -449,7 +449,7 @@ struct EpicEntrySection: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
-            if LibraryEntry.epicAntiCheatOffProgram[app] != nil {
+            if LibraryEntry.epicAntiCheatOffProgram[app] != nil, !entry.runsOnWineLinux {
                 Toggle("Start without Easy Anti-Cheat", isOn: Binding(get: { entry.epicAntiCheatOff != false },
                                                                        set: { entry.epicAntiCheatOff = $0 ? nil : false }))
                 Text("Easy Anti-Cheat cannot run in Wine on iOS. With this on, the game starts in its own offline mode without it: offline matches, training, LAN and replays work, online matches do not.")

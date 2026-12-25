@@ -15,6 +15,9 @@ methods=methods.replace('URLSessionWebSocketTask', 'FakeTask')
 error=(core/'SteamError.swift').read_text();servers=(core/'CMServerList.swift').read_text()
 h=r'''
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 enum SteamLog {static func trace(_ s:String){}; static func event(_ s:String){}}
 extension CMServerList {
  func seed(_ count:Int){servers=(0..<count).map{CMServer(host:"cm\($0).steampowered.com",port:443)};lastFetched=Date()}
@@ -74,9 +77,9 @@ actor Harness {
 }
 @main struct Main {
  static func main() async throws {
-  for code in [-1201,-1202,-1203,-1204,-1205,-1206,-999,-1009] {assert(!SteamCMTransportPolicy.canTryAnotherServer(URLError(URLError.Code(rawValue:code))))}
+  for code in [-1201,-1202,-1203,-1204,-1205,-1206,-999,-1009] {assert(!SteamCMTransportPolicy.canTryAnotherServer(NSError(domain:NSURLErrorDomain, code:code)))}
   for code in [-1001,-1003,-1004,-1005,-1006,-1200] {
-   assert(SteamCMTransportPolicy.canTryAnotherServer(URLError(URLError.Code(rawValue:code))))
+   assert(SteamCMTransportPolicy.canTryAnotherServer(NSError(domain:NSURLErrorDomain, code:code)))
   }
   let unknown=NSError(domain:"secret-token",code:42,userInfo:[NSLocalizedDescriptionKey:"secret-token"])
   assert(!SteamCMTransportPolicy.canTryAnotherServer(unknown))

@@ -133,6 +133,9 @@ import SwiftUI
         guard let user = SteamCloudPaths.userFolder(drive: drive)?.url else {
             throw EpicContentError.invalid(L("The Wine prefix has no user folder yet. Start a game once, then sync."))
         }
+        // EpicSavePaths resolves Wine paths under drive_c. Check the external
+        // mount first so an offline install is never treated as an empty save.
+        _ = try ExternalDrives.externalRoot(for: record.folder)
         let paths = EpicSavePaths(drive: drive, userFolder: user,
                                   installFolder: drive.appendingPathComponent(record.folder, isDirectory: true), accountID: account)
         guard let folder = paths.resolve(config.folder) else {
@@ -177,7 +180,8 @@ import SwiftUI
     /// Compares the device with the cloud. `automatic` (opening the page, starting Madeira) also
     /// downloads a newer cloud save and, only if the setting asks for it, uploads a newer device save.
     func check(_ app: String, automatic: Bool = true) async {
-        guard Self.enabled, EpicLibrary.shared.signedIn, !EpicLibrary.shared.sessionRunning, !busy.contains(app) else { return }
+        guard Self.enabled, EpicLibrary.shared.signedIn, !EpicLibrary.shared.sessionRunning, !EpicLibrary.shared.removing,
+              GameMover.shared.moving == nil, !busy.contains(app) else { return }
         busy.insert(app); defer { busy.remove(app) }
         update(app) { $0.phase = .checking; $0.note = nil }
         do {
@@ -201,7 +205,8 @@ import SwiftUI
 
     /// The Sync now button: does what the comparison says. A conflict waits for the user's choice.
     func syncNow(_ app: String) async {
-        guard Self.enabled, EpicLibrary.shared.signedIn, !EpicLibrary.shared.sessionRunning, !busy.contains(app) else { return }
+        guard Self.enabled, EpicLibrary.shared.signedIn, !EpicLibrary.shared.sessionRunning, !EpicLibrary.shared.removing,
+              GameMover.shared.moving == nil, !busy.contains(app) else { return }
         busy.insert(app); defer { busy.remove(app) }
         update(app) { $0.phase = .checking; $0.note = nil }
         do {
@@ -220,7 +225,8 @@ import SwiftUI
 
     /// The user's choice for a conflict: Epic's saves come down, or this device's go up as a new snapshot.
     func resolve(_ app: String, useCloud: Bool) async {
-        guard Self.enabled, EpicLibrary.shared.signedIn, !EpicLibrary.shared.sessionRunning, !busy.contains(app) else { return }
+        guard Self.enabled, EpicLibrary.shared.signedIn, !EpicLibrary.shared.sessionRunning, !EpicLibrary.shared.removing,
+              GameMover.shared.moving == nil, !busy.contains(app) else { return }
         busy.insert(app); defer { busy.remove(app) }
         update(app) { $0.phase = .checking; $0.note = nil }
         do {

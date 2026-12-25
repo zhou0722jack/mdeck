@@ -41,6 +41,7 @@ OBJDUMP="$TC/llvm-objdump"
 LOG="$B/madeira-i386-build.log"
 
 [ -x "$STRIP" ] || { echo "llvm-mingw not found at $TC (docs/BUILDING.md)" >&2; exit 1; }
+bash "$R/build/windows-runtime/apply-patches.sh"
 
 # ---------------------------------------------------------------- configure
 # Its own tree, like build-arm64ec: reconfiguring build-macos with an extra
@@ -51,7 +52,7 @@ if [ ! -f "$B/config.status" ]; then
     # drops the module without GStreamer's development files (docs/MEDIA.md).
     (cd "$B" && ../configure --enable-archs=i386 --without-x --without-vulkan \
                              --without-freetype --without-gnutls --disable-tests \
-                             --enable-winegstreamer)
+                             --enable-winegstreamer --enable-kerberos)
 fi
 
 # ------------------------------------------------------------------ targets
@@ -97,14 +98,45 @@ echo "== ${#TARGETS[@]} i386 modules (skipped by policy: ${#SKIP[@]} names) =="
 
 # -------------------------------------------------------------------- build
 cd "$B"
+# Keep the full compiler log for diagnostics and publish aggregate progress
+# even while building prerequisites or retrying a missing target.
+progress_pid=
+stop_i386_progress() {
+    if [[ -n "$progress_pid" ]]; then
+        kill "$progress_pid" 2>/dev/null || true
+        wait "$progress_pid" 2>/dev/null || true
+        progress_pid=
+    fi
+}
+if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+    : > "$LOG"
+    python3 -u - "$LOG" "${TARGETS[@]}" <<'PROGRESS' &
+import os, sys, time
+log, *targets = sys.argv[1:]
+start = time.monotonic()
+lines = 0
+with open(log, 'rb') as stream:
+    while True:
+        while block := stream.read(65536):
+            lines += block.count(b'\n')
+        built = sum(os.path.isfile(path) for path in targets)
+        print(f"[i386] {built}/{len(targets)} target files present, {lines} build log lines, "
+              f"{time.monotonic() - start:.0f}s elapsed")
+        time.sleep(30)
+PROGRESS
+    progress_pid=$!
+    trap stop_i386_progress EXIT
+fi
 set +e
 make -k -j"$JOBS" "${TARGETS[@]}" > "$LOG" 2>&1
 set -e
 FAILED=()
 for t in "${TARGETS[@]}"; do
     [ -f "$t" ] && continue
+    echo "== Retrying i386 target $t =="
     if ! make -j1 "$t" >> "$LOG" 2>&1 || [ ! -f "$t" ]; then FAILED+=("$t"); fi
 done
+stop_i386_progress
 if [ ${#FAILED[@]} -gt 0 ]; then
     printf 'FAIL %s\n' "${FAILED[@]}"
     echo "== ${#FAILED[@]} modules failed; nothing installed (log: $LOG) =="
@@ -154,7 +186,7 @@ EOF
     if [ ! -f build-pe-i386/build.ninja ]; then
         SDKROOT="$(xcrun --sdk macosx --show-sdk-path)" \
         meson setup --cross-file "$X" --native-file build-osx.txt --buildtype release \
-            -Dwine_build_path="$B" -Dwine_builtin_dll=true build-pe-i386
+            -Dwine_build_path="$B" -Dwine_builtin_dll=true -Dbuild_macos_bridge=false build-pe-i386
     fi
     SDKROOT="$(xcrun --sdk macosx --show-sdk-path)" meson compile -C build-pe-i386
     for m in d3d11/d3d11.dll dxgi/dxgi.dll d3d10/d3d10core.dll winemetal/winemetal.dll; do
@@ -165,8 +197,23 @@ EOF
     "$STRIP" -o "$DEST/d3d9.dll" build-pe-i386/src/d3d9shim/d3d9shim.dll
     "$STRIP" -o "$DEST/d3d9shim.dll" build-pe-i386/src/d3d9shim/d3d9shim.dll
     "$STRIP" -o "$DEST/d3d9-emulated.dll" build-pe-i386/src/d3d9/d3d9.dll
+    # ml-erE152: the shipped d3d9-emulated.dll is stripped, so a crash offset
+    # (d3d9-emulated.dll+0x...) could only be read by hand-disassembly. Keep the
+    # unstripped DLL and a sorted symbol list beside the build, NOT in the app
+    # farm/IPA. Addresses in the list are ImageBase + RVA (ImageBase is line 1).
+    SYM="$B/symbols"
+    mkdir -p "$SYM"
+    cp build-pe-i386/src/d3d9/d3d9.dll "$SYM/d3d9-emulated.unstripped.dll"
+    if { "$OBJDUMP" -p "$SYM/d3d9-emulated.unstripped.dll" | sed -n '/^ImageBase/p' &&
+         "$TC/llvm-nm" -n "$SYM/d3d9-emulated.unstripped.dll"; } > "$SYM/d3d9-emulated.sym.txt"; then
+        echo "== ml-erE152 kept $SYM/d3d9-emulated.unstripped.dll and d3d9-emulated.sym.txt (store with the nightly, not in the IPA) =="
+    else
+        echo "WARNING: ml-erE152 could not write $SYM/d3d9-emulated.sym.txt (the unstripped DLL is still kept)" >&2
+    fi
     echo "== installed DXMT i386 d3d11/dxgi/d3d10core/winemetal and d3d9 (shim + emulated) =="
 fi
+
+if [ "${MADEIRA_BUILD_ONLY:-0}" = 1 ]; then exit 0; fi
 
 # ----------------------------------------------------------- import closure
 # Every DLL an installed module imports must be in the farm (api-ms-win-* is

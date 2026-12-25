@@ -177,7 +177,7 @@ struct InteractionFrameRateInstaller: UIViewRepresentable {
             detach()
             guard window != nil else { return }
             attachIfWanted()
-            defaultsObserver = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            defaultsObserver = NotificationCenter.default.addObserver(forName: SettingsFile.changed, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     if InteractionFrameRate.switchedOn { self.attachIfWanted() } else { self.detachObserver() }

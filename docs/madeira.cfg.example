@@ -3,6 +3,11 @@
 # Keys are the old file names without 'madeira-' and '.txt'.
 # Environment exports: env.NAME = value. DXMT options: dxmt = a=b;c=d.
 
+# Steam client App 730 only. Set to 1 before starting CS2 for [cs2-diag] session logs.
+env.MADEIRA_CS2_DIAG = 0
+# Steam 客户端启动 CS2 前设为 1，在主日志查看 [cs2-crash]。仅全局生效。
+env.MADEIRA_CS2_CRASH_DIAG = 0
+
 # memory
 # ml1077 file-backed "swap": guest memory mapped from tmp/madeira-swap.bin, which
 # iOS does not charge to the jetsam footprint. OFF unless swap-mb >= 64 (MB cap).
@@ -23,6 +28,26 @@ vram-mb = 1536
 pool = 640
 totalphys = 4096
 swap-canary = 0
+# Adaptive memory management (Build 152, conservative defaults: off, 1024 MB target headroom, 20 s recovery cooldown).
+# Standard Windows memory notifications (LowMemoryCondition / HighMemoryCondition) always follow iPadOS pressure and valid process headroom.
+# Setting memory-auto = 1 enables bounded 64-bit swap steering under pressure (respecting explicit swap-x64 and 32-bit compatibility),
+# automatic avail-phys linkage (unless avail-phys is explicitly set), DXMT dynamic budget coordination, and cooldown-throttled GPU cache reclaim.
+memory-auto = 0
+# memory-target-free-mb = 1024
+# memory-recovery-seconds = 20
+# Background Steam client virtual memory priority (Build 153):
+# Applies ONLY when launching a game from the mdeck library through the Steam client wrapper.
+# Keeps Donor RAM available for the foreground game by preferring madeira-swap.bin for
+# verified background Steam client processes (steam.exe, steamservice.exe, steamwebhelper.exe,
+# etc.) from earliest identity. Set to 0 to roll back to Build 152 behavior.
+steam-launcher-swap = 1
+# Minimum private writable allocation size in MB for background Steam client file-first backing
+# during library Steam launches (default 1, clamped 1..64); does not change global swap-min-mb.
+# steam-launcher-swap-min-mb = 1
+
+# Default (unset or empty) applies FEX TSO throughout tier0.dll and rendersystemdx11.dll.
+# Use 1 for all x64 images, 0 for none, or replace the list for the next Wine session.
+# ignore-volatile-metadata = tier0.dll,rendersystemdx11.dll
 
 # emulator environment (FEX reads FEX_* from the process environment)
 env.FEX_TSOENABLED = 1

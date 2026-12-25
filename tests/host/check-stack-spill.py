@@ -116,7 +116,8 @@ with tempfile.TemporaryDirectory(prefix='madeira-stack-spill-') as directory:
     assert f'floor={8 * MB}' in r.stdout, r.stdout
     print('PASS: only programs named in MADEIRA_SMALL_STACK_EXES get the 2 MB floor; unknown callers keep 8 MB')
 
-mv = src[src.index('static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,'):]
+assert 'return map_view_ex( view_ret, base, size, alloc_type, vprot, limit_low, limit_high, align_mask, FALSE );' in src
+mv = src[src.index('static NTSTATUS map_view_ex( struct file_view **view_ret, void *base, size_t size,'):]
 mv = mv[:mv.index('\n}\n')]
 assert 'ceiling_relaxable = (limit_low <= (ULONG_PTR)address_space_start);\n' \
        '            /* madeira-bcd: [stack-spill] — see ios_stack_spill_enabled */\n' \
@@ -125,7 +126,9 @@ assert 'ceiling_relaxable = (limit_low <= (ULONG_PTR)address_space_start);\n' \
 assert mv.count('stack_spill = 1') == 1 and 'int stack_spill = 0;' in mv
 tail = mv[mv.index('ptr = unmap_extra_space( ptr, view_size, host_size, align_mask );'):]
 assert tail.index('if (stack_spill)') < tail.index('done:'), 'the spill log follows the kernel pick'
-print('PASS: map_view treats a 4 GB floor as absent only with the switch and logs a spilled placement')
+assert 'else if (!ceiling_relaxable && limit_low <= limit_4g && ios_stack_spill_auto_enabled())' in mv
+assert mv.index('if (!ceiling_relaxable && !stack_spill_late)') < mv.index('if (!ceiling_relaxable) stack_spill_late = 2;') < mv.index('if (stack_spill_late == 2)')
+print('PASS: explicit stack spill takes the early relaxation, automatic spill waits for the band refusal')
 
 vats = src[src.index('NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack,'):]
 vats = vats[:vats.index('\n}\n')]

@@ -44,6 +44,8 @@ enum EMsg: UInt32 {
     case clientCheckAppBetaPasswordResponse = 5451
     case clientPICSPrivateBetaRequest = 8907
     case clientPICSPrivateBetaResponse = 8908
+    case clientRequestFreeLicense = 5572
+    case clientRequestFreeLicenseResponse = 5573
     case serviceMethod = 146
     case serviceMethodResponse = 147
     case serviceMethodCallFromClient = 151
@@ -54,6 +56,7 @@ enum EMsg: UInt32 {
 
 /// Unified-service methods.
 enum SteamServiceMethod: String {
+    case steamPipeServers = "ContentServerDirectory.GetServersForSteamPipe#1"
     case getManifestRequestCode = "ContentServerDirectory.GetManifestRequestCode#1"
     case getCDNAuthToken = "ContentServerDirectory.GetCDNAuthToken#1"
     /// Opens a PC's Steam content server for this account on the local network (SteamLANPeer).

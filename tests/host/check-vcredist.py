@@ -8,7 +8,7 @@
 Checks:
   * the pins: two packages (x64, x86) on download.visualstudio.microsoft.com over https,
     each URL carrying its own SHA-256, sizes and version set;
-  * the wiring: setup's page with Set up later and revision 4, the Settings section behind
+  * the wiring: first-launch component preparation, the Settings section behind
     the switch, the bridge's x86 overlay and its switch, the bridging header, the Xcode
     project entries for the three new files, the catalog entries, no Wine session anywhere;
   * compiled with the host C compiler and swiftc (CabinetReader.c, zlib, and the
@@ -61,15 +61,11 @@ require(redist.count('"vcruntime140_1.dll"') >= 2 and 'arch == "x86" ? dllNames.
         "x86 expects no vcruntime140_1.dll (Microsoft ships none)")
 
 # ------------------------------------------------------------------ static: wiring
-require('case welcome, localDevVPN = "localdevvpn", jit, signIn = "sign-in", dockClient = "dock-client",\n'
-        '             wineMono = "wine-mono", vcRedist = "vc-redist", done' in onboarding
-        and "case .vcRedist: return 4" in onboarding and "static let revision = 4" in onboarding,
-        "setup: the vc-redist step, introduced by revision 4")
-page = block(onboarding, "private var vcRedistPage: some View {")
-require('secondary("Set up later") { model.next() }' in page and "redist.install()" in page and "No Windows session" in page,
-        "setup page: Set up later, install through the model, says no session runs")
-require("case .vcRedist: vcRedistPage" in onboarding and "offerVCRedist = Self.vcRedistOffered()" in onboarding,
-        "setup shows the page while the device lacks the runtime")
+startup = (APP / "DeckStartup.swift").read_text()
+require('case .visualCPP: VCRedistModel.shared.install()' in startup,
+        "first launch prepares Visual C++ through the verified installer")
+require('VCRedistModel.shared.refresh()' in startup and 'return VCRedistModel.shared.complete' in startup,
+        "first launch verifies the installed runtime and skips existing files")
 require("VCRedistSettingsSection()" in library and "VCRedistModel.enabled" in library, "Settings: the section, behind the switch")
 require('MadeiraConfig.flag("MADEIRA_VCREDIST")' in redist, "the feature switch is read through MadeiraConfig.flag")
 for forbidden in ["runWineFullSequence", "launchRequest", "wine_process_start", "MADEIRA_EXE", "install.cmd", "startSetupSession"]:
@@ -90,6 +86,10 @@ require('key: "env.MADEIRA_VCREDIST"' in catalog and 'key: "env.MADEIRA_VCREDIST
 require(not re.search(r'LogStore.shared.log\([^\n]*\\\((account|token|signIn|url|path)', redist), "no account, token or path in a log line")
 
 # ------------------------------------------------------------------ compiled
+if "--static-only" in sys.argv:
+    print("SKIP: compiled installer checks (--static-only)")
+    sys.exit(1 if failures else 0)
+
 SWIFTC = os.environ.get("SWIFTC") or shutil.which("swiftc") or str(Path.home() / ".local/share/swiftly/bin/swiftc")
 CC = os.environ.get("CC") or shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
 if not Path(SWIFTC).exists() or not CC:
@@ -117,7 +117,31 @@ else:
         else:
             require(False, f"{arch}: the cached installer matches the pin ({target.stat().st_size} bytes, sha256 {digest[:16]}...)")
 
+    # This optional real-archive exercise never runs guest code.
+    if "MADEIRA_DX_REDIST" in os.environ:
+        package = Path(os.environ["MADEIRA_DX_REDIST"])
+        assert package.stat().st_size == 100_275_120
+        assert hashlib.sha256(package.read_bytes()).hexdigest() == "053f76dcbb28802e23341b6a787e3b0791c0fa5c8d4d011b1044172dbf89c73b"
     slice_ = redist[redist.index("// MARK: - Pin"):redist.index("// MARK: - Model")]
+    # Compile the real nested-CAB reader plus the side-effect free runtime selectors.
+    slice_ += redist[redist.index("enum XAudio2Pin {"):redist.index("    /// The batch lines that install")] + "}\n"
+    profiles = (APP / "GameProfiles.swift").read_text()
+    if sys.platform == "darwin":
+        # Compile the real Files importer and its hash reader without invoking a game or installer.
+        stage = redist[redist.index("    /// Verify the staged bytes"):redist.index("    /// The installer inside drive_c:")]
+        mono = (APP / "WineMono.swift").read_text()
+        sha = mono[mono.index("    static func sha256("):mono.index("    /// The path under the runtime folder")]
+        slice_ += "import CryptoKit\n" + "enum WineMonoInstaller {\n" + sha + "}\n"
+        slice_ += "extension PhysXInstaller {\n" + stage + "}\n"
+
+    slice_ += "enum GameProfile {\n" + profiles[profiles.index("    static func parse("):profiles.index("    /// True when")] + "}\n"
+    auto = redist[redist.index("@MainActor enum RuntimesAuto {"):]
+    slice_ += "enum RuntimesAuto {\n" + auto[auto.index("    enum Part:"):auto.index("    /// env.MADEIRA_RUNTIMES_AUTO")]
+    slice_ += auto[auto.index("    static let retrySeconds"):auto.index("    private static var started")]
+    slice_ += auto[auto.index("    static func wanted("):auto.index("    /// Called once")] + "}\n"
+    launch = (APP / "LibraryBCD.swift").read_text()
+    slice_ += launch[launch.index("enum RuntimeLaunch {"):launch.index("    static func folders(for entry:")]
+    slice_ += launch[launch.index("    static func isUnreal("):launch.index("    static func prepare(_ dirs:")] + "}\n"
     checks = r'''
 import Foundation
 var failures = 0
@@ -150,6 +174,16 @@ func expect(_ c: Bool, _ what: String) { print((c ? "ok   " : "FAIL ") + what); 
         pe[0x208] = 0x2C; pe[0x209] = 0x00; pe[0x20A] = 0x0E; pe[0x20B] = 0x00   // 14.44
         pe[0x20C] = 0x00; pe[0x20D] = 0x00; pe[0x20E] = 0x8B; pe[0x20F] = 0x89   // 35211.0
         let facts = VCRedistInstaller.peFacts(pe)
+        if let input = env["MADEIRA_DX_REDIST"] {
+            let source = URL(fileURLWithPath: input)
+            for audio in [false, true] {
+                let dlls = try DXNativesInstaller.extract(installer: source, bases: DXNativesPin.defaults, audio: audio)
+                let names = audio ? XAudio2Pin.names : DXNativesPin.defaults.map { $0 + ".dll" }
+                for arch in ["x86", "x64"] {
+                    expect(Set(dlls[arch]!.keys) == Set(names), "\(arch) LZX payload: \(names)")
+                }
+            }
+        }
         expect(facts == VCRedistInstaller.PEFacts(machine: 0x8664, signed: true, version: "14.44.35211.0"), "PE facts: machine, signature directory, version")
         expect(VCRedistInstaller.peFacts(Data("not a program".utf8)) == nil, "not a PE")
         expect((try? VCRedistInstaller.check(pe, name: "x.dll", package: packages[0])) != nil
@@ -158,6 +192,43 @@ func expect(_ c: Bool, _ what: String) { print((c ? "ok   " : "FAIL ") + what); 
         // Staging install into a temporary folder, then the version read back.
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("vcredist-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        expect(XAudio2Installer.arch(ofCabinet: "Jun2010_XAudio_x64.cab") == "x64"
+               && XAudio2Installer.arch(ofCabinet: "Aug2009_XAudio_x64.cab") == nil, "XAudio2 cabinet version")
+        let bases = DXNativesPin.bases(extra: "d3dx9_36.DLL, d3dx9_36; kernel32 d3dx10_bad")
+        expect(bases == DXNativesPin.defaults + ["d3dx9_36"], "extra DirectX names are restricted to the expected families")
+        expect(DXNativesInstaller.wanted(cabinet: "Jun2010_d3dx9_43_x86.cab", bases: bases)?.arch == "x86", "DirectX cabinet architecture")
+        expect((try? XAudio2Installer.check(pe, name: "xaudio2_7.dll", arch: "x86")) == nil, "audio PE rejects wrong machine")
+        for package in PhysXPin.all {
+            expect(PhysXPin.identify(bytes: package.bytes, sha256: package.sha256)?.id == package.id,
+                   "local installer identification uses both pinned fields")
+            expect(PhysXPin.identify(bytes: package.bytes + 1, sha256: package.sha256) == nil &&
+                   PhysXPin.identify(bytes: package.bytes, sha256: String(repeating: "0", count: 64)) == nil,
+                   "wrong size or digest does not select an installer")
+        }
+        #if canImport(Darwin)
+        let invalid = tmp.appendingPathComponent("PhysX.exe")
+        let temporary = tmp.appendingPathComponent("staged")
+        try Data("not an installer".utf8).write(to: invalid)
+        expect((try? PhysXInstaller.stageImport(from: invalid, to: temporary)) == nil
+               && !FileManager.default.fileExists(atPath: temporary.path), "Files import rejects wrong size before copying")
+        let handle = try FileHandle(forWritingTo: invalid)
+        try handle.truncate(atOffset: UInt64(PhysXPin.legacy.bytes))
+        try handle.close()
+        expect((try? PhysXInstaller.stageImport(from: invalid, to: temporary)) == nil,
+               "Files import rejects the right length with the wrong SHA-256")
+        #endif
+        let wanted = PhysXInstaller.wanted(gameConfig: "env.MADEIRA_PHYSX = 1\nenv.MADEIRA_PHYSX_LEGACY = 1\nenv.MADEIRA_PHYSX = 0")
+        expect(wanted.count == 1 && wanted[0].isPackage, "PhysX Legacy choice survives a separate system opt-out")
+        expect(RuntimesAuto.wanted(missing: Set(RuntimesAuto.Part.allCases), removed: [.wineMono],
+                                   tried: [.visualCpp: 5], now: 86405, xaudio2: false, visualCpp: true) == [.visualCpp],
+               "auto download respects removal, optional audio and per-part retry date")
+        expect(RuntimesAuto.wanted(missing: [.wineMono], removed: [], tried: [.wineMono: 10],
+                                   now: 86405, xaudio2: true, visualCpp: true).isEmpty, "no retry within a day")
+        let dirs = RuntimeLaunch.folders(root: tmp, program: "MyGame\\Binaries\\Win64\\Game.exe")
+        expect(!RuntimeLaunch.isUnreal(dirs), "a shipping path alone does not request VC markers")
+        try FileManager.default.createDirectory(at: tmp.appendingPathComponent("MyGame/Engine/Extras"), withIntermediateDirectories: true)
+        expect(RuntimeLaunch.isUnreal(dirs), "Unreal Engine detected between Steam install root and selected program")
+        expect(RuntimeLaunch.folders(root: tmp, program: "../Other/game.exe").count == 1, "no proxy search above game root")
         let folder = tmp.appendingPathComponent("vcruntime", isDirectory: true)
         var files: [String: Data] = [:]
         for name in VCRedistPin.expectedNames("x64") { files[name] = pe }
@@ -180,6 +251,9 @@ func expect(_ c: Bool, _ what: String) { print((c ? "ok   " : "FAIL ") + what); 
             }, "\(package.arch): machine, signature directory and the pinned version on every DLL")
             let out = tmp.appendingPathComponent("real-" + package.arch, isDirectory: true)
             try VCRedistInstaller.install(found, into: out)
+            if package.arch == "x64", let stage = env["MADEIRA_VC_BUNDLE_FIXTURE"] {
+                try FileManager.default.copyItem(at: out, to: URL(fileURLWithPath: stage))
+            }
             expect(VCRedistInstaller.installedVersion(in: out, package: package) == VCRedistPin.version, "\(package.arch): the installed folder reads back the pinned version")
         }
         try? FileManager.default.removeItem(at: tmp)
@@ -199,17 +273,38 @@ func expect(_ c: Bool, _ what: String) { print((c ? "ok   " : "FAIL ") + what); 
             require(False, "CabinetReader.c compiles with -Wall -Wextra -Werror")
         else:
             build = subprocess.run([SWIFTC, "-parse-as-library", "-swift-version", "5", "-import-objc-header", str(APP / "CabinetReader.h"),
-                                    "-o", str(tmp / "check"), str(tmp / "redist.swift"), str(tmp / "checks.swift"), str(tmp / "cab.o"), "-lz"],
+                                    "-o", str(tmp / "check"), str(APP / "Localization.swift"), str(tmp / "redist.swift"), str(tmp / "checks.swift"), str(tmp / "cab.o"), "-lz"],
                                    capture_output=True, text=True)
             if build.returncode != 0:
                 print(build.stderr[-4000:])
                 require(False, "the pin, PE, cabinet and install code compiles with the cabinet reader")
             else:
                 env = {**os.environ, **{f"MADEIRA_VCREDIST_{a.upper()}": str(p) for a, p in installers.items()}}
+                extracted = tmp / "extracted"
+                env["MADEIRA_VC_BUNDLE_FIXTURE"] = str(extracted)
                 run = subprocess.run([str(tmp / "check")], capture_output=True, text=True, env=env)
                 print(run.stdout.rstrip())
                 if run.stderr.strip(): print(run.stderr[-2000:])
                 require(run.returncode == 0, "compiled checks pass")
+                if run.returncode == 0 and "x64" in installers:
+                    dest = tmp / "app/Madeira/x86_64-vcruntime"
+                    select = [sys.executable, ROOT / "tools/build/vcruntime.py", dest, "--select-from", extracted]
+                    for name, cab in [("mfc140.dll", "mfc140.dll_amd64"), ("mfc140u.dll", "F_CENTRAL_mfc140u_x64")]:
+                        (extracted / name).rename(extracted / cab)
+                    subprocess.run(select, check=True)
+                    require(len(list(dest.glob("*.dll"))) == 14, "all CRT and MFC files selected from pinned Microsoft x64 payload")
+                    subprocess.run(["bash", ROOT / "tools/build/prepare-vcruntime.sh"], check=True, env=dict(env, ROOT=str(tmp)))
+                    dll = extracted / "mfc140.dll_amd64"
+                    good = dll.read_bytes()
+                    arm = bytearray(good)
+                    offset = int.from_bytes(arm[60:64], "little") + 4
+                    arm[offset:offset+2] = bytes.fromhex("64aa")
+                    for reason, data in [("missing", None), ("wrong machine", arm), ("truncated", good[:1024])]:
+                        if data is None: dll.unlink()
+                        else: dll.write_bytes(data)
+                        bad = subprocess.run(select, capture_output=True, text=True)
+                        require(bad.returncode != 0 and "mfc140.dll" in bad.stderr and (dest / "mfc140.dll").read_bytes() == good,
+                                f"{reason} MFC rejected without overwriting the previous DLL")
 
 if failures:
     print(f"FAIL: check-vcredist ({failures} failure(s))")

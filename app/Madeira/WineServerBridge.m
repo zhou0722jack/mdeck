@@ -8,6 +8,7 @@
 #import <stdarg.h>
 
 #include "WineServerBridge.h"
+#include "../../build/madeira_debug.h"
 #include <sys/time.h>
 
 static FILE *g_ws_bridge_log = NULL;
@@ -87,8 +88,9 @@ static void *wineserver_thread_func(void *arg) {
         {
             int logfd = open(logPath.UTF8String, O_WRONLY | O_CREAT | O_APPEND, 0644);
             if (logfd >= 0) {
-                dup2(logfd, STDERR_FILENO);
-                close(logfd);
+                // dup2 replaces the descriptor but leaves a prior stdio error set.
+                if (dup2(logfd, STDERR_FILENO) >= 0) clearerr(stderr);
+                if (logfd != STDERR_FILENO) close(logfd);
             }
         }
 
@@ -135,6 +137,8 @@ int wineserver_start(const char *prefix_path) {
         return 0;
     }
 
+    madeira_configure_wine_debug();
+
     // Store prefix path
     if (g_prefix_path) free(g_prefix_path);
     g_prefix_path = strdup(prefix_path);
@@ -155,6 +159,7 @@ int wineserver_start(const char *prefix_path) {
         extern int wineserver_ready;
         __atomic_store_n(&wineserver_ready, 0, __ATOMIC_RELEASE);
     }
+    g_wineserver_should_stop = 0;
     g_wineserver_running = 1;
 
     /* 2026-07-04 perf: the wineserver thread used to be created at LOWERED
@@ -193,8 +198,10 @@ int wineserver_is_ready(void) {
 }
 
 void wineserver_stop(void) {
+    extern void ios_wineserver_wake(void) __attribute__((weak));
     wine_log_msg("Wineserver stop requested");
     g_wineserver_should_stop = 1;
+    if (ios_wineserver_wake) ios_wineserver_wake();
     // Join the wineserver thread to ensure it actually stops before we return.
     // This prevents iOS from killing us for excessive CPU from a spinning wineserver.
     pthread_t t = g_wineserver_thread;

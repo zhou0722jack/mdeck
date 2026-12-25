@@ -78,11 +78,21 @@ enum ExternalStoragePath {
 enum ExternalStorageIdentity {
     static let marker = ".madeira-library-id"
 
-    static func verify(_ id: String, root: URL) throws {
+    static func verify(_ id: String, root: URL, useStat: Bool = true) throws {
         let url = try ExternalStoragePath.native(marker, root: root)
-        let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
-        guard values.isRegularFile == true, values.isSymbolicLink != true,
-              (values.fileSize ?? 1024) <= 128,
+        // (external-validate-stat) lstat(), not URL resource values: those take CoreServices' process-wide MountInfo lock,
+        // which a stuck drive holds for good. Off: env.MADEIRA_EXTERNAL_STAT_VALIDATE = 0 (callers pass
+        // ExternalDrives.statValidate as useStat; the parameter keeps this file free of the app's config type).
+        let regular: Bool, symlink: Bool, size: Int
+        if useStat {
+            var info = stat()
+            guard lstat(url.path, &info) == 0 else { throw ExternalStorageError.identityMismatch }
+            regular = (info.st_mode & S_IFMT) == S_IFREG; symlink = false; size = Int(info.st_size)
+        } else {
+            let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+            regular = values.isRegularFile == true; symlink = values.isSymbolicLink == true; size = values.fileSize ?? 1024
+        }
+        guard regular, !symlink, size <= 128,
               try String(contentsOf: url, encoding: .utf8) == id else {
             throw ExternalStorageError.identityMismatch
         }
@@ -109,7 +119,33 @@ enum ExternalStorageIdentity {
 
 /// Preserve parsed Steam metadata and add only paths not already registered.
 enum ExternalSteamLibraries {
-    static func add(paths: [String], to data: Data?) throws -> Data {
+    /// The external-drive entries (`C:\External\...`) that sit above one of `paths`, such as
+    /// `C:\External\steam` when the library is `C:\External\steam\SteamLibrary`. A drive
+    /// added from its top folder once and later found to hold its library one level down
+    /// leaves such an entry behind. Seen on a tester's device (Nov 7 2026): with it listed,
+    /// both of the client's libraryfolders.vdf files lacked the real library, the client
+    /// did not know the games were there and Dock stopped with code 41
+    /// (launch-install-directory-mismatch); swapping the entry for the real library fixed
+    /// every game. Only Madeira's own External folder is touched; a listed path that is
+    /// itself a library being added stays.
+    /// env.MADEIRA_EXTERNAL_PRUNE_PARENT_LIBRARIES = 0 keeps every entry.
+    static func staleParents(of paths: [String], in listed: [String]) -> Set<String> {
+        let added = Set(paths.map(key))
+        var stale: Set<String> = []
+        for entry in listed.map(key) where entry.hasPrefix("c:\\external\\") && !added.contains(entry) {
+            if added.contains(where: { $0.hasPrefix(entry + "\\") }) { stale.insert(entry) }
+        }
+        return stale
+    }
+
+    /// A library path compared without case, slash style or trailing separators.
+    static func key(_ path: String) -> String {
+        var text = path.replacingOccurrences(of: "/", with: "\\").lowercased()
+        while text.hasSuffix("\\") { text.removeLast() }
+        return text
+    }
+
+    static func add(paths: [String], to data: Data?, pruneParents: Bool = true) throws -> Data {
         var root: [String: SteamValue] = [:]
         if let data {
             var parser = try SteamKeyValues(data)
@@ -118,10 +154,17 @@ enum ExternalSteamLibraries {
         }
         var folders = root["libraryfolders"]?.fields ?? [:]
         guard folders.count < 4096 else { throw ExternalStorageError.invalidRecord }
+        let windowsPaths = try paths.map { "C:\\" + (try ExternalStoragePath.components($0)).joined(separator: "\\") }
+        if pruneParents {
+            let entryPath: (SteamValue) -> String? = { $0["path"]?.string ?? $0.string }
+            let stale = staleParents(of: windowsPaths, in: folders.values.compactMap(entryPath))
+            if !stale.isEmpty {
+                folders = folders.filter { _, value in entryPath(value).map { !stale.contains(key($0)) } ?? true }
+            }
+        }
         var listed = Set(folders.values.compactMap { ($0["path"]?.string ?? $0.string)?.lowercased() })
         var next = 0
-        for relative in paths {
-            let path = "C:\\" + (try ExternalStoragePath.components(relative)).joined(separator: "\\")
+        for path in windowsPaths {
             guard listed.insert(path.lowercased()).inserted else { continue }
             while folders[String(next)] != nil { next += 1 }
             folders[String(next)] = .object(["path": .text(path), "apps": .object([:])])
@@ -145,5 +188,66 @@ enum ExternalSteamLibraries {
 enum ExternalInstallTarget {
     static func select(existing: String?, installed: String?, requested: String?, fallback: String) -> String {
         existing ?? installed ?? requested ?? fallback
+    }
+}
+
+/// Walk using each directory's own spelling. In particular, do not subtract
+/// "/var" from a path returned as "/private/var" by a URL enumerator.
+enum ExternalMoveListing {
+    static func files(at root: URL, walk: Bool = true) throws -> [(URL, Int64)] {
+        let fm = FileManager.default
+        var result: [(URL, Int64)] = []
+        func isDirectory(_ item: URL) throws -> Bool {
+            let info = try fm.attributesOfItem(atPath: item.path)
+            switch info[.type] as? FileAttributeType {
+            case .typeDirectory: return true
+            case .typeRegular:
+                guard let bytes = info[.size] as? NSNumber else { throw ExternalStorageError.unavailable }
+                result.append((item, bytes.int64Value))
+                return false
+            default: throw ExternalStorageError.unsafePath
+            }
+        }
+        guard try isDirectory(root) else { return result }
+        if walk {
+            var directories = [root]
+            while let directory = directories.popLast() {
+                for name in try fm.contentsOfDirectory(atPath: directory.path).sorted() {
+                    let child = directory.appendingPathComponent(name)
+                    if try isDirectory(child) { directories.append(child) }
+                }
+            }
+        } else {
+            var failure: Error?
+            guard let walker = fm.enumerator(at: root, includingPropertiesForKeys: nil, errorHandler: { _, error in
+                failure = error
+                return false
+            }) else { throw ExternalStorageError.unavailable }
+            let base = root.resolvingSymlinksInPath().standardizedFileURL.path
+            while let item = walker.nextObject() as? URL {
+                let path = item.standardizedFileURL.path
+                let prefix = path.hasPrefix(root.path + "/") ? root.path : base
+                guard path.hasPrefix(prefix + "/") else { throw ExternalStorageError.unsafePath }
+                let relative = String(path.dropFirst(prefix.count + 1))
+                _ = try isDirectory(root.appendingPathComponent(relative))
+            }
+            if let failure { throw failure }
+        }
+        return result
+    }
+
+    static func relative(_ file: URL, to root: URL) throws -> String {
+        if file.path == root.path { return "" }
+        guard file.path.hasPrefix(root.path + "/") else { throw ExternalStorageError.unsafePath }
+        return String(file.path.dropFirst(root.path.count + 1))
+    }
+
+    static func index(_ list: [(URL, Int64)], root: URL) throws -> [String: Int64] {
+        var index: [String: Int64] = [:]
+        for (file, size) in list {
+            let key = try relative(file, to: root)
+            guard index.updateValue(size, forKey: key) == nil else { throw ExternalStorageError.mappingConflict }
+        }
+        return index
     }
 }

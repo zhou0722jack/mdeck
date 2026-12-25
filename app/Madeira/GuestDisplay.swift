@@ -17,7 +17,7 @@ import UIKit
 
 /// How the guest surface is mapped into the view's bounds.
 enum DisplayMode: String, CaseIterable {
-    case fit, fill, stretch, aspect
+    case fit, fill, stretch, aspect, integer
 
     /// Older settings stored "fitHeight" (Fill height); it behaved as Fit in
     /// landscape and is gone from the picker, so it decodes to Fit.
@@ -27,6 +27,7 @@ enum DisplayMode: String, CaseIterable {
         case "fill": self = .fill
         case "stretch": self = .stretch
         case "aspect": self = .aspect
+        case "integer": self = .integer
         default: return nil
         }
     }
@@ -37,6 +38,7 @@ enum DisplayMode: String, CaseIterable {
         case .fill:      return L("Fill")
         case .stretch:   return L("Stretch")
         case .aspect:    return L("Aspect")
+        case .integer:   return L("Integer")
         }
     }
     var symbol: String {
@@ -45,6 +47,7 @@ enum DisplayMode: String, CaseIterable {
         case .fill:      return "arrow.up.left.and.arrow.down.right"
         case .stretch:   return "rectangle.expand.vertical"
         case .aspect:    return "rectangle.ratio.16.to.9"
+        case .integer:   return "square.grid.2x2"
         }
     }
 }
@@ -65,10 +68,29 @@ enum GameSurfaceLayout {
     ///   game whose back buffer is 4:3 on a 16:9 monitor is stretched by the
     ///   layer in every other mode; here it is scaled uniformly. Falls back to
     ///   the guest shape until a drawable size is known (`aspect == .zero`).
-    static func rect(guest: CGSize, aspect: CGSize = .zero, bounds: CGRect, mode: DisplayMode) -> CGRect {
+    /// - Integer: largest integer multiple of `guest` pixels inside the
+    ///   physical screen bounds (`bounds.size * screenScale`), centred on the
+    ///   physical pixel grid; falls back to Fit if `guest` exceeds bounds.
+    static func rect(guest: CGSize, aspect: CGSize = .zero, bounds: CGRect, mode: DisplayMode, screenScale: CGFloat = 1) -> CGRect {
         guard guest.width > 0, guest.height > 0,
               bounds.width > 0, bounds.height > 0 else { return bounds }
         if mode == .stretch { return bounds }
+        if mode == .integer {
+            let pxScale = max(screenScale, 1)
+            let physW = bounds.width * pxScale
+            let physH = bounds.height * pxScale
+            let k = floor(min(physW / guest.width, physH / guest.height))
+            if k >= 1 {
+                let pw = guest.width * k
+                let ph = guest.height * k
+                let px = floor((physW - pw) / 2)
+                let py = floor((physH - ph) / 2)
+                return CGRect(x: bounds.minX + px / pxScale,
+                              y: bounds.minY + py / pxScale,
+                              width: pw / pxScale,
+                              height: ph / pxScale)
+            }
+        }
         let useDrawable = mode == .aspect && aspect.width > 0 && aspect.height > 0
         let shape = useDrawable ? aspect : guest
         let sx = bounds.width / shape.width, sy = bounds.height / shape.height
@@ -82,8 +104,8 @@ enum GameSurfaceLayout {
     /// A point in `bounds`'s coordinate space (a touch) in guest pixels for
     /// `mode`, clamped to the guest surface; a touch in Fill's cropped margin
     /// clamps to the nearest edge.
-    static func map(point: CGPoint, guest: CGSize, aspect: CGSize = .zero, bounds: CGRect, mode: DisplayMode) -> CGPoint {
-        let r = rect(guest: guest, aspect: aspect, bounds: bounds, mode: mode)
+    static func map(point: CGPoint, guest: CGSize, aspect: CGSize = .zero, bounds: CGRect, mode: DisplayMode, screenScale: CGFloat = 1) -> CGPoint {
+        let r = rect(guest: guest, aspect: aspect, bounds: bounds, mode: mode, screenScale: screenScale)
         guard r.width > 0, r.height > 0 else { return .zero }
         let x = (point.x - r.minX) * guest.width / r.width
         let y = (point.y - r.minY) * guest.height / r.height

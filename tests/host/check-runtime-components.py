@@ -4,11 +4,13 @@ import importlib.util
 from itertools import product
 import json
 import os
+import plistlib
 from unittest.mock import patch
 from pathlib import Path
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -44,22 +46,51 @@ def pe(machine, imports=(), delayed=()):
     return bytes(data)
 
 
-def macho(platform=2):
-    return struct.pack('<8I6I', 0xfeedfacf, 0x100000c, 0, 6, 1, 24, 0, 0,
-                       0x32, 24, platform, 0, 0, 0)
+def macho(platform=2, filetype=6, dependency=None):
+    commands = struct.pack('<6I', 0x32, 24, platform, 0, 0, 0)
+    if dependency:
+        name = dependency.encode() + b'\0'
+        length = (24 + len(name) + 7) // 8 * 8
+        command = struct.pack('<6I', 0xc, length, 24, 0, 0, 0) + name
+        commands += command.ljust(length, b'\0')
+    return struct.pack('<8I', 0xfeedfacf, 0x100000c, 0, filetype, 2 if dependency else 1,
+                       len(commands), 0, 0) + commands
+
+
+def dxmt_d3d9():
+    data = bytearray(pe(0xaa64, ['winemetal.dll'])) + bytearray(1024)
+    struct.pack_into('<IIII', data, 88 + 240 + 8, 1536, 0x1000, 1536, 512)
+    struct.pack_into('<II', data, 88 + 112, 0x1200, 768)
+    exports = runtime.D3D9_EXPORTS
+    struct.pack_into('<6I', data, 1024 + 16, 1, 32, len(exports), 0x1240, 0x12c0, 0x1300)
+    pos = 1320
+    for j, (name, ordinal) in enumerate(exports.items()):
+        struct.pack_into('<I', data, 1088 + 4 * (ordinal - 1), 0x1100)
+        struct.pack_into('<I', data, 1216 + 4 * j, pos - 512 + 0x1000)
+        struct.pack_into('<H', data, 1280 + 2 * j, ordinal - 1)
+        data[pos:pos + len(name)] = name.encode()
+        pos += len(name) + 1
+    return bytes(data) + b'MADEIRA_D3D9_DESKTOP_MODE\0'
 
 
 def fixture(path):
+    if path == 'aarch64-windows/d3d9.dll':
+        return dxmt_d3d9()
     if path.endswith('.dylib'):
         return macho()
-    if path.endswith(('.dll', '.exe', '.drv')):
-        machine = 0xaa64 if path.startswith('aarch64-windows/') else 0x8664
+    if path.endswith(('.dll', '.exe', '.com', '.drv')):
+        machine = 0xaa64 if path.startswith(('aarch64-windows/', 'vulkan/aarch64-windows/')) else 0x8664
+        if path.startswith('openal/i386-windows/'):
+            machine = 0x14c
         return pe(machine)
     return b'notice or version\n'
 
 
 class RuntimeTests(unittest.TestCase):
     def setUp(self):
+        env = patch.dict(os.environ, MADEIRA_OBELISK_PAYLOAD='', MADEIRA_GRAPHICS_216_IPA='')
+        env.start()
+        self.addCleanup(env.stop)
         self.tmp = tempfile.TemporaryDirectory(prefix='madeira-runtime-')
         self.root = Path(self.tmp.name)
         self.previous = runtime.ROOT
@@ -68,7 +99,7 @@ class RuntimeTests(unittest.TestCase):
         self.git('config', 'user.name', 'Runtime fixture')
         self.git('config', 'user.email', 'runtime@example.invalid')
         for name, entry in runtime.CONTRACT.items():
-            for path in entry['required'] + entry.get('prebuilt', []):
+            for path in entry['required'] + entry.get('prebuilt', []) + sorted(runtime.extra_paths(entry)):
                 self.write('app/Madeira/' + path, fixture(path))
         self.write('tools/build/runtime-components.py', b'coordinator')
         self.write('tools/check-wine-media-dlls.py', (ROOT / 'tools/check-wine-media-dlls.py').read_bytes())
@@ -106,15 +137,41 @@ class RuntimeTests(unittest.TestCase):
     def ipa(self):
         bundle = self.root / 'app/Madeira'
         runtime.bundle_manifest(bundle, self.sdk)
-        for path in ['Madeira', 'Madeira.debug.dylib', 'prefix-template.tar.gz',
-                     'x86_64-vcruntime/vcruntime140.dll', 'i386-windows/ntdll.dll']:
+        self.write('app/Madeira/Madeira', macho(filetype=2))
+        for path in ['prefix-template.tar.gz', 'i386-windows/ntdll.dll']:
             self.write('app/Madeira/' + path, b'app fixture')
+        dll = bytearray(pe(0x8664))
+        struct.pack_into('<II', dll, 88 + 112 + 32, len(dll), 16)
+        dll += struct.pack('<IHH8s', 16, 0x200, 2, b'fixture')
+        for name in runtime.load_vcruntime().FILES:
+            self.write('app/Madeira/x86_64-vcruntime/' + name, dll)
         ipa = self.root / 'test.ipa'
         with zipfile.ZipFile(ipa, 'w') as archive:
             for path in bundle.rglob('*'):
                 if path.is_file():
                     archive.write(path, 'Payload/Madeira.app/' + path.relative_to(bundle).as_posix())
         return ipa
+
+    def test_d3d9_native_dxmt_contract(self):
+        path = 'aarch64-windows/d3d9.dll'
+        data = fixture(path)
+        runtime.check_binary(path, data)
+        bad_ordinals = bytearray(data)
+        struct.pack_into('<I', bad_ordinals, 1024 + 16, 2)
+        for bad in (pe(0xaa64, ['wined3d.dll']), data.replace(b'DESKTOP_MODE', b'OLD_MODE'),
+                    bytes(bad_ordinals), data.replace(b'winemetal.dll', b'wined3d.dll')):
+            with self.assertRaisesRegex(ValueError, 'DXMT D3D9'):
+                runtime.check_binary(path, bad)
+        self.assertEqual(runtime.missing_imports({'d3d9.dll': data}), {'winemetal.dll'})
+        self.assertIn('aarch64-windows/winemetal.dll', runtime.CONTRACT['windows']['required'])
+
+    def test_urlmon_native_import(self):
+        parts = json.loads((ROOT / 'build/windows-runtime/parts.json').read_text())
+        files = {'urlmon.dll': pe(0xaa64, ['iertutil.dll'])}
+        self.assertEqual(runtime.missing_imports(files), {'iertutil.dll'})
+        self.assertIn('aarch64-windows/iertutil.dll', parts['wine_imports']['outputs'])
+        files['iertutil.dll'] = pe(0xaa64)
+        self.assertFalse(runtime.missing_imports(files))
 
     def test_missing_runtime_imports_are_rejected(self):
         files = {'caller.dll': pe(0x8664, ['needed.dll']), 'apisetschema.dll': pe(0x8664)}
@@ -172,16 +229,40 @@ class RuntimeTests(unittest.TestCase):
         targets.ROOT = self.root
         self.write('tools/build/runtime-components.json',
                    (ROOT / 'tools/build/runtime-components.json').read_bytes())
-        for name in ['ntdll', 'kernelbase', 'explorerframe', 'wow64', 'wow64win']:
+        required = {Path(p).stem for p in runtime.CONTRACT['windows']['required']
+                    if p.startswith('arm64ec-windows/') and p.endswith('.dll')}
+        for name in sorted(required | {'ntdll', 'kernelbase', 'explorerframe', 'wow64', 'wow64win', 'dbgcore'}):
             self.write(f'wine/dlls/{name}/Makefile.in', f'MODULE = {name}.dll\n'.encode())
+        self.write('wine/dlls/d3d9/Makefile.in', b'MODULE = d3d9.dll\n')
+        for arch in ['arm64ec', 'aarch64']:
+            selected = targets.targets(arch, {'d3d9.dll', 'kernelbase.dll', 'winemetal.dll'})
+            self.assertEqual([name for _, name, _ in selected], ['kernelbase.dll'])
+        self.assertEqual(targets.targets('arm64ec', {'d3d9-wined3d.dll'})[0][2], 'd3d9')
         (self.root / 'app/Madeira/arm64ec-windows/explorerframe.dll').unlink()
         self.assertIn(('dlls/explorerframe/arm64ec-windows/explorerframe.dll',
                        'explorerframe.dll', 'explorerframe'), targets.targets('arm64ec'))
+        self.write('wine/dlls/crtdll/Makefile.in', b'MODULE = crtdll.dll\nENABLE_ARCHS = i386\n')
+        selected = targets.targets('arm64ec', {'crtdll.dll', 'kernelbase.dll'})
+        self.assertEqual([name for _, name, _ in selected], ['kernelbase.dll'])
+        (self.root / 'app/Madeira/arm64ec-windows/crtdll.dll').unlink()
+        with self.assertRaisesRegex(ValueError, 'Missing versioned'):
+            targets.targets('arm64ec', {'crtdll.dll', 'kernelbase.dll'})
         selected = targets.targets('arm64ec', {'kernelbase.dll'})
         self.assertEqual([name for _, name, _ in selected], ['kernelbase.dll'])
         (self.root / 'wine/dlls/explorerframe/Makefile.in').unlink()
         with self.assertRaises(ValueError):
             targets.targets('arm64ec')
+
+    def test_prebuilt_legacy_dll_cannot_be_replaced_by_cache(self):
+        manifest = self.snapshots()['windows']
+        path = 'arm64ec-windows/crtdll.dll'
+        self.assertIn(path, runtime.CONTRACT['windows']['prebuilt'])
+        cache = runtime.cache_dir('windows') / 'files'
+        changed = pe(0x8664) + b'different'
+        (cache / path).write_bytes(changed)
+        manifest['files'][path] = runtime.digest(changed)
+        with self.assertRaisesRegex(ValueError, 'prebuilt differs from source'):
+            runtime.validate_manifest('windows', manifest, lambda p: (cache / p).read_bytes(), self.sdk)
 
     def test_cache_round_trip_and_dock_ownership(self):
         snapshots = self.snapshots()
@@ -228,6 +309,40 @@ class RuntimeTests(unittest.TestCase):
                 runtime.check_binary('gl/libOSMesa.dylib', macho(platform))
         with self.assertRaises(ValueError):
             runtime.check_binary('gl/libOSMesa.dylib', macho()[:40])
+
+    def test_optional_farm_stays_separate_and_complete(self):
+        paths = runtime.extra_paths(runtime.CONTRACT['windows'])
+        self.assertEqual(len(paths), 279)
+        self.assertEqual(sum(p.endswith('.exe') for p in paths), 76)
+        self.assertIn(runtime.EXTRA_PREFIX + 'msiexec.exe', paths)
+        self.assertEqual(sum(p.startswith('nls/extra/') for p in runtime.CONTRACT['windows']['required']), 25)
+        manifest = self.snapshots()['windows']
+        bundle = self.root / 'app/Madeira'
+        def verify():
+            runtime.validate_manifest('windows', manifest, lambda p: runtime.read_regular(bundle, p), self.sdk)
+        path = runtime.EXTRA_PREFIX + 'msiexec.exe'
+        original = manifest['files'].pop(path)
+        with self.assertRaisesRegex(ValueError, 'required runtime'):
+            verify()
+        manifest['files'][path] = original
+        p = 'arm64ec-windows/example.dll'
+        payload = pe(0x8664, ['activeds.dll'])
+        self.write('app/Madeira/' + p, payload)
+        manifest['files'][p] = runtime.digest(payload)
+        with self.assertRaisesRegex(ValueError, 'missing imported DLLs'):
+            verify()
+        del manifest['files'][p]
+        payload = pe(0x8664, ['absent.dll'])
+        self.write('app/Madeira/' + path, payload)
+        manifest['files'][path] = runtime.digest(payload)
+        with self.assertRaisesRegex(ValueError, 'arm64ec with extras'):
+            verify()
+        for p, machine in [('vulkan/aarch64-windows/winevulkan.dll', 0x8664),
+                           ('openal/i386-windows/OpenAL32.dll', 0x8664),
+                           ('arm64ec-windows/chcp.com', 0x14c),
+                           ('arm64ec-windows/SDL3.dll', 0xaa64)]:
+            with self.assertRaisesRegex(ValueError, 'architecture'):
+                runtime.check_binary(p, pe(machine))
 
     def test_partial_fex_configure_is_retried(self):
         for arch, target, dll in [('arm64ec', 'arm64ecfex', 'libarm64ecfex.dll'),
@@ -300,12 +415,7 @@ exit 86
                                   ('@rpath/libmissing.dylib', False),
                                   ('/usr/lib/libSystem.B.dylib', True),
                                   ('@rpath/libMoltenVK.dylib', True)]:
-            name = dependency.encode() + b'\0'
-            length = (24 + len(name) + 7) // 8 * 8
-            command = struct.pack('<6I', 0xc, length, 24, 0, 0, 0) + name
-            data = bytearray(macho())
-            struct.pack_into('<II', data, 16, 2, 24 + length)
-            data += command.ljust(length, b'\0')
+            data = macho(dependency=dependency)
             if valid:
                 runtime.check_binary('gl/libOSMesa.dylib', bytes(data))
             else:
@@ -336,12 +446,118 @@ exit 86
         with self.assertRaises(ValueError):
             runtime.stage('dock', self.sdk)
 
+    def test_executable_and_debug_library_must_agree(self):
+        mono = macho(filetype=2)
+        split = macho(filetype=2, dependency='@rpath/Madeira.debug.dylib')
+        prefix = 'Payload/Madeira.app/'
+        for name, main, lib, valid in [
+            ('monolithic', mono, None, True), ('split', split, macho(), True),
+            ('missing', split, None, False), ('stale', mono, macho(), False),
+            ('empty', split, b'', False), ('wrong type', macho(), None, False),
+            ('simulator', macho(platform=7, filetype=2), None, False),
+            ('invalid', b'bad', None, False),
+        ]:
+            with self.subTest(name=name), zipfile.ZipFile(self.root / 'app.ipa', 'w') as archive:
+                archive.writestr(prefix + 'Madeira', main)
+                if lib is not None:
+                    archive.writestr(prefix + 'Madeira.debug.dylib', lib)
+                if valid:
+                    runtime.validate_app_executable(archive, prefix)
+                else:
+                    with self.assertRaises(ValueError):
+                        runtime.validate_app_executable(archive, prefix)
+
+    @unittest.skipUnless(shutil.which('xcrun'), 'requires Apple command-line tools')
+    def test_signed_device_executable(self):
+        # Exercise the production signature and Mach-O checks on an iOS binary
+        # before the complete app and runtime libraries are built.
+        app = self.root / 'Madeira.app'
+        app.mkdir()
+        binary = app / 'Madeira'
+        (app / 'Info.plist').write_bytes(plistlib.dumps({
+            'CFBundleExecutable': 'Madeira',
+            'CFBundlePackageType': 'APPL', 'CFBundleIdentifier': 'com.mdeck.preflight',
+            'CFBundleVersion': '1', 'MinimumOSVersion': '18.0',
+        }))
+        sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
+        subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang', '-target', 'arm64-apple-ios18.0',
+                        '-isysroot', sdk, '-x', 'c', '-', '-o', str(binary)],
+                       input=b'int main(void) { return 0; }\n', check=True)
+        subprocess.run(['codesign', '--force', '--sign', '-', '--entitlements',
+                        str(ROOT / 'app/Madeira/Madeira.entitlements'), str(app)], check=True)
+        subprocess.run(['codesign', '--verify', '--strict', str(app)], check=True)
+        entitlements = subprocess.check_output(['codesign', '-d', '--entitlements', ':-', str(app)])
+        self.assertTrue(plistlib.loads(entitlements)['com.apple.security.cs.allow-jit'])
+        with zipfile.ZipFile(self.root / 'probe.zip', 'w') as archive:
+            archive.write(binary, 'Madeira')
+            runtime.validate_app_executable(archive, '')
+
+    def test_optional_payload_isolation(self):
+        # Identical source tree, SDK and component manifests. Only the
+        # application resources and the requested engine differ.
+        self.snapshots()
+        ipa = self.ipa()
+        with zipfile.ZipFile(ipa) as z:
+            app = {p: z.read(p) for p in z.namelist()}
+        resources = [
+            'Frameworks/ObeliskCore.framework/ObeliskCore',
+            'Frameworks/ObeliskCore.framework/Info.plist',
+            'Frameworks/DXMTNative.framework/DXMTNative',
+            'Frameworks/DXMTNative.framework/Info.plist',
+            'obelisk-guestfiles/runtime-id.txt',
+            'obelisk-guestfiles/dash',
+            'obelisk-guestfiles/wine/bin/wine',
+            'obelisk-guestfiles/wine/bin/wineserver',
+            'obelisk-guestfiles/wine/lib/wine/x86_64-unix/ntdll.so',
+        ]
+
+        def verify(files, private, allowed, empty=None):
+            output = self.root / 'step-output'
+            output.write_text('')
+            env = {'MADEIRA_OBELISK_PAYLOAD': '/synthetic-input' if private else '',
+                   'GITHUB_OUTPUT': str(output), 'MADEIRA_RUNTIME_SDK': self.sdk}
+            with zipfile.ZipFile(ipa, 'w') as z:
+                for name, data in app.items():
+                    z.writestr(name, data)
+                for name in files:
+                    z.writestr('Payload/Madeira.app/' + name, b'' if name == empty or name.endswith('/') else b'fixture')
+            with patch.dict(os.environ, env), patch.object(sys, 'argv', ['runtime-components.py', 'ipa', str(ipa)]):
+                if allowed:
+                    runtime.main()
+                    self.assertEqual(output.read_text(), 'ipa_cacheable=false\n' if private else 'ipa_cacheable=true\n')
+                else:
+                    with self.assertRaisesRegex(ValueError, 'Obelisk'):
+                        runtime.main()
+                    self.assertEqual(output.read_text(), '')
+
+        verify([], False, True)
+        verify(resources, True, True)
+        with self.subTest('generic build rejects a private archive'):
+            verify(resources, False, False)
+        with self.subTest('private build rejects a generic archive'):
+            verify([], True, False)
+        for missing in resources:
+            with self.subTest(missing=missing):
+                verify([p for p in resources if p != missing], True, False)
+            with self.subTest(empty=missing):
+                verify(resources, True, False, empty=missing)
+        for leftover in resources + ['Frameworks/OBELISKCORE.framework/', 'Obelisk-GuestFiles/extra']:
+            with self.subTest(leftover=leftover):
+                verify([leftover], False, False)
+
     def test_package_completeness_source_and_corruption(self):
         self.snapshots()
         ipa = self.ipa()
         runtime.validate_ipa(ipa, self.sdk)
         with zipfile.ZipFile(ipa) as archive:
             original = {p: archive.read(p) for p in archive.namelist()}
+        for missing in ['vcruntime140.dll', 'mfc140.dll', 'mfc140u.dll']:
+            with zipfile.ZipFile(ipa, 'w') as archive:
+                for filename, data in original.items():
+                    if filename != 'Payload/Madeira.app/x86_64-vcruntime/' + missing:
+                        archive.writestr(filename, data)
+            with self.assertRaises(KeyError, msg=missing):
+                runtime.validate_ipa(ipa, self.sdk)
         for name, entry in runtime.CONTRACT.items():
             for path in entry['required']:
                 with zipfile.ZipFile(ipa, 'w') as archive:

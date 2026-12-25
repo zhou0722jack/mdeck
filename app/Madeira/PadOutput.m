@@ -298,6 +298,7 @@ static void on_main(dispatch_block_t block)
     for (int i = 0; i < 2; i++) {
         if (_playing[i]) [_player[i] stopAtTime:CHHapticTimeImmediate error:nil];
         _playing[i] = NO;
+        _want[i] = 0;   // a late engine-reset callback must not restart the previous level
         _sent[i] = -1;
     }
 }
@@ -506,6 +507,7 @@ void madeira_pad_output_set_slot(int slot, GCController *controller)
 {
     on_main(^{
         if (slot < 0 || slot >= PAD_SLOTS || g_slot[slot] == controller) return;
+        if (slot == 0 && g_slot[0]) triggers_off(g_slot[0]);
         [g_rumble[slot] teardown];
         g_rumble[slot] = nil;
         g_slot[slot] = controller;
@@ -531,5 +533,26 @@ void madeira_pad_output_set_active(int active)
         }
         for (i = 0; i < PAD_SLOTS; i++) [g_rumble[i] stop];
         if (g_hid && g_slot[0]) triggers_off(g_slot[0]);
+    });
+}
+
+/* End differs from backgrounding: the last report must never replay when
+ * returning to the library or on the next controller connection. Disable
+ * apply before zeroing both report sources, including any queued notify. */
+void madeira_pad_output_session_end(void)
+{
+    on_main(^{
+        static const struct winios_hidpad_output silent = {0};
+        g_xinput = g_hid = g_applied_valid = 0;
+        winios_pad_output_set_notify(NULL);
+        winios_gamepad_set_rumble_caps(0);
+        winios_hidpad_set_output(&silent);
+        for (int i = 0; i < PAD_SLOTS; i++) {
+            winios_gamepad_set_vibration(i, 0, 0);
+            [g_rumble[i] stop];
+        }
+        if (g_slot[0]) triggers_off(g_slot[0]);
+        g_triggers_set = 0;
+        fprintf(stderr, "[hidpad-out] session end: rumble and trigger effects stopped\n");
     });
 }

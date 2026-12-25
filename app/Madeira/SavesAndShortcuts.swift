@@ -16,7 +16,6 @@ import Foundation
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
-import Compression
 import zlib
 
 // MARK: - Shortcut links
@@ -64,8 +63,7 @@ enum NextSteamApp {
 
 // MARK: - Zip writing (stored)
 
-/// Uncompressed zip (saves are small, and many are compressed already). No
-/// zip64: the backup stops before 3.5 GB or 65,535 files.
+/// Stored files, bounded to 3.5 GB. At 65,535 files only the count needs ZIP64.
 final class SaveZipWriter {
     static let maxEntries = 0xFFFF
     private let handle: FileHandle
@@ -74,14 +72,20 @@ final class SaveZipWriter {
     private(set) var offset: UInt64 = 0
 
     init(url: URL) throws {
-        FileManager.default.createFile(atPath: url.path, contents: nil)
+        guard FileManager.default.createFile(atPath: url.path, contents: nil) else { throw CocoaError(.fileWriteUnknown) }
         handle = try FileHandle(forWritingTo: url)
     }
 
     private static func le16(_ v: Int) -> Data { var x = UInt16(truncatingIfNeeded: v).littleEndian; return Data(bytes: &x, count: 2) }
     private static func le32(_ v: UInt32) -> Data { var x = v.littleEndian; return Data(bytes: &x, count: 4) }
 
+    private static func le64(_ v: UInt64) -> Data { var x = v.littleEndian; return Data(bytes: &x, count: 8) }
+
     func add(name: String, data: Data) throws {
+        guard count < Self.maxEntries, name.utf8.count <= 0xFFFF,
+              offset + UInt64(data.count + name.utf8.count + 30) < UInt32.max else {
+            throw LibraryError.message(L("The zip is too large."))
+        }
         let n = Data(name.utf8)
         let crc = data.withUnsafeBytes { raw -> UInt32 in
             UInt32(crc32(0, raw.bindMemory(to: Bytef.self).baseAddress, uInt(raw.count)))
@@ -109,6 +113,15 @@ final class SaveZipWriter {
 
     func finish() throws {
         var end = Data()
+        if count == Self.maxEntries {
+            end += Self.le32(0x0606_4b50); end += Self.le64(44)
+            end += Self.le16(45); end += Self.le16(45)
+            end += Self.le32(0); end += Self.le32(0)
+            end += Self.le64(UInt64(count)); end += Self.le64(UInt64(count))
+            end += Self.le64(UInt64(central.count)); end += Self.le64(offset)
+            end += Self.le32(0x0706_4b50); end += Self.le32(0)
+            end += Self.le64(offset + UInt64(central.count)); end += Self.le32(1)
+        }
         end += Self.le32(0x0605_4b50); end += Self.le16(0); end += Self.le16(0)
         end += Self.le16(count); end += Self.le16(count)
         end += Self.le32(UInt32(central.count)); end += Self.le32(UInt32(offset)); end += Self.le16(0)
@@ -123,7 +136,7 @@ final class SaveZipWriter {
 /// Reads the backup back, or a zip of the same files made elsewhere (the
 /// Files app's Compress writes deflate). The file is memory-mapped, not read.
 struct SaveZipReader {
-    struct Entry { let name: String; let method: Int; let compressedSize: Int; let size: Int; let localOffset: Int }
+    struct Entry { let name: String; let method: Int; let compressedSize: Int; let size: Int; let localOffset: Int; let crc: UInt32 }
 
     private let data: Data
     let entries: [Entry]
@@ -153,12 +166,16 @@ struct SaveZipReader {
         guard eocd >= 0 else { throw fail(L("Not a zip file.")) }
         var count = try u16(eocd + 10)
         var cdOffset = try u32(eocd + 16)
-        if count == 0xFFFF || cdOffset == 0xFFFF_FFFF {
-            let loc = eocd - 20
+        // Older Madeira backups used a literal 65,535 with no ZIP64 locator.
+        let loc = eocd - 20
+        let locator = loc >= 0 ? try u32(loc) : 0
+        var cdSize = try u32(eocd + 12)
+        if (count == 0xFFFF && locator == 0x0706_4b50) || cdOffset == 0xFFFF_FFFF || cdSize == 0xFFFF_FFFF {
             guard try u32(loc) == 0x0706_4b50 else { throw fail(L("Broken zip64 record.")) }
             let z = try u64(loc + 8)
             guard try u32(z) == 0x0606_4b50 else { throw fail(L("Broken zip64 record.")) }
             count = try u64(z + 32)
+            cdSize = try u64(z + 40)
             cdOffset = try u64(z + 48)
         }
         var list: [Entry] = []
@@ -186,9 +203,10 @@ struct SaveZipReader {
                 }
                 x += 4 + len
             }
-            list.append(Entry(name: name, method: method, compressedSize: csize, size: usize, localOffset: loff))
+            list.append(Entry(name: name, method: method, compressedSize: csize, size: usize, localOffset: loff, crc: UInt32(try u32(q + 16))))
             q += 46 + nlen + elen + clen
         }
+        guard q == cdOffset + cdSize, q <= eocd else { throw fail(L("Broken zip directory.")) }
         entries = list
     }
 
@@ -204,25 +222,51 @@ struct SaveZipReader {
         let elen = Int(b[b.startIndex + o + 28]) | Int(b[b.startIndex + o + 29]) << 8
         let start = o + 30 + nlen + elen
         guard e.compressedSize >= 0, start + e.compressedSize <= b.count else { throw LibraryError.message(L("The zip is truncated.")) }
+        guard e.size <= SaveBackup.maxFile, e.compressedSize <= SaveBackup.maxFile * 2 else {
+            throw LibraryError.message(L("The zip is too large."))
+        }
+        let flags = Int(b[o + 6]) | Int(b[o + 7]) << 8
+        let localCRC = (0..<4).reduce(UInt32(0)) { $0 | UInt32(b[o + 14 + $1]) << ($1 * 8) }
+        guard flags & 1 == 0, flags & 8 != 0 || localCRC == e.crc,
+              Int(b[o + 8]) | Int(b[o + 9]) << 8 == e.method,
+              b[(o + 30)..<(o + 30 + nlen)].elementsEqual(e.name.utf8) else {
+            throw LibraryError.message(LF("Broken zip entry %@.", e.name))
+        }
         let src = b.subdata(in: (b.startIndex + start)..<(b.startIndex + start + e.compressedSize))
+        let plain: Data
         switch e.method {
         case 0:
-            return src
+            plain = src
         case 8:
-            if e.size == 0 { return Data() }
-            var out = Data(count: e.size)
-            let written: Int = out.withUnsafeMutableBytes { dst in
-                src.withUnsafeBytes { s in
-                    guard let d = dst.bindMemory(to: UInt8.self).baseAddress,
-                          let sp = s.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-                    return compression_decode_buffer(d, e.size, sp, s.count, nil, COMPRESSION_ZLIB)
+            // Require the end of the raw DEFLATE stream, including for an empty file.
+            var stream = z_stream()
+            guard inflateInit2_(&stream, -15, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK else {
+                throw LibraryError.message(LF("%@ could not be decompressed.", e.name))
+            }
+            defer { inflateEnd(&stream) }
+            var out = Data(count: e.size + 1)
+            let status = out.withUnsafeMutableBytes { dst in
+                src.withUnsafeBytes { input in
+                    stream.next_in = UnsafeMutablePointer(mutating: input.bindMemory(to: Bytef.self).baseAddress)
+                    stream.avail_in = uInt(input.count)
+                    stream.next_out = dst.bindMemory(to: Bytef.self).baseAddress
+                    stream.avail_out = uInt(dst.count)
+                    return inflate(&stream, Z_FINISH)
                 }
             }
-            guard written == e.size else { throw LibraryError.message(LF("%@ could not be decompressed.", String(describing: (e.name)))) }
-            return out
+            guard status == Z_STREAM_END, stream.total_out == e.size, stream.avail_in == 0 else {
+                throw LibraryError.message(LF("%@ could not be decompressed.", e.name))
+            }
+            out.removeLast()
+            plain = out
         default:
             throw LibraryError.message(LF("%@ uses zip method %@, which is not supported.", String(describing: (e.name)), String(describing: (e.method))))
         }
+        let crc = plain.withUnsafeBytes { UInt32(crc32(0, $0.bindMemory(to: Bytef.self).baseAddress, uInt($0.count))) }
+        guard plain.count == e.size, crc == e.crc else {
+            throw LibraryError.message(LF("Broken zip entry %@.", e.name))
+        }
+        return plain
     }
 }
 
@@ -251,30 +295,50 @@ enum SaveBackup {
         let stamp = DateFormatter(); stamp.dateFormat = "yyyy-MM-dd_HH-mm"
         let out = fm.temporaryDirectory.appendingPathComponent("Madeira-saves-\(stamp.string(from: Date())).zip")
         try? fm.removeItem(at: out)
+        var completed = false
+        defer { if !completed { try? fm.removeItem(at: out) } }
         let zip = try SaveZipWriter(url: out)
         var leftOut = 0
-        for user in (try? fm.contentsOfDirectory(atPath: users.path)) ?? [] {
+        for user in try fm.contentsOfDirectory(atPath: users.path) {
+            let profile = users.appendingPathComponent(user)
+            guard try fm.attributesOfItem(atPath: profile.path)[.type] as? FileAttributeType == .typeDirectory else { continue }
             for root in roots {
                 let base = "users/\(user)/\(root)"
                 let dir = drive.appendingPathComponent(base, isDirectory: true)
-                // Relative paths, so entry names never depend on how the
-                // container path is spelled (/var or /private/var).
-                guard let e = fm.enumerator(atPath: dir.path) else { continue }
-                while let rel = e.nextObject() as? String {
-                    let type = e.fileAttributes?[.type] as? FileAttributeType
-                    if type == .typeDirectory {
-                        if skipped.contains((rel as NSString).lastPathComponent.lowercased()) { e.skipDescendants() }
+                // A missing optional save root is normal. Other failures must be visible.
+                do {
+                    guard try fm.attributesOfItem(atPath: dir.path)[.type] as? FileAttributeType == .typeDirectory else { continue }
+                } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+                    continue
+                }
+                let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .fileSizeKey, .isSymbolicLinkKey]
+                var readError: Error?
+                guard let walker = fm.enumerator(at: dir, includingPropertiesForKeys: Array(keys), errorHandler: { _, error in
+                    readError = error
+                    return false
+                }) else { throw CocoaError(.fileReadUnknown) }
+                let depth = dir.standardizedFileURL.pathComponents.count
+                while let file = walker.nextObject() as? URL {
+                    let values = try file.resourceValues(forKeys: keys)
+                    if values.isSymbolicLink == true { continue }
+                    if values.isDirectory == true {
+                        if skipped.contains(file.lastPathComponent.lowercased()) { walker.skipDescendants() }
                         continue
                     }
-                    guard type == .typeRegular else { continue }   // links are not followed
-                    let size = (e.fileAttributes?[.size] as? NSNumber)?.intValue ?? 0
-                    if size > maxFile || zip.offset + UInt64(size) > maxTotal || zip.count >= SaveZipWriter.maxEntries { leftOut += 1; continue }
-                    guard let data = try? Data(contentsOf: dir.appendingPathComponent(rel)) else { continue }
+                    guard values.isRegularFile == true else { continue }
+                    guard let size = values.fileSize else { throw CocoaError(.fileReadUnknown) }
+                    guard size <= maxFile, zip.offset + UInt64(size) <= maxTotal,
+                          zip.count < SaveZipWriter.maxEntries else { leftOut += 1; continue }
+                    let data = try Data(contentsOf: file)
+                    guard data.count == size else { throw LibraryError.message(LF("Could not read %@.", file.lastPathComponent)) }
+                    let rel = file.standardizedFileURL.pathComponents.dropFirst(depth).joined(separator: "/")
                     try zip.add(name: base + "/" + rel, data: data)
                 }
+                if let readError { throw readError }
             }
         }
         try zip.finish()
+        completed = true
         LogStore.shared.log("[saves] backup: \(zip.count) files, \(zip.offset) bytes, \(leftOut) left out")
         return BackupResult(url: out, files: zip.count, bytes: zip.offset, leftOut: leftOut)
     }
@@ -286,17 +350,49 @@ enum SaveBackup {
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         let zip = try SaveZipReader(url: url)
         let fm = FileManager.default
-        var n = 0
+        let staging = drive.appendingPathComponent(".restore-" + UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: staging, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: staging) }
+        var pending: [(file: URL, destination: URL)] = []
+        var total: UInt64 = 0
+        var destinations = Set<String>()
         for e in zip.entries where !e.name.hasSuffix("/") {
             let parts = e.name.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
             guard parts.count >= 3, parts[0].lowercased() == "users",
                   !parts.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else { continue }
-            let dst = parts.reduce(drive) { $0.appendingPathComponent($1) }
-            try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try zip.extract(e).write(to: dst, options: .atomic)
-            n += 1
+            guard !e.name.contains("\0"), !e.name.contains("\\"), destinations.insert(e.name.lowercased()).inserted else {
+                throw LibraryError.message(LF("Broken zip entry %@.", e.name))
+            }
+            var dst = drive
+            for (index, component) in parts.enumerated() {
+                dst.appendPathComponent(component)
+                // Do not traverse a Wine symlink, including a dangling link. Check
+                // every destination before committing any of the staged saves.
+                var info = stat()
+                if lstat(dst.path, &info) == 0 {
+                    let expected = index == parts.count - 1 ? S_IFREG : S_IFDIR
+                    guard info.st_mode & S_IFMT == expected else {
+                        throw LibraryError.message(LF("Broken zip entry %@.", e.name))
+                    }
+                } else if errno != ENOENT {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+            }
+            total += UInt64(e.size)
+            guard total <= maxTotal else { throw LibraryError.message(L("The zip is too large.")) }
+            let file = staging.appendingPathComponent(String(pending.count))
+            try zip.extract(e).write(to: file)
+            pending.append((file, dst))
         }
+        let n = pending.count
         if n == 0 { throw LibraryError.message(L("That zip holds no saves (nothing under users/).")) }
+        // Validate and stage every save before the first same-volume atomic replacement.
+        for (_, dst) in pending {
+            try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
+        }
+        for (file, dst) in pending {
+            guard rename(file.path, dst.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        }
         LogStore.shared.log("[saves] restored \(n) files from \(url.lastPathComponent)")
         return n
     }

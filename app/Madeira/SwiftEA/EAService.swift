@@ -51,8 +51,7 @@ final class EAService: @unchecked Sendable {
     /// Listens for the game, for `context`. Idempotent: a running service takes the new context.
     func start(_ context: EAServiceContext) throws {
         lock.lock(); defer { lock.unlock() }
-        self.context = context
-        guard listener < 0 else { return }
+        guard listener < 0 else { self.context = context; return }
         let fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
         guard fd >= 0 else { throw EAAPIError.invalid("service-socket") }
         var one: Int32 = 1
@@ -73,6 +72,7 @@ final class EAService: @unchecked Sendable {
             throw EAAPIError.invalid("service-listen")
         }
         _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK)
+        self.context = context
         listener = fd
         stopping = false
         let thread = Thread { [weak self] in self?.acceptLoop(fd) }

@@ -81,6 +81,7 @@ let lastFaultKey = null;   // "tid:pc" of the last non-BRK stop
 let faultRepeats = 0;
 let faultLogs = 0;
 let sigLogs = 0;
+let unknownX16Logged = false;
 // Hard ceiling on UI log lines: each log() drives a SwiftUI update, and it is
 // scene-update stalls that the watchdog kills for. Use ulog() everywhere
 // inside the stop loop; bare log() only for the few startup lines.
@@ -270,14 +271,21 @@ while (!detached) {
             let addr = x0;
             if (x0 === 0n && x1 !== 0n) {
                 let allocResp = send_command(`_M${x1.toString(16)},rx`);
-                if (allocResp && allocResp.length > 0) {
+                // GDB error replies (e.g. E08) are also valid hex digits.
+                if (typeof allocResp === 'string' && /^[0-9a-f]{1,16}$/i.test(allocResp) && !/^E[0-9a-f]{2}$/i.test(allocResp)) {
                     addr = BigInt(`0x${allocResp}`);
-                    ulog(`Madeira JIT: allocated at 0x${addr.toString(16)}`);
+                    ulog("Madeira JIT: allocated at 0x" + addr.toString(16));
+                } else {
+                    ulog("Madeira JIT: allocation FAILED -> x0 = 0");
                 }
             }
 
             if (addr !== 0n && x1 !== 0n) {
                 let prepResp = prepare_memory_region(addr, x1);
+                if (!prepResp || /^E[0-9a-f]{2}$/i.test(prepResp)) {
+                    ulog("Madeira JIT: prepare FAILED -> x0 = 0");
+                    addr = 0n;
+                }
                 ulog(`Madeira JIT: prepared = ${prepResp}`);
             }
 
@@ -318,13 +326,19 @@ while (!detached) {
             }
 
             send_command(`P0=${numberToLittleEndianHexString(success)};thread:${tid};`);
+        } else {
+            if (!unknownX16Logged) {
+                unknownX16Logged = true;
+                ulog("Madeira JIT: unknown x16 = " + x16Num + " -> x0 = 0");
+            }
+            send_command("P0=" + numberToLittleEndianHexString(0n) + ";thread:" + tid + ";");
         }
 
     } else if (brkImm === 0x69) {
         // Legacy protocol
         ulog(`Madeira JIT: legacy BRK 0x69, x0=0x${x0.toString(16)}`);
         if (x0 !== 0n) {
-            prepare_memory_region(x0, x0);
+            if (!prepare_memory_region(x0, x1)) x0 = 0n;
         }
         send_command(`P0=${numberToLittleEndianHexString(x0)};thread:${tid};`);
     }

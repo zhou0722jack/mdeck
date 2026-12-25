@@ -70,14 +70,13 @@ run_body = owned_source[owned_source.index('    private func run(_ appID: Int) a
 run_body = run_body[:run_body.index('\n    }\n')]
 require(run_body.index('try await downloader.install(') < run_body.index('LibraryModel.shared.upsertSteam(') < run_body.index('} catch {'),
         'a finished download (record written) gets its library entry; a failed or paused one does not')
-require('LibraryModel.shared.removeSteam(appID: game.id)' in owned_source[owned_source.index('func uninstall(_ game: DockGame)'):],
+require('LibraryModel.shared.removeSteam(appID: game.id)' in owned_source[owned_source.index('func uninstall(_ game: DockGame,'):],
         "Uninstall removes the game's library entry with its files")
 detail = library[library.index('struct LibraryDetail: View {'):library.index('struct FPSChoice: View {')]
 steam_section = games[games.index('struct SteamEntrySection'):]
 require('SteamEntrySection(entry: $entry)' in detail and 'if entry.steamAppID != nil {' in detail,
         'Game details: the Steam section for a Steam game')
-for label in ['"Start with"', '"Madeira Dock"', '"Smaller JIT pool (512 MB) for this launch"', '"One-time installs"',
-              '"Run at next start"', '"Skip"', '"Repair installed files"', '"Uninstall"', '"App ID"',
+for label in ['"Start with"', '"Steam"', '"Repair installed files"', '"Uninstall"', '"App ID"',
               '"Free space where the game is installed"', '"Pause update"', '"Resume update"', '"The game"', '"Program"', '"Choose…"']:
     require(label in steam_section, f'Steam section: {label}')
 for label in ['"Library details"', '"Choose cover image"', '"Use Steam artwork"', '"Display"', '"Resolution"',
@@ -114,15 +113,15 @@ require('await library.refreshSteamMetadata(game, title: item.name)' in cell and
 steam_meta = library[library.index('    func refreshSteamMetadata('):]
 steam_meta = steam_meta[:steam_meta.index('\n    }\n')]
 require(steam_meta.index('SteamInstallFiles.buildID(') <
-        steam_meta.index('let install = "\\(folder)#\\(record.build ?? 0)#\\(picked ?? "")#\\(known ? 1 : 0)"') <
+        steam_meta.index('let install = "\\(folder)#\\(record.build ?? 0)#\\(picked ?? "")#\\(known ? 1 : 0)#\\(branch ?? "")"') <
         steam_meta.index('stored.steamMetadataInstall == install') < steam_meta.index('launchOptions(appID: game.id)'),
-        "the format is read again only for another install folder, build or picked program, once Steam's launch "
+        "the format is read again only for another install folder, build, installed branch or picked program, once Steam's launch "
         "configuration is cached, or a day later while no program is known")
 require('\\(steam.game(item.id)?.launches != nil)' in cell,
         "the card reads again when Steam's launch configuration arrives")
 require('stored?.steamProgramSource == "choice" ? stored?.steamProgram : nil' in steam_meta and
         'let options = kept == nil ? await SteamOwnedLibrary.shared.launchOptions(appID: game.id) : nil' in steam_meta and
-        'SteamDirectStart.program(picked: kept, options: options, installFolder: root)' in steam_meta and
+        'SteamDirectStart.program(picked: kept, options: options, installFolder: root, branch: branch)' in steam_meta and
         'LibraryModel.inspect(root.appendingPathComponent(path))' in steam_meta and
         'LibraryMetadataScanner.shared.scan(program.url, drive: drive, countBytes: false)' in steam_meta,
         'the program is the one "The game" starts; bits from its PE header, the API as for any library game')
@@ -137,12 +136,12 @@ require('next.firstIndex(where: { entry.steamAppID != nil && $0.steamAppID == en
         "a Steam game keeps one entry, and a details page saved later keeps the card's newer format")
 launch = content_view[content_view.index('private func launchLibraryEntry('):content_view.index('private func runWineFullSequence(')]
 require('if let appID = entry.steamAppID, !entry.startsSteamGameDirectly {' in launch and
-        'startDock(game, compactPool: MadeiraDockModel.shared.compactPool, profile: entry)' in launch,
-        "Play on a Steam game's Game details page starts it through Madeira Dock with its own profile")
+        'SteamClient.entry(install: !SteamClient.installed, appID: appID)' in launch and 'startDock(' not in launch,
+        "Play uses the interactive Steam client by App ID, without Dock")
 # "Start with: The game" (SteamDirectStart): the program from Steam's launch configuration or the
 # Program picker starts like any library game, without Dock, a sign-in transfer or a client.
 direct = launch[launch.index('if let appID = entry.steamAppID, !entry.startsSteamGameDirectly {'):]
-require(direct.index('startDock(') < direct.index('guard entry.steamProgram?.isEmpty == false else {') <
+require(direct.index('SteamClient.entry(') < direct.index('guard entry.steamProgram?.isEmpty == false else {') <
         direct.index('LibraryModel.executable(entry.launchRelativePath)') < direct.index('entry.configureLaunch()') <
         direct.index('runWineFullSequence(profile: entry)'),
         '"The game": no program chosen, no start; otherwise the program is checked inside drive_c and started as a library game')
@@ -150,7 +149,7 @@ require('writeHandoff' not in direct[direct.index('guard entry.steamProgram'):] 
         '"The game" hands no sign-in to anything')
 dock_start = content_view[content_view.index('private func startDock('):]
 dock_start = dock_start[:dock_start.index('\n    }\n') + 6]
-require('if let profile { library.begin(profile, dock: game) }' in dock_start and 'runWineFullSequence(profile: profile)' in dock_start,
+require('if let profile { library.begin(profile, dock: game) }' in dock_start and 'runWineFullSequence(profile: profile, dockConfig: dockConfig)' in dock_start,
         "a Steam game's session takes its display, overlay and control settings")
 configure = library[library.index('    func configureLaunch() {'):]
 configure = configure[:configure.index('\n    }\n')]
@@ -194,6 +193,13 @@ head = dock[dock.index('enum DockPerformancePolicy {'):dock.index('enum MadeiraD
 body = (dock[dock.index('enum MadeiraDock {'):dock.index('    @MainActor private static var lastReport =')] +
         dock[dock.index("    /// The host's environment for one launch."):])
 stubs = r'''
+final class LogStore { static let shared = LogStore(); func log(_ m: String) {} }
+@MainActor final class JITNetworkShortcut { static let shared = JITNetworkShortcut(); let cellularOffOnPurpose = false }
+#if os(Linux)
+let F_FULLFSYNC: Int32 = -1 // fcntl falls back to the production fsync path.
+#endif
+func L(_ text: String) -> String { text }
+func LF(_ text: String, _ args: CVarArg...) -> String { String(format: text, arguments: args) }
 enum ExternalDrives { static var steamLibraries: [String] { [] } }
 import Foundation
 #if canImport(Glibc)
@@ -205,12 +211,6 @@ enum SteamSignIn {
     static func flag(_ name: String, default fallback: Bool) -> Bool { getenv(name).map { String(cString: $0) != "0" } ?? fallback }
 }
 enum SteamLog { static func event(_ m: String) {}; static func trace(_ m: @autoclosure () -> String) {} }
-// SteamLanguage (SteamAppInfo.swift) reads and writes the madeira.cfg language key.
-enum MadeiraConfig {
-    static func get(_ key: String) -> String? { nil }
-    static func set(_ key: String, _ value: String?) {}
-    static func gameValue(_ key: String) -> String? { nil }
-}
 enum SteamRuntimeFiles {
     static let relativeRoot = "Program Files (x86)/Steam"
     static let windowsRoot = "C:\\Program Files (x86)\\Steam"
@@ -259,6 +259,9 @@ func record(_ appID: Int, _ name: String, _ folder: String, flags: Int) -> Strin
                 "a fully installed game (StateFlags 4) in Madeira's Steam library")
         require(found.first { $0.id == 4343 }?.installed == false, "an update in progress is not offered for Play")
         require(first?.windowsInstallPath == "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Fixture Game", "Windows install path")
+        require(SteamInstallPaths.isManaged(library: "Program Files/Steam Client/steamapps") &&
+                !SteamInstallPaths.isManaged(library: "Program Files/Steam Client/../elsewhere"),
+                "native downloads can manage the interactive client's library without accepting parent traversal")
         // The size a Game details page shows comes from the install record.
         try write(apps.appendingPathComponent("appmanifest_4545.acf"),
                   record(4545, "Sized", "Sized", flags: 4).replacingOccurrences(of: "\n}\n", with: "\n\t\"SizeOnDisk\"\t\t\"12345\"\n}\n"))
@@ -446,7 +449,30 @@ func record(_ appID: Int, _ name: String, _ folder: String, flags: Int) -> Strin
         }
         try write(drive.appendingPathComponent("Program Files (x86)/Steam/steamapps/common/escape.exe"), "x")
         try fm.createSymbolicLink(at: install.appendingPathComponent("loop"), withDestinationURL: install)
+        let fallback = SteamLaunchOption.parse([
+            "0": ["executable": "beta/game.exe", "type": "default", "config": ["betakey": "beta"]],
+            "2": ["executable": "server/srv.exe", "type": "server"],
+            "9": ["executable": "launch.bat", "type": "default"],
+        ])
+        require(D.dockFallbackIndex(fallback) == 9 && D.dockFallbackIndex(Array(fallback.prefix(2))) == nil,
+                "Dock can ask Steam for a batch file by key without selecting beta or server entries")
         let options = directInfo.launches
+        setenv("MADEIRA_STEAM_BRANCH_LAUNCH", "0", 1)
+        require(D.choose(options, installFolder: install, branch: "public-beta")?.launchIndex == 3, "public launch by default")
+        setenv("MADEIRA_STEAM_BRANCH_LAUNCH", "1", 1)
+        var beta = options
+        beta[4].betaKey = "old, Public-Beta"
+        require(D.choose(beta, installFolder: install, branch: " PUBLIC-BETA ")?.launchIndex == 4 &&
+                D.choose(beta, installFolder: install, branch: "beta")?.launchIndex == 3 &&
+                D.program(picked: "bin32/game.exe", options: beta, installFolder: install, branch: "public-beta") == "bin32/game.exe",
+                "only an exact installed branch token takes priority, while manual picks win")
+        unsetenv("MADEIRA_STEAM_BRANCH_LAUNCH")
+        let library = drive.appendingPathComponent("Check/steamapps")
+        try write(library.appendingPathComponent("appmanifest_4242.acf"), #""AppState" { "appid" "4242" "SizeOnDisk" "4000000000" }"#)
+        require(SteamInstallFiles.installCheck(appID: 4242, installDir: "Missing", steamApps: library) ==
+                .short(.init(recorded: 4000000000, found: 0)), "a large missing game warns before launch")
+        require(SteamInstallFiles.installCheck(appID: 4243, installDir: "Missing", steamApps: library) == .fine,
+                "no record means no false shortfall warning")
         let sparse = SteamLaunchOption.parse([
             "1": ["executable": "tools/launcher.exe", "type": "default"],
             "7": ["executable": "tools/launcher.exe", "config": ["ownsdlc": "17"]],
@@ -515,10 +541,13 @@ with tempfile.TemporaryDirectory(prefix='madeira-steam-games-') as tmp:
     (tmp / 'rules.swift').write_text('import Foundation\n' + rules)
     (tmp / 'owned.swift').write_text('import Foundation\n' + owned_game + '\n' + vdf)
     (tmp / 'checks.swift').write_text(checks)
+    (tmp / 'MadeiraConfig.swift').write_text((app / 'MadeiraConfig.swift').read_text().replace(
+        'FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first',
+        'URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()'))
     exe = tmp / 'check'
     build = subprocess.run([SWIFTC, '-parse-as-library', '-swift-version', '5', '-sanitize=address', '-o', str(exe),
                             str(tmp / 'stubs.swift'), str(tmp / 'dock.swift'), str(tmp / 'rules.swift'),
-                            str(tmp / 'checks.swift'), str(tmp / 'owned.swift'), str(app / 'SteamKeyValues.swift'),
+                            str(tmp / 'checks.swift'), str(tmp / 'MadeiraConfig.swift'), str(tmp / 'owned.swift'), str(app / 'SteamKeyValues.swift'),
                             str(app / 'SteamInstall.swift'), str(app / 'ExternalStorage.swift'), str(app / 'SwiftSteam/Library/SteamAppInfo.swift')],
                            capture_output=True, text=True)
     require(build.returncode == 0, 'production Steam games rules and Dock discovery compile on the host')

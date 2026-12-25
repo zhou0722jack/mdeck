@@ -7,6 +7,8 @@
 
 extern void madeira_hidpad_init( void );
 extern void madeira_storage_device_init( void );
+extern void madeira_memory_notify_server_init( void );
+extern void madeira_memory_notify_server_shutdown( void );
 
 /* Our replacement that adds logging */
 int wineserver_main(int argc, char *argv[])
@@ -56,6 +58,10 @@ int wineserver_main(int argc, char *argv[])
     /* madeira-bcd: PhysicalDrive0 disk metadata (storage_device_ios.c), also
      * before wineserver_ready. */
     madeira_storage_device_init();
+    /* Build 152: wire iPadOS memory pressure and valid process headroom into
+     * \KernelObjects\LowMemoryCondition and \KernelObjects\HighMemoryCondition
+     * before wineserver_ready so the first client sees truthful initial state. */
+    madeira_memory_notify_server_init();
     /* The app starts Wine on this, not after a fixed pause. Not earlier:
      * init_registry fchdir()s the whole process to the config dir to load
      * system.reg, userdef.reg and user.reg by relative path, and the thread
@@ -69,6 +75,7 @@ int wineserver_main(int argc, char *argv[])
     }
     ws_log("[wineserver] entering main_loop!");
     main_loop();
+    madeira_memory_notify_server_shutdown();
     ws_log("[wineserver] main_loop returned");
     return 0;
 }

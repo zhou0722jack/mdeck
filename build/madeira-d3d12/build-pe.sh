@@ -15,15 +15,17 @@ TESTS="$REPO_ROOT/madeira-d3d12/tests/windows"
 OUT="${OUT:-$REPO_ROOT/build/madeira-d3d12/out-pe}"
 mkdir -p "$OUT"
 
-# Regenerate the stub tables so a toolchain header update cannot silently leave
-# the vtables the wrong length.
-python3 "$SRC/gen_vtables.py" \
-    "$REPO_ROOT/toolchains/llvm-mingw-20260421-ucrt-macos-universal/generic-w64-mingw32/include/d3d12.h" \
-    "$OUT/madeira_d3d12_stubs.h" >/dev/null
-cmp -s "$OUT/madeira_d3d12_stubs.h" "$SRC/madeira_d3d12_stubs.h" || {
-    echo "D3D12 stubs differ from the pinned headers; regenerate and review the source header" >&2
-    exit 1
-}
+if [ "${MADEIRA_BUILD_ONLY:-0}" != 1 ]; then
+  # Regenerate the stub tables so a toolchain header update cannot silently leave
+  # the vtables the wrong length.
+  python3 "$SRC/gen_vtables.py" \
+      "$REPO_ROOT/toolchains/llvm-mingw-20260421-ucrt-macos-universal/generic-w64-mingw32/include/d3d12.h" \
+      "$OUT/madeira_d3d12_stubs.h" >/dev/null
+  cmp -s "$OUT/madeira_d3d12_stubs.h" "$SRC/madeira_d3d12_stubs.h" || {
+      echo "D3D12 stubs differ from the pinned headers; regenerate and review the source header" >&2
+      exit 1
+  }
+fi
 
 # Build-time inputs of madeira_d3d12.c, all optional: without them the runtime
 # falls back as noted below.
@@ -120,6 +122,7 @@ echo "=== d3d12core.dll (arm64ec) ==="
     -o "$OUT/d3d12core.dll" "$SRC/d3d12core.c" "$SRC/d3d12core.def"
 echo "  built $(ls -l "$OUT/d3d12core.dll" | awk '{print $5}') bytes, $("$MINGW/llvm-readobj" --coff-exports "$OUT/d3d12core.dll" | grep -c 'ForwardedTo: d3d12\.') forwarders to d3d12.dll"
 
+if [ "${MADEIRA_BUILD_ONLY:-0}" = 1 ]; then exit 0; fi
 echo "=== d3d12-m2-x64.exe (x86_64 guest) ==="
 "$MINGW/x86_64-w64-mingw32-clang" -O2 -Wall \
     -o "$OUT/d3d12-m2-x64.exe" "$TESTS/m2_abi.c" -luuid -lole32

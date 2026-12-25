@@ -444,7 +444,7 @@ enum DockInstallServices: Equatable, Sendable {
 /// before the step Madeira Dock asks it for (LaunchApp), so on the Dock route
 /// nothing runs them. Madeira does: every program not yet recorded runs once in
 /// the Dock session before the host, from a batch that reports each exit status.
-/// Every program is treated alike; nothing is decided by program name.
+/// Wine can supply the legacy .NET Framework and DirectX redistributables.
 enum DockInstallScripts {
     /// The programs of one install script. `installDir` replaces %INSTALLDIR% (a Windows
     /// path). `appID` records entries without a "HasRunKey" under Steam's per-app key.
@@ -528,8 +528,10 @@ enum DockInstallScripts {
         return result
     }
 
-    /// The Dock sheet's line about the plan, or nil when every program is already done.
-    static func note(_ items: [DockInstallPlanItem]) -> String? {
+    /// Built-in Wine components need no action. Keep them in the log only.
+    static func note(_ all: [DockInstallPlanItem]) -> String? {
+        let supplied = [L("Wine's own .NET is used"), L("Wine's own DirectX is used")]
+        let items = all.filter { !($0.status == .unsupported && supplied.contains($0.reason ?? "")) }
         func names(_ status: DockInstallStatus) -> String {
             var seen: [String] = []
             for item in items where item.status == status {
@@ -715,8 +717,9 @@ struct DockInstallLedger: Codable, Equatable, Sendable {
 /// - `MADEIRA_DOTNET_FUSION`: place Wine's fusion.dll in the .NET 2.0 folder when missing.
 /// - `MADEIRA_INSTALL_SKIP_DOTNET`: .NET Framework 2.0-4.x setups are left out (Wine's own
 ///   .NET answers for them; off: they run like any other program).
-/// - `MADEIRA_DOCK_INSTALL_SEPARATE` (madeira-bcd): a start that runs installers runs only
-///   them; the game starts after Madeira is restarted (off: the host follows in the same session).
+/// - MADEIRA_INSTALL_SKIP_DIRECTX: use Wine's built-in DirectX libraries.
+/// - MADEIRA_DOCK_INSTALL_SEPARATE: default to a dedicated install session only
+///   for games whose address-space reservations would conflict with the installers.
 /// - `MADEIRA_DOCK_RESET_CLEAN` (madeira-bcd): Reset also moves what the installers put into
 ///   the prefix into a backup (DockReset.swift; off: only the records are forgotten).
 @MainActor
@@ -748,6 +751,16 @@ enum DockInstallers {
     /// 2026-10-03 16:00 and 2026-10-12 10:00). Both serve the game's Social Club only; the game's
     /// other lines stay (the Rockstar Service install needs env.MADEIRA_EXECREQ_LEAVE).
     nonisolated static let installSessionDroppedKeys: Set<String> = ["env.MADEIRA_SC_PA_POOLS", "env.MADEIRA_RDR2_VA_HOLD"]
+
+    /// Per-game override, then global preference, then the game's own layout.
+    nonisolated static func separateSession(game: (String) -> String? = MadeiraConfig.gameValue,
+                                            global: (String) -> String? = MadeiraConfig.get) -> Bool {
+        let key = "env.MADEIRA_DOCK_INSTALL_SEPARATE"
+        if let value = game(key) ?? global(key) ?? ProcessInfo.processInfo.environment["MADEIRA_DOCK_INSTALL_SEPARATE"] {
+            return value != "0"
+        }
+        return installSessionDroppedKeys.contains { game($0) != nil }
+    }
 
     /// madeira-bcd: for a session of one-time installs (the app sets MADEIRA_DOCK_INSTALLS_SESSION),
     /// the game's config file (MADEIRA_CFG_GAME) is replaced by a copy without
@@ -807,24 +820,39 @@ enum DockInstallers {
     /// The install scripts' programs of a game: its own folder (one level down) and the
     /// shared redistributables Steam keeps next to it, and how many scripts were read.
     nonisolated static func found(_ game: DockGame, drive: URL,
-                                  defaultKey: Bool = DockInstallers.flag("MADEIRA_INSTALL_DEFAULT_KEY")) -> (processes: [SteamInstallProcess], scripts: Int) {
+                                  defaultKey: Bool = DockInstallers.flag("MADEIRA_INSTALL_DEFAULT_KEY"),
+                                  otherLibraries: Bool = DockInstallers.flag("MADEIRA_INSTALL_ALL_LIBRARIES"),
+                                  extraLibraries: [String]? = nil) -> (processes: [SteamInstallProcess], scripts: Int) {
         let common = game.library + "/common"
         let shared = common + "/Steamworks Shared"
         func windows(_ relative: String) -> String { "C:\\" + relative.replacingOccurrences(of: "/", with: "\\") }
-        let roots: [(URL, Int, String, Int?)] = [
+        var roots: [(URL, Int, String, Int?)] = [
             (drive.appendingPathComponent(common + "/" + game.installDir, isDirectory: true), 1, game.windowsInstallPath,
              defaultKey ? game.id : nil),
             (drive.appendingPathComponent(shared + "/_CommonRedist", isDirectory: true), 3, windows(shared), nil),
         ]
+        // Steam installs shared dependencies once, possibly in another library.
+        if otherLibraries {   // MADEIRA_INSTALL_ALL_LIBRARIES=0: only the game's own library
+            var seen: Set<String> = [game.library.lowercased()]
+            for library in extraLibraries ?? MadeiraDock.steamLibraries(drive: drive) {
+                guard seen.insert(library.lowercased()).inserted else { continue }
+                let other = library + "/common/Steamworks Shared"
+                roots.append((drive.appendingPathComponent(other + "/_CommonRedist", isDirectory: true), 3, windows(other), nil))
+            }
+        }
         var result: [SteamInstallProcess] = []
         var scripts = 0
-        for (root, depth, installDir, owner) in roots {
+        for (index, (root, depth, installDir, owner)) in roots.enumerated() {
             guard inside(root, drive: drive) else { continue }
+            let earlier = Set(result.map(\.run))   // runs an earlier folder already gave
             for file in SteamInstallScripts.scripts(folder: root, depth: depth) {
                 guard let contents = try? Data(contentsOf: file) else { continue }
                 scripts += 1
                 for process in DockInstallScripts.processes(script: contents, installDir: installDir, appID: owner)
                 where !result.contains(process) {
+                    // Another library's copy of a run an earlier folder gave: the first copy is used.
+                    // (Only earlier folders: one entry's process 1 and process 2 share a run and both stay.)
+                    if index >= 2, earlier.contains(process.run) { continue }
                     result.append(process)
                 }
             }
@@ -860,7 +888,20 @@ enum DockInstallers {
     }
 
     nonisolated static func inside(_ url: URL, drive: URL) -> Bool {
-        url.resolvingSymlinksInPath().standardizedFileURL.path.hasPrefix(drive.resolvingSymlinksInPath().standardizedFileURL.path + "/")
+        let path = url.resolvingSymlinksInPath().standardizedFileURL.path
+        if path.hasPrefix(drive.resolvingSymlinksInPath().standardizedFileURL.path + "/") { return true }
+        // Drive libraries: C:\External\<name> is a link to a connected drive's folder, so
+        // every path through it resolves outside drive_c and the game's install scripts were
+        // never read (log: "[dock-installers] app=35140 scripts=0"). Such a path is inside
+        // when it resolves inside that drive's opened folder.
+        // MADEIRA_INSTALL_DRIVE_LINKS=0: drive_c only, as before.
+        guard flag("MADEIRA_INSTALL_DRIVE_LINKS") else { return false }
+        let base = drive.standardizedFileURL.path + "/"
+        let raw = url.standardizedFileURL.path
+        guard raw.hasPrefix(base + "External/") else { return false }
+        guard let root = (try? ExternalDrives.externalRoot(for: String(raw.dropFirst(base.count))))?.root else { return false }
+        let real = root.resolvingSymlinksInPath().standardizedFileURL.path
+        return path == real || path.hasPrefix(real + "/")
     }
 
     /// A C:\ path resolved on disk the way Wine resolves it (case-insensitive), staying
@@ -871,14 +912,19 @@ enum DockInstallers {
         guard !parts.isEmpty, !parts.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." || $0.contains("/") }) else { return nil }
         var current = drive
         for part in parts {
-            let exact = current.appendingPathComponent(part)
-            if FileManager.default.fileExists(atPath: exact.path) { current = exact }
+            // On case-insensitive APFS fileExists also succeeds for a spelling
+            // never stored on disk. Preserve the real spelling for drive checks,
+            // install records, and paths passed back to a Windows process.
+            guard let names = try? FileManager.default.contentsOfDirectory(atPath: current.path) else { return nil }
+            let name: String
+            if names.contains(part) { name = part }
             else {
-                guard let names = try? FileManager.default.contentsOfDirectory(atPath: current.path),
-                      let match = names.first(where: { $0.caseInsensitiveCompare(part) == .orderedSame }) else { return nil }
-                current.appendPathComponent(match)
+                let matches = names.lazy.filter { $0.caseInsensitiveCompare(part) == .orderedSame }.prefix(2)
+                guard matches.count == 1, let only = matches.first else { return nil }
+                name = only
             }
-            guard inside(current, drive: drive) else { return nil }
+            current.appendPathComponent(name)
+            guard inside(current, drive: drive), FileManager.default.fileExists(atPath: current.path) else { return nil }
         }
         return current
     }
@@ -894,17 +940,16 @@ enum DockInstallers {
         return UInt16(header[4]) | UInt16(header[5]) << 8
     }
 
-    /// Why this build cannot run a program, nil when it can. Decided by what the program is
-    /// (a Windows Installer package, a 32-bit executable) and what the bundle has, never by
-    /// its name: a package needs msiexec.exe, a 32-bit executable needs 32-bit support.
-    ///
-    /// The one exception, with `skipDotNet`: Microsoft's .NET Framework setups (2.0 to 4.x).
+    /// Packages require msiexec.exe and 32-bit installers need 32-bit support.
+    /// Wine provides legacy DirectX libraries, so their separate setup is optional.
+    /// With `skipDotNet`: Microsoft's .NET Framework setups (2.0 to 4.x).
     /// Wine answers for the .NET Framework with its own Mono, and these setups do not finish
     /// under it: Batman: Arkham City GOTY's .NET 3.5 setup ("/web /q") sat invisible on
     /// "Extracting Files" and held the game's start (log 2026-10-31 23:22). They are left out,
     /// as GameNative (Wine on Android) does. Newer .NET (Core, 5+) setups still run.
     nonisolated static func runnable(_ process: SteamInstallProcess, drive: URL, has32Bit: Bool, hasMsiexec: Bool,
-                                     skipDotNet: Bool = false) -> String? {
+                                     skipDotNet: Bool = false, skipDirectX: Bool = false) -> String? {
+        if skipDirectX && isDirectXRedist(process) { return L("Wine's own DirectX is used") }
         if skipDotNet && isDotNetFramework(process) { return L("Wine's own .NET is used") }
         if process.executable.lowercased().hasSuffix(".msi") { return hasMsiexec ? nil : "Windows Installer package" }
         guard let file = resolve(process.executable, drive: drive), let machine = machine(file) else { return nil }
@@ -919,6 +964,11 @@ enum DockInstallers {
         if file.hasPrefix("dotnetfx") || (file.hasPrefix("ndp") && file.hasSuffix(".exe")) { return true }
         let key = process.run.key.lowercased()
         return key.contains("\\net framework setup\\ndp") || key.contains("\\commonredist\\dotnet\\")
+    }
+
+    nonisolated static func isDirectXRedist(_ process: SteamInstallProcess) -> Bool {
+        if process.executable.split(separator: "\\").last?.lowercased() == "dxsetup.exe" { return true }
+        return (process.run.key.lowercased() + "\\").contains("\\commonredist\\directx\\")
     }
 
     nonisolated static var bundleHas32Bit: Bool { bundled("i386-windows") }
@@ -1072,7 +1122,7 @@ enum DockInstallers {
     /// Records the previous batch's results, plans the game's programs and writes the batch.
     /// `others`: the prefix's other Dock games (a reset's shared installs, applyRequest).
     static func prepare(_ game: DockGame, drive: URL, prefix: URL, others: [DockGame] = [],
-                        has32Bit: Bool = DockInstallers.bundleHas32Bit, hasMsiexec: Bool = DockInstallers.bundleHasMsiexec,
+                        gameConfig: String? = nil, has32Bit: Bool = DockInstallers.bundleHas32Bit, hasMsiexec: Bool = DockInstallers.bundleHasMsiexec,
                         fusionSource: URL? = Bundle.main.resourceURL?.appendingPathComponent("i386-windows/fusion.dll")) {
         script = nil; serverSync = false; note = nil; finishedAt = nil; logged = []; runningSince = nil; installsOnly = false
         allSucceeded = false; thirdPartyInstalls = 0
@@ -1093,6 +1143,7 @@ enum DockInstallers {
             LogStore.shared.log("[dock-installers] app=\(app) off (MADEIRA_DOCK_INSTALLERS=0)"); return
         }
         let defaultKey = flag("MADEIRA_INSTALL_DEFAULT_KEY")
+        let skipDirectX = flag("MADEIRA_INSTALL_SKIP_DIRECTX")
         let skipDotNet = flag("MADEIRA_INSTALL_SKIP_DOTNET")   // 0: .NET Framework setups run too
         let (found, scripts) = Self.found(game, drive: drive, defaultKey: defaultKey)
         // A Record as done / Reset request saved since the last start, before the plan reads
@@ -1122,7 +1173,7 @@ enum DockInstallers {
                                             done: { DockInstallScripts.marked($0, in: registry[$0.hive] ?? "") },
                                             exists: { resolve($0, drive: drive) != nil },
                                             runnable: { runnable($0, drive: drive, has32Bit: has32Bit, hasMsiexec: hasMsiexec,
-                                                                 skipDotNet: skipDotNet) })
+                                                                 skipDotNet: skipDotNet, skipDirectX: skipDirectX) })
         // ml2020: a publisher's program the script installed (or installs now), by its record's
         // key: the game session's service-manager decision (DockGameSession) reads the count.
         thirdPartyInstalls = items.filter { [.done, .pending, .limit].contains($0.status)
@@ -1159,7 +1210,12 @@ enum DockInstallers {
                 try Data(text.utf8).write(to: batchFile, options: .atomic)
                 script = "C:\\" + scriptName
                 serverSync = sessionOff
-                installsOnly = flag("MADEIRA_DOCK_INSTALL_SEPARATE")   // 0: the host follows the installers in the same session
+                if let gameConfig {
+                    let values = MadeiraConfig.parse(gameConfig)
+                    installsOnly = separateSession(game: { values[$0] })
+                } else {
+                    installsOnly = separateSession()
+                }
             } catch {
                 LogStore.shared.log("[dock-installers] app=\(app) batch not written: \(error.localizedDescription)", level: .error)
             }

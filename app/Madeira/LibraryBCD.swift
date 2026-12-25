@@ -57,11 +57,7 @@ enum BCDLaunch {
             for name in GPUCards.identityNames { unsetenv(name) }
         }
         // The game's own settings (GameProfiles.swift).
-        if let p = profile, p.hasSettings, let u = p.url {
-            setenv("MADEIRA_CFG_GAME", u.path, 1)
-        } else {
-            unsetenv("MADEIRA_CFG_GAME")
-        }
+        MadeiraConfig.stage(profile: profile?.text ?? "")
         if dxmtExtra.isEmpty { unsetenv("MADEIRA_DXMT_EXTRA") }
         else { setenv("MADEIRA_DXMT_EXTRA", dxmtExtra.joined(separator: ";"), 1)   /* DXMT splits on ";" */ }
     }
@@ -83,23 +79,80 @@ enum BCDLaunch {
         }
     }
 
+    struct ResolvedGPU: Equatable {
+        let card: GPUCard?
+        let nvidia: Bool
+        let olderNvidia: Bool
+        let inheritedSteamGPU: Bool
+    }
+
+    /// Resolves the effective GPU switches (`gpuCard`, `nvidia`, `olderNvidia`)
+    /// for a library launch.
+    ///
+    /// Build 132: when launching a customized Steam game through Steam.exe
+    /// (`steamClientAppID != nil`, `steamUseGlobalSettings == false`,
+    /// `settingsWindowsPath != SteamClient.settingsWindowsExecutable`), inherit
+    /// Steam's `nvidia` (and safely `olderNvidia` / `gpuCard`) whenever the game
+    /// entry left that choice unset (`nil`). Any explicit choice on the game
+    /// entry — including explicitly turning `nvidia` off (`false`) or picking a
+    /// `gpuCard` — always wins.
+    static func resolvedGPU(for entry: LibraryEntry) -> ResolvedGPU {
+        let path = entry.settingsWindowsPath
+        if let ownCard = GPUCards.card(LibraryPrefs.gpuCard(path)) {
+            return ResolvedGPU(card: ownCard, nvidia: false, olderNvidia: false, inheritedSteamGPU: false)
+        }
+        let steamPath = SteamClient.settingsWindowsExecutable
+        let canInheritSteam = entry.desktop != true
+            && ((entry.steamClientAppID != nil && entry.steamUseGlobalSettings == false) || entry.steamAppID != nil)
+            && path.caseInsensitiveCompare(steamPath) != .orderedSame
+        guard canInheritSteam else {
+            return ResolvedGPU(
+                card: nil,
+                nvidia: LibraryPrefs.nvidia(path),
+                olderNvidia: LibraryPrefs.olderNvidia(path),
+                inheritedSteamGPU: false
+            )
+        }
+        let ownNvidia = LibraryPrefs.nvidiaExplicit(path) ?? entry.reportNVIDIA
+        let ownOlderNvidia = LibraryPrefs.olderNvidiaExplicit(path)
+        let steamCard = GPUCards.card(LibraryPrefs.gpuCard(steamPath))
+        if let steamCard, ownNvidia == nil, ownOlderNvidia == nil {
+            return ResolvedGPU(card: steamCard, nvidia: false, olderNvidia: false, inheritedSteamGPU: true)
+        }
+        let steamNvidia = steamCard == nil && LibraryPrefs.nvidia(steamPath)
+        let steamOlderNvidia = steamCard == nil && LibraryPrefs.olderNvidia(steamPath)
+        let nvidia = ownNvidia ?? steamNvidia
+        let olderNvidia = ownOlderNvidia ?? steamOlderNvidia
+        let inherited = (ownNvidia == nil && steamNvidia) || (ownOlderNvidia == nil && steamOlderNvidia)
+        return ResolvedGPU(card: nil, nvidia: nvidia, olderNvidia: olderNvidia, inheritedSteamGPU: inherited)
+    }
+
     /// A start from upstream's library: this game's madeira-bcd options. The
     /// FPS limit is the entry's (upstream's FPS picker, which offers 40 FPS too).
     static func applyLibrary(_ entry: LibraryEntry) {
+        MadeiraConfig.stage()
         if entry.desktop == true {
             applyExtras(avx: false, wineVCRT: false, nvidia: false, profile: nil)
             return
         }
-        let path = entry.windowsPath
+        let path = entry.settingsWindowsPath
         let profile = GameProfile(windowsPath: path)
-        // A chosen card replaces both NVIDIA switches.
-        let card = GPUCards.card(LibraryPrefs.gpuCard(path))
-        let nvidia = card == nil && LibraryPrefs.nvidia(path)
-        let olderNvidia = card == nil && LibraryPrefs.olderNvidia(path)
-        applyExtras(avx: LibraryPrefs.avx(path), wineVCRT: LibraryPrefs.wineVCRT(path),
+        // Build 130: when a customized Steam library game runs through Steam.exe
+        // (steamUseGlobalSettings == false), layer Steam's own base GameProfile
+        // underneath the game's settings so CEF/memory/FEX base lines are kept
+        // while any key set by the game still wins.
+        let hasSteamBase = (entry.steamClientAppID != nil || entry.steamAppID != nil) && profile.scope != "steam"
+        // A chosen card replaces both NVIDIA switches; customized Steam games
+        // inherit unset Steam GPU switches through resolvedGPU(for:).
+        let gpu = resolvedGPU(for: entry)
+        let card = gpu.card
+        let nvidia = gpu.nvidia
+        let olderNvidia = gpu.olderNvidia
+        applyExtras(avx: LibraryPrefs.avx(path, steam: hasSteamBase), wineVCRT: LibraryPrefs.wineVCRT(path, steam: hasSteamBase),
                     nvidia: nvidia, olderNvidia: olderNvidia, card: card, profile: profile)
-        applyJapanese(LibraryPrefs.japanese(path))
-        if let appID = entry.steamAppID {
+        if hasSteamBase { MadeiraConfig.stage(profile: profile.text, steam: SettingsFile.shared.text("steam")) }
+        applyJapanese(LibraryPrefs.japanese(path, steam: hasSteamBase))
+        if let appID = entry.steamAppID ?? entry.steamClientAppID {
             if let card { D3D9Identity.syncGamePrefs(appID: appID, card: card) }
             else { D3D9Identity.syncGamePrefs(appID: appID, olderNvidia: olderNvidia) }
         }
@@ -109,7 +162,8 @@ enum BCDLaunch {
                             + "wine-vcrt=\(LibraryPrefs.wineVCRT(path) ? 1 : 0) nvidia=\(nvidia ? 1 : 0) "
                             + "older-nvidia=\(olderNvidia ? 1 : 0) gpu-card=\(cardLog) "
                             + "japanese=\(LibraryPrefs.japanese(path) ? 1 : 0) "
-                            + "game-config=\(profile.hasSettings ? 1 : 0)")
+                            + "game-config=\(profile.hasSettings ? 1 : 0) steam-base=\(hasSteamBase ? 1 : 0)"
+                            + (gpu.inheritedSteamGPU ? " steam-gpu=1" : ""))
     }
 
     /// "Pause threads fully" (Game details › Compatibility): MADEIRA_REAL_SUSPEND for
@@ -124,7 +178,7 @@ enum BCDLaunch {
     /// real suspension can deadlock a game that suspends a thread holding a lock
     /// Madeira's own code needs, so it stays off for everything else.
     static func realSuspend(_ entry: LibraryEntry?) -> (value: String, source: String)? {
-        if let entry, entry.desktop != true, let on = LibraryPrefs.realSuspend(entry.windowsPath) {
+        if let entry, entry.desktop != true, let on = LibraryPrefs.realSuspend(entry.settingsWindowsPath, steam: entry.steamClientAppID != nil || entry.steamAppID != nil) {
             return (on ? "1" : "0", "this game's switch")
         }
         if let v = MadeiraConfig.get("real-suspend")?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty {
@@ -237,3 +291,103 @@ enum D3D9Identity {
         return changed ? lines.joined(separator: "\n") : nil
     }
 }
+
+/// Detect the game behind explorer.exe, cmd.exe and Steam before Wine starts.
+/// Only inspect the game root and its selected program, never unrelated games.
+enum RuntimeLaunch {
+    static func folders(root: URL, program: String?) -> [URL] {
+        let root = root.standardizedFileURL
+        guard let program else { return [root] }
+        let parts = program.replacingOccurrences(of: "\\", with: "/").split(separator: "/").dropLast()
+        guard !parts.isEmpty, !parts.contains("..") else { return [root] }
+        let dir = root.appendingPathComponent(parts.joined(separator: "/")).standardizedFileURL
+        return dir.path.hasPrefix(root.path + "/") ? [dir, root] : [root]
+    }
+
+    static func folders(for entry: LibraryEntry) -> [URL] {
+        guard entry.desktop != true, let file = LibraryEntry.hostURL(ofWindowsPath: entry.windowsPath) else { return [] }
+        if entry.steamAppID != nil { return folders(root: file, program: entry.steamProgram) }
+        let dir = file.deletingLastPathComponent()
+        // A directly imported Unreal shipping binary can live two levels below the bootstrap.
+        if dir.lastPathComponent.lowercased().hasPrefix("win"),
+           dir.deletingLastPathComponent().lastPathComponent.lowercased() == "binaries" {
+            return [dir, dir.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()]
+        }
+        return [dir]
+    }
+
+    static func isUnreal(_ folders: [URL]) -> Bool {
+        var dirs = folders
+        if let root = folders.last, var dir = folders.first {
+            while dir.path.hasPrefix(root.path + "/") {
+                dir = dir.deletingLastPathComponent()
+                if dir == root { break }
+                dirs.append(dir)
+            }
+        }
+        return dirs.contains { dir in
+            ["Engine/Binaries", "Engine/Extras"].contains { relative in
+                var isDir: ObjCBool = false
+                return FileManager.default.fileExists(atPath: dir.appendingPathComponent(relative).path,
+                                                      isDirectory: &isDir) && isDir.boolValue
+            }
+        }
+    }
+
+    static func prepare(_ dirs: [URL]) {
+        // The session's profile is exported after this, so explicit choices (including 0) win.
+        let paths = dirs.map(\.path).filter { !$0.contains(where: \.isNewline) }
+        madeira_config_export("MADEIRA_BEPINEX_DIRS", paths.joined(separator: "\n"))
+        let unreal = MadeiraConfig.flag("MADEIRA_VCRT_ARM64_AUTO") && isUnreal(dirs)
+        for (name, enabled) in [("MADEIRA_VCRT_ARM64_KEY", unreal),
+                                ("MADEIRA_VCRT_X64_KEY", unreal && MadeiraConfig.flag("MADEIRA_VCRT_X64_AUTO"))] {
+            if enabled && MadeiraConfig.get("env." + name) == nil && getenv(name) == nil {
+                madeira_config_export(name, "1")
+                LogStore.shared.log("[vcrt] Unreal game: \(name)=1")
+            }
+        }
+    }
+}
+
+/// Session notices read the staged game or Steam base before global defaults.
+enum JITPoolAuto {
+    static func enabled(_ key: String, fallback: Bool = true) -> Bool {
+        MadeiraConfig.gameValue("env." + key).map { $0 != "0" } ?? MadeiraConfig.flag(key, fallback: fallback)
+    }
+
+    // One explicit tap queues only a library UUID, never a command or executable.
+    private static let retryKey = "mdeck.jit.retry"
+    static func rememberRetry(_ id: UUID) {
+        ConfigPreferences.standard.set(["id": id.uuidString, "at": Date().timeIntervalSince1970], forKey: retryKey)
+    }
+    static func takeRetry() -> UUID? {
+        guard let saved = ConfigPreferences.standard.dictionary(forKey: retryKey) else { return nil }
+        guard SettingsFile.shared.update(ConfigPreferences.standard.scope, [(retryKey, nil)]),
+              let value = saved["id"] as? String, let time = saved["at"] as? Double else { return nil }
+        let age = Date().timeIntervalSince1970 - time
+        guard age >= 0, age < 1800 else { return nil }
+        return UUID(uuidString: value)
+    }
+}
+
+enum ShortMap {
+    static func shortenedGB(_ high: UInt64) -> UInt64? {
+        high > 0x7000000000 && high < 0x8000000000 ? high >> 30 : nil
+    }
+    static var gigabytes: UInt64? {
+        var low: UInt64 = 0, high: UInt64 = 0
+        return jit_task_map_range(&low, &high) ? shortenedGB(high) : nil
+    }
+}
+
+enum RespawnGuard {
+    static func finish(_ entry: LibraryEntry) -> String? {
+        guard !entry.runsOnWineLinux, JITPoolAuto.enabled("MADEIRA_RESPAWN_GUARD") else { return nil }
+        var buffer = [CChar](repeating: 0, count: 512)
+        guard madeira_respawn_guard_image(&buffer, Int32(buffer.count)) > 0,
+              let name = String(cString: buffer).split(whereSeparator: { $0 == "\\" || $0 == "/" }).last else { return nil }
+        LogStore.shared.log("[respawn-guard] stopped repeated restarts of \(name)")
+        return LF("%@ kept restarting itself (%@), so mdeck stopped it.", entry.title, String(name))
+    }
+}
+// End JIT session notices.

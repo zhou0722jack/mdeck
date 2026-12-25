@@ -52,7 +52,49 @@ fill = function(src, "int ios_fill_thread_context(")
 neon = fill.index("thread_get_state( port, ARM_NEON_STATE64")
 assert fill.index("thread_suspend( port )") < fill.index("thread_get_state( port, ARM_THREAD_STATE64") < neon
 assert neon < fill.index("f + IOS_SCF_V") < fill.rindex("thread_resume( port );")
-assert "if (have_native && ios_ctx_fp_enabled())" in fill[:neon]
+halt = fill.index("thread_suspend( port )")
+# Wine 11.22 has an explicit legacy-order opt-out. Audit the default safe
+# path and check every exception to it separately, including both log sites.
+mode = function(src, "static int ios_getctx_safe_window(void)")
+assert "on = !(e && e[0] == '0' && !e[1]);" in mode
+assert fill.index("safe = ios_getctx_safe_window();") < fill.index("if (safe)") < halt
+before = function(fill[:halt], "if (safe)")
+assert "fp_on = ios_ctx_fp_enabled();" in before
+assert "frame_on = ios_ctx_frame_enabled();" in before
+assert 'keep_on = ios_pending_persistent_hold == thread && ios_real_suspend_enabled() &&' in before
+assert 'rs_flag_ok( thread, "capture" );' in before
+assert "if (have_native && (fp_on >= 0 ? fp_on : ios_ctx_fp_enabled()))" in fill[:neon]
+suspended = fill[halt:fill.rindex("thread_resume( port );")]
+for legacy in ("fp_on >= 0 ? fp_on : ios_ctx_fp_enabled()",
+               "frame_on >= 0 ? frame_on : ios_ctx_frame_enabled()",
+               'keep_on >= 0 ? keep_on : (ios_pending_persistent_hold == thread && ios_real_suspend_enabled() &&\n'
+               '         rs_flag_ok( thread, "capture" ))'):
+    assert suspended.count(legacy) == 1, legacy
+    suspended = suspended.replace(legacy, "cached")
+assert "if ((cached) && !thread->ios_mach_suspended)" in suspended
+for call in ("ios_ctx_fp_enabled", "ios_ctx_frame_enabled", "madeira_cfg_get", "getenv", "malloc", "free",
+             "fprintf", "ios_real_suspend_enabled", "rs_flag_ok", "ios_log_ctx_frame", "ios_log_srv_getctx"):
+    assert not re.search(rf"\b{call}\s*\(", suspended), call
+# Audit the full helper chain reached while halted, not just direct calls.
+for helper in ("static int ios_safe_read(", "static uint64_t ios_wow_syscall_frame(",
+               "static unsigned int ios_wow_frame_seq(", "static uint64_t ios_wow_cpu_context(",
+               "static void ios_wow_capture("):
+    body = function(src, helper)
+    for call in ("madeira_cfg_get", "getenv", "malloc", "free", "fprintf"):
+        assert not re.search(rf"\b{call}\s*\(", body), (helper, call)
+release = fill.rindex("mach_port_deallocate( mach_task_self(), port );")
+logs = function(fill[release:], "if (!thread->ios_mach_suspended)")
+for diagnostic in ("ios_log_ctx_frame(", "ios_log_srv_getctx(", "++n_sub", "++n_ctx"):
+    assert diagnostic in logs and diagnostic not in fill[:release], diagnostic
+assert 'if (log_sub && n_sub < 48)' in logs and 'if (n_ctx < 48)' in logs
+assert 'log_sub = 1; sub_pc = mach_pc; sub_sp = sp;' in suspended
+assert 'sub_frame = frame; sub_fpc = fpc; sub_fsp = fsp;' in suspended
+assert 'n_sub++' not in fill and 'n_ctx++' not in fill
+assert '"[ctx-frame]' in function(src, 'static void ios_log_ctx_frame(')
+assert '"[srv-getctx]' in function(src, 'static void ios_log_srv_getctx(')
+wow_predicate = function((root / "wine/server/process.h").read_text(),
+                         "static inline int ios_process_is_wow64(")
+assert "return process->machine == IMAGE_FILE_MACHINE_I386;" in wow_predicate
 assert "(native->flags & SERVER_CTX_FLOATING_POINT)" in fill[neon:fill.index("f + IOS_SCF_V")]
 assert "native->flags |= SERVER_CTX_FLOATING_POINT;" in fill
 print("PASS: the vector capture is gated by MADEIRA_CTX_FP, runs while the thread is halted, and the "
@@ -60,9 +102,19 @@ print("PASS: the vector capture is gated by MADEIRA_CTX_FP, runs while the threa
 
 switch = function(src, "static int ios_ctx_fp_enabled(void)")
 harness = r"""
+#include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+static int frames, captures;
+#define ios_log_ctx_frame(number, ...) assert((number) == ++frames)
+#define ios_log_srv_getctx(number, ...) assert((number) == ++captures)
+static void record(int held, int log_sub)
+{
+    struct { int ios_mach_suspended; } state = {held}, *thread = &state;
+    static int n_sub, n_ctx;
+    """ + logs + r"""
+}
 static const char *cfg_value;
 static int madeira_cfg_get(const char *key, char *buf, size_t cap)
 {
@@ -79,6 +131,12 @@ static timeout_t monotonic_time;
 #define LATER (monotonic_time += TICKS_PER_SEC)
 int main(void)
 {
+    for (int i = 0; i < 60; i++) record(1, 1);
+    CHECK(!frames && !captures);
+    record(0, 0);
+    CHECK(!frames && captures == 1);
+    for (int i = 0; i < 60; i++) record(0, 1);
+    CHECK(frames == 48 && captures == 48);
     unsetenv("MADEIRA_CTX_FP");
     CHECK(ios_ctx_fp_enabled());
     LATER; setenv("MADEIRA_CTX_FP", "1", 1); CHECK(ios_ctx_fp_enabled());

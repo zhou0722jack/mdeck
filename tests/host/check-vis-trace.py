@@ -98,10 +98,13 @@ check('vis-trace hooks: draws, dispatches and copies (by queue type) counted onl
       'if (g_vt_on > 0) InterlockedIncrement(&g_vt_copy_q[q->type & 3]);' in pe)
 check('readbacks: looked at only with vis-trace or readback-far on; a filled one encodes no copy',
       'if ((g_vt_on > 0 || g_rbf_on > 0) && mad_vt_copy(e, c)) return;   /* madeira-bcd vis-trace / readback-far */' in pe)
-check('Queue::Wait: calls, fast-path passes and passes before the awaited batch was committed are counted (vis-trace on)',
+wait = block(pe, 'static HRESULT STDMETHODCALLTYPE queue_Wait(', '\n}\n')
+check('Queue::Wait counts calls and early submissions before waiting for a commit (vis-trace on)',
       'if (sq && (UINT64)f->sig_value == value && __atomic_load_n(&sq->batches, __ATOMIC_ACQUIRE) < (UINT64)f->sig_batch && f->value < value)\n'
-      '                InterlockedIncrement(&g_vt_qw_early);' in pe and
-      pe.index('InterlockedIncrement(&g_vt_qw_early)') < pe.index('/* madeira-bcd: fence-strict. "submitted" is set by queue_Signal'))
+      '                InterlockedIncrement(&g_vt_qw_early);' in wait and
+      wait.index('if (g_vt_on > 0)') < wait.index('InterlockedIncrement(&g_vt_qw)') <
+      wait.index('InterlockedIncrement(&g_vt_qw_fast)') < wait.index('InterlockedIncrement(&g_vt_qw_early)') <
+      wait.index('mad_wait_committed(q->device, f, value)'))
 sig = block(pe, 'static HRESULT STDMETHODCALLTYPE queue_Signal(', '\n}\n')
 check('Queue::Signal records its queue, value and the batch it needs committed before it publishes the value (vis-trace on)',
       'sf->sig_batch = (LONG64)(__atomic_load_n(&q->batches, __ATOMIC_ACQUIRE) + (q->open_cb ? 1 : 0));\n        sf->sig_q = q; sf->sig_value = (LONG64)value;' in sig
@@ -130,8 +133,8 @@ check('readback-swap: on by default (as before); off keeps only READBACK buffers
       '            (heap_type != D3D12_HEAP_TYPE_READBACK || mad_readback_swap_on())) {' in pe and
       'ConfigOption(key: "readback-swap"' in catalog)
 configs = [c.split('"""')[0] for c in recs.split('config: """')[1:]]
-check('typed-view-shadow is in Horizon Zero Dawn\'s, Ghost of Tsushima\'s and Horizon Forbidden West\'s lists only; the experiments in none',
-      len(configs) == recs.count('= GameRecommendation(') >= 73 and sum('typed-view-shadow = 1' in c for c in configs) == 3 and
+check('typed-view-shadow is in Horizon Zero Dawn\'s, Ghost of Tsushima\'s, Horizon Forbidden West\'s and Persona 3 Reload\'s lists only; the experiments in none',
+      len(configs) == recs.count('= GameRecommendation(') >= 73 and sum('typed-view-shadow = 1' in c for c in configs) == 4 and
       not any(k in c for c in configs for k in ('vis-trace', 'readback-far', 'fence-strict', 'desc-guard', 'readback-swap')))
 
 harness = r'''

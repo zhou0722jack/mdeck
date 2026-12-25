@@ -56,7 +56,11 @@ require(content.count('"MADEIRA_GDI_SHARED_SECTION"') == 1, 'nothing else in Con
 bridge = (app / 'WineProcessBridge.m').read_text(encoding='utf-8')
 export = bridge.index('if (![line hasPrefix:@"env."] || eq.location == NSNotFound) continue;')
 # ml1184 grew the export loop (a game's own keys win), so look to the end of it.
-require('setenv(k.UTF8String, v.UTF8String, 1);' in bridge[export:export + 6000],
+setter = bridge[bridge.index('static int export_config_variable('):bridge.index('void madeira_config_export(')]
+body = bridge[export:bridge.index('export_config_variable(k, v)', bridge.index('const char *gameCfg', export)) + 32]
+require('return setenv(name.UTF8String, value.UTF8String, 1);' in setter and
+        'config_environment[name] = prior ?' in setter and body.count('export_config_variable(k, v)') == 2 and
+        body.index('export_config_variable(k, v)') < body.index('const char *gameCfg'),
         'madeira.cfg env.* entries are exported with overwrite when the session starts')
 
 gdiobj = root / 'wine' / 'dlls' / 'win32u' / 'gdiobj.c'

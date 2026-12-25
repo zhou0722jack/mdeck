@@ -18,6 +18,9 @@ OBJ_DIR="$BUILD_DIR/obj"
 APP_LIB="$REPO_ROOT/app/Madeira/libwin32u_unix.a"
 
 mkdir -p "$OBJ_DIR"
+# ml-er1: the archive takes every obj/*.o, so start from an empty obj/: an
+# object left by a source that was removed or renamed is not archived again.
+rm -f "$OBJ_DIR"/*.o "$OBJ_DIR"/*.err
 
 # Optional Vulkan route; do not change the normal native build.
 VULKAN_FLAGS=()
@@ -73,6 +76,9 @@ compile_one() {
 
 echo "=== Building win32u unix (iOS) ==="
 
+# The server-created desktop has no local WND in its creating process.
+python3 "$BUILD_DIR/prepare-window-source.py" "$WINE_SRC/dlls/win32u/window.c" "$OBJ_DIR/window_ios.c"
+
 # All *.c files except main.c (main.c is the PE side entry — lives in win32u.dll).
 # dibdrv/*.c compile as their own translation units.
 for src in $WINE_SRC/dlls/win32u/*.c $WINE_SRC/dlls/win32u/dibdrv/*.c; do
@@ -88,6 +94,14 @@ for src in $WINE_SRC/dlls/win32u/*.c $WINE_SRC/dlls/win32u/dibdrv/*.c; do
 
     # Per-file iOS overrides (analogous to ntdll-unix's pattern).
     case "$name" in
+        input|rawinput)
+            compile_one "$BUILD_DIR/${name}_ios.c" "$name"
+            continue
+            ;;
+        window)
+            compile_one "$OBJ_DIR/window_ios.c" "window"
+            continue
+            ;;
         class)
             compile_one "$BUILD_DIR/class_ios.c" "class"
             continue
@@ -150,6 +164,25 @@ done
 # app/Madeira/Winios/WiniosGL.m).
 compile_one "$BUILD_DIR/opengl_ios.c" "opengl_ios"
 
+# [vk-bc-emul] BC texture emulation for Vulkan GPUs without BC sampling (A14-A16).
+# vk_bc_emul.c is plain C; the decoder is DXMT's dxmt_bcn (C++, header-only plus BC7 from libdxmt_combined.a).
+compile_one "$BUILD_DIR/vk_bc_emul.c" "vk_bc_emul"
+# [vk-gpu-card] the game's graphics card choice for Vulkan (off unless env.MADEIRA_VK_GPU_CARD = 1).
+compile_one "$BUILD_DIR/vk_gpu_card_ios.c" "vk_gpu_card_ios"
+compile_one "$BUILD_DIR/vk_bc6h.c" "vk_bc6h"    # Mesa BC6H decoder (MIT)
+# dxmt_bcn.cpp is NOT compiled here: libdxmt_combined.a (same app link) already defines dxmt::bcn_bc7_block,
+# and a second copy would be a duplicate symbol. vk_bc_decode.cpp uses the header + that one function.
+for cxx in "$BUILD_DIR/vk_bc_decode.cpp:vk_bc_decode"; do
+    echo -n "  ${cxx##*:}... "
+    if xcrun -sdk iphoneos clang++ -arch arm64 -isysroot "$SDK" -miphoneos-version-min=17.0 \
+        -std=c++17 -O2 -fPIC -fvisibility=hidden -fno-exceptions -fno-rtti \
+        -I"$REPO_ROOT/dxmt/src/dxmt" -c "${cxx%%:*}" -o "$OBJ_DIR/${cxx##*:}.o" 2>"$OBJ_DIR/${cxx##*:}.err"; then
+        echo "OK"; SUCCEEDED=$((SUCCEEDED + 1))
+    else
+        echo "FAILED"; FAILED=$((FAILED + 1)); FAILED_FILES="$FAILED_FILES ${cxx##*:}"
+    fi
+done
+
 echo ""
 echo "Results: $SUCCEEDED succeeded, $FAILED failed"
 if [ -n "$FAILED_FILES" ]; then
@@ -164,6 +197,7 @@ fi
 
 echo ""
 echo "=== Building libwin32u_unix.a ==="
+rm -f "$OBJ_DIR/libwin32u_unix.a"  # madeira-wsl: fresh archive
 ar rcs "$OBJ_DIR/libwin32u_unix.a" "$OBJ_DIR"/*.o
 
 # Merge the static freetype so the app link needs no project changes.

@@ -1,0 +1,3184 @@
+{
+  "additional": {
+    "apicensus": {
+      "key": "apicensus",
+      "title": "",
+      "category": "App & front end",
+      "note": "ml761: top-level API census. Documents/madeira-apicensus.txt == \"1\" counts every call across the PE->unix winemetal boundary and classifies each as producer, consumer, lifetime, query, sync, presentation or bulk-memory. Needed because a ...",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/ContentView.swift"
+      ],
+      "choices": []
+    },
+    "arena": {
+      "key": "arena",
+      "title": "",
+      "category": "App & front end",
+      "note": "ml757: FEX arena placeholder. Documents/madeira-arena.txt == \"1\" makes Wine reserve FEX's host arena before any PE loads. OFF by default: FEX still selects its own band, and on hardware that band IS the reservation, so enabling it starve...",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/ContentView.swift"
+      ],
+      "choices": []
+    },
+    "arena-test": {
+      "key": "arena-test",
+      "title": "",
+      "category": "App & front end",
+      "note": "Arena carver self-test. Documents/madeira-arena-test.txt holds \"churn:N\", \"ramp:N\" or \"random:N\". Deliberately a SEPARATE file from madeira-arena.txt: a test that only runs when the feature is enabled cannot be used to decide whether to ...",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/ContentView.swift"
+      ],
+      "choices": []
+    },
+    "census": {
+      "key": "census",
+      "title": "",
+      "category": "App & front end",
+      "note": "ml758: wmtcmd census. Documents/madeira-census.txt == \"1\" counts which of the 59 render/compute/blit command types a workload actually emits, and how large their sidecar data gets. Needed before serialising wmtcmd_* for the remote Metal ...",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/ContentView.swift"
+      ],
+      "choices": []
+    },
+    "ctx-frame": {
+      "key": "ctx-frame",
+      "title": "",
+      "category": "App & front end",
+      "note": "ml716: syscall-frame context A/B. Documents/madeira-ctx-frame.txt == \"1\" makes ios_fill_thread_context() report a thread parked inside a syscall using its saved Wine syscall frame (TEB+0x378) instead of the Mach-O registers it happens to...",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/ContentView.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_APP_INTENTS": {
+      "key": "env.MADEIRA_APP_INTENTS",
+      "title": "",
+      "category": "App & front end",
+      "note": "(app-intents) A \"Launch Game\" action for Shortcuts, Spotlight, Siri and the Action Button: pick a game from the Madeira library once, and one tap starts it. It goes through the same path as a Home Screen link (ShortcutRouter, madeira: pl...",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "app/Madeira/MadeiraIntents.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_ART_HEADER": {
+      "key": "env.MADEIRA_ART_HEADER",
+      "title": "",
+      "category": "App & front end",
+      "note": "env.MADEIRA_ART_HEADER = 0: no game art behind the Library and the game page.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/PadHighlight.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_AUTO_FIX_BUTTON": {
+      "key": "env.MADEIRA_AUTO_FIX_BUTTON",
+      "title": "",
+      "category": "App & front end",
+      "note": "(stopped-fix) Fix this game in the Stopped box: env.MADEIRA_STOPPED_FIX, and the same switches as Advanced's button.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/GetHelpView.swift",
+        "app/Madeira/Library.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_AUTO_FIX_LEARN": {
+      "key": "env.MADEIRA_AUTO_FIX_LEARN",
+      "title": "",
+      "category": "App & front end",
+      "note": "(auto-fix-learn) A \"worked\" after 60 s or more also sends this game's own config lines (\"key = value\", at most 12). Filtered here, before anything is sent: only catalogued switch / number / fixed-choice keys with a value of that kind (Co...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/GetHelpView.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_AUTO_FIX_TWICE": {
+      "key": "env.MADEIRA_AUTO_FIX_TWICE",
+      "title": "",
+      "category": "App & front end",
+      "note": "(auto-fix) env.MADEIRA_AUTO_FIX_TWICE = 0: offer a rule the first time a run fits it, not the second.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/AutoTune.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_AUTO_TEST": {
+      "key": "env.MADEIRA_AUTO_TEST",
+      "title": "",
+      "category": "App & front end",
+      "note": "(auto-test) Test Run: a tester ticks games in Settings > Advanced > Test Run and taps Start. Each game runs for a set time, then the app judges it, quits it, copies the app run's log and one result line to a folder the tester picked once...",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "app/Madeira/AutoTest.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_AUTO_TUNE": {
+      "key": "env.MADEIRA_AUTO_TUNE",
+      "title": "",
+      "category": "App & front end",
+      "note": "(auto-fix) On by default from 183: it only reads the run's log and keeps an offer; nothing is written until the player taps \"Fix this game\" (or JITPoolAuto, which has always written by itself, is judged by the next run). env.MADEIRA_AUTO...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/AutoTune.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_BACK_STRIP": {
+      "key": "env.MADEIRA_BACK_STRIP",
+      "title": "",
+      "category": "App & front end",
+      "note": "On an iPhone on its side the bar's Back button starts after the camera's safe area (62 points on an iPhone 17 Pro Max), and a tap a few points to its left does nothing. Cameron's logs of Nov 20 2026: on 0.2.60 ten taps at x 45 to 58 miss...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/NewLook.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_BATCH_MOVE": {
+      "key": "env.MADEIRA_BATCH_MOVE",
+      "title": "",
+      "category": "App & front end",
+      "note": "`env.MADEIRA_BATCH_MOVE = 0` hides the Move Games section.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/BatchMove.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_BATCH_MOVE_FULL_LIST": {
+      "key": "env.MADEIRA_BATCH_MOVE_FULL_LIST",
+      "title": "",
+      "category": "App & front end",
+      "note": "`env.MADEIRA_BATCH_MOVE_FULL_LIST = 0` brings back the old list (library entries only).",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/BatchMove.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_BATCH_UNINSTALL": {
+      "key": "env.MADEIRA_BATCH_UNINSTALL",
+      "title": "",
+      "category": "App & front end",
+      "note": "`env.MADEIRA_BATCH_UNINSTALL = 0` hides Select on the Steam page.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/BatchUninstall.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_BATTLE_NET": {
+      "key": "env.MADEIRA_BATTLE_NET",
+      "title": "",
+      "category": "App & front end",
+      "note": "installed it downloads Blizzard's official installer into drive_c and adds it; once Battle.net is installed it adds Battle.net itself. Both get their recommended settings (GameRecommendations.battleNet / battleNetSetup): the Wine desktop...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/BattleNet.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_COMPAT_REPORT": {
+      "key": "env.MADEIRA_COMPAT_REPORT",
+      "title": "",
+      "category": "App & front end",
+      "note": "The Copy Compat Report button on a game's Advanced page (copies the Discord report format). 0 hides it.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/Library.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_CONTROL_PANEL_HIG": {
+      "key": "env.MADEIRA_CONTROL_PANEL_HIG",
+      "title": "",
+      "category": "App & front end",
+      "note": "The panel in Apple's type styles with 44 pt rows, a Delete Button row and one scrolling page (env.MADEIRA_CONTROL_PANEL_HIG = 0 keeps the compact panel below, as it was).",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/ContentView.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_COPY_SETTINGS_REAL": {
+      "key": "env.MADEIRA_COPY_SETTINGS_REAL",
+      "title": "",
+      "category": "App & front end",
+      "note": "(copy-settings-real) What Copy Settings puts on the clipboard: the game's own config file (the lines Advanced › This game's config edits), its launch arguments and its switches. Before, it copied `entry.config`, which migrateEntryOptions...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/Library.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_DELPHI_X87": {
+      "key": "env.MADEIRA_DELPHI_X87",
+      "title": "",
+      "category": "App & front end",
+      "note": "delphi-x87: true when the program is a 32-bit Delphi build, found by Delphi's System.Move loop (fild qword [eax], [eax+8], [eax+16], [eax+24]: DF 28 DF 68 08 DF 68 10 DF 68 18) in the first 24 MB of the file. With FEX's reduced x87 (the ...",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/Library.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_DOCK_EAC_ENTRY": {
+      "key": "env.MADEIRA_DOCK_EAC_ENTRY",
+      "title": "",
+      "category": "App & front end",
+      "note": "(dock-eac-entry-1) Halo MCC: Dock asks Steam for the game's own no-EAC launch entry; off: env.MADEIRA_DOCK_EAC_ENTRY = 0.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/MadeiraApp.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_DOCK_START_DLL_LINKS": {
+      "key": "env.MADEIRA_DOCK_START_DLL_LINKS",
+      "title": "",
+      "category": "App & front end",
+      "note": "\"Steam starts\" (DockStartProgram): the chosen program takes the place of the one Steam's launch entry names, or the kept launcher goes back. No session runs.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/ContentView.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_DOCK_START_EAC_OFFLINE": {
+      "key": "env.MADEIRA_DOCK_START_EAC_OFFLINE",
+      "title": "",
+      "category": "App & front end",
+      "note": "(dock-eac-offline-2) the Dock \"Steam starts\" default for Easy Anti-Cheat games; off: env.MADEIRA_DOCK_START_EAC_OFFLINE = 0.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/MadeiraApp.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_DOCK_START_UNITY_DATA": {
+      "key": "env.MADEIRA_DOCK_START_UNITY_DATA",
+      "title": "",
+      "category": "App & front end",
+      "note": "\"Steam starts\" (DockStartProgram): the chosen program takes the place of the one Steam's launch entry names, or the kept launcher goes back. No session runs.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/ContentView.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_DUO_FILL_WINDOW": {
+      "key": "env.MADEIRA_DUO_FILL_WINDOW",
+      "title": "",
+      "category": "App & front end",
+      "note": "iPhone Duo (iPhone19,4), unfolded: iOS reports an 84 pt safe-area column on the right of the window. ContentView stopped at it, so the column lay outside the view that claims game-controller events (ClaimGamepadEvents) and taps and the p...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/MadeiraApp.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_DX_PILL": {
+      "key": "env.MADEIRA_DX_PILL",
+      "title": "",
+      "category": "App & front end",
+      "note": "(dx-pill) The DirectX pill on game cards: the Direct3D/DirectDraw DLLs Wine loaded in the game's last run, read from that run's log when it ends. On by default; 0 hides the pill and skips the scan. Read at app start.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/Library.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_EXTERNAL_DEEP_SEARCH": {
+      "key": "env.MADEIRA_EXTERNAL_DEEP_SEARCH",
+      "title": "",
+      "category": "App & front end",
+      "note": "MARK: Two-level Steam library search (off the main thread)",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/ExternalDrives.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_EXTERNAL_DISPLAY_FIX": {
+      "key": "env.MADEIRA_EXTERNAL_DISPLAY_FIX",
+      "title": "",
+      "category": "App & front end",
+      "note": "Without an external-display scene iOS only mirrors the phone, and the game's presenting layer (MetalHostView, a window-level CAMetalLayer view) did not come through mirroring: the TV stayed black or the game did not fill it. `env.MADEIRA...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/MadeiraApp.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_EXTERNAL_LAUNCH_ASYNC": {
+      "key": "env.MADEIRA_EXTERNAL_LAUNCH_ASYNC",
+      "title": "",
+      "category": "App & front end",
+      "note": "MARK: external-launch-async Opening a saved drive (bookmark resolve, reachability read, marker read, Steam scan) talks to the FileProvider daemon and can block for good when it does not answer. On 0.2.182 it ran on the main thread at lau...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/ExternalDrives.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_EXTERNAL_MOUNT_WAIT": {
+      "key": "env.MADEIRA_EXTERNAL_MOUNT_WAIT",
+      "title": "",
+      "category": "App & front end",
+      "note": "Link external drives before the server lists dosdevices. MADEIRA (external-mount-wait): reopening a saved drive can block for good when its file provider does not answer (Fallout: New Vegas on 0.2.77: no line after \"Wine prefix:\" for 58 ...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/ContentView.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_EXTERNAL_PRUNE_PARENT_LIBRARIES": {
+      "key": "env.MADEIRA_EXTERNAL_PRUNE_PARENT_LIBRARIES",
+      "title": "",
+      "category": "App & front end",
+      "note": "Drive libraries: a leftover entry above a drive's Steam library (C:\\External\\steam when the games are in C:\\External\\steam\\SteamLibrary) is removed from Steam's libraryfolders.vdf, so Valve's client lists the real library and Dock does n...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/ExternalDrives.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_EXTERNAL_STEAM_CONFIG_VDF": {
+      "key": "env.MADEIRA_EXTERNAL_STEAM_CONFIG_VDF",
+      "title": "",
+      "category": "App & front end",
+      "note": "Drive libraries: Madeira also lists them in Steam's config/libraryfolders.vdf (the file Valve's client reads), when it exists, beside steamapps/libraryfolders.vdf. 0 writes steamapps/ only.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/ExternalDrives.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_FIND_STEAM_KEEP_NAME": {
+      "key": "env.MADEIRA_FIND_STEAM_KEEP_NAME",
+      "title": "",
+      "category": "App & front end",
+      "note": "(find-on-steam-keep-name) Find on Steam takes Steam's name only while the title is still the one Madeira made from the program's file name (or empty): a name the player typed stays. env.MADEIRA_FIND_STEAM_KEEP_NAME = 0 always takes Steam...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/Library.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_FLUX_LOOK": {
+      "key": "env.MADEIRA_FLUX_LOOK",
+      "title": "",
+      "category": "App & front end",
+      "note": "env.MADEIRA_FLUX_LOOK = 0 takes the console look and its setting away. Read at app start.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/FluxLook.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_GAME_CHILD_EXIT": {
+      "key": "env.MADEIRA_GAME_CHILD_EXIT",
+      "title": "",
+      "category": "App & front end",
+      "note": "(game-child-exit) In a Madeira Dock or launcher session the program the app started (the Dock host, a launcher) is not the game: it ends with 0 while the game itself, a child process, crashed. The [game-end] line then said \"exit code 0 (...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/LogTrail.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_GET_HELP": {
+      "key": "env.MADEIRA_GET_HELP",
+      "title": "",
+      "category": "App & front end",
+      "note": "Get Help on a game's page and after a game stopped: sends the scrubbed report to Madeira's help server and shows its answer, with Apply and Undo for setting lines. 0 hides it.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/GetHelpView.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_GET_HELP_FROZE_ROW": {
+      "key": "env.MADEIRA_GET_HELP_FROZE_ROW",
+      "title": "",
+      "category": "App & front end",
+      "note": "(get-help-froze) \"Game stuck? Get Help\" in the in-game Session menu: Get Help reads the log so far while the game is still running. env.MADEIRA_GET_HELP_FROZE_ROW = 0 hides the row.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/GetHelpView.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_GET_HELP_OFFER": {
+      "key": "env.MADEIRA_GET_HELP_OFFER",
+      "title": "",
+      "category": "App & front end",
+      "note": "The \"<game> Stopped. Get Help?\" offer in the library after a game stopped by itself or Madeira closed while it ran. 0 hides only the offer.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/GetHelpView.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_GET_HELP_OWN_FOLDER": {
+      "key": "env.MADEIRA_GET_HELP_OWN_FOLDER",
+      "title": "",
+      "category": "App & front end",
+      "note": "(get-help-files) Where GetHelpFiles finds this game's files: the Dock Steam client, the game's folder and its last run. Read on the main thread (the library), cheap.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/GetHelpView.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_GET_HELP_REMOVE": {
+      "key": "env.MADEIRA_GET_HELP_REMOVE",
+      "title": "",
+      "category": "App & front end",
+      "note": "(get-help-remove) The server's `remove` lines are shown on the Apply screen and taken out of the game's own config by Apply, each left behind as a \"# Get Help removed ...\" comment row. env.MADEIRA_GET_HELP_REMOVE = 0: `remove` is ignored.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/GetHelpView.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_GET_HELP_TIDY": {
+      "key": "env.MADEIRA_GET_HELP_TIDY",
+      "title": "",
+      "category": "App & front end",
+      "note": "(get-help-tidy) Plain words for players. The Get Help server and Madeira's own error texts carry program names, \"JIT\", \"Madeira Dock\" and \"Export the log\". `plain` swaps those for words anyone reads; the screens show the original in a co...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/GetHelpView.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_GRID_LIBRARY": {
+      "key": "env.MADEIRA_GRID_LIBRARY",
+      "title": "",
+      "category": "App & front end",
+      "note": "",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/RunStatus.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_HIDE_STORE_REMOVE": {
+      "key": "env.MADEIRA_HIDE_STORE_REMOVE",
+      "title": "",
+      "category": "App & front end",
+      "note": "Hidden only while the game's store page shows its own Uninstall (same condition as EpicEntrySection, GOGEntrySection, ItchEntrySection, EAEntrySection: installed record, no download running); this button did nothing there (cause unproven...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/Library.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_INI_UTF16": {
+      "key": "env.MADEIRA_INI_UTF16",
+      "title": "",
+      "category": "App & front end",
+      "note": "MADEIRA_INI_UTF16=0: open UTF-16 .ini files the old way (as Latin-1), off switch for [ini-utf16]",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/GameIniFiles.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_IPAD_TEST_HOOKS": {
+      "key": "env.MADEIRA_IPAD_TEST_HOOKS",
+      "title": "",
+      "category": "App & front end",
+      "note": "SHA-256 of the iPad test build's bundle id (hex): the id itself is not kept in the source or the binary.",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "app/Madeira/SavesAndShortcuts.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_JIT_BOLT": {
+      "key": "env.MADEIRA_JIT_BOLT",
+      "title": "",
+      "category": "App & front end",
+      "note": "env.MADEIRA_JIT_BOLT = 0: the Library keeps its two JIT and Memory+ pills.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/PadHighlight.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_JIT_ERROR_ROW": {
+      "key": "env.MADEIRA_JIT_ERROR_ROW",
+      "title": "",
+      "category": "App & front end",
+      "note": "A JIT failure goes where the player can act on it: the Settings › JIT row, or a top banner (JITFailure, JITSetup.swift). env.MADEIRA_JIT_ERROR_ROW = 0 keeps the library's alert.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/ContentView.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_JIT_POOL_AUTO_RECORD": {
+      "key": "env.MADEIRA_JIT_POOL_AUTO_RECORD",
+      "title": "",
+      "category": "App & front end",
+      "note": "(auto-lines-record) Write through Get Help's shared writer as auto-tune rule \"jit-pool-auto\", so the record knows these two lines are Madeira's (Reset to clean state and an AutoTune takeOut can take them out, and Get Help can see who add...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/LibraryBCD.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_LANDSCAPE_ON_START": {
+      "key": "env.MADEIRA_LANDSCAPE_ON_START",
+      "title": "",
+      "category": "App & front end",
+      "note": "(landscape-on-start) A game can switch the phone to landscape when it starts, and the phone goes back to turning freely when the game ends. The app asks iOS for the rotation (the supported-orientations mask plus a geometry update), which...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/MadeiraApp.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_LIBRARY_SCROLL_SHADOW": {
+      "key": "env.MADEIRA_LIBRARY_SCROLL_SHADOW",
+      "title": "",
+      "category": "App & front end",
+      "note": "A cover, the game's name, and its store and when it was played.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/NewLook.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_LIBRARY_SELECT": {
+      "key": "env.MADEIRA_LIBRARY_SELECT",
+      "title": "",
+      "category": "App & front end",
+      "note": "Select and Uninstall in the Library (Cameron, Nov 28): pick game cards and delete each card and its game, or touch and hold one card for Uninstall. The removal is the Storage screen's own (StorageModel: each store's uninstall, a program'...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/NewLook.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_LIST_DIRECT_INSTALL": {
+      "key": "env.MADEIRA_LIST_DIRECT_INSTALL",
+      "title": "",
+      "category": "App & front end",
+      "note": "(list-direct-install, Nov 25 2026) Install and Update in the Store list and Search open the store's own sheet right over that page. Before, they pushed the store's old page first and the sheet opened on it, so closing the sheet left you ...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/NewLook.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_MEM_SPLIT": {
+      "key": "env.MADEIRA_MEM_SPLIT",
+      "title": "",
+      "category": "App & front end",
+      "note": "(mem-split) madeira [mem-split] rev=mem-split-1: where the memory is when iOS warns. The donor pool and the swap file come from the same figures the overlay reads (madeira_swap_overlay_stats); the JIT pool use from JITPoolMeter. LOG ONLY...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/LogTrail.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_MOVE_CHECK_WALK": {
+      "key": "env.MADEIRA_MOVE_CHECK_WALK",
+      "title": "",
+      "category": "App & front end",
+      "note": "`env.MADEIRA_MOVE_CHECK_WALK = 0`: the copy check lists folders with FileManager's path enumerator, as 0.2.77.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/ExternalDrives.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_MOVE_SPEED": {
+      "key": "env.MADEIRA_MOVE_SPEED",
+      "title": "",
+      "category": "App & front end",
+      "note": "`env.MADEIRA_MOVE_SPEED = 0` hides the size and speed line on the move screens.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/ExternalDrives.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_NEW_LOOK_PAD": {
+      "key": "env.MADEIRA_NEW_LOOK_PAD",
+      "title": "",
+      "category": "App & front end",
+      "note": "X Play or Install on the highlighted game, else the layer's Play Y / View Search LB / RB the previous or next tab LT / RT a page up or down Menu the highlighted game's page (its settings) Layers: a screen or sheet over another one (the g...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/PadHighlight.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_OVERLAY_FOLLOW_SCENE": {
+      "key": "env.MADEIRA_OVERLAY_FOLLOW_SCENE",
+      "title": "",
+      "category": "App & front end",
+      "note": "env.MADEIRA_OVERLAY_FOLLOW_SCENE = 0 turns off the three overlay-follows-rotation changes.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/ContentView.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_PAD_DPAD_ROWS": {
+      "key": "env.MADEIRA_PAD_DPAD_ROWS",
+      "title": "",
+      "category": "App & front end",
+      "note": "pad-pages (Cameron, Nov 22 2026, 0.2.83: \"the D-pad doesn't work for [the sliders]\" and \"the D-pad doesn't work to move in and out of settings\"): on a slider, switch or choice row left and right change it; with nothing to the right, righ...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/PadHighlight.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_PAD_HINTS_FIT": {
+      "key": "env.MADEIRA_PAD_HINTS_FIT",
+      "title": "",
+      "category": "App & front end",
+      "note": "The hints never cut a word (two rows when one does not fit), and pages keep clear of them: lists can scroll their last row above them, and the Library's Play and Game Page sit above them. env.MADEIRA_PAD_HINTS_FIT = 0: as in 0.2.70. Read...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/NewLook.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_PAD_LAYER_KEEP": {
+      "key": "env.MADEIRA_PAD_LAYER_KEEP",
+      "title": "",
+      "category": "App & front end",
+      "note": "(pad-pop-keep) A sub-page closing late never moves a highlight that is already on the page under it (PadHighlight.pop). env.MADEIRA_PAD_POP_KEEP = 0: as in 0.2.84. Read once. (pad-layer-keep) A page with another page pushed over it keeps...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/PadHighlight.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_PAD_POP_KEEP": {
+      "key": "env.MADEIRA_PAD_POP_KEEP",
+      "title": "",
+      "category": "App & front end",
+      "note": "(pad-pop-keep) A sub-page closing late never moves a highlight that is already on the page under it (PadHighlight.pop). env.MADEIRA_PAD_POP_KEEP = 0: as in 0.2.84. Read once. (pad-layer-keep) A page with another page pushed over it keeps...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/PadHighlight.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_PAD_RING_MATCH": {
+      "key": "env.MADEIRA_PAD_RING_MATCH",
+      "title": "",
+      "category": "App & front end",
+      "note": "A list row's button (Enable JIT, Type a Name, Try Again) is as tall and wide as a row with an icon, so its outline is the same as Settings' and Search's other rows; a rail cover's outline grows with the cover. env.MADEIRA_PAD_RING_MATCH ...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/NewLook.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_PAD_SETTINGS_ROWS": {
+      "key": "env.MADEIRA_PAD_SETTINGS_ROWS",
+      "title": "",
+      "category": "App & front end",
+      "note": "Settings' pages (SettingsPageView) had a layer of their own but almost no items on it, so past the Settings tab's list the highlight had nowhere to go and only B worked (Cameron, Nov 21 2026: \"when you get deep into setting the controlle...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/PadHighlight.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_PAGE_TOOLBAR_ONCE": {
+      "key": "env.MADEIRA_PAGE_TOOLBAR_ONCE",
+      "title": "",
+      "category": "App & front end",
+      "note": "Controller binds, Gyro aim & turbo and Mouse put their Reset on the page once (Library.swift page(_:)): on the page's Sections it came out 5 to 7 times (Cameron, Nov 22 2026, 0.2.83). env.MADEIRA_PAGE_TOOLBAR_ONCE = 0: as in 0.2.83. Read...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/PadHighlight.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_PLAIN_TIME": {
+      "key": "env.MADEIRA_PLAIN_TIME",
+      "title": "",
+      "category": "App & front end",
+      "note": "[plain-time] HH:mm:ss in local time from localtime_r: a new DateFormatter per call crashed inside ICU (Sentry 9J/9N/AX/E3). Same text. Off: env.MADEIRA_PLAIN_TIME = 0.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/LogTrail.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_PLAYER_ID": {
+      "key": "env.MADEIRA_PLAYER_ID",
+      "title": "",
+      "category": "App & front end",
+      "note": "MARK: Player ID (player-id) Off switch: `env.MADEIRA_PLAYER_ID = 0` in madeira.cfg hides the ID and stops sending it.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/GetHelpView.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_PLAYER_ID_RESET": {
+      "key": "env.MADEIRA_PLAYER_ID_RESET",
+      "title": "",
+      "category": "App & front end",
+      "note": "The Reset ID button is hidden (Cameron: players would press it over and over); `env.MADEIRA_PLAYER_ID_RESET = 1` in madeira.cfg brings it back.",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "app/Madeira/GetHelpView.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_PRESS_TO_PLAY": {
+      "key": "env.MADEIRA_PRESS_TO_PLAY",
+      "title": "",
+      "category": "App & front end",
+      "note": "Only with the grid: the rail keeps its own buttons.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/RunStatus.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_QUIT_FORCE_EXIT": {
+      "key": "env.MADEIRA_QUIT_FORCE_EXIT",
+      "title": "",
+      "category": "App & front end",
+      "note": "quit-force: a game that ignores the close request (or waits on an in-game \"quit?\" box that the library now hides) keeps Wine running for ever, its sound and CPU with it, and the only way out was closing Madeira by hand (Brown Dust II, No...",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/Library.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_RATE_PROMPT": {
+      "key": "env.MADEIRA_RATE_PROMPT",
+      "title": "",
+      "category": "App & front end",
+      "note": "(rate-after-run) The one-tap \"How did <game> go?\" card after a clean run of 60 s or more. env.MADEIRA_RATE_PROMPT = 0: the card never shows and nothing is recorded or sent.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/GetHelpView.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_REACHED_GAMEPLAY": {
+      "key": "env.MADEIRA_REACHED_GAMEPLAY",
+      "title": "",
+      "category": "App & front end",
+      "note": "",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/SavesAndShortcuts.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_REDUCE_MOTION": {
+      "key": "env.MADEIRA_REDUCE_MOTION",
+      "title": "",
+      "category": "App & front end",
+      "note": "(rate-after-run) The one-tap card. Hidden while any Get Help alert, sheet or error shows.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/GetHelpView.swift",
+        "app/Madeira/Onboarding.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_REMOVE_DIALOG_HERE": {
+      "key": "env.MADEIRA_REMOVE_DIALOG_HERE",
+      "title": "",
+      "category": "App & front end",
+      "note": "(remove-dialog-here, Nov 25 2026) Remove from library sits on the game's Library details page, which is pushed over the game page, but its question was attached to the game page under it. SwiftUI shows a confirmation dialog only from a v...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/Library.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_REMOVE_FILES_TOGGLE": {
+      "key": "env.MADEIRA_REMOVE_FILES_TOGGLE",
+      "title": "",
+      "category": "App & front end",
+      "note": "Crash-report rules kept: every disk read and delete of folders runs off the main thread (a detached task); sizes arrive as they are found; the delete run holds a continued-processing task (MoveBackground.uninstall) and its state lives in...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/StorageManager.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_REPORT_GAME_FIELDS": {
+      "key": "env.MADEIRA_REPORT_GAME_FIELDS",
+      "title": "",
+      "category": "App & front end",
+      "note": "A stable game ID (the same game gets the same ID on every phone, whatever its title says) and the game's \"Steam starts\" choice, so Get Help and Sentry can group reports and see the swap. Off: env.MADEIRA_REPORT_GAME_FIELDS = 0 in madeira...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/ClaudeHelp.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_RES_SETTINGS_LABEL": {
+      "key": "env.MADEIRA_RES_SETTINGS_LABEL",
+      "title": "",
+      "category": "App & front end",
+      "note": "default-resolution-label: a game's Resolution picker names the plain default choice after the global Resolution it follows (\"Settings default · 1280×720\"), so a game on it is seen to use Settings. Unchanged when no global one is set, whe...",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/GuestDisplay.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_RUNTIMES_AUTO": {
+      "key": "env.MADEIRA_RUNTIMES_AUTO",
+      "title": "",
+      "category": "App & front end",
+      "note": "env.MADEIRA_RUNTIMES_AUTO = 1 turns the automatic fetch on. Off by default.",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "app/Madeira/VCRedist.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_RUNTIMES_AUTO_XAUDIO2": {
+      "key": "env.MADEIRA_RUNTIMES_AUTO_XAUDIO2",
+      "title": "",
+      "category": "App & front end",
+      "note": "env.MADEIRA_RUNTIMES_AUTO_XAUDIO2 = 1 adds XAudio2 2.7 to the automatic fetch. Off by default.",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "app/Madeira/VCRedist.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_SESSION_TABS": {
+      "key": "env.MADEIRA_SESSION_TABS",
+      "title": "",
+      "category": "App & front end",
+      "note": "The in-game Session menu has three tabs (Controls, Display, Power) with their settings in place. MADEIRA_SESSION_TABS=0 brings back the one page with its three sub-pages (Touch button look, Overlay settings, Mouse, keyboard & battery).",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/Library.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_SHARE_GAME_LOGS": {
+      "key": "env.MADEIRA_SHARE_GAME_LOGS",
+      "title": "",
+      "category": "App & front end",
+      "note": "above it), 4 levels deep: log files written in the last 7 days. Never a shared folder (C:\\, Program Files, Games, Steam, steamapps, users, External) or one holding another game; - users /AppData (Local, LocalLow, Roaming), users /Documen...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/LogsView.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_SHARED_SETUP_SHOW_ALL": {
+      "key": "env.MADEIRA_SHARED_SETUP_SHOW_ALL",
+      "title": "",
+      "category": "App & front end",
+      "note": "(shared-setup-show-all) Shows every change before Apply (launch arguments, each game setting and switch, not only counts) and writes the config through the same safe-line filter as downloaded settings (SharedConfigs.safe). env.MADEIRA_SH...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/GameSetupShare.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_SHORT_MAP_NOTICE": {
+      "key": "env.MADEIRA_SHORT_MAP_NOTICE",
+      "title": "",
+      "category": "App & front end",
+      "note": "short-map-notice: iOS gave this run a shorter address map than the usual 512 GB (454 GB on an iPhone19,4 in Nov 2026) and the start has failed. Big games (Slay the Spire 2, Tetris Effect, Mina the Hollower) failed on every launch in that...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/Library.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_SIGNING_WARNING": {
+      "key": "env.MADEIRA_SIGNING_WARNING",
+      "title": "",
+      "category": "App & front end",
+      "note": "(signing-expiry-warning) With the refresh off, Madeira still says when its weekly signing is about to run out: a \"Signing\" row in Settings and, from `offerDays` before, one alert a day over the library that tells the player to refresh it...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/SigningRefresh.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_STALE_START_CLEAR": {
+      "key": "env.MADEIRA_STALE_START_CLEAR",
+      "title": "",
+      "category": "App & front end",
+      "note": "[stale-start] Black Ops III (311210) writes blackops3.start into its folder at start and deletes it on a clean exit. Left over from a run that was force-closed or crashed, it makes the next start ask \"start in Safe Mode?\" (proven on 0.2....",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/ContentView.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_STEAM_NEEDED_HINT": {
+      "key": "env.MADEIRA_STEAM_NEEDED_HINT",
+      "title": "",
+      "category": "App & front end",
+      "note": "The program the library started ended while a steam.exe it started still ran, outside a Madeira Dock session: the game only runs when Steam starts it (SteamAPI_RestartAppIfNecessary). Slay the Spire 2 on \"Start with: The game\" does this....",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/Library.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_STOCK_APPLE": {
+      "key": "env.MADEIRA_STOCK_APPLE",
+      "title": "",
+      "category": "App & front end",
+      "note": "(pad-claim-recheck) See PadHighlight.watchClaim. Read once.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/PadHighlight.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_STOCK_APPLE_2": {
+      "key": "env.MADEIRA_STOCK_APPLE_2",
+      "title": "",
+      "category": "App & front end",
+      "note": "Stage 2 (Nov 22 2026, Cameron's yes): the game page's rating as a list row, and the Stores, Settings and Downloads tabs as Apple's plain lists on a wide iPad too (no rail beside a stage). env.MADEIRA_STOCK_APPLE_2 = 0: as in 0.2.87. Need...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/PadHighlight.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_STOCK_APPLE_3": {
+      "key": "env.MADEIRA_STOCK_APPLE_3",
+      "title": "",
+      "category": "App & front end",
+      "note": "Stage 3 (Nov 22 2026, Cameron's pick \"Spidy's design (B)\"): game art behind the Library and the game page, one JIT and Memory+ button, smaller run marks, the Store tab as one list of every store's games, and \"Why this rating\" as a pushed...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/PadHighlight.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_STOPPED_OFFER_CHECKS": {
+      "key": "env.MADEIRA_STOPPED_OFFER_CHECKS",
+      "title": "",
+      "category": "App & front end",
+      "note": "(stopped-offer-checks) The \"<game> Stopped\" offer: not for an installer or setup program, and \"It stopped before its window opened\" when no window showed. (A leftover offer from an earlier run is already dropped when the next game starts...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/GetHelpView.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_STOPPED_SMART": {
+      "key": "env.MADEIRA_STOPPED_SMART",
+      "title": "",
+      "category": "App & front end",
+      "note": "(stopped-smart) The \"Stopped\" offer only for a real crash, never for an installer, a helper program or a game's own exit; its words say why; it names the game on the library's stage; an older offer goes when a new game starts. env.MADEIR...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/GetHelpView.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_STORAGE_DELETE": {
+      "key": "env.MADEIRA_STORAGE_DELETE",
+      "title": "",
+      "category": "App & front end",
+      "note": "Crash-report rules kept: every disk read and delete of folders runs off the main thread (a detached task); sizes arrive as they are found; the delete run holds a continued-processing task (MoveBackground.uninstall) and its state lives in...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/StorageManager.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_STORAGE_FILES_LINK": {
+      "key": "env.MADEIRA_STORAGE_FILES_LINK",
+      "title": "",
+      "category": "App & front end",
+      "note": "Rows open their folder in the Files app (shareddocuments: ) when it is under Documents. 0: as before (info rows did nothing).",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/StorageManager.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_STORAGE_ORPHAN_DELETE": {
+      "key": "env.MADEIRA_STORAGE_ORPHAN_DELETE",
+      "title": "",
+      "category": "App & front end",
+      "note": "Leftover install folders can be deleted only with env.MADEIRA_STORAGE_ORPHAN_DELETE = 1 (default off: shown, not deletable), because a game another launcher installed in a store's folder looks the same to Madeira. The two \"Recently Delet...",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "app/Madeira/StorageManager.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_STORAGE_SCREEN": {
+      "key": "env.MADEIRA_STORAGE_SCREEN",
+      "title": "",
+      "category": "App & front end",
+      "note": "env.MADEIRA_REMOVE_FILES_TOGGLE = 0 hides the Remove dialog's file switches (Library details). Crash-report rules kept: every disk read and delete of folders runs off the main thread (a detached task); sizes arrive as they are found; the...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/StorageManager.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_STORAGE_TRASH_ROWS": {
+      "key": "env.MADEIRA_STORAGE_TRASH_ROWS",
+      "title": "",
+      "category": "App & front end",
+      "note": "Leftover install folders can be deleted only with env.MADEIRA_STORAGE_ORPHAN_DELETE = 1 (default off: shown, not deletable), because a game another launcher installed in a store's folder looks the same to Madeira. The two \"Recently Delet...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/StorageManager.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_STORE_GRID_MATCH": {
+      "key": "env.MADEIRA_STORE_GRID_MATCH",
+      "title": "",
+      "category": "App & front end",
+      "note": "(store-grid-match) Stores' cover grids follow the Library grid's covers per row and size. env.MADEIRA_STORE_GRID_MATCH = 0: as before (up to 164 pt cards on a page up to 1100 pt wide).",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/Library.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_STORE_LIST": {
+      "key": "env.MADEIRA_STORE_LIST",
+      "title": "",
+      "category": "App & front end",
+      "note": "env.MADEIRA_STORE_LIST = 0: the Store tab is the list of store pages again.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/PadHighlight.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_STORE_TITLE_ONCE": {
+      "key": "env.MADEIRA_STORE_TITLE_ONCE",
+      "title": "",
+      "category": "App & front end",
+      "note": "The store's name shows once (Cameron, Nov 21 2026, 0.2.70: \"GOG\" was the page's title and again as the section's title under Signed in, upright and on its side). On: the section (Steam, Epic Games, GOG, itch.io, EA app) leaves out its ow...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/NewLook.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_STORES_DESKTOP_BUTTON": {
+      "key": "env.MADEIRA_STORES_DESKTOP_BUTTON",
+      "title": "",
+      "category": "App & front end",
+      "note": "env.MADEIRA_STORES_DESKTOP_BUTTON = 0: the bar's top-right button is Accounts again (the stores' own pages with sign-in, Workshop, Add a Free Game, Select), as in 0.2.180. On: it is the Windows Desktop button, and Add a Free Game and Ste...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/NewLook.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_SWIPE_AWAY": {
+      "key": "env.MADEIRA_SWIPE_AWAY",
+      "title": "",
+      "category": "App & front end",
+      "note": "A second session cannot start in this process; offer to close Madeira.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/ContentView.swift",
+        "app/Madeira/Library.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_TAP_DIAG": {
+      "key": "env.MADEIRA_TAP_DIAG",
+      "title": "",
+      "category": "App & front end",
+      "note": "A tap that hit a bare hosting view: what is under the finger (env.MADEIRA_TAP_DIAG = 0 turns it off).",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/LogTrail.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_THIS_DEVICE_NAME": {
+      "key": "env.MADEIRA_THIS_DEVICE_NAME",
+      "title": "",
+      "category": "App & front end",
+      "note": "(this-device-name) What the player's own device is called in place lists: This iPad on an iPad, This iPhone on an iPhone. Read from the model identifier (utsname), so it works off the main actor too. env.MADEIRA_THIS_DEVICE_NAME = 0 keep...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/ExternalDrives.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_TOUCH_KEY_MIN_HOLD_MS": {
+      "key": "env.MADEIRA_TOUCH_KEY_MIN_HOLD_MS",
+      "title": "",
+      "category": "App & front end",
+      "note": "The shortest press a touch key or mouse button sends: `env.MADEIRA_TOUCH_KEY_MIN_HOLD_MS` in milliseconds (0 to 500; a game's own config can set it), 60 ms by default, about two frames at 30 fps. 0: a release is sent the moment the finge...",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/ContentView.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_TV_LAG_LOG": {
+      "key": "env.MADEIRA_TV_LAG_LOG",
+      "title": "",
+      "category": "App & front end",
+      "note": "Log only (tv-lag): what iOS says about the second screen and where sound goes, so a report of slow controls on a TV shows whether the picture travels by cable or by AirPlay, the TV's own delay as iOS knows it, and the refresh rate the ga...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/MadeiraApp.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_UNITY_VDCFG": {
+      "key": "env.MADEIRA_UNITY_VDCFG",
+      "title": "",
+      "category": "App & front end",
+      "note": "unity-vdcfg: a Unity player (UnityPlayer.dll beside the program) asks QueryDisplayConfig for the monitor; without env.MADEIRA_VDCFG_PATH = 1 the virtual monitor has no path, Unity finds no monitor and makes a 1x1 window, so the game show...",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/Library.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_UPLOAD_SLIM": {
+      "key": "env.MADEIRA_UPLOAD_SLIM",
+      "title": "",
+      "category": "App & front end",
+      "note": "(log-fixes) env.MADEIRA_UPLOAD_SLIM = 0 sends every line of each log (LogSlim.swift).",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/GetHelpView.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_VERSION_IN_SETTINGS": {
+      "key": "env.MADEIRA_VERSION_IN_SETTINGS",
+      "title": "",
+      "category": "App & front end",
+      "note": "env.MADEIRA_VERSION_IN_SETTINGS = 0: the update check sits on the Credits page again (with its own Version row), as in 0.2.181. On: it is an \"Updates\" section under the Version row on Settings' first page.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/VersionLine.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_VOICEOVER_LABELS": {
+      "key": "env.MADEIRA_VOICEOVER_LABELS",
+      "title": "",
+      "category": "App & front end",
+      "note": "VoiceOver name for an icon-only control: what it does, not what it looks like. env.MADEIRA_VOICEOVER_LABELS = 0 in madeira.cfg makes this a no-op (the old behaviour).",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/Library.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_WHY_PAGE": {
+      "key": "env.MADEIRA_WHY_PAGE",
+      "title": "",
+      "category": "App & front end",
+      "note": "env.MADEIRA_WHY_PAGE = 0: \"Why this rating\" opens as a sheet from the game page again.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/PadHighlight.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_WINE_MONO_113": {
+      "key": "env.MADEIRA_WINE_MONO_113",
+      "title": "",
+      "category": "App & front end",
+      "note": "(wine-mono-113) env.MADEIRA_WINE_MONO_113 = 1: Wine Mono 11.3.0 (the version Wine 11.22 names) instead of 11.0.0. OFF by default: nothing changes without it.",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "app/Madeira/WineMono.swift"
+      ],
+      "choices": []
+    },
+    "fexfail": {
+      "key": "fexfail",
+      "title": "",
+      "category": "App & front end",
+      "note": "ml787: deterministic call-ret allocation failure injection. Documents/madeira-fexfail.txt holds \"reserve:N\" or \"commit:N\". The containment path it exercises only occurs naturally when a title exhausts the emulator's address band, and onl...",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/ContentView.swift"
+      ],
+      "choices": []
+    },
+    "mono-bridge": {
+      "key": "mono-bridge",
+      "title": "",
+      "category": "App & front end",
+      "note": "ml727: wine-mono backpatcher bridge A/B. Documents/madeira-mono-bridge.txt == \"1\" sets MADEIRA_WINEMONO_BRIDGE, which arms FEX's Mono code-patching optimisation for wine-mono (recognised since ml712 but activation left opt-in because the...",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/ContentView.swift"
+      ],
+      "choices": []
+    },
+    "mono-suspend": {
+      "key": "mono-suspend",
+      "title": "",
+      "category": "App & front end",
+      "note": "ml713: Mono suspend-policy A/B. Documents/madeira-mono-suspend.txt containing \"preemptive\" (or \"coop\"/\"hybrid\") sets MONO_THREADS_SUSPEND for wine-mono, so the comparison needs no rebuild. EXPERIMENT, NOT A FIX, and deliberately not a de...",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/ContentView.swift"
+      ],
+      "choices": []
+    },
+    "remote": {
+      "key": "remote",
+      "title": "",
+      "category": "App & front end",
+      "note": "ml762: remote Metal backend. Documents/madeira-remote.txt holds \"<host-ip> <token>\" and routes winemetal to a Metal daemon on that host instead of the local device. The mode is decided ONCE per process: flipping it later would leave hand...",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/ContentView.swift"
+      ],
+      "choices": []
+    },
+    "remote-batch": {
+      "key": "remote-batch",
+      "title": "",
+      "category": "App & front end",
+      "note": "ml821: coalesced remote messages. Documents/madeira-remote-batch.txt == \"1\" makes the pre-submission flush send many buffer ranges per round trip and drains autorelease pools in one call. It is OPT-IN because the measurement it is meant ...",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/ContentView.swift"
+      ],
+      "choices": []
+    },
+    "shadow": {
+      "key": "shadow",
+      "title": "",
+      "category": "App & front end",
+      "note": "ml760: shadow-pack mode. Documents/madeira-shadow.txt == \"1\" packs and validates every real render batch into the remote wire format, then discards it and renders locally as normal. Exercises the packer against live traffic where being w...",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/ContentView.swift"
+      ],
+      "choices": []
+    },
+    "tf-trace": {
+      "key": "tf-trace",
+      "title": "",
+      "category": "App & front end",
+      "note": "ml734: Theorafile call tracer. Documents/madeira-tf-trace.txt == \"1\" redirects libtheorafile's tf_* exports through wrappers in tftrace-x64.dll that call the original and report the RETURN value. The intro decodes and plays, the stream r...",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/ContentView.swift"
+      ],
+      "choices": []
+    },
+    "usd-time": {
+      "key": "usd-time",
+      "title": "",
+      "category": "App & front end",
+      "note": "ml731: Windows shared-data clock A/B. Documents/madeira-usd-time.txt == \"1\" makes wineserver update KUSER_SHARED_DATA's SystemTime, InterruptTime and TickCount again. Without it those stay frozen at their init values, so GetTickCount/Env...",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/ContentView.swift"
+      ],
+      "choices": []
+    },
+    "wx": {
+      "key": "wx",
+      "title": "",
+      "category": "App & front end",
+      "note": "ml694: W^X A/B switch. Documents/madeira-wx.txt containing \"0\" disables page demotion for the SAME binary, so the on/off comparison needs one rebuild, not two. The previous gate read container paths that can never exist, so it silently f...",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/ContentView.swift"
+      ],
+      "choices": []
+    },
+    "wxprobe": {
+      "key": "wxprobe",
+      "title": "",
+      "category": "App & front end",
+      "note": "ml748: W^X A/B probe. Documents/madeira-wxprobe.txt == \"1\" runs it. Loading xtajit64.dll faults writing its .rdata on the jailbroken research VM and not on this phone, with CS_DEBUGGED live in both, so attachment is not the variable. Eit...",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/ContentView.swift"
+      ],
+      "choices": []
+    },
+    "early-pool-above": {
+      "key": "early-pool-above",
+      "title": "",
+      "category": "Memory & JIT pool",
+      "note": "[early-pool] when the run directly above the window is shorter than 256MB because a mapping was already there before this constructor (Sentry 8A, iOS 27: a VM tag 1 malloc region at 0x14bd00000, the pool SHRINKING from 1152MB to 592MB), ...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/JITAllocator.c"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_BIG_MAP": {
+      "key": "env.MADEIRA_BIG_MAP",
+      "title": "",
+      "category": "Memory & JIT pool",
+      "note": "[big-map] LOG ONLY (env.MADEIRA_BIG_MAP = 0 turns it off). Lists every mapping of 64 MB or more in [0x100000000, 0x180000000) with its VM tag, protection, share mode, resident pages and the VM object id, tagged with `when`. Called at app...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/StikJITHelper.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_DLC_SIZE_TOTAL": {
+      "key": "env.MADEIRA_DLC_SIZE_TOTAL",
+      "title": "",
+      "category": "Steam & Dock",
+      "note": "`env.MADEIRA_DLC_SIZE_TOTAL = 0`: the size rows show the game alone, as 0.2.85.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/SteamGames.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_DOCK_CLIENT_RESEED": {
+      "key": "env.MADEIRA_DOCK_CLIENT_RESEED",
+      "title": "",
+      "category": "Steam & Dock",
+      "note": "",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "app/Madeira/MadeiraDockView.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_DOWNLOAD_REGION_PICKER": {
+      "key": "env.MADEIRA_DOWNLOAD_REGION_PICKER",
+      "title": "",
+      "category": "Steam & Dock",
+      "note": "",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/SwiftSteam/Content/SteamDownloadRegion.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_FREE_GAME_SHEET": {
+      "key": "env.MADEIRA_FREE_GAME_SHEET",
+      "title": "",
+      "category": "Steam & Dock",
+      "note": "env.MADEIRA_FREE_GAME_SHEET = 0: Add a Free Game asks in an alert again, as in 0.2.180. Read once.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/SteamGames.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_GAME_PARTS_XAUDIO2": {
+      "key": "env.MADEIRA_GAME_PARTS_XAUDIO2",
+      "title": "",
+      "category": "Steam & Dock",
+      "note": "(game-parts-xaudio2) off by default",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "app/Madeira/Onboarding.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_GET_GAME_PARTS": {
+      "key": "env.MADEIRA_GET_GAME_PARTS",
+      "title": "",
+      "category": "Steam & Dock",
+      "note": "The revision this device had seen when setup opened by itself after an update (only the pages added since are shown); 0 for a new install and for Run setup again.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/Onboarding.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_ONBOARDING_TRANSLATE": {
+      "key": "env.MADEIRA_ONBOARDING_TRANSLATE",
+      "title": "",
+      "category": "Steam & Dock",
+      "note": "(onboarding-translate) The helpers take a String, which SwiftUI shows as it is: look the words up in Localizable.xcstrings first. env.MADEIRA_ONBOARDING_TRANSLATE = 0 shows them as written.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/Onboarding.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_PAUSE_FILLED": {
+      "key": "env.MADEIRA_PAUSE_FILLED",
+      "title": "",
+      "category": "Steam & Dock",
+      "note": "`env.MADEIRA_PAUSE_FILLED = 0`: Pause is the light bordered button again, as 0.2.85.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/SteamGames.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_ROCKSTAR_PIPE_TIMEOUT": {
+      "key": "env.MADEIRA_ROCKSTAR_PIPE_TIMEOUT",
+      "title": "",
+      "category": "Steam & Dock",
+      "note": "`gameConfig` is the game's own config text (GameProfile.text): its lines are not in madeira.cfg at this point.",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "app/Madeira/DockInstallers.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_SHEET_UPDATE": {
+      "key": "env.MADEIRA_SHEET_UPDATE",
+      "title": "",
+      "category": "Steam & Dock",
+      "note": "(sheet-update) An installed game Madeira manages that Steam lists as not fully installed (Steam wants an update: the Store list's \"Update\"), or that has a newer build on Steam (the game page's \"Update available — download\"): the sheet's ...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/SteamGames.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_STEAM_CELL_ID": {
+      "key": "env.MADEIRA_STEAM_CELL_ID",
+      "title": "",
+      "category": "Steam & Dock",
+      "note": "env.MADEIRA_STEAM_CELL_ID (madeira.cfg): a Steam cell id that replaces the one Steam picked from the sign-in. Unset or not a number: unchanged.",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/SwiftSteam/Content/DepotDownloader.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_STEAM_LAYOUT_IMPORT": {
+      "key": "env.MADEIRA_STEAM_LAYOUT_IMPORT",
+      "title": "",
+      "category": "Steam & Dock",
+      "note": "steam-layout-import (Nov 27): turns a Steam Input layout file (.vdf, the \"controller_mappings\" format that community layouts and Valve's own templates use) into the per-game keyboard-and-mouse binds table (LibraryEntry.controllerBinds). ...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/SteamLayoutImport.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_WHY_SHEET_TOP": {
+      "key": "env.MADEIRA_WHY_SHEET_TOP",
+      "title": "",
+      "category": "Steam & Dock",
+      "note": "(why-sheet-top, Nov 25 2026) \"Why this rating\" over this sheet hung off the rating pill inside the Form's first row. While another game downloaded, that row was rebuilt with every progress update, and the why sheet closed and reopened ab...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/SteamGames.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_PAD_EARLY_SLOT": {
+      "key": "env.MADEIRA_PAD_EARLY_SLOT",
+      "title": "",
+      "category": "Windows, display & input",
+      "note": "controller is in use. That is why it is opt-in: without the switch, slot 0 connects only when a real source appears, as before. early-pad-default (Nov 19): with the switch UNSET, a controller that is already paired when the game starts r...",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/GamepadInput.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_PAD_FACE_SWAP": {
+      "key": "env.MADEIRA_PAD_FACE_SWAP",
+      "title": "",
+      "category": "Windows, display & input",
+      "note": "pad-face-swap (Nov 26): env.MADEIRA_PAD_FACE_SWAP = 1 swaps A/B and X/Y for EVERY pad (a pad whose A/B come out flipped, e.g. GameSir X5 Lite); = 0 never swaps (even Switch Pro). Unset or anything else: the automatic rule below.",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/GamepadInput.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_PAD_NINTENDO_POSITION": {
+      "key": "env.MADEIRA_PAD_NINTENDO_POSITION",
+      "title": "",
+      "category": "Windows, display & input",
+      "note": "nintendo-position (Nov 21): XInput by position for Nintendo pads (Switch Pro, Joy-Con). env.MADEIRA_PAD_NINTENDO_POSITION = 0 keeps Apple's label mapping.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/GamepadInput.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_XINPUT_ACTIVE_SYNC": {
+      "key": "env.MADEIRA_XINPUT_ACTIVE_SYNC",
+      "title": "",
+      "category": "Windows, display & input",
+      "note": "ml2200 (pad-active-sync): the poll's own \"app is active\" flag (`active`) is set at start from applicationState and then only by the resign/become-active notifications. A start while the app is still inactive, with the become-active notif...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/GamepadInput.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_ATOMIC_BYTE": {
+      "key": "env.MADEIRA_ATOMIC_BYTE",
+      "title": "",
+      "category": "x86 emulation (FEX)",
+      "note": "madeira [atomic-byte] rev=atomic-byte-1 (env MADEIRA_ATOMIC_BYTE = 0 turns it off). The handlers below say \"8bit can't be unaligned\", true for an alignment fault. On iOS the same handlers also run for stores into code pages Madeira maps ...",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "FEX/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_EC_MONO_TEB_TSD": {
+      "key": "env.MADEIRA_EC_MONO_TEB_TSD",
+      "title": "",
+      "category": "x86 emulation (FEX)",
+      "note": "ml-erE011: Mono bridge TEB read. \"0\" = old x18 read, \"1\" or unset = TSD slot.",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "FEX/Source/Windows/ARM64EC/Module.cpp"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_EC_TERM_KEEP": {
+      "key": "env.MADEIRA_EC_TERM_KEEP",
+      "title": "",
+      "category": "x86 emulation (FEX)",
+      "note": "ml-er6: keep another thread's FEX state at ThreadTerm (see there). Read once. Off with MADEIRA_EC_TERM_KEEP=0, and off when MADEIRA_REAL_SUSPEND=1 (parsed as the wineserver does, mach_ios.c ios_real_suspend_enabled): then the suspend rea...",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "FEX/Source/Windows/ARM64EC/Module.cpp"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_FEX_CALLRET_LOG_ONCE": {
+      "key": "env.MADEIRA_FEX_CALLRET_LOG_ONCE",
+      "title": "",
+      "category": "x86 emulation (FEX)",
+      "note": "ml-erE098: this ERR line printed once per thread (334 lines in one CS2 log). Print it for the first thread of the process only. MADEIRA_FEX_CALLRET_LOG_ONCE=0 prints it for every thread again; unset or \"1\" = once. Read once.",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "FEX/Source/Windows/Common/CallRetStack.h"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_FEX_CODEBUF_LOCKFIX": {
+      "key": "env.MADEIRA_FEX_CODEBUF_LOCKFIX",
+      "title": "",
+      "category": "x86 emulation (FEX)",
+      "note": "MADEIRA fex-codebuf-lockfix (nxrlki FEX 0002 port): default off, MADEIRA_FEX_CODEBUF_LOCKFIX=1 turns it on.",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "FEX/Source/Windows/ARM64EC/Module.cpp",
+        "FEX/Source/Windows/WOW64/Module.cpp"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_FEX_DECODE_PAST_CALL": {
+      "key": "env.MADEIRA_FEX_DECODE_PAST_CALL",
+      "title": "",
+      "category": "x86 emulation (FEX)",
+      "note": "Madeira off switch: MADEIRA_FEX_DECODE_PAST_CALL=1 restores the old behaviour (decode past calls).",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "FEX/FEXCore/Source/Interface/Core/IosMultiblock.h"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_FEX_FREE_BEFORE": {
+      "key": "env.MADEIRA_FEX_FREE_BEFORE",
+      "title": "",
+      "category": "x86 emulation (FEX)",
+      "note": "MADEIRA fex-free-before (MetalSharp FEX 0146 port). Default off; MADEIRA_FEX_FREE_BEFORE=1 turns it on.",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "FEX/Source/Windows/ARM64EC/Module.cpp"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_FEX_L1_NULL_GUARD": {
+      "key": "env.MADEIRA_FEX_L1_NULL_GUARD",
+      "title": "",
+      "category": "x86 emulation (FEX)",
+      "note": "MADEIRA [l1-null-guard]: see Arm64Emitter.h.",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "FEX/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_FEX_SKIP_RESERVE": {
+      "key": "env.MADEIRA_FEX_SKIP_RESERVE",
+      "title": "",
+      "category": "x86 emulation (FEX)",
+      "note": "ThreadCreationMutex; meanwhile a worker thread holds ThreadCreationMutex (taken in its own NotifyMemoryAlloc(BEFORE)) and needs heap for an InvalidationTracker allocation. * The InvalidationTracker has its own internal locking (Intervals...",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "FEX/Source/Windows/ARM64EC/Module.cpp",
+        "FEX/Source/Windows/WOW64/Module.cpp"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_FEX_SMC_CROSSPAGE": {
+      "key": "env.MADEIRA_FEX_SMC_CROSSPAGE",
+      "title": "",
+      "category": "x86 emulation (FEX)",
+      "note": "MADEIRA fex-smc-crosspage (nxrlki FEX 0003 port), both parts default off.",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "FEX/Source/Windows/ARM64EC/Module.cpp",
+        "FEX/Source/Windows/WOW64/Module.cpp"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_FEX_SMC_SIMD_DECLINE": {
+      "key": "env.MADEIRA_FEX_SMC_SIMD_DECLINE",
+      "title": "",
+      "category": "x86 emulation (FEX)",
+      "note": "madeira [smc-simd-decline] ml-erE389: MADEIRA_FEX_SMC_SIMD_DECLINE=0 sends SIMD stores to HandleUnalignedAccess again.",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "FEX/Source/Windows/ARM64EC/Module.cpp"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_FEX_SMC_SIMD_FASTPATH": {
+      "key": "env.MADEIRA_FEX_SMC_SIMD_FASTPATH",
+      "title": "",
+      "category": "x86 emulation (FEX)",
+      "note": "MADEIRA fex-smc-crosspage (nxrlki FEX 0003 port), both parts default off.",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "FEX/Source/Windows/ARM64EC/Module.cpp"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_FEX_SPLIT_ATOMIC": {
+      "key": "env.MADEIRA_FEX_SPLIT_ATOMIC",
+      "title": "",
+      "category": "x86 emulation (FEX)",
+      "note": "Madeira off switch: MADEIRA_FEX_SPLIT_ATOMIC=0 emits the plain atomic (the fault path completes split ones).",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "FEX/FEXCore/Source/Interface/Core/JIT/JITClass.h"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_FEX_TERM_SUSPEND": {
+      "key": "env.MADEIRA_FEX_TERM_SUSPEND",
+      "title": "",
+      "category": "x86 emulation (FEX)",
+      "note": "MADEIRA [term-suspend] rev=term-suspend-1. Port of upstream FEX 71444c94b (Ryan Houdek, MIT, Nov 13 2026, \"WINE: Fixes race on TerminateProcess\"): before NtTerminateProcess kills the other threads, suspend them, so none of them dies hold...",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "FEX/Source/Windows/ARM64EC/Module.cpp",
+        "FEX/Source/Windows/WOW64/Module.cpp"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_FEX_TF_SYSCALL_L1": {
+      "key": "env.MADEIRA_FEX_TF_SYSCALL_L1",
+      "title": "",
+      "category": "x86 emulation (FEX)",
+      "note": "MADEIRA [tf-syscall-l1]: see Arm64Emitter.h.",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "FEX/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_FEX_WOW64_INT81": {
+      "key": "env.MADEIRA_FEX_WOW64_INT81",
+      "title": "",
+      "category": "x86 emulation (FEX)",
+      "note": "MADEIRA fex-wow64-int81: upstream FEX #6191 (javelina-pkwy, merged 2026-12-01, MIT) also turns `int 0x81` (CNTVCT read used by recent Windows QueryPerformanceCounter) into a counter read for WoW64, with the result in EDX:EAX for 32-bit c...",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "FEX/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_MONO_MISS_UNLOCKED": {
+      "key": "env.MADEIRA_MONO_MISS_UNLOCKED",
+      "title": "",
+      "category": "x86 emulation (FEX)",
+      "note": "On a miss the store below goes to the guest's R+X page and faults. The Windows fault handler (ARM64EC Module.cpp, the access-violation path before HandleRWXAccessViolation) takes ThreadCreationMutex, so this thread would wait for ThreadC...",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "FEX/FEXCore/Source/Interface/Core/Core.cpp"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_WOW_DR_HOST_ADDR": {
+      "key": "env.MADEIRA_WOW_DR_HOST_ADDR",
+      "title": "",
+      "category": "x86 emulation (FEX)",
+      "note": "ml-erE012: Dr0-Dr3 are GUEST addresses (the frontend compares them with the guest RIP), but the InvalidationTracker takes HOST addresses and clips to the guest window, so a raw Dr value invalidated nothing and an already compiled block a...",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "FEX/Source/Windows/WOW64/Module.cpp"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_WOW_HOT_SMC_CHECK": {
+      "key": "env.MADEIRA_WOW_HOT_SMC_CHECK",
+      "title": "",
+      "category": "x86 emulation (FEX)",
+      "note": "ml-er11",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "FEX/Source/Windows/WOW64/Module.cpp"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_WOW_JIT_INVAL": {
+      "key": "env.MADEIRA_WOW_JIT_INVAL",
+      "title": "",
+      "category": "x86 emulation (FEX)",
+      "note": "ml-erE013: the ARM64EC jit-inval pair (no code check on an instruction that failed to decode, and an unfiltered removal when FEXCore asks for one) for 32-bit code. Default OFF for the first test: MADEIRA_WOW_JIT_INVAL=1 turns it on; unse...",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "FEX/Source/Windows/WOW64/Module.cpp"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_WOW_SYSCALL_ZEXT": {
+      "key": "env.MADEIRA_WOW_SYSCALL_ZEXT",
+      "title": "",
+      "category": "x86 emulation (FEX)",
+      "note": "MADEIRA wow-syscall-zext: upstream FEX 07a51e7f6 (Ryan Houdek, 2026-11-20, \"Wow64: Fixes incorrect zext on syscalls\", FEX issue #6145), ported onto this front end. A 32-bit guest's syscall and unix-call results come back as NTSTATUS (a s...",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "FEX/Source/Windows/WOW64/Module.cpp"
+      ],
+      "choices": []
+    }
+  },
+  "local": {
+    "env.MADEIRA_LAUNCH_WIDE": {
+      "key": "env.MADEIRA_LAUNCH_WIDE",
+      "title": "",
+      "category": "App & front end",
+      "note": "0: the starting screen is one centred column in landscape too",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/Library.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_LIBRARY_AMBIENT": {
+      "key": "env.MADEIRA_LIBRARY_AMBIENT",
+      "title": "",
+      "category": "App & front end",
+      "note": "The library's ambient light: a glow behind every grid card that has reported its frame (only the cards the lazy grids have built). MADEIRA_LIBRARY_AMBIENT=0 turns it off.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/Library.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_LIBRARY_TABS": {
+      "key": "env.MADEIRA_LIBRARY_TABS",
+      "title": "",
+      "category": "App & front end",
+      "note": "The library's store tabs: with Group by Platform, a segmented control at the top of the page shows one store's section at a time (Steam, the games you added, GOG, itch.io, Epic Games, EA app) or All of them. Only the sections the page wo...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/Library.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_LIQUID_METAL": {
+      "key": "env.MADEIRA_LIQUID_METAL",
+      "title": "",
+      "category": "App & front end",
+      "note": "Whether the app's liquid metal is on: Settings › Appearance › Liquid metal, kept in madeira.cfg as env.MADEIRA_LIQUID_METAL (off, plain Liquid Glass, unless it is 1). It covers the Desktop button's fill (LiquidMetalFill) and the bars' gl...",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "app/Madeira/Library.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_SETTINGS_PAGES": {
+      "key": "env.MADEIRA_SETTINGS_PAGES",
+      "title": "",
+      "category": "App & front end",
+      "note": "On by default: the Settings tab lists its pages, each opening the sections it holds. 0: the one long page with every section, as before.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/SettingsPages.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_STEAM_ALLOC_STATS": {
+      "key": "env.MADEIRA_STEAM_ALLOC_STATS",
+      "title": "",
+      "category": "App & front end",
+      "note": "Start after global/game env precedence and stderr redirection.",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/WineProcessBridge.m"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_STEAM_COMPILE_REASONS": {
+      "key": "env.MADEIRA_STEAM_COMPILE_REASONS",
+      "title": "",
+      "category": "App & front end",
+      "note": "Start after global/game env precedence and stderr redirection.",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/WineProcessBridge.m"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_STEAM_HOTSPOT": {
+      "key": "env.MADEIRA_STEAM_HOTSPOT",
+      "title": "",
+      "category": "App & front end",
+      "note": "Start after global/game env precedence and stderr redirection.",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/WineProcessBridge.m"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_STEAM_SURFACE_STATS": {
+      "key": "env.MADEIRA_STEAM_SURFACE_STATS",
+      "title": "",
+      "category": "App & front end",
+      "note": "Start after global/game env precedence and stderr redirection.",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/WineProcessBridge.m"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_UPSCALE_BACKEND": {
+      "key": "env.MADEIRA_UPSCALE_BACKEND",
+      "title": "",
+      "category": "App & front end",
+      "note": "Display scaling / upscaling backend (metalfx, fsr1, metalfx+rcas, bilinear, nearest, area, bicubic, lanczos, nis).",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/ContentView.swift",
+        "app/Madeira/Winios/MadeiraFSR1.m"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_CS2_CRASH_DIAG": {
+      "key": "env.MADEIRA_CS2_CRASH_DIAG",
+      "title": "CS2 crash diagnostics",
+      "category": "Debugging / logs",
+      "note": "Global only. Set to 1 before launching Steam App 730 to record a bounded [cs2-crash] history and exit summary.",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "app/Madeira/MadeiraConfig.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_CS2_DIAG": {
+      "key": "env.MADEIRA_CS2_DIAG",
+      "title": "CS2 session diagnostics",
+      "category": "Debugging / logs",
+      "note": "Global only. Set to 1 before launching Steam App 730 to log window, frame, memory and exit events under [cs2-diag].",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "app/Madeira/MadeiraConfig.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_DEAD_CHILD_RECLAIM": {
+      "key": "env.MADEIRA_DEAD_CHILD_RECLAIM",
+      "title": "",
+      "category": "Memory & JIT pool",
+      "note": "0: keep exited child processes' private anonymous heap pages resident (default 1: MADV_FREE non-exec committed views after 3 s grace)",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "build/ntdll-unix/virtual_ios.c"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_STEAM_CODE_CAP_MB": {
+      "key": "env.MADEIRA_STEAM_CODE_CAP_MB",
+      "title": "",
+      "category": "Memory & JIT pool",
+      "note": "",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "build/ntdll-unix/virtual_ios.c"
+      ],
+      "choices": []
+    },
+    "memory-auto": {
+      "key": "memory-auto",
+      "title": "Adaptive memory management",
+      "category": "Memory & JIT pool",
+      "note": "Default off (0). 1: enables conservative adaptive memory management under iPadOS memory pressure and low process headroom: links avail-phys when unset, boundedly steers suitable new 64-bit allocations between Donor RAM and swap file with disk-space guards (respecting explicit swap-x64 and 32-bit rules), coordinates DXMT dynamic budget trimming, and throttles FrameGen/VRR/FSR cache reclaim with recovery cooldown without changing graphics settings.",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "build/ntdll-unix/memory_policy_ios.c",
+        "app/Madeira/Library.swift"
+      ],
+      "choices": []
+    },
+    "memory-recovery-seconds": {
+      "key": "memory-recovery-seconds",
+      "title": "Adaptive memory recovery cooldown (seconds)",
+      "category": "Memory & JIT pool",
+      "note": "Default 20 s (range 5-120 s). Minimum quiet recovery dwell before clearing low-memory state, decaying stale pressure signals, or re-arming reclaimed FrameGen caches.",
+      "kind": "int",
+      "default": "20",
+      "sources": [
+        "build/ntdll-unix/memory_policy_ios.c",
+        "app/Madeira/Library.swift"
+      ],
+      "choices": []
+    },
+    "memory-target-free-mb": {
+      "key": "memory-target-free-mb",
+      "title": "Adaptive memory target free headroom (MB)",
+      "category": "Memory & JIT pool",
+      "note": "Default 1024 MB (range 256-4096 MB). Target os_proc_available_memory() headroom used to derive low/neutral/high notification watermarks and DXMT adaptive trim coordination.",
+      "kind": "int",
+      "default": "1024",
+      "sources": [
+        "build/ntdll-unix/memory_policy_ios.c",
+        "app/Madeira/Library.swift"
+      ],
+      "choices": []
+    },
+    "steam-launcher-swap": {
+      "key": "steam-launcher-swap",
+      "title": "Prefer virtual memory for background Steam client",
+      "category": "Memory & JIT pool",
+      "note": "Default on (1). Active only when launching a game from the mdeck library through the Steam client wrapper with a valid App ID. Verified background Steam client processes (steam.exe, steamservice.exe, steamwebhelper.exe, and canonical Steam helpers) prefer madeira-swap.bin from earliest identity to keep Donor RAM for the foreground game, even when swap-x64 = 1. Does not affect standalone Steam, direct launches, 32-bit safety boundaries, or game memory settings; falls back safely when no swap file exists or disk headroom is low. Set to 0 to disable.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "build/ntdll-unix/memory_policy_ios.c",
+        "app/Madeira/SteamClient.swift"
+      ],
+      "choices": []
+    },
+    "steam-launcher-swap-min-mb": {
+      "key": "steam-launcher-swap-min-mb",
+      "title": "Background Steam swap floor (MB)",
+      "category": "Memory & JIT pool",
+      "note": "Default 1 MB (clamped 1-64 MB). Minimum private writable allocation size for background Steam client file-first backing during mdeck library Steam launches. Does not change the global game swap-min-mb floor or relax protected/executable/32-bit mapping rules.",
+      "kind": "int",
+      "default": "1",
+      "sources": [
+        "build/ntdll-unix/memory_policy_ios.c",
+        "app/Madeira/SteamClient.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_LIBRARY_COLLAPSE": {
+      "key": "env.MADEIRA_LIBRARY_COLLAPSE",
+      "title": "",
+      "category": "Steam & Dock",
+      "note": "MADEIRA_LIBRARY_COLLAPSE=0: the section titles do not collapse.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/SteamGames.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_STEAM_SIGNIN_SYNC": {
+      "key": "env.MADEIRA_STEAM_SIGNIN_SYNC",
+      "title": "",
+      "category": "Steam & Dock",
+      "note": "Explicitly re-read installed client metadata and the protected handoff store. This does not launch Windows or treat loginusers as a credential. The selected architecture wins when it has a selected account; the other supported installati...",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/SteamClientSignInSync.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_FRAMEGEN_ADAPTIVE_CAP_FPS": {
+      "key": "env.MADEIRA_FRAMEGEN_ADAPTIVE_CAP_FPS",
+      "title": "",
+      "category": "Windows, display & input",
+      "note": "Menu / low-load thermal guard: when raw FPS exceeds panelHz + 5 (e.g. 300-800 FPS in menus), pace lightly so GPU stays cool and avoids early thermal=serious throttling. Below 125 FPS: 0 sleep, zero gameplay impact.",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/Winios/MadeiraFrameGen.m"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_FRAMEGEN_ADAPTIVE_PACE": {
+      "key": "env.MADEIRA_FRAMEGEN_ADAPTIVE_PACE",
+      "title": "",
+      "category": "Windows, display & input",
+      "note": "MADEIRA_FRAMEGEN_ADAPTIVE_PACE: auto (default) enables redundant-synth skipping and 120/80 Hz stepping only when iOS thermal state is serious or critical (nominal/fair keep full interpolation); 0 forces always off; 1 forces always on.",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/Winios/MadeiraFrameGen.m"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_FRAMEGEN_DECOUPLED": {
+      "key": "env.MADEIRA_FRAMEGEN_DECOUPLED",
+      "title": "",
+      "category": "Windows, display & input",
+      "note": "",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/Winios/MadeiraFrameGen.m"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_FRAMEGEN_DEFERRED_UPSCALE": {
+      "key": "env.MADEIRA_FRAMEGEN_DEFERRED_UPSCALE",
+      "title": "",
+      "category": "Windows, display & input",
+      "note": "Default 1: upscale after low-resolution FrameGen; 0 restores upscale before FrameGen.",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/Winios/MadeiraFSR1.m"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_FRAMEGEN_DISP_INFLIGHT": {
+      "key": "env.MADEIRA_FRAMEGEN_DISP_INFLIGHT",
+      "title": "",
+      "category": "Windows, display & input",
+      "note": "MADEIRA_FRAMEGEN_DISP_INFLIGHT: max in-flight DisplayLink command buffers on displayQueue (1..2, default 2). CAMetalLayer provides 3 drawables (1 on screen, up to 2 in flight), so 2 lets tick N+1 encode while tick N finishes behind an 11...",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/Winios/MadeiraFrameGen.m"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_FRAMEGEN_HALF_MOTION": {
+      "key": "env.MADEIRA_FRAMEGEN_HALF_MOTION",
+      "title": "",
+      "category": "Windows, display & input",
+      "note": "",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/Winios/MadeiraFrameGen.m"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_FRAMEGEN_HUD_MASK": {
+      "key": "env.MADEIRA_FRAMEGEN_HUD_MASK",
+      "title": "",
+      "category": "Windows, display & input",
+      "note": "",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/Winios/MadeiraFrameGen.m"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_FRAMEGEN_LUMA_STEP": {
+      "key": "env.MADEIRA_FRAMEGEN_LUMA_STEP",
+      "title": "",
+      "category": "Windows, display & input",
+      "note": "",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/Winios/MadeiraFrameGen.m"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_FRAMEGEN_MVSCALE": {
+      "key": "env.MADEIRA_FRAMEGEN_MVSCALE",
+      "title": "",
+      "category": "Windows, display & input",
+      "note": "",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/Winios/MadeiraFrameGen.m"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_FRAMEGEN_MVSIGN": {
+      "key": "env.MADEIRA_FRAMEGEN_MVSIGN",
+      "title": "",
+      "category": "Windows, display & input",
+      "note": "",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/Winios/MadeiraFrameGen.m"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_FRAMEGEN_RADIUS": {
+      "key": "env.MADEIRA_FRAMEGEN_RADIUS",
+      "title": "",
+      "category": "Windows, display & input",
+      "note": "",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/Winios/MadeiraFrameGen.m"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_FRAMEGEN_SCENECUT_FRAC": {
+      "key": "env.MADEIRA_FRAMEGEN_SCENECUT_FRAC",
+      "title": "",
+      "category": "Windows, display & input",
+      "note": "",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/Winios/MadeiraFrameGen.m"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_FRAMEGEN_SCENECUT_MAD": {
+      "key": "env.MADEIRA_FRAMEGEN_SCENECUT_MAD",
+      "title": "",
+      "category": "Windows, display & input",
+      "note": "",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/Winios/MadeiraFrameGen.m"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_FSR_SHARPNESS": {
+      "key": "env.MADEIRA_FSR_SHARPNESS",
+      "title": "",
+      "category": "Windows, display & input",
+      "note": "",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/Winios/MadeiraFSR1.m"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_STEAM_AUTOINSTALL": {
+      "key": "env.MADEIRA_STEAM_AUTOINSTALL",
+      "title": "",
+      "category": "Windows, display & input",
+      "note": "Desktop shortcuts may already contain -applaunch and game flags. Steam options belong before that selector, not among game options.",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "build/win32u-unix/steam_installer_ios.h",
+        "app/Madeira/SteamClient.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_UPSCALE_FACTOR": {
+      "key": "env.MADEIRA_UPSCALE_FACTOR",
+      "title": "",
+      "category": "Windows, display & input",
+      "note": "",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/Winios/MadeiraFSR1.m"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_VRR": {
+      "key": "env.MADEIRA_VRR",
+      "title": "Dynamic rendering rate (VRR)",
+      "category": "Windows, display & input",
+      "note": "Default off. Uses Apple Silicon hardware MTLRasterizationRateMap uniform scaling on eligible 3D render passes while keeping 2D UI crisp. 1: Smart Auto (scales to 85% above 75% GPU or 75% above 88% GPU with 1.5 s hysteresis and thermal caps); 2: Balanced (85%); 3: Performance (75%). Live-switchable.",
+      "kind": "choice",
+      "default": "",
+      "sources": [
+        "app/Madeira/Winios/MadeiraVRR.m"
+      ],
+      "choices": [
+        [
+          "",
+          "Off (100%)"
+        ],
+        [
+          "1",
+          "Smart Auto"
+        ],
+        [
+          "2",
+          "Balanced (85%)"
+        ],
+        [
+          "3",
+          "Performance (75%)"
+        ]
+      ]
+    },
+    "env.MADEIRA_VRR_DIAG": {
+      "key": "env.MADEIRA_VRR_DIAG",
+      "title": "Capture Metal render passes",
+      "category": "Windows, display & input",
+      "note": "0 turns capture off. 1 captures for 30 seconds. Enter a duration from 5 to 600 seconds, such as 180 to include game loading. Capture starts at the first Metal pass, in any VRR mode. Look for [vrr-pass] and [vrr-frame] in the session log.",
+      "kind": "int",
+      "default": "0",
+      "sources": [
+        "app/Madeira/Winios/MadeiraVRR.m"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_VRR_LOAD_PASS": {
+      "key": "env.MADEIRA_VRR_LOAD_PASS",
+      "title": "Apply VRR to reused HDR targets",
+      "category": "Windows, display & input",
+      "note": "With VRR active, seed reduced-size HDR targets from their previous contents before Load passes. Set to 0 to compare image quality and GPU time without this extra copy. Clear passes are unchanged.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/Winios/MadeiraVRR.m",
+        "app/Madeira/WineProcessBridge.m"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_CEF_CRASH_BREAKER": {
+      "key": "env.MADEIRA_CEF_CRASH_BREAKER",
+      "title": "",
+      "category": "Wine core (ntdll)",
+      "note": "Default 1: stop steamwebhelper.exe crash-respawn loops for the session after a 4-32 GiB reserve failure or repeated abnormal exits (0 disables)",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "build/ntdll-unix/proc_qos_ios.c"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_CEF_GAME_GATE": {
+      "key": "env.MADEIRA_CEF_GAME_GATE",
+      "title": "",
+      "category": "Wine core (ntdll)",
+      "note": "Default 1: block new steamwebhelper.exe respawns while a game is actively rendering frames (0 disables)",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "build/ntdll-unix/proc_qos_ios.c"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_CEF_HEADLESS": {
+      "key": "env.MADEIRA_CEF_HEADLESS",
+      "title": "",
+      "category": "Wine core (ntdll)",
+      "note": "1: block steamwebhelper.exe from t=0 on silent Win64 Steam -applaunch runs so 64-bit games keep ~37 GB of VA space (0 disables)",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "build/ntdll-unix/proc_qos_ios.c"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_CEF_RETIRE_ON_GAME": {
+      "key": "env.MADEIRA_CEF_RETIRE_ON_GAME",
+      "title": "",
+      "category": "Wine core (ntdll)",
+      "note": "Default 1: retire Win64 steamwebhelper.exe and reclaim its ~28 GB VA when a game launches (0 disables)",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "build/ntdll-unix/proc_qos_ios.c"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_CHILD_ARGS_FIRST": {
+      "key": "env.MADEIRA_CHILD_ARGS_FIRST",
+      "title": "",
+      "category": "Wine core (ntdll)",
+      "note": "leaks once per start, as below",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "build/ntdll-unix/process_ios.c"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_PROC_AUTO_ECO": {
+      "key": "env.MADEIRA_PROC_AUTO_ECO",
+      "title": "",
+      "category": "Wine core (ntdll)",
+      "note": "1: keep active rendering game on P-cores and move companion/background Windows processes to E-cores",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "build/ntdll-unix/proc_qos_ios.c"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_PROCESS_QOS": {
+      "key": "env.MADEIRA_PROCESS_QOS",
+      "title": "",
+      "category": "Wine core (ntdll)",
+      "note": "Per-process P/E-core QoS rules, e.g. \"steamwebhelper.exe=background;steam.exe=utility\"",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "build/ntdll-unix/proc_qos_ios.c"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_STEAM_CONTROLLED_SETUP": {
+      "key": "env.MADEIRA_STEAM_CONTROLLED_SETUP",
+      "title": "",
+      "category": "Wine core (ntdll)",
+      "note": "The session controller waits for setup's process handle before starting the client. Contain an unexpected wizard auto-launch even when its Run checkbox is absent/localized: never race two Steam startups.",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "build/ntdll-unix/process_ios.c",
+        "build/win32u-unix/steam_installer_ios.h"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_STEAM_RUN_ID": {
+      "key": "env.MADEIRA_STEAM_RUN_ID",
+      "title": "",
+      "category": "Wine core (ntdll)",
+      "note": "ml1298",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "build/ntdll-unix/process_ios.c",
+        "build/ntdll-unix/virtual_ios.c",
+        "app/Madeira/SteamCEFPoolPatch.swift"
+      ],
+      "choices": []
+    },
+    "env.WINEDEBUG": {
+      "key": "env.WINEDEBUG",
+      "title": "",
+      "category": "Wine core (ntdll)",
+      "note": "Wine caches channel options on their first use, before the guest's env loop.",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "build/madeira_debug.h"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_REG_CACHE": {
+      "key": "env.MADEIRA_REG_CACHE",
+      "title": "",
+      "category": "Wine server",
+      "note": "",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "build/wineserver/request_ios.c"
+      ],
+      "choices": []
+    },
+    "ignore-volatile-metadata": {
+      "key": "ignore-volatile-metadata",
+      "title": "FEX: x86 ordering for the whole image",
+      "category": "x86 emulation (FEX)",
+      "note": "Default clears PE volatile metadata only for tier0.dll and rendersystemdx11.dll so FEX applies its TSO settings throughout each image. On (1) covers all x64 images and may reduce performance. Off (0) clears none. A comma-separated list of filenames in madeira.cfg replaces the defaults. Changes take effect next Wine session. See [fex-vmeta].",
+      "kind": "bool",
+      "default": "tier0.dll, rendersystemdx11.dll",
+      "sources": [
+        "build/ntdll-unix/virtual_ios.c"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_AUTO_TUNE": {
+      "key": "env.MADEIRA_AUTO_TUNE",
+      "title": "Local compatibility suggestions",
+      "category": "App & front end",
+      "note": "Check failed runs on this device. Review suggestions in the game’s advanced settings.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/LocalAutoTune.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_AUTO_FIX_SELF": {
+      "key": "env.MADEIRA_AUTO_FIX_SELF",
+      "title": "Try verified fixes automatically",
+      "category": "App & front end",
+      "note": "Allow a local trial for a known problem. Existing settings are preserved. A failed trial is rolled back.",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "app/Madeira/LocalAutoTune.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_AUTO_FIX_LOG_RULES": {
+      "key": "env.MADEIRA_AUTO_FIX_LOG_RULES",
+      "title": "Include 216 log rules",
+      "category": "App & front end",
+      "note": "Match 24 bundled rules against this game’s logs locally. No logs are uploaded.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/LocalAutoTune.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_AUTO_FIX_TWICE": {
+      "key": "env.MADEIRA_AUTO_FIX_TWICE",
+      "title": "Require two matching failures",
+      "category": "App & front end",
+      "note": "Wait for the same issue twice before offering a fix.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/LocalAutoTune.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_BO3_LIST": {
+      "key": "env.MADEIRA_BO3_LIST",
+      "title": "Black Ops III recommendations",
+      "category": "App & front end",
+      "note": "Use the bundled settings for Call of Duty Black Ops III.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/GameRecommendations.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_EXTERNAL_LAUNCH_ASYNC": {
+      "key": "env.MADEIRA_EXTERNAL_LAUNCH_ASYNC",
+      "title": "Open external drives in the background",
+      "category": "App & front end",
+      "note": "Resolve saved folders in the background at startup. Recheck the drive before starting Wine.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/ExternalDrives.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_THIS_DEVICE_NAME": {
+      "key": "env.MADEIRA_THIS_DEVICE_NAME",
+      "title": "Use the device name for local storage",
+      "category": "App & front end",
+      "note": "Show This iPad on iPad and This iPhone on iPhone.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/ExternalDrives.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_DRAG_PREMOVE_MS": {
+      "key": "env.MADEIRA_DRAG_PREMOVE_MS",
+      "title": "Move before pressing (ms)",
+      "category": "Windows, display & input",
+      "note": "Wait up to 300 ms after moving the pointer before pressing in absolute mode. Zero keeps immediate presses.",
+      "kind": "int",
+      "default": "0",
+      "sources": [
+        "app/Madeira/ContentView.swift"
+      ],
+      "choices": [],
+      "testDefault": "50"
+    },
+    "env.MADEIRA_EXE_WINDOW_CARVE": {
+      "key": "env.MADEIRA_EXE_WINDOW_CARVE",
+      "title": "Keep space for fixed game images",
+      "category": "Memory & JIT pool",
+      "note": "Retain part of the early reservation when enlarging the executable window.",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "app/Madeira/StikJITHelper.swift"
+      ],
+      "choices": [],
+      "testDefault": "1"
+    },
+    "env.MADEIRA_SHORT_MAP_WOW_SLOT": {
+      "key": "env.MADEIRA_SHORT_MAP_WOW_SLOT",
+      "title": "Reserve a 32-bit guest window",
+      "category": "Memory & JIT pool",
+      "note": "On compatible short address maps, leave a 4 GB window for 32-bit processes.",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "app/Madeira/StikJITHelper.swift"
+      ],
+      "choices": []
+    },
+    "pool-pair-below-wins": {
+      "key": "pool-pair-below-wins",
+      "title": "Prefer the larger split pool",
+      "category": "Memory & JIT pool",
+      "note": "With pool-split and pool-pair-below enabled, compare both layouts and choose the larger pool.",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "app/Madeira/StikJITHelper.swift"
+      ],
+      "choices": []
+    },
+    "jumbo-first": {
+      "key": "jumbo-first",
+      "title": "Reserve large blocks before FEX",
+      "category": "Memory & JIT pool",
+      "note": "Reserve jumbo-mb first only if enough contiguous space remains for the FEX arena.",
+      "kind": "int",
+      "default": "0",
+      "sources": [
+        "build/ntdll-unix/virtual_ios.c"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_FUTEX_FASTPATH": {
+      "key": "env.MADEIRA_FUTEX_FASTPATH",
+      "title": "Skip unused wake locks",
+      "category": "Wine core",
+      "note": "Keep the mdeck wake fast path when no thread is waiting. Turn off to test compatibility.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "wine/dlls/ntdll/sync.c"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_CPU_COUNT_RANDOM": {
+      "key": "env.MADEIRA_CPU_COUNT_RANDOM",
+      "title": "Match the reported processor count",
+      "category": "Wine core",
+      "note": "Use the configured CPU count for interrupt information when fewer processors are reported.",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "wine/dlls/ntdll/unix/system.c"
+      ],
+      "choices": [],
+      "testDefault": "1"
+    },
+    "env.MADEIRA_D3D9_DESKTOP_MODE": {
+      "key": "env.MADEIRA_D3D9_DESKTOP_MODE",
+      "title": "D3D9 desktop resolution",
+      "category": "Direct3D 9/10/11 (DXMT)",
+      "note": "Accept the current desktop resolution for full-screen games.",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "dxmt/src/d3d9/d3d9_interface.cpp"
+      ],
+      "choices": [],
+      "testDefault": "1"
+    },
+    "env.MADEIRA_D3D11_GETDATA_PARK": {
+      "key": "env.MADEIRA_D3D11_GETDATA_PARK",
+      "title": "Bound D3D11 query waits",
+      "category": "Direct3D 9/10/11 (DXMT)",
+      "note": "Wait briefly for submitted event queries during rapid polling. Replaces the usual backoff for those calls.",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "dxmt/src/d3d11/d3d11_context_imm.cpp"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_D3D11_OCCLUSION_NO_FLUSH": {
+      "key": "env.MADEIRA_D3D11_OCCLUSION_NO_FLUSH",
+      "title": "Avoid extra occlusion flushes",
+      "category": "Direct3D 9/10/11 (DXMT)",
+      "note": "Skip the automatic flush hint when ending an occlusion query.",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "dxmt/src/d3d11/d3d11_context_impl.cpp"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_DXMT_LINEAR_PITCH_CLAMP": {
+      "key": "env.MADEIRA_DXMT_LINEAR_PITCH_CLAMP",
+      "title": "Limit linear texture row copies",
+      "category": "Direct3D 9/10/11 (DXMT)",
+      "note": "Limit each upload to the destination row length.",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "dxmt/src/d3d11/d3d11_texture_linear.cpp"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_D3D12_RG32_APPLE9": {
+      "key": "env.MADEIRA_D3D12_RG32_APPLE9",
+      "title": "Check RG32 atomic support",
+      "category": "Direct3D 12",
+      "note": "Only request 64-bit texture atomics on supported GPU families.",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "madeira-d3d12/src/pe/madeira_d3d12.c"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_D3D12_WAVESIZE_FIX": {
+      "key": "env.MADEIRA_D3D12_WAVESIZE_FIX",
+      "title": "Retry compatible WaveSize shaders",
+      "category": "Direct3D 12",
+      "note": "Retry a rejected shader only when its wave size permits 32 lanes.",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "madeira-d3d12/src/unix/madeira_ir_unix.mm"
+      ],
+      "choices": []
+    },
+    "typed-view-exact": {
+      "key": "typed-view-exact",
+      "title": "Exact typed buffer offsets",
+      "category": "Direct3D 12",
+      "note": "Use the exact view offset where the device probe allows it.",
+      "kind": "int",
+      "default": "0",
+      "sources": [
+        "madeira-d3d12/src/pe/madeira_d3d12.c"
+      ],
+      "choices": []
+    },
+    "d3d12-latency-on-present": {
+      "key": "d3d12-latency-on-present",
+      "title": "Frame wait on Present",
+      "category": "Direct3D 12",
+      "note": "Move frame latency waits off the replay worker for asynchronous submission.",
+      "kind": "int",
+      "default": "0",
+      "sources": [
+        "madeira-d3d12/src/pe/madeira_d3d12.c"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_RW_ALIAS_RETRY": {
+      "key": "env.MADEIRA_RW_ALIAS_RETRY",
+      "title": "Retry writable mapping",
+      "category": "Memory & JIT pool",
+      "note": "Retry with another address if the preferred mapping cannot fit.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/StikJITHelper.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_PAD_EARLY_SLOT": {
+      "key": "env.MADEIRA_PAD_EARLY_SLOT",
+      "title": "Reserve player one at launch",
+      "category": "Controllers",
+      "kind": "text",
+      "default": "",
+      "note": "By default a paired pad can reserve player one. Set 1 to include touch controls or 0 to disable early reservation.",
+      "choices": [],
+      "sources": [
+        "app/Madeira/GamepadInput.swift"
+      ]
+    },
+    "env.MADEIRA_EXTERNAL_MOUNT_WAIT": {
+      "key": "env.MADEIRA_EXTERNAL_MOUNT_WAIT",
+      "title": "Limit external drive wait",
+      "category": "App & front end",
+      "kind": "bool",
+      "default": "1",
+      "note": "Wait up to ten seconds for external storage before starting Wine. A game that needs an unavailable drive will not start.",
+      "choices": [],
+      "sources": [
+        "app/Madeira/ExternalDrives.swift"
+      ]
+    },
+    "env.MADEIRA_MOVE_CHECK_WALK": {
+      "key": "env.MADEIRA_MOVE_CHECK_WALK",
+      "title": "Check relative paths during moves",
+      "category": "App & front end",
+      "kind": "bool",
+      "default": "1",
+      "note": "Verify the list and size of copied files using paths relative to the original folder. Links and unreadable folders stop the move.",
+      "choices": [],
+      "sources": [
+        "app/Madeira/ExternalDrives.swift"
+      ]
+    },
+    "env.MADEIRA_DX_NATIVES_ROW": {
+      "key": "env.MADEIRA_DX_NATIVES_ROW",
+      "title": "",
+      "category": "App & front end",
+      "note": "env.MADEIRA_DX_NATIVES_ROW = 1 shows the Settings row. Off by default.",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "app/Madeira/VCRedist.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_PHYSX_ROW": {
+      "key": "env.MADEIRA_PHYSX_ROW",
+      "title": "",
+      "category": "App & front end",
+      "note": "env.MADEIRA_PHYSX_ROW = 1 shows the Settings row. Off by default.",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "app/Madeira/VCRedist.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_DX_NATIVES_SET": {
+      "key": "env.MADEIRA_DX_NATIVES_SET",
+      "title": "",
+      "category": "App & front end",
+      "note": "more d3dx / d3dcompiler names for DirectX extras to keep besides the four newest, e.g. d3dx9_36,d3dx9_42 (madeira.cfg; install again after changing it)",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/VCRedist.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_D3DCOMPILER_47_FROM": {
+      "key": "env.MADEIRA_D3DCOMPILER_47_FROM",
+      "title": "",
+      "category": "App & front end",
+      "note": "C:\\folder inside this prefix that has a Microsoft d3dcompiler_47.dll of the game's architecture (game config or madeira.cfg). Used first by MADEIRA_D3DCOMPILER_47 = 1",
+      "kind": "text",
+      "default": "",
+      "sources": [
+        "app/Madeira/WineProcessBridge.m"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_BG_EXPIRY_FALLBACK": {
+      "key": "env.MADEIRA_BG_EXPIRY_FALLBACK",
+      "title": "",
+      "category": "Steam & Dock",
+      "note": "When iOS ends the continued-processing task, the download keeps going while Madeira keeps itself running (background-download minutes), as on earlier iOS. 0: it pauses at once, as 0.2.100.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/SteamDownloadBackground.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_INSTALL_SKIP_DIRECTX": {
+      "key": "env.MADEIRA_INSTALL_SKIP_DIRECTX",
+      "title": "",
+      "category": "Steam & Dock",
+      "note": "0: the DirectX redistributable runs too",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/DockInstallers.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_VCRT_X64_AUTO": {
+      "key": "env.MADEIRA_VCRT_X64_AUTO",
+      "title": "",
+      "category": "App & front end",
+      "note": "(vcrt-x64-key) The x64 marker too (UE4 bootstraps that look for it). Off: env.MADEIRA_VCRT_X64_AUTO = 0.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/LibraryBCD.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_BEPINEX_AUTO": {
+      "key": "env.MADEIRA_BEPINEX_AUTO",
+      "title": "Detect BepInEx when the game starts",
+      "category": "App & front end",
+      "note": "Use the game’s Doorstop proxy DLL if BepInEx is present. Explicit DLL overrides take priority.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/WineProcessBridge.m"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_D3DCOMPILER_47": {
+      "key": "env.MADEIRA_D3DCOMPILER_47",
+      "title": "Use a local Microsoft D3DCompiler 47 library",
+      "category": "App & front end",
+      "note": "Look in the selected game folder, Documents/d3dcompiler47 and Steam. Keep Wine’s compiler if no matching DLL is available.",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "app/Madeira/WineProcessBridge.m"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_DX_NATIVES": {
+      "key": "env.MADEIRA_DX_NATIVES",
+      "title": "Load installed DirectX extras",
+      "category": "App & front end",
+      "note": "Enable the downloaded Microsoft D3DX and compiler libraries for this game.",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "app/Madeira/WineProcessBridge.m"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_INSTALL_CHECK": {
+      "key": "env.MADEIRA_INSTALL_CHECK",
+      "title": "Check installed size before starting a Steam game",
+      "category": "Steam & Dock",
+      "note": "Compare the installed size with Steam’s record once per game per app session. After a warning, press Play again to proceed.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/ContentView.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_STEAM_BRANCH_LAUNCH": {
+      "key": "env.MADEIRA_STEAM_BRANCH_LAUNCH",
+      "title": "Use the launch entry for the installed Steam branch",
+      "category": "Steam & Dock",
+      "note": "Prefer a matching game executable for the installed branch. Fall back to the standard Windows entry.",
+      "kind": "bool",
+      "default": "0",
+      "sources": [
+        "app/Madeira/Library.swift",
+        "app/Madeira/SteamGames.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_D3D12_DEV_LEAK_ON_HANG": {
+      "key": "env.MADEIRA_D3D12_DEV_LEAK_ON_HANG",
+      "title": "Warn if D3D12 workers are slow to exit",
+      "category": "Direct3D 12",
+      "note": "Report D3D12 workers still draining after 10 seconds. Set 0 to disable this warning. The device stays alive until both workers finish.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "madeira-d3d12/src/pe/madeira_d3d12.c"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_POOL_SPLIT_AUTO": {
+      "key": "env.MADEIRA_POOL_SPLIT_AUTO",
+      "title": "Allow automatic JIT pool splitting",
+      "category": "Memory & JIT pool",
+      "kind": "bool",
+      "default": "1",
+      "note": "Allow a split when pool-split is unset and the full pool cannot fit in one region. Explicit choices take priority.",
+      "choices": [],
+      "sources": [
+        "app/Madeira/StikJITHelper.swift"
+      ]
+    },
+    "pool-split": {
+      "key": "pool-split",
+      "title": "Split JIT pool around the main thread's stack",
+      "category": "Memory & JIT pool",
+      "kind": "bool",
+      "default": "1",
+      "note": "Allow a second JIT region if needed. Unset follows MADEIRA_POOL_SPLIT_AUTO. A pool prepared at app entry uses Steam and global settings until mdeck reopens.",
+      "choices": [],
+      "sources": [
+        "app/Madeira/StikJITHelper.swift"
+      ]
+    },
+    "env.MADEIRA_POOL_WINDOW_GUARD": {
+      "key": "env.MADEIRA_POOL_WINDOW_GUARD",
+      "title": "Protect the executable address window",
+      "category": "Memory & JIT pool",
+      "kind": "bool",
+      "default": "1",
+      "note": "If the executable window is partly occupied, exclude it from JIT pool selection and temporarily reserve its free ranges during allocation.",
+      "choices": [],
+      "sources": [
+        "app/Madeira/StikJITHelper.swift"
+      ]
+    },
+    "env.MADEIRA_JIT_POOL_AUTO": {
+      "key": "env.MADEIRA_JIT_POOL_AUTO",
+      "title": "Adjust JIT settings after pool exhaustion",
+      "category": "Memory & JIT pool",
+      "kind": "bool",
+      "default": "1",
+      "note": "Fill missing pool-split and MADEIRA_X64_IMAGE_NOCOPY settings in this game only. Shared Steam settings and existing choices are preserved. Reopen mdeck to try the changes.",
+      "choices": [],
+      "sources": [
+        "app/Madeira/LocalAutoTune.swift"
+      ]
+    },
+    "env.MADEIRA_JIT_POOL_AUTO_RECORD": {
+      "key": "env.MADEIRA_JIT_POOL_AUTO_RECORD",
+      "title": "Track automatic JIT changes for undo",
+      "category": "Memory & JIT pool",
+      "kind": "bool",
+      "default": "1",
+      "note": "Record only newly added lines as a local trial. Undo in game settings or roll back after another failure. Turn off to write without a trial.",
+      "choices": [],
+      "sources": [
+        "app/Madeira/LocalAutoTune.swift"
+      ]
+    },
+    "env.MADEIRA_JIT_POOL_NOTICE_NOW": {
+      "key": "env.MADEIRA_JIT_POOL_NOTICE_NOW",
+      "title": "Show JIT exhaustion during startup",
+      "category": "Memory & JIT pool",
+      "kind": "bool",
+      "default": "1",
+      "note": "Offer to close mdeck and retry the game on reopen when the pool runs out during startup. Turn off to wait until the session ends.",
+      "choices": [],
+      "sources": [
+        "app/Madeira/Library.swift"
+      ]
+    },
+    "env.MADEIRA_SHORT_MAP_NOTICE": {
+      "key": "env.MADEIRA_SHORT_MAP_NOTICE",
+      "title": "Warn about a smaller address space",
+      "category": "Memory & JIT pool",
+      "kind": "bool",
+      "default": "1",
+      "note": "After a failed start, warn if iOS provided more than 448 GB but less than 512 GB of address space.",
+      "choices": [],
+      "sources": [
+        "app/Madeira/Library.swift"
+      ]
+    },
+    "env.MADEIRA_BIG_MAP": {
+      "key": "env.MADEIRA_BIG_MAP",
+      "title": "Log large mappings near the JIT pool",
+      "category": "Memory & JIT pool",
+      "kind": "bool",
+      "default": "1",
+      "note": "At startup and before allocating the JIT pool, log up to 16 mappings of at least 64 MB in the 4–6 GB address range.",
+      "choices": [],
+      "sources": [
+        "app/Madeira/StikJITHelper.swift"
+      ]
+    },
+    "env.MADEIRA_PAD_OUTPUT_END": {
+      "key": "env.MADEIRA_PAD_OUTPUT_END",
+      "title": "Stop controller effects at session end",
+      "category": "App & front end",
+      "note": "Clear vibration and adaptive trigger effects when a game closes, including after a failed launch.",
+      "kind": "bool",
+      "default": "1",
+      "sources": [
+        "app/Madeira/GamepadInput.swift"
+      ],
+      "choices": []
+    },
+    "env.MADEIRA_XINPUT": {
+      "note": "Forward connected controllers to games through XInput.",
+      "title": "Physical controllers (XInput)",
+      "kind": "bool",
+      "default": "1"
+    }
+  }
+}

@@ -165,7 +165,7 @@ assert claim.index('"ml977: NOT releasing the window for %p+%#lx (under the 64MB
 section = src[src.index('static unsigned int virtual_map_section( HANDLE handle,'):]
 section = section[:section.index('\n}\n')]
 set_at = section.index('ios_exe_win_resource_request = !(access & SECTION_MAP_EXECUTE) &&')
-map_at = section.index('res = virtual_map_image( handle, addr_ptr, size_ptr, shared_file,')
+map_at = section.index('res = virtual_map_image( handle, addr_ptr, size_ptr, limit_low, limit_high,')
 clear_at = section.index('ios_exe_win_resource_request = 0;')
 assert set_at < map_at < clear_at, 'virtual_map_section sets the flag before virtual_map_image and clears it after'
 assert '!NtCurrentTeb()->Tib.ArbitraryUserPointer;' in section[set_at:map_at], 'loader maps (ArbitraryUserPointer) are not resource-only'

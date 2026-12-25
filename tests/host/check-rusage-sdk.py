@@ -59,7 +59,13 @@ int main(void) {
         (shim / 'shims').mkdir(parents=True, exist_ok=True)
         (shim / 'shims/wine_ios_exit.h').write_text('')
         driver = temp / 'driver.sh'
-        driver.write_text(build.split('echo "=== Building ntdll unix (iOS) ==="')[0] + '''
+        # Isolate the actual probe and compiler from unrelated Wine patching,
+        # object cleanup and compilation of other libraries in the preamble.
+        probe = build[build.index('VULKAN_FLAGS=()'):build.index('\n}\n', build.index('compile_one() {')) + 3]
+        driver.write_text('''set -e
+SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+WINE_SRC="$TEST_WINE"
+''' + probe + '''
 WINE_BUILD="$TEST_WINE"
 BUILD_DIR="$TEST_SHIM"
 OBJ_DIR="$TEST_OBJ"
@@ -76,7 +82,9 @@ compile_one "$TEST_SOURCE" sample
                    TEST_SHIM=str(shim), TEST_OBJ=str(temp/'obj'), TEST_SOURCE=str(source))
         result = subprocess.run(['bash', str(driver)], env=env)
         if result.returncode:
-            print((temp/'obj/sample.err').read_text(), flush=True)
+            err = temp / 'obj/sample.err'
+            if err.exists():
+                print(err.read_text(), flush=True)
             raise RuntimeError('production diagnostic did not compile')
         import json
         commands = [json.loads(s) for s in calls.read_text().splitlines()]

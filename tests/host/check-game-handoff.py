@@ -41,7 +41,7 @@ typedef uint16_t WCHAR;
 #define ERR(...) ((void)0)
 '''
 native += block(process, 'static int ios_image_name_is(')
-native += '\nstatic uint32_t g_steam_run_app; static uint64_t g_launch_exit;\n'
+native += '\nstatic uint32_t g_steam_run_app; static uint64_t g_launch_exit; static uint64_t g_launch_exit_any; static int g_handed_to_steam;\n'
 hooks = ''
 for name in ['void wine_steam_run_requested(', 'int wine_steam_run_request(', 'void wine_exit_status_reset(']:
     hooks += block(bridge, name) + '\n'
@@ -75,7 +75,9 @@ static void check(const char *image, const char *command, const char *dock, cons
     p.CommandLine = (struct string){cl, i * 2};
     if (dock) setenv("MADEIRA_DOCK_SESSION", dock, 1); else unsetenv("MADEIRA_DOCK_SESSION");
     if (enabled) setenv("MADEIRA_DOCK_STEAM_RUN", enabled, 1); else unsetenv("MADEIRA_DOCK_STEAM_RUN");
+    g_launch_exit_any = 42; g_handed_to_steam = 1;
     wine_exit_status_reset();
+    assert(!g_launch_exit_any && !g_handed_to_steam);
     assert(gate(&p) == (expected != 0));
     uint32_t actual = 0;
     assert(wine_steam_run_request(&actual) == (expected != 0) && actual == expected);

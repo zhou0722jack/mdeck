@@ -6,6 +6,7 @@
 #
 #   fetch.sh            wine-mono-<ver>-x86.tar.xz and its unpacked tree wine-mono-<ver>/
 #   fetch.sh --source   also wine-mono-<ver>-src.tar.xz, the matching source, for a release
+#   fetch.sh --11.3.0   only download and verify the optional Wine 11.22 runtime
 #
 # Everything lands in build/wine-mono/ and is git-ignored. bundle.sh copies the tree into the app.
 set -euo pipefail
@@ -13,6 +14,11 @@ set -euo pipefail
 R="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 D="$R/build/wine-mono"
 . "$D/pin.sh"
+case "$*" in
+    ""|--source) ;;
+    --11.3.0) wine_mono_pin_113 ;;
+    *) echo "usage: fetch.sh [--source | --11.3.0]" >&2; exit 2 ;;
+esac
 VER="$WINE_MONO_VER"
 URL="https://dl.winehq.org/wine/wine-mono/$VER"
 

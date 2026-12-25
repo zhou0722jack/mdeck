@@ -80,13 +80,16 @@ check(project.count(f'/* {name} in Resources */') == 2 and project.count(f'/* {n
 check(project.count('/* ClaudeHelp.swift in Sources */') == 2 and project.count('/* ClaudeHelp.swift */') == 3,
       'ClaudeHelp.swift is compiled into the app')
 check('ClaudeHelp.install()' in main, 'the guide is copied into Documents when the app starts')
-check(library.count('ClaudeHelpButton(entry: entry)') == 1 and library.count('ClaudeHelpButton(entry: nil)') == 1,
+check(library.count('ClaudeHelpButton(entry: entry)') == 1 and library.count('ClaudeHelpButton(entry: nil)') == 2,
       'Game details (with the game) and Settings > Diagnostics (without one) offer Get Help from Claude')
 pages = (app / 'SettingsPages.swift').read_text(encoding='utf-8')
 check(pages.count('ClaudeHelpButton(entry: nil)') == 1, 'the Advanced settings page offers Get Help from Claude under Diagnostics')
 check('GameProfile(windowsPath: entry.windowsPath).text' in helper and 'LibraryPrefs.sharedSwitches(entry.windowsPath)' in helper,
       "the game's file holds its own config and its Game details switches")
-for log in ('LogSummary.fileName', 'LogSummary.gameLogName', '"madeira-log.txt"', 'MadeiraConfig.fileName'):
+check('SettingsFile.shared.text("global")' in helper and 'PrivacyScrub.text(text)' in helper
+      and 'PrivacyScrub.text(gameText(entry))' in helper and 'PrivacyScrub.copy(from: url, to: copy)' in helper
+      and 'out.append(url)' not in helper, 'only scrubbed snapshots of global config, game config and logs are shared')
+for log in ('LogSummary.fileName', 'LogSummary.gameLogName', '"madeira-log.txt"'):
     check(log in helper, f'the share includes {log}')
 summary = (app / 'LogSummary.swift').read_text(encoding='utf-8')
 check('static let gameLogName = "madeira-last-game-log.txt"' in summary and

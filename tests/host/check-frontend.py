@@ -45,6 +45,7 @@ import tempfile
 
 root = Path(__file__).resolve().parents[2]
 lib = (root / 'app/Madeira/Library.swift').read_text()
+steam_client = (root / 'app/Madeira/SteamClient.swift').read_text()
 display = (root / 'app/Madeira/GuestDisplay.swift').read_text()
 bridge = (root / 'app/Madeira/WineProcessBridge.m').read_text()
 server = (root / 'build/ntdll-unix/server_ios.c').read_text()
@@ -75,7 +76,13 @@ def block(text, header):
 
 swift = r'''
 import Foundation
+enum ObeliskLinuxSession { static let gameUnavailable: String? = nil; static let bundled = true; static let gameRuntimeReady = true }
+enum TestDefaults {
+    static func applyForGame(exe: String, steamAppID: Int?) {}
+    static func logFixesForGame(_ pairs: [String: String]) {}
+}
 func L(_ text: String) -> String { text }   // Library.swift's lookup; English here
+func LF(_ text: String, _ args: CVarArg...) -> String { String(format: text, arguments: args) }
 #if canImport(CoreGraphics)
 import CoreGraphics   // CGRect.width and friends: Foundation alone no longer re-exports them on macOS (Swift 6.4)
 #endif
@@ -92,6 +99,7 @@ final class PassthroughSubject<Output, Failure: Error> {
     func sink(receiveValue: @escaping (Output) -> Void) -> AnyCancellable { receivers.append(receiveValue); return AnyCancellable() }
 }
 #endif
+enum GraphicsPresets { static func atLaunch(entry: LibraryEntry) {} }
 enum MadeiraConfig {
     static var values: [String: String] = [:]   // stands in for madeira.cfg
     static var flags: [String: Bool] = [:]
@@ -100,7 +108,8 @@ enum MadeiraConfig {
     static func bool(_ key: String, default dflt: Bool = false) -> Bool { values[key].map { ["1", "on", "true", "yes"].contains($0) } ?? dflt }
     @discardableResult static func set(_ key: String, _ value: String?) -> Bool { values[key] = value; return true }
     static var game: String?   // stands in for the file MADEIRA_CFG_GAME names
-    @discardableResult static func applyGame(_ text: String?) throws -> [String: String] { game = text; return [:] }
+''' + block((root / 'app/Madeira/MadeiraConfig.swift').read_text(), '    static func parse(_ text: String)') + r'''
+    @discardableResult static func applyGame(_ text: String?) throws -> [String: String] { game = text; return parse(text ?? "") }
 }
 enum LogLevel { case info, error }
 final class LogStore { static let shared = LogStore(); var lines: [String] = []; func log(_ s: String, level: LogLevel = .info) { lines.append(s) } }
@@ -121,6 +130,8 @@ var published: (Int32, Int32) = (0, 0)
 func winios_display_mode_changed(_ w: Int32, _ h: Int32) { published = (w, h) }
 var vsync: Int32 = -1
 func madeira_set_vsync_locked(_ mode: Int32) { vsync = mode }
+var framegenEnabled: Int32 = 0
+func madeira_fg_hook_enabled() -> Int32 { framegenEnabled }
 enum ProMotionIntent {
     static var has30Cap = true
     static var has40Cap = true
@@ -141,13 +152,45 @@ func env(_ name: String) -> String? { getenv(name).map { String(cString: $0) } }
 '''
 swift += block(lib, 'enum LaunchArgumentText {') + '\n'
 swift += block(pad_assist, 'struct PadAssistSettings: Codable, Equatable, Sendable') + '\n'
-swift += block(lib, 'struct LibraryEntry: Codable, Identifiable') + '\n'
+# Keep the production Windows path conversion but point the drive at the fixture.
+entry = block(lib, 'struct LibraryEntry: Codable, Identifiable')
+drive = block(entry, '    static var hostDrive: URL {')
+swift += entry.replace(drive, '    static var hostDrive: URL { URL(fileURLWithPath: CommandLine.arguments[1]) }') + '\n'
+swift += 'enum SteamClient {\n' + re.search(r'    static let installerID = .*', steam_client)[0] + '\n'
+swift += re.search(r'    static let clientID = .*', steam_client)[0] + '\n'
+swift += block(steam_client, '    static func owns(_ entry: LibraryEntry)') + '\n'
+swift += 'static func entry(install:Bool, appID:Int?)->LibraryEntry { var e = LibraryEntry(title:"Steam", relativePath:"Program Files/Steam Client/Steam.exe", bits:64);e.startServices=true;e.launchMode="desktop";return e }\n'
+swift += block(steam_client, '    static func normalizeLaunch(') + '\n}\n'
 swift += block(lib, 'enum SyncEngine: String, CaseIterable, Identifiable') + '\n'
 swift += '\n'.join(l for l in display.splitlines() if not l.startswith('import ')) + '\n'
 swift += block(lib, 'final class LibraryController: ObservableObject, @unchecked Sendable') + '\n'
+# Compile the production sampler call too, so a new upstream call signature
+# cannot quietly diverge from DroidDeck's library navigation API.
+sample_call = gamepad[gamepad.index('library.sample(buttons:'):gamepad.index('if library.ownsInput')].strip()
+assert 'buttons: labelButtons' in sample_call
+swift += 'func sampleFromPad(_ labelButtons: UInt16, _ state: (lx: Int16, ly: Int16)) {\n'
+swift += '    let library = LibraryController.shared\n    ' + sample_call + '\n}\n'
+
 swift += r'''
 var failed = 0
 func expect(_ cond: Bool, _ what: String) { print((cond ? "PASS: " : "FAIL: ") + what); if !cond { failed += 1 } }
+
+var steamDefaults = LibraryEntry(title: "Steam", relativePath: "Program Files/Steam Client/Steam.exe", bits: 32)
+steamDefaults.resolution = "1600x900"; steamDefaults.fpsMode = 2
+steamDefaults.metalFXUpscale = 1.5; steamDefaults.frameGeneration = true
+steamDefaults.cpuCount = 4; steamDefaults.controlOpacity = 0.9; steamDefaults.controllerMode = "keys"
+var ownedProfile = LibraryEntry(title: "Owned fixture", relativePath: "Games/Fixture", bits: 64)
+let ownedIdentity = ownedProfile.id
+ownedProfile.steamAppID = 42; ownedProfile.steamProgram = "bin/game.exe"
+ownedProfile.coverFile = "own.jpg"; ownedProfile.arguments = "--own-option"; ownedProfile.largeReservations = true
+ownedProfile.inheritRuntimeSettings(from: steamDefaults)
+expect(ownedProfile.resolution == "1600x900" && ownedProfile.fpsMode == 2 && ownedProfile.metalFXUpscale == 1.5
+       && ownedProfile.frameGeneration == true && ownedProfile.cpuCount == 4 && ownedProfile.controlOpacity == 0.9,
+       "Steam-wide display, frame, CPU and control tuning copies into a game's launch profile")
+expect(ownedProfile.id == ownedIdentity && ownedProfile.steamAppID == 42 && ownedProfile.steamProgram == "bin/game.exe"
+       && ownedProfile.coverFile == "own.jpg" && ownedProfile.arguments == "--own-option" && ownedProfile.relativePath == "Games/Fixture",
+       "global Steam tuning preserves the game's identity, install path, chosen program, artwork and arguments")
+expect(ownedProfile.largeReservations == nil, "an unset global runtime option clears an inherited per-game value")
 
 // Display intent: the default keeps a 60 Hz floor; maximum refresh is opt-in.
 expect(ProMotionIntent.maxHz(for: 1) == 60 && ProMotionIntent.maxHz(for: 3) == 60,
@@ -163,6 +206,10 @@ expect(ProMotionIntent.maxHz(for: 1) == 60 && ProMotionIntent.maxHz(for: 3) == 6
        "display intent stays within a 60 Hz panel's maximum")
 ProMotionIntent.panelMaxFPS = 120
 MadeiraConfig.flags = [:]
+framegenEnabled = 1
+expect(ProMotionIntent.maxHz(for: 1) == 120 && ProMotionIntent.maxHz(for: 3) == 120,
+       "live frame generation holds maximum panel refresh for doubled output")
+framegenEnabled = 0
 
 // Desktop entry: services in a virtual desktop of the chosen size.
 var desk = LibraryEntry.desktopEntry
@@ -172,6 +219,31 @@ desk.configureLaunch()
 expect(env("MADEIRA_EXE") == "explorer.exe" && env("MADEIRA_DESKTOP") == "1", "desktop starts explorer in desktop mode")
 expect(env("MADEIRA_SCREEN_W") == "1280" && env("MADEIRA_SCREEN_H") == "720", "desktop size exported")
 expect(published == (1280, 720), "desktop size published to the display shim")
+
+// Migrate old installer entries away from explorer and services wrappers.
+var installer = LibraryEntry(title: "Steam 安装程序", relativePath: "Madeira/Installers/SteamSetup.exe", bits: 32)
+installer.id = SteamClient.installerID
+for target in ["Program Files/Steam Client32/Steam.exe", "Program Files/Steam Client/Steam.exe", "Madeira/Installers/SteamSetup.exe", "legacy/renamed.exe"] {
+    var managed = LibraryEntry(title: "Steam", relativePath: target, bits: 32)
+    if target.hasPrefix("legacy") { managed.id = SteamClient.clientID }
+    managed.engine = "linux"
+    expect(SteamClient.owns(managed) && !managed.supportsLinux && !managed.runsOnWineLinux && !managed.showsEngineChoice,
+           "a saved Linux setting cannot reroute managed Steam " + target)
+}
+installer.startServices = true
+installer.launchMode = "desktop"
+installer.arguments = "/D=C:\\Program Files\\Steam Client"
+installer.resolution = "1280x720"
+SteamClient.normalizeLaunch(&installer)
+installer.configureLaunch()
+expect(installer.servicesScript != nil && installer.runsInDesktop && installer.bits == 64 &&
+       installer.relativePath == "Program Files/Steam Client/Steam.exe" && installer.arguments.isEmpty,
+       "legacy installer becomes the regular Steam launch")
+var ordinaryServices = LibraryEntry(title: "Other", relativePath: "Other/setup.exe", bits: 32)
+ordinaryServices.startServices = true
+SteamClient.normalizeLaunch(&ordinaryServices)
+expect(ordinaryServices.startServices == true && ordinaryServices.launchMode == nil,
+       "installer correction leaves other programs' service settings unchanged")
 
 // A direct game: its Windows path and arguments; no desktop state left over.
 var game = LibraryEntry(title: "Game", relativePath: "Games/Some Game/bin/game.exe", bits: 32)
@@ -204,6 +276,12 @@ steamGame.configureLaunch()
 let steamFolder = "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Some Game"
 expect(env("MADEIRA_EXE") == steamFolder + "\\bin\\game.exe", "The game: its program")
 expect(env("MADEIRA_ARGS") == "-dx11 \"-name=a b\"", "The game: Steam's arguments verbatim")
+steamGame.arguments = "  -user \"two words\"  "; steamGame.configureLaunch()
+expect(env("MADEIRA_ARGS") == "-dx11 \"-name=a b\" -user \"two words\"", "direct launch appends player arguments while preserving quotes")
+MadeiraConfig.flags["MADEIRA_STEAM_DIRECT_USER_ARGS"] = false
+expect(steamGame.programArguments == steamGame.steamProgramArguments, "direct argument opt-out preserves Steam arguments")
+MadeiraConfig.flags["MADEIRA_STEAM_DIRECT_USER_ARGS"] = nil
+steamGame.arguments = ""
 expect(env("MADEIRA_STEAM_APPID") == "4242" && env("MADEIRA_STEAM_APPPATH") == steamFolder,
        "The game: its own App ID and install folder for the bridge")
 expect(env("MADEIRA_WORKDIR") == steamFolder + "\\data", "The game: Steam's working folder")
@@ -244,6 +322,39 @@ MadeiraConfig.values = ["inproc-sync": "1", "env.MADEIRA_FASTSYNC": "auto"]
 unsetenv("MADEIRA_FASTSYNC"); unsetenv("MADEIRA_FASTSYNC_SEM"); game.applyEnvironment()
 expect(env("MADEIRA_FASTSYNC") == nil && env("MADEIRA_FASTSYNC_SEM") == nil, "Madsync on: the game's fastsync switches are not exported")
 MadeiraConfig.values = [:]; game.fastSync = nil; game.semaphoreFastPath = nil
+var auto = LibraryEntry(title: "Automatic", relativePath: "Games/Auto/a.exe", bits: 32)
+let executable = LibraryEntry.hostURL(ofWindowsPath: auto.launchWindowsPath)!
+let folder = executable.deletingLastPathComponent()
+try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+let player = folder.appendingPathComponent("UnityPlayer.dll")
+try Data().write(to: player)
+var pe = Data(repeating: 0, count: (4 << 20) - 5)
+pe[0] = 0x4d; pe[1] = 0x5a; pe[60] = 64
+pe.replaceSubrange(64..<70, with: [0x50, 0x45, 0, 0, 0x4c, 1] as [UInt8])
+pe.append(contentsOf: [0xdf, 0x28, 0xdf, 0x68, 8, 0xdf, 0x68, 16, 0xdf, 0x68, 24])
+try pe.write(to: executable)
+auto.applyEnvironment()
+expect(env("FEX_X87REDUCEDPRECISION") == "0" && env("MADEIRA_VDCFG_PATH") == "1", "Delphi signature spanning chunks, sibling Unity player")
+auto.x87Precision = .reduced; auto.applyEnvironment()
+expect(env("FEX_X87REDUCEDPRECISION") == "1", "explicit x87 picker wins")
+auto.x87Precision = .automatic
+for cfg in [["env.FEX_X87REDUCEDPRECISION":"1", "env.MADEIRA_VDCFG_PATH":"0"],
+            ["env.MADEIRA_DELPHI_X87":"0", "env.MADEIRA_UNITY_VDCFG":"0"]] {
+    MadeiraConfig.values = cfg; auto.applyEnvironment()
+    expect(env("FEX_X87REDUCEDPRECISION") == nil && env("MADEIRA_VDCFG_PATH") == nil, "explicit config or opt-out wins")
+}
+MadeiraConfig.values = [:]
+auto.config = "env.FEX_X87REDUCEDPRECISION = 1\nenv.MADEIRA_VDCFG_PATH = 0\nenv.FIXTURE_KEY = PRIVATE_TEST_VALUE"
+auto.applyEnvironment()
+expect(env("FEX_X87REDUCEDPRECISION") == nil && env("MADEIRA_VDCFG_PATH") == nil, "per-game settings precede launch detection")
+expect(LogStore.shared.lines.contains(where: { $0.contains("env.FIXTURE_KEY") }) &&
+       !LogStore.shared.lines.contains(where: { $0.contains("PRIVATE_TEST_VALUE") }), "launch diagnostics retain keys only")
+auto.config = nil
+pe[68] = 0x64; pe[69] = 0x86
+try pe.write(to: executable)
+try FileManager.default.removeItem(at: player)
+auto.applyEnvironment()
+expect(env("FEX_X87REDUCEDPRECISION") == nil && env("MADEIRA_VDCFG_PATH") == nil, "64-bit programs ignored and Unity setting cleared")
 game.x87Precision = .reduced; game.applyEnvironment()
 expect(env("FEX_X87REDUCEDPRECISION") == "1" && game.reducedX87, "reduced x87 exported when chosen")
 game.x87Precision = .full; game.applyEnvironment()
@@ -257,7 +368,10 @@ game.config = nil; game.applyEnvironment()
 expect(MadeiraConfig.game == nil, "a game without its own config clears the previous one")
 game.metalFXUpscale = 1.5; game.config = "metalfx-upscale = 2"; game.applyEnvironment()
 expect(MadeiraConfig.game == "metalfx-upscale = 1.5\nmetalfx-upscale = 2", "MetalFX upscaling comes first, so the game's own line wins")
-game.metalFXUpscale = nil; game.config = nil
+game.metalFXUpscale = 1.0; game.upscaleBackend = "nearest"; game.config = nil; game.applyEnvironment()
+expect(MadeiraConfig.game == nil && env("MADEIRA_UPSCALE_BACKEND") == "nearest",
+       "1x filter-only scaling exports MADEIRA_UPSCALE_BACKEND without emitting metalfx-upscale")
+game.metalFXUpscale = nil; game.upscaleBackend = nil; game.config = nil
 // FPS limit: 30 needs DXMT's 30 FPS cap; without it a saved 30 runs as 60.
 game.fpsMode = 3; game.applyEnvironment()
 expect(vsync == 3, "30 FPS applied when DXMT has the cap")
@@ -290,6 +404,17 @@ let decodedOld = try? JSONDecoder().decode(LibraryEntry.self, from: Data(older.u
 expect(decodedOld?.x87Precision == .automatic, "a saved reducedX87 = false is Automatic, not full precision (the 32-bit slow path)")
 expect(decodedOld != nil && decodedOld?.controllerMode == nil && decodedOld?.controllerBinds == nil && decodedOld?.padMouseVertical == nil
        && decodedOld?.launchMode == nil, "an entry without controller or ml1163 keys decodes")
+
+expect(decodedOld?.hasMouseSettings == false, "older profiles inherit the global mouse settings")
+var mouseProfile = game
+mouseProfile.mouseSpeed = 1.5; mouseProfile.stickMouseSpeed = 0.75
+mouseProfile.mouseInvertY = true; mouseProfile.mouseSwapButtons = true
+mouseProfile.config = "env.MADEIRA_MOUSE_SPEED = 2"
+let mouseConfig = mouseProfile.gameConfigText ?? ""
+expect(mouseConfig.contains("env.MADEIRA_MOUSE_SPEED = 1.5") && mouseConfig.hasSuffix("env.MADEIRA_MOUSE_SPEED = 2")
+       && mouseConfig.contains("env.MADEIRA_STICK_MOUSE_SPEED = 0.75")
+       && mouseConfig.contains("env.MADEIRA_MOUSE_INVERT_Y = 1")
+       && mouseConfig.contains("env.MADEIRA_MOUSE_SWAP_BUTTONS = 1"), "explicit config follows mouse settings")
 
 // Validation.
 expect((try? game.validate()) != nil, "a normal profile validates")
@@ -427,7 +552,20 @@ let phone = GuestDisplay.defaultMode(forLandscapeView: CGSize(width: 844, height
 let tablet = GuestDisplay.defaultMode(forLandscapeView: CGSize(width: 1024, height: 768))
 expect(phone.w == 1280 && phone.h == 720, "phone default mode is 1280x720")
 expect(tablet.w == 1152 && tablet.h == 864, "4:3 default mode is 1152x864 (cheapest 4:3 of at least 0.9 MP)")
-expect(DisplayMode.allCases.map { $0.label } == ["Fit", "Fill", "Stretch", "Aspect"], "the four Aspect & scaling choices")
+expect(DisplayMode.allCases.map { $0.label } == ["Fit", "Fill", "Stretch", "Aspect", "Integer"], "the five Aspect & scaling choices")
+
+// Integer scaling: exact 3x on 2360x1640 (@2x -> 1180x820 pt) for 640x480 -> 960x720 pt centred;
+// falls back to Fit when guest exceeds physical screen.
+let ipadBounds = CGRect(x: 0, y: 0, width: 1180, height: 820)
+let intRect = GameSurfaceLayout.rect(guest: CGSize(width: 640, height: 480), bounds: ipadBounds, mode: .integer, screenScale: 2)
+expect(near(intRect.minX, 110) && near(intRect.minY, 50) && near(intRect.width, 960) && near(intRect.height, 720),
+       "Integer scaling uses exact 3x grid (960x720 pt centered at 110,50)")
+let intCentre = GameSurfaceLayout.map(point: CGPoint(x: 590, y: 410), guest: CGSize(width: 640, height: 480), bounds: ipadBounds, mode: .integer, screenScale: 2)
+expect(near(intCentre.x, 320) && near(intCentre.y, 240), "Integer center maps cleanly to 320x240")
+let bigGuest = CGSize(width: 3840, height: 2160)
+expect(GameSurfaceLayout.rect(guest: bigGuest, bounds: ipadBounds, mode: .integer, screenScale: 2)
+       == GameSurfaceLayout.rect(guest: bigGuest, bounds: ipadBounds, mode: .fit),
+       "Integer scaling falls back to Fit when guest exceeds physical screen")
 
 // ml1172: Resolution choices from the device's screen (points: shape; pixels: native).
 typealias RC = ResolutionChoices
@@ -473,7 +611,7 @@ func pump() { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
 c.configure(enabled: true, ownsInput: true)
 c.sample(buttons: 0x0001, lx: 0, ly: 0); c.sample(buttons: 0, lx: 0, ly: 0)
 c.sample(buttons: 0, lx: 30000, ly: 0); c.sample(buttons: 0, lx: 0, ly: 0)
-c.sample(buttons: 0x1000, lx: 0, ly: 0); c.sample(buttons: 0, lx: 0, ly: 0)
+sampleFromPad(0x1000, (lx: 0, ly: 0)); c.sample(buttons: 0, lx: 0, ly: 0)
 pump()
 expect(got == ["up", "right", "accept"], "library owns input: d-pad, stick and A navigate (\(got))")
 expect(c.ownsInput, "library owns input")
@@ -503,6 +641,8 @@ start = bridge.index('static uint64_t g_launch_exit')
 end = bridge.index('static char *g_prefix_path')
 c_src += 'void wine_launched_process_did_exit(int status);\nvoid wine_exit_status_reset(void);\nint wine_crash_exit_status(uint32_t *status);\n'
 c_src += bridge[start:end]
+c_src += '\n' + block(shim, 'static int madeira_desktop_mode(void)')
+c_src += '\n' + block(bridge, 'static char *graphics_export_entry(')
 c_src += r'''
 static int failed;
 static void expect(int cond, const char *what) { printf("%s: %s\n", cond ? "PASS" : "FAIL", what); if (!cond) failed++; }
@@ -519,6 +659,26 @@ int main(void) {
     expect(wine_crash_exit_status(NULL), "a NULL status pointer is allowed");
     wine_exit_status_reset();
     expect(!wine_crash_exit_status(&status), "reset clears the status");
+    setenv("MADEIRA_DESKTOP", "1", 1);
+    expect(madeira_desktop_mode(), "desktop route selected");
+    setenv("MADEIRA_DESKTOP", "0", 1);
+    expect(!madeira_desktop_mode(), "same process can select direct route");
+    setenv("MADEIRA_DESKTOP", "1", 1);
+    expect(madeira_desktop_mode(), "same process can return to desktop route");
+    setenv("MADEIRA_VRR", "2", 1);
+    char *inherited = graphics_export_entry("MADEIRA_VRR", -1);
+    expect(inherited && !strcmp(inherited, "2") && !strcmp(getenv("MADEIRA_VRR"), "2"),
+           "env-only VRR survives a launch with no entry picker");
+    free(inherited);
+    inherited = graphics_export_entry("MADEIRA_VRR", 3);
+    expect(inherited && !strcmp(inherited, "2") && !strcmp(getenv("MADEIRA_VRR"), "3"),
+           "an explicit entry mode overrides and preserves inherited VRR");
+    free(inherited);
+    setenv("MADEIRA_FRAMEGEN", "5", 1);
+    inherited = graphics_export_entry("MADEIRA_FRAMEGEN", 0);
+    expect(inherited && !strcmp(inherited, "5") && !strcmp(getenv("MADEIRA_FRAMEGEN"), "0"),
+           "an explicit FrameGen Off remains a valid override");
+    free(inherited);
     return failed ? 1 : 0;
 }
 '''
@@ -526,7 +686,7 @@ int main(void) {
 with tempfile.TemporaryDirectory() as tmp:
     sp = Path(tmp) / 'frontend.swift'
     sp.write_text(swift)
-    r = subprocess.run(['swift', str(sp)], capture_output=True, text=True)
+    r = subprocess.run(['swift', str(sp), str(Path(tmp) / 'drive')], capture_output=True, text=True)
     sys.stdout.write(r.stdout)
     if r.returncode:
         sys.stdout.write(r.stderr[-4000:])
@@ -561,6 +721,17 @@ check('__attribute__((weak)) int madeira_dxmt_has_40_cap(void) {\n    return 0;'
       and 'madeira_dxmt_has_40_cap() != 0 && panelMaxFPS >= 120' in fps
       and 'ProMotionIntent.has40Cap || mode == 4' in lib, 'the 40 FPS cap is offered only with DXMT support and a 120 Hz panel')
 check('LibraryView(play: launchLibraryEntry' in content, 'ContentView shows the library when it is the chosen interface')
+wrapper = block(content, 'private func launchLibraryEntry(_ entry: LibraryEntry)')
+check('launchLibraryEntry(entry, checkedSteam: nil)' in wrapper, 'a new library Play runs its Steam preflight')
+component_gate = block(content, 'private func launchLibraryEntry(_ entry: LibraryEntry, checkedSteam:')
+check('SteamClient.owns(entry)' in component_gate and 'steamPreparation.request' in component_gate,
+      'interactive Steam starts prepare components before the shared launch checks')
+launch_entry = block(content, 'private func launchPreparedLibraryEntry(')
+check(launch_entry.index('entry.reloaded()') < launch_entry.index('SteamClient.normalizeLaunch(&entry)')
+      < launch_entry.index('startLibraryEntry(entry'),
+      'library starts normalize Steam profiles after cfg reload and before JIT continuation')
+check('GameRecommendations.prepare' not in launch_entry and 'GameRecommendations.reset' not in launch_entry,
+      'launch does not overwrite saved settings with recommendations')
 check('runWineFullSequence(profile: entry)' in content and 'profile.applyEnvironment()' in content,
       'library launches use the shared launch path with the profile applied')
 check('Button("Use New Interface")' in content, 'the developer interface can switch back to the library')
@@ -569,16 +740,24 @@ snap = bridge.find('game_set[i] = getenv(per_launch[i]) != NULL;')
 bat_add = lib[lib.index('if ["bat", "cmd"].contains(url.pathExtension.lowercased())'):]
 bat_add = bat_add[:bat_add.index('let h = try FileHandle(forReadingFrom: url)')]
 check('launchMode' not in bat_add, 'an added .bat/.cmd starts directly by default, like every entry (upstream has no other mode)')
-check(0 <= snap < loop and 'getenv(per_launch[i])' not in bridge[loop:bridge.index('setenv(k.UTF8String, v.UTF8String, 1);', loop)],
+check(0 <= snap < loop and 'getenv(per_launch[i])' not in bridge[loop:bridge.index('export_config_variable(k, v)', loop)],
       "ml1184: the per-launch keys a game set are noted before madeira.cfg's env lines run, so a later cfg line still wins")
 # ml1184: every switch a game's page exports is one of those keys, and is cleared when the session ends.
 per_launch = set(re.findall(r'"([A-Z0-9_]+)"', block(bridge, 'static const char *const per_launch[] =')))
 exported = set(re.findall(r'setenv\("([A-Z0-9_]+)"', block(lib, 'func applyEnvironment()')))
-ended = bridge[bridge.index('g_wine_running = 0;\n        /* ml1184'):]
+ended = bridge[bridge.index('/* ml1184: these belong to the launch that just ended;'):]
 ended = set(re.findall(r'unsetenv\("([A-Z0-9_]+)"\)', ended[:ended.index('stopping wineserver')]))
+ended |= set(re.findall(r'unsetenv\("([A-Z0-9_]+)"\)', block(bridge, 'static void graphics_restore_environment(')))
 check(exported and exported <= per_launch and per_launch <= ended,
       "ml1184: the per-launch list holds every key applyEnvironment exports, and the session's end unsets them "
       "(missing: %s)" % sorted((exported - per_launch) | (per_launch - ended)))
+check(bridge.index('LOG("game config env:') < bridge.index('[bcd] graphics resolved') <
+      bridge.index('g_graphics_resolved(vrr, fg)'),
+      "the bridge reports and publishes the final graphics settings after profile export")
+check('frameGenerationEdited' in block(lib, 'private func sessionProfile(')
+      and 'initialSteamSessionProfile = encodedSessionProfile(sessionProfile(entry))' in
+      block(lib, 'func resolveLaunchGraphics('),
+      "resolved graphics refresh Steam's baseline without persisting an inherited picker")
 check('LibraryController.shared' in gamepad and 'library.ownsInput' in gamepad,
       'player 1 pad drives the library and is neutral while the library owns input')
 
@@ -594,10 +773,9 @@ check('ResolutionChoices.groups()' in detail and 'Section(group.title)' in detai
 check('ResolutionChoices.metalFX(in: groups)' in detail and 'entry.metalFXUpscale == 1.5 || entry.resolution == shape.value' in detail
       and 'entry.resolution != metalFX?.value' in detail,
       'game details: the MetalFX 1.5× screen shape while MetalFX 1.5× is chosen (or saved), not also as "saved"')
-reset = block(model, 'private func resetPhoneResolution(')
-check('resetPhoneResolution()' in block(model, 'private init()') and 'ResolutionChoices.fills(1408, 648)' in reset
-      and 'madeira.ml1172.resolution-reset' in reset and 'guard persist(next, wait: true) else { return }' in reset,
-      'ml1172: 1408x648 entries are reset once on a screen of another shape')
+check('resetPhoneResolution()' not in model and 'rows.map(LibraryEntry.fromMetadata)' in block(model, 'private init()')
+      and 'try $0.reloaded()' in block(model, 'func reloadSettings()'),
+      'a screen change must preserve resolution from cfg and ignore old library settings')
 check('ResolutionChoices.groups()' in block(content, 'private var resolutionPicker') and 'DesktopResolution' not in content,
       'ml1172: the developer Resolution menu shows the same choices')
 check('Picker("Aspect & scaling"' in detail and 'entry.display = $0' in detail, 'game details: Aspect & scaling')
@@ -605,8 +783,8 @@ check('Picker("Aspect & scaling"' in detail and 'entry.display = $0' in detail, 
 # entry leaves out names or starts one particular program: its title and cover, how it
 # starts, its launch arguments, a Home Screen link, its executable. A block gated off
 # for the Desktop must be one of those and hold no other control.
-form_body = detail[:detail.index('.navigationTitle("Game details")')]
-desktop_out = ('Section("Library details")', 'Picker("Start"', 'TextField("Launch arguments"',
+form_body = detail[:detail.index('.navigationTitle(isSteamGlobal ?')]
+desktop_out = ('NavigationLink("Mods")', 'Section("Library details")', 'Picker("Start"', 'TextField("Launch arguments"',
                'Text("Home Screen")', 'Section("Executable")')
 desktop_controls = {'Picker("Start"', 'Toggle("Start Windows services first"'}
 hidden = []
@@ -620,7 +798,7 @@ for gate in re.finditer(r'\bif\b[^{\n]*(?:entry\.desktop != true|entry\.usesLaun
     controls = {c if c.endswith('"') or '"' not in c else c.rstrip('"') for c in controls}
     if not any(marker in gated for marker in desktop_out) or {c for c in controls if not any(c.startswith(a) for a in desktop_controls)}:
         hidden.append(gated.strip().splitlines()[0][:80])
-check(not hidden and 'Picker("MetalFX upscaling"' in form_body,
+check(not hidden and 'Picker("Upscaling method"' in form_body,
       'Desktop details: every setting a game has, only program-specific sections left out (gated: %s)' % hidden)
 check('LabeledContent("Control opacity")' in detail and 'LabeledContent("Control size")' in detail,
       'game details: control opacity and size sliders')
@@ -629,7 +807,7 @@ check('Picker("Aspect & scaling", selection: $model.displayMode)' in hud and 'MA
 check('LabeledContent("Opacity")' in hud and 'LabeledContent("Size")' in hud, 'in-game menu: control opacity and size')
 check('Text("Touch").tag("touch")' in lib and 'input.touchMode = value == "touch"' in lib,
       'pointer settings: Absolute, Relative and Touch')
-save = block(model, 'func saveCurrentProfile()')
+save = block(model, 'func saveCurrentProfile()') + block(model, 'private func sessionProfile(')
 check('entry.display = displayMode.rawValue' in save and 'entry.controlOpacity = opacity' in save
       and 'entry.controlSize = controls.sizeScale' in save, 'a session saves display mode, opacity and size to the game')
 begin = block(model, 'func begin(_ entry: LibraryEntry')
@@ -659,7 +837,7 @@ check('let opacity = session && !m.editing ? library.opacity : 1' in overlay and
       'the Opacity slider fades the whole GlassEffectContainer, not each button inside it')
 # Button style: Glass or Solid (TouchControlStyle), in the in-game menu and Settings › Appearance.
 button = block(content, 'struct TouchControlButton: View')
-check('@AppStorage(TouchControlStyle.key) private var style = "glass"' in button
+check('@ConfigStorage(TouchControlStyle.key) private var style = "glass"' in button
       and button.count('solid: solid') == 7 and 'if g.solid {' in content
       and 'Picker("Button style", selection: $controlStyle)' in lib
       and 'Picker("Touch control buttons", selection: $controlStyle)' in (root / 'app/Madeira/SettingsPages.swift').read_text(),

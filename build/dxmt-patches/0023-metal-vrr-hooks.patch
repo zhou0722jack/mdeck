@@ -1,0 +1,108 @@
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index f5640633..7fa01906 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -126,6 +126,19 @@ extern void madeira_fg_hook_layer_props(CAMetalLayer *layer,
+ extern int madeira_fg_hook_present(id<MTLCommandBuffer> cb,
+                                    id<CAMetalDrawable> drawable,
+                                    int vsync_mode, int panel_hz) __attribute__((weak));
++extern int madeira_vrr_prepare_render_pass(id<MTLCommandBuffer> cb,
++                                           MTLRenderPassDescriptor *desc,
++                                           void *out_token_buf,
++                                           size_t token_cap) __attribute__((weak));
++extern void madeira_vrr_register_encoder(id<MTLRenderCommandEncoder> enc,
++                                         id<MTLCommandBuffer> cb,
++                                         const void *token_buf) __attribute__((weak));
++extern void madeira_vrr_note_store_actions(id<MTLRenderCommandEncoder> enc,
++                                           const uint8_t color_actions[8],
++                                           uint8_t depth_action) __attribute__((weak));
++extern void madeira_vrr_after_end_encoding(id<MTLCommandEncoder> enc) __attribute__((weak));
++extern void madeira_vrr_on_commit(id<MTLCommandBuffer> cb) __attribute__((weak));
++extern void madeira_vrr_on_present(id<MTLCommandBuffer> cb) __attribute__((weak));
+ #endif
+ 
+ /* Command buffers committed minus command buffers retired: the honest GPU
+@@ -972,6 +985,10 @@ _MTLCommandBuffer_commit(void *obj) {
+   if (atomic_load_explicit(&g_madeira_gpu_meter, memory_order_relaxed))
+     madeira_gpu_meter_attach((id<MTLCommandBuffer>)params->handle);
+   madeira_pt_commit((id<MTLCommandBuffer>)params->handle); /* pass-time-1: no-op unless MADEIRA_PASS_TIME_TRACE */
++#if TARGET_OS_IOS
++  if (madeira_vrr_on_commit)
++    madeira_vrr_on_commit((id<MTLCommandBuffer>)params->handle);
++#endif
+   [(id<MTLCommandBuffer>)params->handle commit];
+   return STATUS_SUCCESS;
+ }
+@@ -2441,8 +2458,26 @@ _MTLCommandBuffer_renderCommandEncoder(void *obj) {
+   }
+ 
+   madeira_pt_attach_render((id<MTLCommandBuffer>)params->handle, descriptor, info); /* pass-time-1: no-op unless MADEIRA_PASS_TIME_TRACE */
++#if TARGET_OS_IOS
++  uint8_t madeira_vrr_token[256];
++  int madeira_vrr_active = 0;
++  if (madeira_vrr_prepare_render_pass) {
++    madeira_vrr_active = madeira_vrr_prepare_render_pass(
++        (id<MTLCommandBuffer>)params->handle, descriptor,
++        madeira_vrr_token, sizeof(madeira_vrr_token));
++  }
++#endif
++
+   params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle renderCommandEncoderWithDescriptor:descriptor];
+ 
++#if TARGET_OS_IOS
++  if (madeira_vrr_active && madeira_vrr_register_encoder) {
++    madeira_vrr_register_encoder((id<MTLRenderCommandEncoder>)params->ret,
++                                 (id<MTLCommandBuffer>)params->handle,
++                                 madeira_vrr_token);
++  }
++#endif
++
+   /* Count realized native passes, including clears and the final present.
+    * No new PE ABI or emulated hot-path counters are needed. */
+   if (params->ret && madeira_frame_hooks_on()) {
+@@ -2478,6 +2513,12 @@ _MTLCommandEncoder_endEncoding(void *obj) {
+     return STATUS_SUCCESS;
+   }
+   [(id<MTLCommandEncoder>)params->handle endEncoding];
++#if TARGET_OS_IOS
++  if (madeira_vrr_after_end_encoding &&
++      ![(id)params->handle isKindOfClass:[MadeiraDeferredPresentEncoder class]]) {
++    madeira_vrr_after_end_encoding((id<MTLCommandEncoder>)params->handle);
++  }
++#endif
+   return STATUS_SUCCESS;
+ }
+ 
+@@ -4623,6 +4664,10 @@ _MTLCommandBuffer_presentDrawable(void *obj) {
+   if (!drawable) return STATUS_UNSUCCESSFUL;
+ #endif
+   madeira_frame_mark_drawable((id)drawable);
++#if TARGET_OS_IOS
++  if (madeira_vrr_on_present)
++    madeira_vrr_on_present((id<MTLCommandBuffer>)params->handle);
++#endif
+   /* Frame generation presents both frames itself (madeira_fg_present). */
+ #if TARGET_OS_IOS
+   if (madeira_fg_hook_present && madeira_fg_hook_enabled) {
+@@ -4689,6 +4734,10 @@ _MTLCommandBuffer_presentDrawableAfterMinimumDuration(void *obj) {
+   if (!drawable) return STATUS_UNSUCCESSFUL;
+ #endif
+   madeira_frame_mark_drawable((id)drawable);
++#if TARGET_OS_IOS
++  if (madeira_vrr_on_present)
++    madeira_vrr_on_present((id<MTLCommandBuffer>)params->handle);
++#endif
+   [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)drawable
+                                    afterMinimumDuration:params->arg1];
+   return STATUS_SUCCESS;
+@@ -9020,6 +9069,10 @@ static uint32_t madeira_rp_store(const struct madeira_rp_store_req *r) {
+     if (r->color[i] != 0xff) [enc setColorStoreAction:(MTLStoreAction)r->color[i] atIndex:i];
+   if (r->depth != 0xff) [enc setDepthStoreAction:(MTLStoreAction)r->depth];
+   if (r->stencil != 0xff) [enc setStencilStoreAction:(MTLStoreAction)r->stencil];
++#if TARGET_OS_IOS
++  if (madeira_vrr_note_store_actions)
++    madeira_vrr_note_store_actions(enc, r->color, r->depth);
++#endif
+   return 1;
+ }
+ 

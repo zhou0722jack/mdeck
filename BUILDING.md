@@ -2,6 +2,30 @@
 
 Madeira is intended to be buildable from a clean clone with one command.
 
+## Optional graphics from a local 0.2.216 public-id IPA
+
+For a local build with the two additional graphics libraries, supply a copy
+you are entitled to use. The first command verifies the four pinned members
+without extracting or running the app. The second builds and signs a local IPA.
+
+```sh
+ipa="/path/to/Madeira 0.2.216 public-id.ipa"
+python3 tools/build/graphics-216.py verify "$ipa"
+MADEIRA_GRAPHICS_216_IPA="$ipa" bash tools/build-ipa.sh
+```
+
+The build checks sizes, SHA-256 digests and iOS arm64 dependencies. It stages
+only Metal Shader Converter 4.0.3, KosmicKrisp 26.2.4 and their notices in the
+built app after Xcode finishes. Both libraries are signed again. The runtime
+manifest records the final hashes. These builds are excluded from shared IPA
+caching. Omitting the variable keeps both libraries out of the build.
+
+Use Graphics in Settings to select the converter or Vulkan driver. For one
+game use `env.MADEIRA_MSC_403 = 1` or
+`vulkan = gl/libvulkan_kosmickrisp-26.2.4.dylib`. An unavailable converter
+falls back to the default version. For Vulkan, `vulkan = kosmickrisp` selects
+the current 26.3.1 build. A missing explicit library path leaves Vulkan off.
+
 ## Prerequisites
 
 - macOS with a current Xcode installation and the iOS SDK
@@ -58,6 +82,24 @@ Xcode/SDK/compiler identity, runner image and build flags match. The Git tree
 includes component pins and build scripts. A reused IPA must pass the ZIP and
 bundle-layout checks before upload. GitHub's branch and PR cache access rules
 still apply; an unrelated branch's cache is not a shared artifact store.
+
+The `plan` job only calculates environment/IPA keys and looks up the IPA cache;
+it does not fetch Wine/FEX or run the host suite. Host checks run in three
+parallel `checks` groups (frontend, runtime, build), alongside the native
+component jobs. Both final app packaging and cached IPA delivery depend on
+all check groups succeeding. A failed group blocks delivery even if a component
+has already finished building. Automatic/check-only runs still skip product
+compilation; only a manual request with `build_ipa=true` enables it.
+
+Each check group saves a small pass receipt only after every listed check
+succeeds. An exact Git tree (including tests, recipes and submodule pins),
+build environment, macOS version, Swift compiler and Python version match can
+reuse it; there are no prefix fallbacks. Restored receipts are validated against
+the current tree and complete group list before accepting them. Changes to any
+tracked file invalidate the receipts. Set the manual `rerun_checks` input to
+force a fresh run. On a cache miss each check logs its elapsed time and adds a
+timing table to the workflow summary. Check groups and ordering are declared in
+`tools/build/ci-check-groups.json`; no previous preflight check was removed.
 
 On an IPA cache miss, the workflow builds the native stages in parallel. Their
 cache keys include the relevant source pins, recipes and build environment.

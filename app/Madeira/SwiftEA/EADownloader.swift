@@ -190,7 +190,9 @@ final class EAMeter: @unchecked Sendable {
     }
 
     func set(_ change: (inout EADownloadProgress) -> Void) {
-        lock.lock(); change(&progress); let copy = progress; lock.unlock()
+        // A new phase resets doneBytes: the speed samples of the old one (a verification
+        // up to tens of GB) made `doneBytes - first.1` underflow and trap in add (29 Nov 2026).
+        lock.lock(); change(&progress); samples.removeAll(); let copy = progress; lock.unlock()
         publish(copy)
     }
 
@@ -270,18 +272,15 @@ final class EADownloader: @unchecked Sendable {
     }
 
     /// Installs the build into `folder`. `previous` is the installed build's file list for
-    /// an update (files whose CRC and size are unchanged stay; files the new build no
-    /// longer has go), nil for a first install or a repair; `verifyAll` checks every
-    /// present file's CRC (repair). Cancellation pauses: the journal keeps what finished.
+    /// an update, used to remove obsolete files. Resume and repair both verify
+    /// the current bytes before retaining any file.
     func install(archive: EABuildArchive, folder: URL, previous: [EAZipEntry]?, verifyAll: Bool, journal journalURL: URL,
                  progress publish: @escaping @Sendable (EADownloadProgress) -> Void) async throws -> Result {
         let meter = EAMeter(EADownloadProgress(phase: .preparing, step: "Checking the game's folder"), publish: publish)
         let journal = EAJournal(url: journalURL)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let files = archive.files
-        let previousByName = Dictionary((previous ?? []).map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
-
-        // What is already right: journaled files, and an update's unchanged files.
+        // Resume and update also verify the bytes on disk. Journal entries can be stale.
         var toFetch: [EAZipEntry] = []
         var kept = 0
         var verifyBytes: Int64 = 0
@@ -290,10 +289,7 @@ final class EADownloader: @unchecked Sendable {
             guard let parts = EAZipDirectory.safeComponents(entry.name) else { throw EADownloadError.unsafePath(entry.name) }
             let url = Self.url(folder, parts)
             let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
-            if !verifyAll, journal.contains(entry), size == entry.uncompressedSize { kept += 1; continue }
-            if !verifyAll, let old = previousByName[entry.name], old.crc32 == entry.crc32, old.uncompressedSize == entry.uncompressedSize,
-               size == entry.uncompressedSize { kept += 1; continue }
-            if verifyAll, size == entry.uncompressedSize { toVerify.append(entry); verifyBytes += entry.uncompressedSize; continue }
+            if size == entry.uncompressedSize { toVerify.append(entry); verifyBytes += entry.uncompressedSize; continue }
             toFetch.append(entry)
         }
         if !toVerify.isEmpty {
@@ -382,13 +378,16 @@ final class EADownloader: @unchecked Sendable {
     }
 
     /// Whether the file on disk has the entry's size and CRC-32.
+    /// Each read is drained in its own autorelease pool: the
+    /// reads are autoreleased and a repair checks the whole game without suspending.
     static func matches(_ url: URL, _ entry: EAZipEntry, progress: (Int) -> Void = { _ in }) throws -> Bool {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
         defer { try? handle.close() }
         var crc = EACRC32()
         var total: Int64 = 0
         while true {
-            let chunk = handle.readData(ofLength: 4 << 20)
+            try Task.checkCancellation()
+            let chunk = try autoreleasepool { try handle.read(upToCount: 4 << 20) } ?? Data()
             if chunk.isEmpty { break }
             crc.update(chunk); total += Int64(chunk.count)
             progress(chunk.count)
@@ -410,9 +409,7 @@ final class EADownloader: @unchecked Sendable {
         let temporary = destination.deletingLastPathComponent().appendingPathComponent("." + destination.lastPathComponent + ".madeira-part")
         try? FileManager.default.removeItem(at: temporary)
         guard FileManager.default.createFile(atPath: temporary.path, contents: nil) else { throw EADownloadError.file("create") }
-        let handle = try FileHandle(forWritingTo: temporary)
-        var closed = false
-        defer { if !closed { try? handle.close(); try? FileManager.default.removeItem(at: temporary) } }
+        defer { try? FileManager.default.removeItem(at: temporary) }
 
         var attempt = 0
         while true {
@@ -421,6 +418,8 @@ final class EADownloader: @unchecked Sendable {
             // retries do not push the count past the total (build 58: 39.2 MB of 32.4 MB).
             var counted: UInt64 = 0
             do {
+                let handle = try FileHandle(forWritingTo: temporary)
+                defer { try? handle.close() }
                 try handle.truncate(atOffset: 0)
                 let inflater = EAInflater(handle: handle, inflate: entry.method == 8)
                 // The local header (30 bytes, its own name and extra field) then the data; the
@@ -484,9 +483,11 @@ final class EADownloader: @unchecked Sendable {
                                 + " first-chunk=\(firstChunk) compressed=\(entry.compressedSize) ended=\(inflater.ended ? 1 : 0)")
                     throw EADownloadError.file("checksum " + parts.last!)
                 }
-                try handle.close(); closed = true
-                try? FileManager.default.removeItem(at: destination)
-                try FileManager.default.moveItem(at: temporary, to: destination)
+                try handle.close()
+                try Task.checkCancellation()
+                guard rename(temporary.path, destination.path) == 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
                 return fetched
             } catch is CancellationError {
                 throw CancellationError()

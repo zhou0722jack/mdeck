@@ -383,11 +383,15 @@ private struct AchievementIcon: View {
     let achievement: SteamAchievement
     let appID: Int
     var body: some View {
-        AsyncImage(url: achievement.iconURL(appID: appID)) { image in
-            image.resizable().scaledToFit()
-        } placeholder: {
-            Image(systemName: achievement.unlocked != nil ? "trophy.fill" : "trophy")
-                .font(.title2).foregroundStyle(achievement.unlocked != nil ? .yellow : .secondary)
+        Group {
+            if let url = achievement.iconURL(appID: appID),
+               let data = URLCache.shared.cachedResponse(for: URLRequest(url: url))?.data,
+               let icon = UIImage(data: data) {
+                Image(uiImage: icon).resizable().scaledToFit()
+            } else {
+                Image(systemName: achievement.unlocked != nil ? "trophy.fill" : "trophy")
+                    .font(.title2).foregroundStyle(achievement.unlocked != nil ? .yellow : .secondary)
+            }
         }
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         .saturation(achievement.unlocked != nil ? 1 : 0)

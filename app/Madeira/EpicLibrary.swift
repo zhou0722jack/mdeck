@@ -84,6 +84,8 @@ struct EpicInstalledGame: Codable, Sendable {
     private var queue: [String] = []
     private var active: (app: String, task: Task<Void, Never>)?
     private var inSession = false
+    private(set) var removing = false
+    var storageBusy: Bool { removing || active != nil || !queue.isEmpty }
     private var resumeAfterSession = Set<String>()
     private var resumeAfterBackground = Set<String>()
     private var started = false
@@ -169,13 +171,25 @@ struct EpicInstalledGame: Codable, Sendable {
         guard let data = try? Data(contentsOf: Self.installedURL),
               let records = try? JSONDecoder().decode([String: EpicInstalledGame].self, from: data) else { return }
         // A record whose program is gone (the folder was deleted in Files) is dropped.
-        installed = records.filter { FileManager.default.fileExists(atPath: Self.drive.appendingPathComponent($0.value.programPath).path) }
+        installed = records.filter { $0.value.folder.hasPrefix("External/") || FileManager.default.fileExists(atPath: Self.drive.appendingPathComponent($0.value.programPath).path) }
     }
 
     private func writeInstalled() {
-        try? FileManager.default.createDirectory(at: Self.support, withIntermediateDirectories: true)
+        do { try persistInstalled() }
+        catch { self.error = error.localizedDescription }
+    }
+
+    func installMoved(_ id: String, to folder: String) throws {
+        guard let previous = installed[id] else { throw ExternalStorageError.invalidRecord }
+        installed[id]?.folder = folder
+        do { try persistInstalled() }
+        catch { installed[id] = previous; throw error }
+    }
+
+    private func persistInstalled() throws {
+        try FileManager.default.createDirectory(at: Self.support, withIntermediateDirectories: true)
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try? encoder.encode(installed).write(to: Self.installedURL, options: .atomic)
+        try encoder.encode(installed).write(to: Self.installedURL, options: .atomic)
     }
 
     // MARK: Account
@@ -295,6 +309,10 @@ struct EpicInstalledGame: Codable, Sendable {
     func repair(_ app: String) { enqueue(app, kind: .repair) }
 
     private func enqueue(_ app: String, kind: Download.Kind) {
+        guard !removing, GameMover.shared.moving == nil else {
+            error = L("Wait for downloads and cloud operations to finish.")
+            return
+        }
         guard Self.enabled else { return }
         guard signedIn else { error = L("Sign in to Epic Games to download games."); return }
         guard !EpicCloud.shared.isBusy else { error = L("Wait for Epic save sync to finish, then try again."); return }
@@ -316,6 +334,7 @@ struct EpicInstalledGame: Codable, Sendable {
             downloads[app]?.state = .paused
         }
         resumeAfterSession.remove(app)
+        resumeAfterBackground.remove(app)
     }
 
     /// Stops a download. A first install also loses its partial files; an update
@@ -337,23 +356,45 @@ struct EpicInstalledGame: Codable, Sendable {
 
     /// Deletes the game's files and its library entry (its per-game settings).
     func uninstall(_ app: String) {
-        guard let record = installed[app], !inSession, !EpicCloud.shared.isBusy else { return }
-        pause(app); downloads[app] = nil
-        installed[app] = nil
-        writeInstalled()
-        LibraryModel.shared.removeEpic(appName: app)
-        let folder = Self.drive.appendingPathComponent(record.folder, isDirectory: true)
-        let manifest = Self.manifestURL(app), journal = Self.journalURL(app)
-        Task.detached(priority: .utility) {
-            try? FileManager.default.removeItem(at: folder)
-            try? FileManager.default.removeItem(at: manifest)
-            try? FileManager.default.removeItem(at: journal)
+        _ = beginUninstall(app)
+    }
+
+    func beginUninstall(_ app: String) -> Task<Bool, Never>? {
+        guard let record = installed[app] else { return nil }
+        guard !inSession, !storageBusy, GameMover.shared.moving == nil, !EpicCloud.shared.isBusy else {
+            error = L("Wait for downloads and cloud operations to finish.")
+            return nil
         }
-        EpicLog.event("[epic-download] uninstalled app=\(app)")
+        removing = true
+        return Task {
+            defer { removing = false; pump() }
+            do {
+                guard record.folder.hasPrefix(Self.installRoot + "/") || record.folder.hasPrefix("Games/") ||
+                        record.folder.hasPrefix("External/") else { throw ExternalStorageError.unsafePath }
+                let folder = try StoreFiles.url(record.folder)
+                var owner = LibraryModel.shared.entries.first { $0.epicAppName == app }
+                    ?? LibraryEntry(title: record.title, relativePath: record.programPath, bits: 0)
+                owner.epicAppName = app
+                try StoreFiles.requireExclusive(record.folder, owner: owner)
+                try await StoreFiles.remove([folder, Self.manifestURL(app), Self.journalURL(app)])
+                pause(app)
+                downloads[app] = nil
+                installed[app] = nil
+                do { try persistInstalled() }
+                catch { installed[app] = record; throw error }
+                LibraryModel.shared.removeEpic(appName: app)
+                EpicLog.event("[epic-download] uninstalled id=\(app)")
+                return true
+            } catch {
+                self.error = error.localizedDescription
+                LogStore.shared.log("[epic-download] uninstall failed: \(error.localizedDescription)", level: .error)
+                return false
+            }
+        }
     }
 
     private func pump() {
-        guard active == nil, !inSession, !queue.isEmpty else { return }
+        guard !removing, active == nil, !inSession, !queue.isEmpty else { return }
         let app = queue.removeFirst()
         downloads[app]?.state = .active
         let task = Task { @MainActor [weak self] in
@@ -385,14 +426,14 @@ struct EpicInstalledGame: Codable, Sendable {
             }
             let record = installed[app]
             let folder = record?.folder ?? (Self.installRoot + "/" + game.folderName)
-            // The installed build's file list, so an update keeps unchanged files without reading them.
+            // The installed build's file list identifies obsolete files on update.
             let previousData = try? Data(contentsOf: Self.manifestURL(app))
             let previousSecrets = record?.secrets ?? [:]
             let previous = await Task.detached(priority: .utility) { previousData.flatMap { try? EpicManifest.parse($0, secrets: previousSecrets) } }.value
             EpicLog.event("[epic-download] start app=\(app) kind=\(kind.rawValue) files=\(manifest.files.count) chunks=\(manifest.chunks.count) level=\(manifest.featureLevel)")
             let result = try await downloader.install(
                 manifest: manifest, baseURLs: location.baseURLs, secrets: location.secrets,
-                folder: Self.drive.appendingPathComponent(folder, isDirectory: true),
+                folder: try StoreFiles.url(folder),
                 previous: kind == .repair ? nil : previous, verifyAll: kind == .repair, journal: Self.journalURL(app)) { progress in
                     Task { @MainActor in
                         EpicLibrary.shared.downloads[app]?.progress = progress
@@ -487,6 +528,12 @@ struct EpicInstalledGame: Codable, Sendable {
     /// the account, the app and the account's name and id. Without a connection,
     /// a game Epic marks as playable offline starts without the code.
     func launchArguments(appName app: String) async throws -> String {
+        try await launchArgumentList(appName: app, quote: true).joined(separator: " ")
+    }
+
+    /// The same arguments, one per element. `quote` keeps the Windows command-line quoting
+    /// launchArguments has always used; the Wine Linux route passes plain argv elements.
+    func launchArgumentList(appName app: String, quote: Bool = false) async throws -> [String] {
         guard let record = installed[app] else { throw EpicAPIError.invalid("not-installed") }
         var code = ""
         var ownershipFile: String?
@@ -507,16 +554,17 @@ struct EpicInstalledGame: Codable, Sendable {
             throw EpicAPIError.signedOut
         }
         let account = await api.account()
-        func quoted(_ s: String) -> String { s.contains(" ") ? "\"\(s)\"" : s }
+        func quoted(_ s: String) -> String { quote && s.contains(" ") ? "\"\(s)\"" : s }
         let name = (account?.name ?? "").replacingOccurrences(of: "\"", with: "")
         var args: [String] = []
-        if !record.launchCommand.isEmpty { args.append(record.launchCommand) }
-        if let extra = record.additionalCommandLine, !extra.isEmpty { args.append(extra) }
+        func split(_ line: String) -> [String] { quote ? [line] : line.split(separator: " ").map(String.init) }
+        if !record.launchCommand.isEmpty { args += split(record.launchCommand) }
+        if let extra = record.additionalCommandLine, !extra.isEmpty { args += split(extra) }
         args += ["-AUTH_LOGIN=unused", "-AUTH_PASSWORD=\(code)", "-AUTH_TYPE=exchangecode", "-epicapp=\(app)", "-epicenv=Prod"]
         if let ownershipFile { args.append(quoted("-epicovt=\(ownershipFile)")) }
         args += ["-EpicPortal", quoted("-epicusername=\(name)"), "-epicuserid=\(account?.id ?? "")", "-epiclocale=en",
                  "-epicsandboxid=\(record.namespace)"]
         EpicLog.event("[epic-launch] app=\(app) online=\(code.isEmpty ? 0 : 1) ovt=\(ownershipFile == nil ? 0 : 1)")
-        return args.joined(separator: " ")
+        return args
     }
 }

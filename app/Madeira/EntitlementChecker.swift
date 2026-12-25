@@ -37,6 +37,8 @@ struct EntitlementStatus {
     let increasedMemory: Bool
     let extendedVA: Bool
 
+    static let cached: EntitlementStatus = check()
+
     static func check() -> EntitlementStatus {
         EntitlementStatus(
             jitAllowed: checkAppEntitlement("com.apple.security.cs.allow-jit"),

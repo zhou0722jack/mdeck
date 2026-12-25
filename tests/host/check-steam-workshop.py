@@ -55,8 +55,8 @@ check('var workshopReady: Bool { Self.workshopEnabled && signedIn && !inSession 
 check('guard workshopReady else { throw SteamError.disconnected }' in owned and owned.count('guard workshopReady else') == 2,
       'calls and downloads refuse during a session')
 check('SteamWorkshopModel.shared.stopForSession()' in owned, 'a game session stops Workshop downloads')
-check('func installWorkshopItem(' in downloader and 'depotKey(depotID: appID, appID: appID)' in downloader
-      and 'fetchManifest(depotID: appID, appID: appID, manifestGID: manifestGID' in downloader,
+check('func installWorkshopItem(' in downloader and 'depotKey(log: log, depotID: appID, appID: appID)' in downloader
+      and 'fetchManifest(log: log, depotID: appID, appID: appID, manifestGID: manifestGID' in downloader,
       "an item is a manifest of the app's own Workshop depot")
 check('[steam-workshop] download begin' in downloader and '[steam-workshop] download complete' in downloader, 'downloads are logged')
 check('case .workshop:' in library and 'SteamWorkshopSections(appID: UInt32(appID), title: entry.title)' in library,
@@ -226,6 +226,22 @@ func fields(_ data: Data) throws -> [UInt32: [ProtoWireType]] {
         require(complete.contains("\t\"NeedsDownload\"\t\t\"0\""), "with everything installed nothing needs downloading")
         require(SteamWorkshopRecord.parse(Data("garbage {".utf8), appID: 1).entries.isEmpty, "an unreadable record reads as empty")
 
+        let game = steamApps.appendingPathComponent("common/L4D2")
+        let mods = SteamWorkshopRecord.itemFolder(appID: 550, itemID: 222, steamApps: steamApps)
+        let target = game.appendingPathComponent("left4dead2/addons/workshop/222.vpk")
+        try FileManager.default.createDirectory(at: mods, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: game, withIntermediateDirectories: true)
+        try Data("one".utf8).write(to: mods.appendingPathComponent("a.vpk"))
+        try Data("two".utf8).write(to: mods.appendingPathComponent("b.VPK"))
+        try Data().write(to: mods.appendingPathComponent("poster.jpg"))
+        require(L4D2Workshop.sync(steamApps: steamApps, gameFolder: game).copied == 2, "copy both Workshop VPKs")
+        require((try? Data(contentsOf: target)) == Data("one".utf8) &&
+                (try? Data(contentsOf: target.deletingLastPathComponent().appendingPathComponent("222_1.vpk"))) == Data("two".utf8),
+                "stable ordering with numeric item IDs")
+        try Data().write(to: target)
+        let repaired = L4D2Workshop.sync(steamApps: steamApps, gameFolder: game)
+        require(repaired.copied == 1 && repaired.present == 1 && repaired.failed == 0, "repair truncated add-ons, skip intact ones")
+
         if failures > 0 { print("FAILURES: \(failures)"); exit(1) }
         print("PASS: all Steam Workshop Swift checks")
     }
@@ -241,7 +257,7 @@ else:
         (tmp / 'checks.swift').write_text(checks)
         exe = tmp / 'check'
         build = subprocess.run([SWIFTC, '-parse-as-library', '-swift-version', '5', '-sanitize=address', '-o', str(exe),
-                                str(tmp / 'checks.swift'), str(app / 'SteamWorkshopFiles.swift'),
+                                str(tmp / 'checks.swift'), str(app / 'SteamWorkshopFiles.swift'), str(app / 'Localization.swift'),
                                 str(app / 'SwiftSteam/Proto/SteamProtoMessages.swift'), str(app / 'SwiftSteam/Core/SteamError.swift'),
                                 str(app / 'SteamKeyValues.swift'), str(app / 'SteamInstall.swift'), str(app / 'ExternalStorage.swift')],
                                capture_output=True, text=True)

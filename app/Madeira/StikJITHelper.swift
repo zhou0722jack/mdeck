@@ -5,6 +5,107 @@ import UIKit
 /// then allocates JIT memory and detaches the debugger.
 enum StikJITHelper {
 
+    // Called by the allocator under allocationLock. A snapshot supplied at
+    // entry supersedes any game that happens to be staged while JIT attaches.
+    private static func poolFlag(_ name: String, default fallback: Bool = true) -> Bool {
+        (configurationValue("env." + name) ?? ProcessInfo.processInfo.environment[name])
+            .map { $0 != "0" } ?? fallback
+    }
+
+    /// Read-only, bounded walks. Return false on an incomplete scan so the
+    /// final unexamined range cannot be counted as a free gap.
+    private static func mappings(_ lo: vm_address_t, _ hi: vm_address_t,
+                                 visit: (vm_address_t, vm_size_t, vm_region_submap_info_data_64_t) -> Bool) -> Bool {
+        var cursor = lo
+        for _ in 0..<20_000 {
+            if cursor >= hi { return true }
+            var address = cursor
+            var size: vm_size_t = 0
+            var depth: natural_t = 0
+            var info = vm_region_submap_info_data_64_t()
+            var count = mach_msg_type_number_t(MemoryLayout.size(ofValue: info) / MemoryLayout<Int32>.size)
+            let result = withUnsafeMutablePointer(to: &info) {
+                $0.withMemoryRebound(to: Int32.self, capacity: Int(count)) {
+                    vm_region_recurse_64(mach_task_self_, &address, &size, &depth, $0, &count)
+                }
+            }
+            if result == KERN_INVALID_ADDRESS { return true }
+            guard result == KERN_SUCCESS, size > 0, size <= vm_address_t.max - address,
+                  address + size > cursor else { return false }
+            if address >= hi { return true }
+            guard visit(address, size, info) else { return false }
+            cursor = address + size
+        }
+        return cursor >= hi
+    }
+
+    private static func logMappings(_ label: String, from low: vm_address_t, minimumMB: Int, limit: Int) {
+        var count = 0
+        _ = mappings(low, 0x180000000) { addr, size, info in
+            guard size >> 20 >= minimumMB else { return true }
+            LogStore.shared.log(String(format: "%@ 0x%lx+%luMB tag=%u prot=%d/%d share=%d resident=%u pages obj=0x%llx",
+                                       label, addr, size >> 20, info.user_tag, info.protection, info.max_protection,
+                                       Int32(info.share_mode), info.pages_resident, UInt64(info.object_id)))
+            count += 1
+            return count < limit
+        }
+    }
+
+    static func logBigMappings(_ when: String, atRequest: Bool = false) {
+        func enabled(_ key: String) -> Bool { atRequest ? poolFlag(key) : MadeiraConfig.flag(key) }
+        if enabled("MADEIRA_BIG_MAP") {
+            logMappings("[big-map] \(when):", from: 0x100000000, minimumMB: 64, limit: 16)
+        }
+        guard enabled("MADEIRA_MID_MAP") else { return }
+        let low: vm_address_t = 0x300000000, high: vm_address_t = 0x1000000000
+        var cursor = low, largest: vm_size_t = 0, largestAt: vm_address_t = 0
+        var mapped: vm_size_t = 0, free: vm_size_t = 0
+        var emitted = 0, regions = 0, runs = 0
+        var runStart = low, attributes = "", pages: UInt64 = 0, parts = 0
+        func emit(_ text: String) {
+            guard emitted < 40 else { return }
+            LogStore.shared.log("[mid-map] \(when): " + text)
+            emitted += 1
+        }
+        func flush() {
+            guard parts > 0 else { return }
+            runs += 1
+            if cursor - runStart >= 64 << 20 {
+                emit(String(format: "0x%lx+%luMB %@ regions=%ld resident=%llu pages", runStart,
+                            (cursor - runStart) >> 20, attributes, parts, pages))
+            }
+            parts = 0
+            pages = 0
+        }
+        func gap(to end: vm_address_t) {
+            guard end > cursor else { return }
+            let size = end - cursor
+            free += size
+            if size > largest { largest = size; largestAt = cursor }
+            if size >= 64 << 20 { emit(String(format: "FREE 0x%lx+%luMB", cursor, size >> 20)) }
+        }
+        let complete = mappings(low, high) { addr, size, info in
+            let start = max(addr, cursor), end = min(addr + size, high)
+            let description = "tag=\(info.user_tag) prot=\(info.protection)/\(info.max_protection) share=\(info.share_mode)"
+            if cursor != start || attributes != description {
+                flush()
+                gap(to: start)
+                attributes = description
+                runStart = start
+            }
+            regions += 1
+            mapped += end - start
+            pages += UInt64(info.pages_resident)
+            parts += 1
+            cursor = end
+            return true
+        }
+        flush()
+        if complete { gap(to: high) }
+        LogStore.shared.log(String(format: "[mid-map] %@: summary 12-64GB mapped=%luMB free=%luMB largest-free=0x%lx+%luMB regions=%ld runs=%ld%@",
+                                   when, mapped >> 20, free >> 20, largestAt, largest >> 20, regions, runs, complete ? "" : " TRUNCATED"))
+    }
+
     // madeira-jit.js in Copy Bundle Resources is the only script source.
 
     enum RequestError: LocalizedError {
@@ -29,8 +130,12 @@ enum StikJITHelper {
 
     /// The script in Copy Bundle Resources is the single source used by both
     /// StikDebug and Built-in StikJIT.
+    static var scriptURL: URL? {
+        Bundle.main.url(forResource: "madeira-jit", withExtension: "js")
+    }
+
     static var scriptData: Data? {
-        guard let url = Bundle.main.url(forResource: "madeira-jit", withExtension: "js") else { return nil }
+        guard let url = scriptURL else { return nil }
         return try? Data(contentsOf: url)
     }
 
@@ -114,13 +219,110 @@ enum StikJITHelper {
     /// Why the last allocatePool() returned nil, in words for the person playing
     /// (the library shows it); nil after a success.
     private(set) static var poolFailure: String?
-    static let noDebuggerMessage = "JIT is switched on, but StikDebug is not attached to Madeira, so the JIT memory cannot "
-        + "be set up. This happens when JIT is enabled from StikDebug's own app list. Tap Enable JIT: StikDebug then "
-        + "reopens Madeira with Madeira's script, ready to play."
+    static var noDebuggerMessage: String {
+        L("JIT is enabled, but the debugger is not attached and Madeira's JIT memory is not ready. Run madeira-jit.js for this app in StikDebug, or use an in-app JIT method, then try again.")
+    }
 
-    /// This app run's pool exists. The debugger detaches right after the pool is
-    /// made, by design, so from then on "no debugger attached" is the normal state.
+    /// This app run's pool exists. It remains usable if the debugger leaves
+    /// Home; the normal explicit detach happens before Wine starts.
+    static var contiguousOnly = false
     private(set) static var poolTaken = false
+
+    // The entry request and a fast Play tap can reach the allocator together.
+    // One owner prepares the pool; every later caller reuses the same mappings.
+    private static let allocationLock = NSRecursiveLock()
+    private static var preparedPool: (rx: UnsafeMutableRawPointer, rw: UnsafeMutableRawPointer, size: Int)?
+    private static var preparedRequest = 0
+    private static var preparedValues: [String: String] = [:]
+    private static var preparedWindowMB = 128
+    private static var preparedWindowGuard = false
+    private static var terminalPoolFailure: String?
+    private static var allocationValues: [String: String]?
+    private static var probeBBase: vm_address_t?
+    private static var entryProbeBound = false
+    private static var detachSent = false
+
+    private static func configurationValue(_ key: String) -> String? {
+        if let allocationValues { return allocationValues[key] }
+        return MadeiraConfig.gameValue(key) ?? MadeiraConfig.get(key)
+    }
+
+    static func requestedPoolMB(in values: [String: String]) -> Int {
+        guard let raw = values["pool"], let mb = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+              (256...1152).contains(mb) else { return 896 }
+        return mb
+    }
+
+    /// Describe existing pool memory; these windows allocate/reserve nothing.
+    /// Only eight bytes per window are borrowed before the Wine handoff.
+    static func bindEntryProbe() -> Int64 {
+        allocationLock.lock()
+        defer { allocationLock.unlock() }
+        guard let pool = preparedPool else { return -6 }
+        if entryProbeBound { return 0 } // Never race an active round just to bind the same immutable pool again.
+        let page = 0x4000
+        let firstRun = poolHole?.off ?? pool.size
+        guard firstRun >= page * 2 else { return -6 }
+        let rx = UInt(bitPattern: pool.rx), rw = UInt(bitPattern: pool.rw)
+        var regions = [JITEntryProbeRegion](repeating: JITEntryProbeRegion(), count: 3)
+        // Leave the pool's existing first-page trampoline untouched.
+        regions[0] = JITEntryProbeRegion(rx: rx + UInt(page), rw: rw + UInt(page), size: page)
+        if let bBase = probeBBase, bBase >= rx, bBase <= rx + UInt(pool.size - page) {
+            let offset = UInt(pool.size - page)
+            regions[1] = JITEntryProbeRegion(rx: rx + offset, rw: rw + offset, size: page)
+        }
+        if let low = poolLow, low.size >= page {
+            let lowRX = UInt(low.rx + low.size - page)
+            let lowRW = rw - (rx - UInt(low.rx)) + UInt(low.size - page)
+            regions[2] = JITEntryProbeRegion(rx: lowRX, rw: lowRW, size: page)
+        }
+        let result = regions.withUnsafeBufferPointer { jit_entry_probe_bind($0.baseAddress, $0.count) }
+        if result == 0 {
+            entryProbeBound = true
+            for (index, region) in regions.enumerated() {
+                let label = ["A", "B", "C"][index]
+                if region.size == 0 { LogStore.shared.log("[jit-entry-probe] \(label): not allocated") }
+                else {
+                    LogStore.shared.log(String(format: "[jit-entry-probe] %@ borrows existing RX=0x%lx RW=0x%lx, 8 bytes; no reservation",
+                        label, region.rx + UInt(region.size) - 8, region.rw + UInt(region.size) - 8))
+                }
+            }
+        }
+        return result
+    }
+
+    private static func releaseEarlyRegion(_ region: Int32, reason: String) -> Bool {
+        var base: UInt = 0, size: UInt = 0
+        let result = madeira_early_region_release(region, &base, &size)
+        if size != 0 {
+            LogStore.shared.log(String(format: "[jit-entry-hold] %@ 0x%lx+%luKB release=%d (%@)",
+                region == MADEIRA_EARLY_REGION_B ? "B" : "C", base, size >> 10, result, reason),
+                level: result == KERN_SUCCESS ? .info : .error)
+        }
+        return result == KERN_SUCCESS
+    }
+
+    private static func logEarlyRegions() {
+        for (region, label) in [(Int32(MADEIRA_EARLY_REGION_B), "B"), (Int32(MADEIRA_EARLY_REGION_C), "C")] {
+            var base: UInt = 0, size: UInt = 0
+            madeira_early_region_placeholder(region, &base, &size)
+            guard size != 0 else {
+                LogStore.shared.log("[jit-entry-hold] \(label) not reserved at image load: no suitable free range")
+                continue
+            }
+            LogStore.shared.log(String(format: "[jit-entry-hold] %@ protected at image load: 0x%lx+%luKB (address reservation)",
+                                       label, base, size >> 10))
+        }
+    }
+
+    private static func logPreparedPool(_ pool: (rx: UnsafeMutableRawPointer, rw: UnsafeMutableRawPointer, size: Int)) {
+        let holes = (poolHole.map { $0.end - $0.off } ?? 0) + (poolHole2.map { $0.end - $0.off } ?? 0)
+        let usable = max(0, pool.size - holes)
+        let low = poolLow?.size ?? 0
+        LogStore.shared.log("[jit-entry-pool] ready: requested A+B=\(preparedRequest >> 20)MB; "
+            + "A+B span=\(pool.size >> 10)KB usable=\(usable >> 10)KB; C=\(low >> 10)KB; "
+            + "total usable=\((usable + low) >> 10)KB", level: .success)
+    }
 
     /// madeira-bcd split pool (`pool-split = 1`): the pool offsets [off, end) that
     /// lie between its two debugger regions (the main thread's stack and our
@@ -155,13 +357,84 @@ enum StikJITHelper {
     private static let scLayout2HoldSize: vm_size_t = 0x100000000
     private static var scHoldTaken = false
 
+    /// The usual RW alias hint, 0x7000000000. On a short address map (max address above 0x7000000000 and
+    /// below 0x7200000000, e.g. 0x7180000000 = 454 GB) the 4 GB-aligned slot [0x7000000000, 0x7100000000) is the
+    /// only one a 32-bit program's guest window can take, and an alias placed there blocks it
+    /// ("[wow-window] SHORT MAP ... free only when the JIT pool is elsewhere", then Dock code 45). The alias has no
+    /// placement requirement of its own (ml1037), so on such a map the hint is 0x7100000000, the 2 GB above that slot.
+    /// DEFAULT OFF (187): env.MADEIRA_SHORT_MAP_ALIAS = 1 turns it on; unset or 0 keeps 0x7000000000.
+    private static func defaultRwAliasHint() -> vm_address_t {
+        var low: UInt64 = 0, high: UInt64 = 0
+        guard (configurationValue("env.MADEIRA_SHORT_MAP_ALIAS") == "1" || shortMapWowHoldTaken), jit_task_map_range(&low, &high),
+              high > 0x7000000000, high < 0x7200000000 else { return 0x7000000000 }
+        if !shortMapAliasLogged {
+            shortMapAliasLogged = true
+            LogStore.shared.log(String(format: "[short-map-alias] the map ends at 0x%llx: RW alias hint 0x7100000000, so the 4 GB slot at 0x7000000000 stays free for a 32-bit program's window", high))
+        }
+        return 0x7100000000
+    }
+    private static var shortMapAliasLogged = false
+
+    /// short-map-wow-slot (fix folder pending-prs/short-map-wow-slot): `env.MADEIRA_SHORT_MAP_WOW_SLOT = 1`
+    /// in a game's own config, OFF by default. On a map that ends below 0x7200000000 (0x7180000000 = 454 GB)
+    /// a 32-bit program's guest window can only take [0x7000000000, +4 GB), and the RW alias landed there
+    /// (Isaac 215: "JIT pool: RX=0x148000000, RW=0x7000000000", then "BOOT FAILED at stage
+    /// 'guest-window-reserve'", Dock code 45). Hold that slot PROT_NONE BEFORE the pool is made, send the
+    /// alias above it (defaultRwAliasHint, 0x7100000000), and tell ntdll (WINE_IOS_SHORT_MAP_WOW_HOLD),
+    /// which turns the hold into the session's guest-window placeholder, or gives it back when no 32-bit
+    /// program is expected. Never on a 512 GB or 63 GB map, never with Social Club layout 2.
+    private static let shortMapWowHoldBase: vm_address_t = 0x7000000000
+    private static let shortMapWowHoldSize: vm_size_t = 0x100000000
+    private static var shortMapWowHoldTaken = false
+    private static func takeShortMapWowHold() {
+        guard !shortMapWowHoldTaken else { return }
+        unsetenv("WINE_IOS_SHORT_MAP_WOW_HOLD")
+        let v = (configurationValue("env.MADEIRA_SHORT_MAP_WOW_SLOT") ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard v == "1", !scHoldTaken else { return }
+        let sc = (configurationValue("env.MADEIRA_SC_PA_POOLS") ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sc.hasPrefix("2") else { return }
+        var low: UInt64 = 0, high: UInt64 = 0
+        // The alias (up to ~1.1 GB) must fit above the slot: the map has to reach past 0x7140000000.
+        guard jit_task_map_range(&low, &high), high > 0x7140000000, high < 0x7200000000 else { return }
+        var a = shortMapWowHoldBase
+        let kr = vm_allocate(mach_task_self_, &a, shortMapWowHoldSize, 0 /* VM_FLAGS_FIXED */)
+        guard kr == KERN_SUCCESS, a == shortMapWowHoldBase else {
+            if kr == KERN_SUCCESS { vm_deallocate(mach_task_self_, a, shortMapWowHoldSize) }
+            LogStore.shared.log(String(format: "[short-map-wow] the map ends at 0x%llx but [0x%lx,+4GB) is not free (kr=%d) -- usual placement",
+                                       high, Int(shortMapWowHoldBase), kr), level: .error)
+            return
+        }
+        guard vm_protect(mach_task_self_, a, shortMapWowHoldSize, 0, VM_PROT_NONE) == KERN_SUCCESS else {
+            vm_deallocate(mach_task_self_, a, shortMapWowHoldSize)
+            return
+        }
+        shortMapWowHoldTaken = true
+        setenv("WINE_IOS_SHORT_MAP_WOW_HOLD", String(format: "%lx", Int(shortMapWowHoldBase)), 1)
+        LogStore.shared.log(String(format: "[short-map-wow] the map ends at 0x%llx: [0x%lx,+4GB) held for a 32-bit program's window; RW alias goes above it",
+                                   high, Int(shortMapWowHoldBase)))
+    }
+
+    /// The alias did not fit above the held slot: give the slot back so the alias can be placed as
+    /// before (the 32-bit program then fails as it did; a 64-bit game is unaffected). True if released.
+    private static func dropShortMapWowHold(_ kr: kern_return_t) -> Bool {
+        guard shortMapWowHoldTaken else { return false }
+        guard vm_deallocate(mach_task_self_, shortMapWowHoldBase, shortMapWowHoldSize) == KERN_SUCCESS else { return false }
+        shortMapWowHoldTaken = false
+        unsetenv("WINE_IOS_SHORT_MAP_WOW_HOLD")
+        LogStore.shared.log(String(format: "[short-map-wow] the RW alias did not fit above the held slot (kr=%d) -- hold released, usual placement", kr),
+                            level: .error)
+        return true
+    }
+
     /// The RW alias hint: 0x7900000000 with the hold taken for layout 2, else the
     /// usual 0x7000000000.
     private static func rwAliasHint() -> vm_address_t {
         if scHoldTaken { return scLayout2Alias }
-        let v = (MadeiraConfig.gameValue("env.MADEIRA_SC_PA_POOLS") ?? MadeiraConfig.get("env.MADEIRA_SC_PA_POOLS") ?? "")
+        let v = (configurationValue("env.MADEIRA_SC_PA_POOLS") ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard v.hasPrefix("2") else { return 0x7000000000 }
+        guard v.hasPrefix("2") else { return defaultRwAliasHint() }
         var a = scLayout2Hold
         let kr = vm_allocate(mach_task_self_, &a, scLayout2HoldSize, 0 /* VM_FLAGS_FIXED */)
         guard kr == KERN_SUCCESS, a == scLayout2Hold else {
@@ -180,7 +453,7 @@ enum StikJITHelper {
             LogStore.shared.log(String(format: "[sc-cef] layout 2: [0x%lx,+4GB) is not free (kr=%d; first region 0x%lx+0x%lx prot=%d/%d, region kr=%d) -- usual RW alias placement",
                                        Int(scLayout2Hold), kr, Int(ra), Int(rs), Int(info.protection), Int(info.max_protection), rkr),
                                 level: .error)
-            return 0x7000000000
+            return defaultRwAliasHint()
         }
         _ = vm_protect(mach_task_self_, a, scLayout2HoldSize, 0, VM_PROT_NONE)
         scHoldTaken = true
@@ -285,9 +558,73 @@ enum StikJITHelper {
 
     /// Allocate a JIT memory pool via BRK #0xf00d WITHOUT detaching the debugger.
     /// The debugger stays attached so Wine can use BRK to prepare PE code pages.
-    static func allocatePool(poolSize requestedPoolSize: Int = 128 * 1024 * 1024) -> (rx: UnsafeMutableRawPointer, rw: UnsafeMutableRawPointer, size: Int)? {
+    static func allocatePool(poolSize requestedPoolSize: Int = 128 * 1024 * 1024,
+                             configuration: [String: String]? = nil) -> (rx: UnsafeMutableRawPointer, rw: UnsafeMutableRawPointer, size: Int)? {
+        allocationLock.lock()
+        defer { allocationLock.unlock() }
+        allocationValues = configuration
+        defer { allocationValues = nil }
+        if let pool = preparedPool {
+            poolFailure = nil
+            let text = (configurationValue("exe-window-mb") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let wanted = text.isEmpty ? exeWindowAutoMB : (Int(text) ?? 0)
+            exeWindowAutoMB = 0
+            let skipsWindow = poolFlag("MADEIRA_NO_EXE_WINDOW", default: false)
+            // A guarded fallback excludes the default window from the pool
+            // without owning the mappings there. Never advertise it as held,
+            // or use it to satisfy an explicit fixed-image requirement.
+            let guardedFallback = preparedWindowGuard && text.isEmpty && wanted == 0
+            guard guardedFallback || (skipsWindow ? 0 : min(max(wanted, 128), 960)) <= preparedWindowMB else {
+                poolFailure = LF("The JIT pool was prepared at app entry with a %@ MB executable window. Set the required exe-window-mb in Steam runtime config and reopen mdeck before starting this program.", String(preparedWindowMB))
+                return nil
+            }
+            let keys = ["pool-split", "pool-page-fit", "pool-pair", "pool-mid", "pool-low", "pool-low-margin",
+                    "pool-pair-below", "pool-pair-below-wins", "env.MADEIRA_SC_PA_POOLS", "env.MADEIRA_EXE_WINDOW_CARVE",
+                    "env.MADEIRA_SHORT_MAP_ALIAS", "env.MADEIRA_SHORT_MAP_WOW_SLOT",
+                    "env.MADEIRA_POOL_SPLIT_AUTO", "env.MADEIRA_POOL_WINDOW_GUARD", "env.MADEIRA_NO_EXE_WINDOW"]
+            let changed = keys.filter { (configurationValue($0) ?? "") != (preparedValues[$0] ?? "") }
+            if requestedPoolSize != preparedRequest || !changed.isEmpty {
+                LogStore.shared.log("[jit-entry-pool] using the existing process pool; pool/layout changes apply after reopening mdeck (\(changed.joined(separator: ", ")))")
+            }
+            LogStore.shared.log("[jit-entry-pool] reusing A/B/C prepared at app entry; no debugger allocation")
+            return pool
+        }
+        if let terminalPoolFailure {
+            poolFailure = terminalPoolFailure
+            return nil
+        }
+        guard isDebuggerAttached() else {
+            poolFailure = noDebuggerMessage
+            return nil
+        }
+        let keys = ["pool-split", "pool-page-fit", "pool-pair", "pool-mid", "pool-low", "pool-low-margin",
+                    "pool-pair-below", "pool-pair-below-wins", "env.MADEIRA_SC_PA_POOLS", "env.MADEIRA_EXE_WINDOW_CARVE",
+                    "env.MADEIRA_SHORT_MAP_ALIAS", "env.MADEIRA_SHORT_MAP_WOW_SLOT",
+                    "env.MADEIRA_POOL_SPLIT_AUTO", "env.MADEIRA_POOL_WINDOW_GUARD", "env.MADEIRA_NO_EXE_WINDOW"]
+        let values = Dictionary(uniqueKeysWithValues: keys.compactMap { key in configurationValue(key).map { (key, $0) } })
+        let pool = allocateFreshPool(poolSize: requestedPoolSize)
+        if let pool {
+            preparedPool = pool
+            preparedRequest = requestedPoolSize
+            preparedValues = values
+            logPreparedPool(pool)
+        } else {
+            terminalPoolFailure = poolFailure ?? L("The JIT memory pool could not be prepared. Close and reopen mdeck, then enable JIT again.")
+            poolFailure = terminalPoolFailure
+        }
+        return pool
+    }
+
+    private static func allocateFreshPool(poolSize requestedPoolSize: Int) -> (rx: UnsafeMutableRawPointer, rw: UnsafeMutableRawPointer, size: Int)? {
         var poolSize = requestedPoolSize      // ml1036: may shrink to fit, see the hole census below
         poolFailure = nil
+        probeBBase = nil
+        logBigMappings("before pool request", atRequest: true)
+        logEarlyRegions()
+        defer {
+            _ = releaseEarlyRegion(MADEIRA_EARLY_REGION_B, reason: "pool preparation ended")
+            _ = releaseEarlyRegion(MADEIRA_EARLY_REGION_C, reason: "pool preparation ended")
+        }
         LogStore.shared.log("Allocating \(poolSize / 1024 / 1024)MB JIT pool via debugger...")
         // madeira-bcd Social Club layout 2: take the [0x7000000000, +4 GB) hold
         // FIRST. Taken at alias time it lost the race on build 348 (GTA log
@@ -297,6 +634,8 @@ enum StikJITHelper {
         // (the debugger's pool regions, ml78/ml596). rwAliasHint() is
         // idempotent once the hold is taken; a no-op without layout 2.
         _ = rwAliasHint()
+        // short-map-wow-slot: hold the 454 GB map's only guest-window slot first, for the same reason.
+        if !contiguousOnly { takeShortMapWowHold() }
 
         let debuggerAttached = isDebuggerAttached()
         LogStore.shared.log("[jit-debugger] attached=\(debuggerAttached ? 1 : 0) at the pool request")
@@ -433,7 +772,7 @@ enum StikJITHelper {
         let exeWinWantedMB: Int = {
             let autoMB = exeWindowAutoMB
             exeWindowAutoMB = 0
-            let text = (MadeiraConfig.gameValue("exe-window-mb") ?? MadeiraConfig.get("exe-window-mb") ?? "")
+            let text = (configurationValue("exe-window-mb") ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let mb = text.isEmpty ? autoMB : (Int(text) ?? 0)
             guard mb > 128 else { return 0 }
@@ -442,7 +781,7 @@ enum StikJITHelper {
         func overlapsExeWindow(_ base: vm_address_t, _ len: vm_address_t) -> Bool {
             return base < exeWinBase + exeWinSize && base + len > exeWinBase
         }
-        let skipWindow = (ProcessInfo.processInfo.environment["MADEIRA_NO_EXE_WINDOW"].map { $0 != "0" } ?? false)
+        let skipWindow = poolFlag("MADEIRA_NO_EXE_WINDOW", default: false)
         var windowHeld = false
         if !skipWindow && madeira_early_window_base == UInt(exeWinBase) && madeira_early_window_size == UInt(exeWinSize) {
             // ml1040: already held since image load (JITAllocator.c constructor).
@@ -476,6 +815,7 @@ enum StikJITHelper {
                         vm_region_64(mach_task_self_, &pa, &ps, VM_REGION_BASIC_INFO_64, $0, &pcnt, &pobj)
                     }
                 }
+                if pobj != 0 { mach_port_deallocate(mach_task_self_, pobj) }
                 var depth: natural_t = 0
                 var sinfo = vm_region_submap_info_data_64_t()
                 var scnt = mach_msg_type_number_t(MemoryLayout<vm_region_submap_info_data_64_t>.size / MemoryLayout<Int32>.size)
@@ -517,13 +857,16 @@ enum StikJITHelper {
         // next allocation of this size is the debugger's.
         var plugs: [(vm_address_t, vm_size_t)] = []
         // madeira-bcd split pool switch (see SPLIT POOL below); the census reads it too.
-        let splitValue = (MadeiraConfig.gameValue("pool-split") ?? MadeiraConfig.get("pool-split") ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let split = splitPolicy(contiguousOnly: contiguousOnly, setting: configurationValue("pool-split"),
+                                automatic: poolFlag("MADEIRA_POOL_SPLIT_AUTO"))
+        let splitValue = split.value
+        if split.automatic {
+            LogStore.shared.log("[pool-split-auto] no pool-split setting, allowing a split if needed")
+        }
         // Opt-in: keep page-sized remainders in A/B instead of discarding up to
         // 16MB from each free run. The requested A+B budget and region C stay unchanged.
         let pageFit = ["1", "on", "true", "yes"].contains(splitValue)
-            && ["1", "on", "true", "yes"].contains((MadeiraConfig.gameValue("pool-page-fit")
-                ?? MadeiraConfig.get("pool-page-fit") ?? "")
+            && ["1", "on", "true", "yes"].contains((configurationValue("pool-page-fit") ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
         if pageFit {
             LogStore.shared.log("[pool-split] page-fit=1: A/B requests fit 16KB pages within the requested \(requestedPoolSize >> 20)MB budget; C retains pool-low-margin")
@@ -531,23 +874,64 @@ enum StikJITHelper {
         // madeira-bcd pool-pair (below): region A's run and the size the single-region
         // pool would have had, for the check after the request.
         var pairA: (base: vm_address_t, size: vm_address_t)? = nil
+        var pairARunEnd: vm_address_t = 0
         var pairSingle = 0
+        var pairBelow = false   // pool-pair-below: A below the window, B above it
+        let pairBelowOn = ["1", "on", "true", "yes"].contains((configurationValue("pool-pair-below") ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        // pool-pair-below-wins (opt-in, `pool-pair-below-wins = 1` with pool-pair-below = 1; default off): the below
+        // pair is also tried when a pair ABOVE the window was found, and replaces it when it is larger. Demon Slayer
+        // Hinokami Chronicles 215 (iPhone18,1, 2 player logs): "pair above the window: A=0x161000000+192MB
+        // B=0x16e0a0000+272MB total=464MB (single best was 304MB at 0x12c118000, below the window ...)" then
+        // "[jit-pool] EXHAUSTED"; the below pair (that 304-336 MB run + the ~288 MB run above) was never considered
+        // because the pair above existed. Off: pool-pair-below-wins = 0 (or unset) = 215 behaviour.
+        let pairBelowWins = pairBelowOn && ["1", "on", "true", "yes"].contains((configurationValue("pool-pair-below-wins") ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
         let earlyPoolBase = vm_address_t(madeira_early_pool_base)
         let earlyPoolSize = vm_address_t(madeira_early_pool_size)
+        // exe-window-carve (LEGO Batman LotDK 215 log, Metaphor Dock run): the widening
+        // below runs AFTER the placeholder is unmapped, so anything that maps first-fit in
+        // between lands at 0x148000000 ("first blocker ... region 0x148000000+4096KB
+        // user_tag=2", malloc). With env.MADEIRA_EXE_WINDOW_CARVE = 1 the part of the
+        // placeholder the window needs is never unmapped: it becomes the extension.
+        // Off by default. Never relinquish an extension that has already been reserved.
+        let carveOn = (configurationValue("env.MADEIRA_EXE_WINDOW_CARVE") ?? ProcessInfo.processInfo.environment["MADEIRA_EXE_WINDOW_CARVE"]) == "1"
+        let carveWanted: vm_address_t = (exeWinWantedMB > 0 && windowHeld && vm_address_t(exeWinWantedMB) << 20 > exeWinSize)
+            ? (vm_address_t(exeWinWantedMB) << 20) - exeWinSize : 0
+        var carvedExt: vm_address_t = 0
         if earlyPoolBase != 0 && earlyPoolReleased {
             LogStore.shared.log(String(format: "ml1234: the early pool placeholder 0x%lx+%luMB was released by an earlier pool request in this run; not unmapped again",
                                        Int(earlyPoolBase), Int(earlyPoolSize >> 20)))
         } else if earlyPoolBase != 0 {
-            vm_deallocate(mach_task_self_, earlyPoolBase, vm_size_t(earlyPoolSize))
+            if carveOn && carveWanted > 0 && earlyPoolBase == exeWinBase + exeWinSize && earlyPoolSize > carveWanted,
+               vm_deallocate(mach_task_self_, earlyPoolBase + carveWanted, vm_size_t(earlyPoolSize - carveWanted)) == KERN_SUCCESS {
+                carvedExt = carveWanted
+                LogStore.shared.log(String(format: "[exe-window-carve] rev=1 kept 0x%lx+%luMB of the early pool placeholder as the window's extension; released the rest 0x%lx+%luMB",
+                                           Int(earlyPoolBase), Int(carveWanted >> 20), Int(earlyPoolBase + carveWanted),
+                                           Int((earlyPoolSize - carveWanted) >> 20)), level: .success)
+            } else {
+                if carveOn && carveWanted > 0 {
+                    LogStore.shared.log(String(format: "[exe-window-carve] rev=1 on, but not used: placeholder 0x%lx+%luMB does not start at the window's end 0x%lx or is not larger than the %luMB the window needs",
+                                               Int(earlyPoolBase), Int(earlyPoolSize >> 20), Int(exeWinBase + exeWinSize),
+                                               Int(carveWanted >> 20)), level: .error)
+                }
+                vm_deallocate(mach_task_self_, earlyPoolBase, vm_size_t(earlyPoolSize))
+            }
             earlyPoolReleased = true
             LogStore.shared.log(String(format: "ml1040: released the early pool placeholder 0x%lx+%luMB for the debugger",
                                        Int(earlyPoolBase), Int(earlyPoolSize >> 20)))
             // madeira-bcd: what the placeholder ran into at image load. Normally the
             // main thread's stack (VM tag 30); anything else that low splits the pool.
             if madeira_early_intruder_base != 0 {
-                LogStore.shared.log(String(format: "ml1135: the placeholder ended at the mapping 0x%lx+%luMB (VM tag %u, prot %u), already there at image load",
-                                           Int(madeira_early_intruder_base), Int(madeira_early_intruder_size >> 20),
-                                           madeira_early_intruder_tag, madeira_early_intruder_prot))
+                if earlyPoolBase == exeWinBase + exeWinSize {
+                    LogStore.shared.log(String(format: "ml1135: the placeholder ended at the mapping 0x%lx+%luMB (VM tag %u, prot %u), already there at image load",
+                                               Int(madeira_early_intruder_base), Int(madeira_early_intruder_size >> 20),
+                                               madeira_early_intruder_tag, madeira_early_intruder_prot))
+                } else {
+                    LogStore.shared.log(String(format: "ml1135: fixed 0x%lx was blocked at image load by 0x%lx+%luMB (VM tag %u, prot %u); fallback held 0x%lx+%luMB above it",
+                                               Int(exeWinBase + exeWinSize),
+                                               Int(madeira_early_intruder_base), Int(madeira_early_intruder_size >> 20),
+                                               madeira_early_intruder_tag, madeira_early_intruder_prot,
+                                               Int(earlyPoolBase), Int(earlyPoolSize >> 20)))
+                }
             }
         } else {
             LogStore.shared.log("ml1040: no early pool placeholder was obtained — placement is left to chance", level: .error)
@@ -559,11 +943,26 @@ enum StikJITHelper {
                                            madeira_early_intruder_tag, madeira_early_intruder_prot), level: .error)
             }
         }
+        // Release B only at the pool census. C remains protected through A/B's
+        // debugger requests, unless this launch has disabled it.
+        _ = releaseEarlyRegion(MADEIRA_EARLY_REGION_B, reason: "A/B allocation begins")
+        let wantsLow = !contiguousOnly && ["1", "on", "true", "yes"].contains((configurationValue("pool-low") ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        if !wantsLow || !windowHeld {
+            _ = releaseEarlyRegion(MADEIRA_EARLY_REGION_C, reason: "C disabled or executable window not held")
+        }
         // madeira-bcd exe-window-mb (see above): the placeholder above the window was
         // just released, so the run directly above it is free; take the extension
         // before the census and the pool request see it. Fails visibly, never fatally:
         // the window then stays 128MB, as without the setting.
-        if exeWinWantedMB > 0 && windowHeld {
+        if exeWinWantedMB > 0 && windowHeld && carvedExt > 0 {
+            // exe-window-carve: the extension has been held since image load (PROT_NONE).
+            exeWinSize += carvedExt
+            setenv("WINE_IOS_EXE_WINDOW", String(format: "%lx:%lx", Int(exeWinBase), Int(exeWinSize)), 1)
+            LogStore.shared.log(String(format: "[exe-window] widened to [0x%lx,0x%lx) %luMB for a large fixed-base image "
+                + "(exe-window-carve: kept from the placeholder); the pool is placed above it", Int(exeWinBase),
+                Int(exeWinBase + exeWinSize), Int(exeWinSize >> 20)), level: .success)
+        } else if exeWinWantedMB > 0 && windowHeld {
             let wanted = vm_address_t(exeWinWantedMB) << 20
             var ext = exeWinBase + exeWinSize
             let extSize = wanted - exeWinSize
@@ -584,30 +983,50 @@ enum StikJITHelper {
         } else if exeWinWantedMB > 0 {
             LogStore.shared.log("[exe-window] exe-window-mb = \(exeWinWantedMB) ignored: the executable window is not held", level: .error)
         }
+        preparedWindowMB = windowHeld ? Int(exeWinSize >> 20) : 0
+        let windowGuard = !windowHeld && !skipWindow && poolFlag("MADEIRA_POOL_WINDOW_GUARD")
+        preparedWindowGuard = windowGuard
+        let window = exeWinBase..<(exeWinBase + exeWinSize)
+        if windowGuard {
+            LogStore.shared.log("[pool-window-guard] excluding the partially occupied executable window")
+        }
         do {
-            var holes: [(base: vm_address_t, size: vm_address_t)] = []
-            var addr = vm_address_t(goodLow)
-            var prevEnd = vm_address_t(goodLow)
-            while addr < vm_address_t(guestLo) {
-                var rsize: vm_size_t = 0
-                var info = vm_region_basic_info_data_64_t()
-                var cnt = mach_msg_type_number_t(MemoryLayout<vm_region_basic_info_data_64_t>.size / MemoryLayout<Int32>.size)
-                var obj: mach_port_t = 0
-                let kr = withUnsafeMutablePointer(to: &info) {
-                    $0.withMemoryRebound(to: Int32.self, capacity: Int(cnt)) {
-                        vm_region_64(mach_task_self_, &addr, &rsize, VM_REGION_BASIC_INFO_64, $0, &cnt, &obj)
+            func scanPoolHoles() -> [(base: vm_address_t, size: vm_address_t)] {
+                var found: [(base: vm_address_t, size: vm_address_t)] = []
+                var addr = vm_address_t(goodLow)
+                var prevEnd = vm_address_t(goodLow)
+                while addr < vm_address_t(guestLo) {
+                    var rsize: vm_size_t = 0
+                    var info = vm_region_basic_info_data_64_t()
+                    var cnt = mach_msg_type_number_t(MemoryLayout<vm_region_basic_info_data_64_t>.size / MemoryLayout<Int32>.size)
+                    var obj: mach_port_t = 0
+                    let kr = withUnsafeMutablePointer(to: &info) {
+                        $0.withMemoryRebound(to: Int32.self, capacity: Int(cnt)) {
+                            vm_region_64(mach_task_self_, &addr, &rsize, VM_REGION_BASIC_INFO_64, $0, &cnt, &obj)
+                        }
                     }
+                    if obj != 0 { mach_port_deallocate(mach_task_self_, obj) }
+                    if kr != KERN_SUCCESS { break }
+                    let start = min(addr, vm_address_t(guestLo))
+                    if start > prevEnd {
+                        for part in poolRanges(prevEnd..<start, excluding: windowGuard ? window : nil)
+                            where part.upperBound - part.lowerBound >= 64 << 20 {
+                            found.append((part.lowerBound, part.upperBound - part.lowerBound))
+                        }
+                    }
+                    prevEnd = max(prevEnd, addr + vm_address_t(rsize))
+                    addr = prevEnd
                 }
-                if kr != KERN_SUCCESS { break }
-                let start = min(addr, vm_address_t(guestLo))
-                if start > prevEnd && start - prevEnd >= 64 << 20 { holes.append((prevEnd, start - prevEnd)) }
-                prevEnd = max(prevEnd, addr + vm_address_t(rsize))
-                addr = prevEnd
+                return found
             }
+            var holes: [(base: vm_address_t, size: vm_address_t)] = scanPoolHoles()
             let desc = holes.map { String(format: "0x%lx+%luMB", Int($0.base), Int($0.size >> 20)) }.joined(separator: " ")
             LogStore.shared.log("ml1036: free holes >=64MB in [0x119000000,0x7000000000) with the window held: "
                 + (desc.isEmpty ? "NONE" : desc))
-            let largest = holes.map { $0.size }.max() ?? 0
+            if poolFlag("MADEIRA_POOL_OCCUPANTS") {
+                logMappings("[pool-occupants]", from: vm_address_t(goodLow), minimumMB: 8, limit: 24)
+            }
+            var largest = holes.map { $0.size }.max() ?? 0
             // madeira-bcd pool-pair (pool-split only): two runs ABOVE the window, split
             // only by the main thread's stack, can beat the largest single run when that
             // one lies BELOW the window, where the pool cannot split ("the gap would
@@ -624,11 +1043,13 @@ enum StikJITHelper {
             // 288MB pool at 0x16d848000+295MB while 0x15e000000+240MB sat unused below
             // it, and FEX rebuilt its code cache 2,329 times in five minutes. Region A
             // may now be any run of 128MB or more: B continues the same pool span.
-            let pairOff = ["0", "off", "false", "no"].contains((MadeiraConfig.gameValue("pool-pair")
-                ?? MadeiraConfig.get("pool-pair") ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+            let pairOff = ["0", "off", "false", "no"].contains((configurationValue("pool-pair") ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
             let ceiling: vm_address_t = 0x180000000           // SHARED_REGION_BASE_ARM64, as takeSecondRegion
-            let singleFit = largest < vm_address_t(poolSize)
-                ? poolRunSize(available: largest, wanted: vm_address_t(poolSize), pageFit: pageFit)
+            let pageFitHeadroom: vm_address_t = pageFit ? (8 << 20) : 0
+            let singleAvail = largest > (264 << 20) + pageFitHeadroom ? largest - pageFitHeadroom : largest
+            let singleFit = singleAvail < vm_address_t(poolSize)
+                ? poolRunSize(available: singleAvail, wanted: vm_address_t(poolSize), pageFit: pageFit)
                 : vm_address_t(poolSize)
             if ["1", "on", "true", "yes"].contains(splitValue) && windowHeld && !pairOff && singleFit < vm_address_t(poolSize) {
                 // Where the single-region request lands: first-fit, past ml1040's plugs
@@ -639,7 +1060,9 @@ enum StikJITHelper {
                     var best = singleFit
                     var bestB: (base: vm_address_t, size: vm_address_t) = (base: 0, size: 0)
                     for run in holes where run.base >= exeWinBase + exeWinSize && run.base < ceiling {
-                        let aFit = min(poolRunSize(available: min(run.size, ceiling - run.base),
+                        let runCap = min(run.size, ceiling - run.base)
+                        let aAvail = runCap > (136 << 20) + pageFitHeadroom ? runCap - pageFitHeadroom : runCap
+                        let aFit = min(poolRunSize(available: aAvail,
                                                   wanted: vm_address_t(poolSize), pageFit: pageFit), vm_address_t(poolSize))
                         guard aFit >= 128 << 20, aFit < vm_address_t(poolSize) else { continue }
                         // B as takeSecondRegion picks it: the largest run in [A's end, ceiling),
@@ -653,20 +1076,64 @@ enum StikJITHelper {
                         if bFit >= 64 << 20 && aFit + bFit > best {
                             best = aFit + bFit
                             pairA = (base: run.base, size: aFit)
+                            pairARunEnd = run.base + runCap
                             bestB = (base: bRun.base, size: bFit)
+                        }
+                    }
+                    // [pool-pair-below] OPT-IN (`pool-pair-below = 1` in the game's file or madeira.cfg; default off): when no
+                    // pair above the window beats the single run, take region A BELOW the window and B above it, the window
+                    // lying in the hole between them (RE Requiem 182: 364MB below + 286MB above = 650MB, against 352MB). Region A
+                    // is a run below the window, B is as takeSecondRegion picks it (the largest run above A, which must lie
+                    // above the window), and pool-mid = 1 may still add the run between them. The pair is used only when it
+                    // beats the single run by 64MB or more; the placement checks and the fallback below are the pool-pair ones.
+                    let abovePair = pairA.map { (base: $0.base, size: $0.size, total: best) }
+                    if (pairA == nil || pairBelowWins) && pairBelowOn {
+                        let winEnd = exeWinBase + exeWinSize
+                        for run in holes where run.base >= vm_address_t(goodLow) && run.base + run.size <= exeWinBase {
+                            let aFit = min(poolRunSize(available: run.size, wanted: vm_address_t(poolSize), pageFit: pageFit),
+                                           vm_address_t(poolSize))
+                            guard aFit >= 64 << 20, aFit < vm_address_t(poolSize) else { continue }
+                            let aEnd = run.base + aFit
+                            var bRun: (base: vm_address_t, size: vm_address_t) = (base: aEnd, size: run.base + run.size - aEnd)
+                            for h in holes where h.base > run.base && h.base < ceiling && min(h.base + h.size, ceiling) - h.base > bRun.size {
+                                bRun = (base: h.base, size: min(h.base + h.size, ceiling) - h.base)
+                            }
+                            guard bRun.base >= winEnd else { continue }
+                            let bFit = poolRunSize(available: bRun.size, wanted: vm_address_t(poolSize) - aFit, pageFit: pageFit)
+                            if bFit >= 64 << 20 && aFit + bFit >= singleFit + (64 << 20) && aFit + bFit > best {
+                                best = aFit + bFit
+                                pairA = (base: run.base, size: aFit)
+                                bestB = (base: bRun.base, size: bFit)
+                                pairARunEnd = run.base + run.size
+                                pairBelow = true
+                            }
+                        }
+                        if pairBelow, let ap = abovePair {
+                            LogStore.shared.log(String(format: "[pool-pair-below] pool-pair-below-wins: the pair below (%luMB) beats "
+                                + "the pair above the window (A=0x%lx+%luMB, %luMB in all)",
+                                Int(best >> 20), Int(ap.base), Int(ap.size >> 20), Int(ap.total >> 20)), level: .success)
+                        } else if pairBelowWins, let ap = abovePair {
+                            LogStore.shared.log(String(format: "[pool-pair-below] pool-pair-below-wins: no pair below beats the pair above "
+                                + "the window (%luMB, A=0x%lx); it stays", Int(ap.total >> 20), Int(ap.base)))
+                        }
+                        if pairBelow {
+                            LogStore.shared.log(String(format: "[pool-pair-below] A=0x%lx+%luMB below the window, B=0x%lx+%luMB above it, "
+                                + "total=%luMB (single best was %luMB at 0x%lx; pool-pair-below = 0 turns this off)",
+                                Int(pairA!.base), Int(pairA!.size >> 20), Int(bestB.base), Int(bestB.size >> 20),
+                                Int(best >> 20), Int(singleFit >> 20), Int(s.base)), level: .success)
                         }
                     }
                     if let pa = pairA {
                         pairSingle = Int(singleFit)
                         poolSize = Int(pa.size)
-                        LogStore.shared.log(String(format: "[pool-split] ml1036 pair above the window: A=0x%lx+%luMB B=0x%lx+%luMB "
+                        if !pairBelow { LogStore.shared.log(String(format: "[pool-split] ml1036 pair above the window: A=0x%lx+%luMB B=0x%lx+%luMB "
                             + "total=%luMB (single best was %luMB at 0x%lx, %@; "
                             + "pool-pair = 0 turns this off)",
                             Int(pa.base), Int(pa.size >> 20), Int(bestB.base), Int(bestB.size >> 20), Int(best >> 20),
                             Int(singleFit >> 20), Int(s.base),
                             s.base + s.size <= exeWinBase ? "below the window, where the pool cannot split"
                                                           : "above the window, with a run below it the split could not reach"),
-                            level: .success)
+                            level: .success) }
                         if best < 500 << 20 {
                             LogStore.shared.log("⚠️ SMALL JIT POOL (\(best >> 20)MB) on this launch: expect ~1 s freezes in heavy games. "
                                 + "Quit and relaunch the app for a smooth session.", level: .error)
@@ -686,8 +1153,21 @@ enum StikJITHelper {
                     }
                 }
             }
+            if pairA == nil && wantsLow && windowHeld {
+                let aboveLargest = holes.filter { $0.base >= exeWinBase + exeWinSize }.map { $0.size }.max() ?? 0
+                let aboveFit = Int(poolRunSize(available: aboveLargest, wanted: vm_address_t(poolSize), pageFit: pageFit))
+                if aboveFit < 256 << 20 {
+                    if releaseEarlyRegion(MADEIRA_EARLY_REGION_C, reason: "no >=256MB run above the window; releasing C for below-window fallback") {
+                        holes = scanPoolHoles()
+                        largest = holes.map { $0.size }.max() ?? 0
+                        let descAfterC = holes.map { String(format: "0x%lx+%luMB", Int($0.base), Int($0.size >> 20)) }.joined(separator: " ")
+                        LogStore.shared.log("ml1036: re-censused holes after releasing early C: " + (descAfterC.isEmpty ? "NONE" : descAfterC))
+                    }
+                }
+            }
             if pairA == nil && largest < vm_address_t(poolSize) {
-                let fit = Int(poolRunSize(available: largest, wanted: vm_address_t(poolSize), pageFit: pageFit))
+                let fitAvail = largest > (264 << 20) + pageFitHeadroom ? largest - pageFitHeadroom : largest
+                let fit = Int(poolRunSize(available: fitAvail, wanted: vm_address_t(poolSize), pageFit: pageFit))
                 if fit >= 256 << 20 {
                     LogStore.shared.log("ml1036: no hole fits a \(poolSize >> 20)MB pool — SHRINKING to \(fit >> 20)MB "
                         + "(the alternative is a pool in the guest window or on top of 0x140000000, "
@@ -720,12 +1200,8 @@ enum StikJITHelper {
             // fell into the guest window and the app killed itself. The hole below
             // ends under 0x140000000, so a pool there is safe; steering only helps
             // if the target fits.
-            let aboveFits = holes.contains { $0.base + $0.size > earlyPoolBase && $0.size >= vm_address_t(poolSize) }
-            if pairA == nil && earlyPoolBase != 0 && windowHeld && !aboveFits {
-                LogStore.shared.log("ml1040: no hole above the window fits \(poolSize >> 20)MB — not plugging, the pool takes the hole below it")
-            }
-            if pairA == nil && earlyPoolBase != 0 && windowHeld && aboveFits {
-                for h in holes where h.base + h.size <= earlyPoolBase && h.size >= vm_address_t(poolSize) {
+            func plugLowerHoles(below ceilingAddr: vm_address_t) {
+                for h in holes where h.base + h.size <= ceilingAddr && h.size >= vm_address_t(poolSize) {
                     var a = h.base
                     if vm_allocate(mach_task_self_, &a, vm_size_t(h.size), 0 /* FIXED */) == KERN_SUCCESS && a == h.base {
                         plugs.append((a, vm_size_t(h.size)))
@@ -734,8 +1210,38 @@ enum StikJITHelper {
                     } else if a != h.base { vm_deallocate(mach_task_self_, a, vm_size_t(h.size)) }
                 }
             }
+            let aboveFits = holes.contains { $0.base + $0.size > earlyPoolBase && $0.size >= vm_address_t(poolSize) }
+            if pairA == nil && earlyPoolBase != 0 && windowHeld && !aboveFits {
+                LogStore.shared.log("ml1040: no hole above the window fits \(poolSize >> 20)MB — not plugging, the pool takes the hole below it")
+            }
+            if pairA == nil && earlyPoolBase != 0 && windowHeld && aboveFits {
+                plugLowerHoles(below: earlyPoolBase)
+            }
+            if pairA == nil && earlyPoolBase == 0 && windowHeld && wantsLow {
+                if holes.contains(where: { $0.base >= exeWinBase + exeWinSize && $0.size >= vm_address_t(poolSize) }) {
+                    plugLowerHoles(below: exeWinBase)
+                }
+            }
         }
 
+        // Ordinary steering plugs can be dropped and rebuilt on retries.
+        // Keep these reservations separate through all A/B/C attempts.
+        var windowPlugs: [(vm_address_t, vm_size_t)] = []
+        defer {
+            for (base, size) in windowPlugs { vm_deallocate(mach_task_self_, base, size) }
+        }
+        if windowGuard {
+            for run in freeRuns(window.lowerBound, window.upperBound, minSize: 0x4000) {
+                var addr = run.base
+                guard vm_allocate(mach_task_self_, &addr, run.size, 0 /* VM_FLAGS_FIXED */) == KERN_SUCCESS else { continue }
+                guard addr == run.base else {
+                    vm_deallocate(mach_task_self_, addr, run.size)
+                    continue
+                }
+                windowPlugs.append((addr, run.size))
+                LogStore.shared.log(String(format: "[pool-window-guard] plugged 0x%lx+%luKB", addr, run.size >> 10))
+            }
+        }
         var rxPtrOpt: UnsafeMutableRawPointer? = nil
         var requestUnanswered = false
         for attempt in 0..<3 {
@@ -763,6 +1269,41 @@ enum StikJITHelper {
             LogStore.shared.log(dkr == KERN_SUCCESS
                 ? "  bad region freed"
                 : "  bad region kept as pin (vm_deallocate kr=\(dkr))")
+            if inGuestWindow && attempt < 2 {
+                for (pa, psz) in plugs { vm_deallocate(mach_task_self_, pa, psz) }
+                plugs.removeAll()
+                var liveRuns = freeRuns(exeWinBase + exeWinSize, 0x180000000, minSize: 128 << 20)
+                if liveRuns.isEmpty {
+                    liveRuns = freeRuns(vm_address_t(goodLow), exeWinBase, minSize: 128 << 20)
+                }
+                if let liveBest = liveRuns.max(by: { $0.size < $1.size }) {
+                    let retryMargin = vm_address_t((attempt + 1) * 8) << 20
+                    let retryAvail = liveBest.size > (128 << 20) + retryMargin ? liveBest.size - retryMargin : liveBest.size
+                    let retrySize = Int(poolRunSize(available: retryAvail, wanted: vm_address_t(min(poolSize, Int(retryAvail))), pageFit: pageFit))
+                    if retrySize >= 128 << 20 {
+                        LogStore.shared.log(String(format: "ml1036: retry %d re-censused live run 0x%lx+%luMB — resizing pool request %luMB -> %luMB",
+                                                   attempt + 1, Int(liveBest.base), Int(liveBest.size >> 20), poolSize >> 20, retrySize >> 20))
+                        poolSize = retrySize
+                        if pairA != nil {
+                            if liveBest.base >= exeWinBase + exeWinSize {
+                                pairA = (base: liveBest.base, size: vm_address_t(retrySize))
+                                pairARunEnd = liveBest.base + liveBest.size
+                                pairSingle = min(pairSingle, retrySize)
+                            } else {
+                                pairA = nil
+                                pairARunEnd = 0
+                            }
+                        }
+                        for h in freeRuns(0x100000000, liveBest.base, minSize: vm_address_t(retrySize)) {
+                            var pa = h.base
+                            if vm_allocate(mach_task_self_, &pa, vm_size_t(h.size), 0 /* VM_FLAGS_FIXED */) == KERN_SUCCESS {
+                                if pa == h.base { plugs.append((pa, vm_size_t(h.size))) }
+                                else { vm_deallocate(mach_task_self_, pa, vm_size_t(h.size)) }
+                            }
+                        }
+                    }
+                }
+            }
         }
         // ml1040: the plugs existed only to steer first-fit; give the VA back.
         for (a, sz) in plugs { vm_deallocate(mach_task_self_, a, sz) }
@@ -771,11 +1312,14 @@ enum StikJITHelper {
         // census would have made (pairSingle), as if pool-pair were off.
         poolMid = nil   // pool-mid: set only by takeSecondRegion (here for pool-pair, or below)
         var pairSecond: (base: vm_address_t, size: vm_address_t)? = nil
-        if let pa = pairA, let p = rxPtrOpt {
+        if var pa = pairA, let p = rxPtrOpt {
             let got = vm_address_t(bitPattern: p)
+            if got > pa.base && got + vm_address_t(poolSize) <= pairARunEnd {
+                pa.base = got
+            }
             if got == pa.base {
                 pairSecond = takeSecondRegion(above: got + vm_address_t(poolSize), want: requestedPoolSize - poolSize, pageFit: pageFit,
-                                              exeWindow: (exeWinBase, exeWinSize))
+                                              exeWindow: (exeWinBase, exeWinSize), gapMayHoldWindow: pairBelow)
             }
             if let second = pairSecond {
                 let midNote = poolMid.map { String(format: ", region M 0x%lx+%luMB (pool-mid)", Int($0.base), Int($0.size >> 20)) } ?? ""
@@ -793,10 +1337,13 @@ enum StikJITHelper {
                     // A region that missed A's run may sit in the hole the single pool
                     // needs: give it back first. Region A at its run stays held until the
                     // replacement is good (it cannot be in the way: it is above the window).
-                    if got != pa.base {
+                    if got != pa.base || pairBelow {
                         let dkr = vm_deallocate(mach_task_self_, got, vm_size_t(poolSize))
                         LogStore.shared.log("[pool-split] ml1036 pair: region released (kr=\(dkr))")
                         rxPtrOpt = nil
+                    }
+                    if wantsLow && windowHeld && freeRuns(exeWinBase + exeWinSize, 0x180000000, minSize: vm_address_t(pairSingle)).isEmpty {
+                        _ = releaseEarlyRegion(MADEIRA_EARLY_REGION_C, reason: "pool-pair fallback needs below-window space")
                     }
                     var replaced = false
                     if let q = jit26_prepare_region(nil, pairSingle), q != UnsafeMutableRawPointer(bitPattern: 0) {
@@ -983,7 +1530,7 @@ enum StikJITHelper {
         // copies. `pool-low-margin` MB (128 by default) of the run stay free for the
         // children's relocatable main exes. Costs C's size in footprint, like region B.
         poolLow = nil
-        let lowValue = (MadeiraConfig.gameValue("pool-low") ?? MadeiraConfig.get("pool-low") ?? "")
+        let lowValue = (configurationValue("pool-low") ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         var lowRegion: (base: vm_address_t, size: vm_address_t)? = nil
         if ["1", "on", "true", "yes"].contains(lowValue) {
@@ -1121,6 +1668,7 @@ enum StikJITHelper {
                     return (rx: rxPtr, rw: rwPtr, size: span)
                 }
                 let dkr = vm_deallocate(mach_task_self_, second.base, vm_size_t(second.size))
+                probeBBase = nil
                 LogStore.shared.log("[pool-split] no RW alias for the split pool — second region released (kr=\(dkr)); "
                     + "the pool stays \(poolSize >> 20)MB in one region", level: .error)
                 if let mid = poolMid {   // pool-mid: the third region goes with it
@@ -1195,6 +1743,11 @@ enum StikJITHelper {
         // then take the kernel's choice. On a 512 GB map the first request
         // (above: the high hint, or layout 2's fixed alias) succeeds as before.
         // Places the JIT pool's RW alias lower when the 0x7000000000 hint is past the end of the address map (63 GB maps): just above the RX pool, then where the kernel chooses; 0 fails at the hint as before.
+        if kr1 != KERN_SUCCESS && dropShortMapWowHold(kr1) {
+            rwAddr = 0x7000000000
+            kr1 = vm_remap(mach_task_self_, &rwAddr, vm_size_t(poolSize), 0, VM_FLAGS_ANYWHERE,
+                           mach_task_self_, vm_address_t(bitPattern: rxPtr), 0, &curProt, &maxProt, VM_INHERIT_NONE)
+        }
         let aliasRetry = MadeiraConfig.flag("MADEIRA_RW_ALIAS_RETRY")
         if kr1 == KERN_NO_SPACE && aliasRetry {
             for hint in [rxAddrV + vm_address_t(poolSize), 0] {
@@ -1287,6 +1840,21 @@ enum StikJITHelper {
         return min(available & ~(granule - 1), request)
     }
 
+    private static func splitPolicy(contiguousOnly: Bool, setting: String?, automatic: Bool) -> (value: String, automatic: Bool) {
+        if contiguousOnly { return ("0", false) }
+        let explicit = (setting ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !explicit.isEmpty { return (explicit, false) }
+        return (automatic ? "1" : "0", automatic)
+    }
+
+    private static func poolRanges(_ gap: Range<vm_address_t>, excluding window: Range<vm_address_t>?) -> [Range<vm_address_t>] {
+        guard let window, window.overlaps(gap) else { return [gap] }
+        var parts: [Range<vm_address_t>] = []
+        if gap.lowerBound < window.lowerBound { parts.append(gap.lowerBound..<window.lowerBound) }
+        if window.upperBound < gap.upperBound { parts.append(window.upperBound..<gap.upperBound) }
+        return parts
+    }
+
     /// madeira-bcd split pool: the free runs of at least `minSize` in [lo, hi).
     private static func freeRuns(_ lo: vm_address_t, _ hi: vm_address_t,
                                  minSize: vm_address_t) -> [(base: vm_address_t, size: vm_address_t)] {
@@ -1303,6 +1871,7 @@ enum StikJITHelper {
                     vm_region_64(mach_task_self_, &addr, &rsize, VM_REGION_BASIC_INFO_64, $0, &cnt, &obj)
                 }
             }
+            if obj != 0 { mach_port_deallocate(mach_task_self_, obj) }
             let start = kr == KERN_SUCCESS ? min(addr, hi) : hi
             if start > prevEnd && start - prevEnd >= minSize { runs.append((prevEnd, start - prevEnd)) }
             if kr != KERN_SUCCESS || addr >= hi || rsize == 0 { break }
@@ -1359,11 +1928,13 @@ enum StikJITHelper {
     /// nothing else lands inside the pool's span. Returns nil, holding nothing,
     /// when no run qualifies or the region landed anywhere else.
     private static func takeSecondRegion(above aEnd: vm_address_t, want: Int, pageFit: Bool,
-                                         exeWindow: (base: vm_address_t, size: vm_address_t))
+                                         exeWindow: (base: vm_address_t, size: vm_address_t), gapMayHoldWindow: Bool = false)
         -> (base: vm_address_t, size: vm_address_t)? {
         guard want > 0 else { return nil }
         let ceiling: vm_address_t = 0x180000000           // SHARED_REGION_BASE_ARM64
-        let runs = freeRuns(aEnd, ceiling, minSize: 64 << 20)
+        // The fixed-base executable can occupy the gap only for the explicit below-window pair.
+        let floor = gapMayHoldWindow ? max(aEnd, exeWindow.base + exeWindow.size) : aEnd
+        let runs = freeRuns(floor, ceiling, minSize: 64 << 20)
         let desc = runs.map { String(format: "0x%lx+%luMB", Int($0.base), Int($0.size >> 20)) }.joined(separator: " ")
         guard let best = runs.max(by: { $0.size < $1.size }) else {
             LogStore.shared.log("[pool-split] no free run of 64MB or more between the pool and 0x180000000 — the pool stays "
@@ -1373,87 +1944,111 @@ enum StikJITHelper {
         let size = poolRunSize(available: best.size, wanted: vm_address_t(want), pageFit: pageFit)
         // The part between the regions must never hold the executable window:
         // the fixed-base main image would then sit inside the pool's span.
-        let gapHitsWindow = aEnd < exeWindow.base + exeWindow.size && best.base > exeWindow.base
+        let gapHitsWindow = floor < exeWindow.base + exeWindow.size && best.base > exeWindow.base
         guard size >= 64 << 20, !gapHitsWindow else {
             LogStore.shared.log("[pool-split] free runs above the pool: \(desc) — "
                 + (gapHitsWindow ? "the gap would hold the executable window" : "none fits 64MB")
                 + "; the pool stays one region", level: .error)
             return nil
         }
-        var plugs: [(vm_address_t, vm_size_t)] = []
-        for h in freeRuns(0x100000000, best.base, minSize: size) {
-            var a = h.base
-            if vm_allocate(mach_task_self_, &a, vm_size_t(h.size), 0 /* VM_FLAGS_FIXED */) == KERN_SUCCESS {
-                if a == h.base { plugs.append((a, vm_size_t(h.size))) } else { vm_deallocate(mach_task_self_, a, vm_size_t(h.size)) }
+        func requestSecondRegion(below runBase: vm_address_t, size reqSize: vm_address_t) -> UnsafeMutableRawPointer? {
+            var plugs: [(vm_address_t, vm_size_t)] = []
+            for h in freeRuns(0x100000000, runBase, minSize: reqSize) {
+                var a = h.base
+                if vm_allocate(mach_task_self_, &a, vm_size_t(h.size), 0 /* VM_FLAGS_FIXED */) == KERN_SUCCESS {
+                    if a == h.base { plugs.append((a, vm_size_t(h.size))) } else { vm_deallocate(mach_task_self_, a, vm_size_t(h.size)) }
+                }
             }
+            let ptr = jit26_prepare_region(nil, Int(reqSize))
+            for (a, sz) in plugs { vm_deallocate(mach_task_self_, a, sz) }
+            return ptr
         }
-        let got = jit26_prepare_region(nil, Int(size))
-        for (a, sz) in plugs { vm_deallocate(mach_task_self_, a, sz) }
+        let got = requestSecondRegion(below: best.base, size: size)
         guard let p = got, p != UnsafeMutableRawPointer(bitPattern: 0) else {
             LogStore.shared.log("[pool-split] the debugger did not allocate the second region (\(size >> 20)MB) — the pool "
                 + "stays one region", level: .error)
             return nil
         }
         let b = vm_address_t(bitPattern: p)
-        if b < aEnd || b + size > ceiling || (aEnd < exeWindow.base + exeWindow.size && b > exeWindow.base) {
+        func finishSecond(b: vm_address_t, size: vm_address_t) -> (base: vm_address_t, size: vm_address_t) {
+            probeBBase = b
+            // madeira-bcd pool-mid: the largest free run between the regions, when the
+            // budget leaves 64MB for it, as a third debugger region M (see poolHole2).
+            // Placed first-fit like B, every lower run that could take it plugged.
+            poolMid = nil
+            let midText = (configurationValue("pool-mid") ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let midBudget = want - Int(size)
+            if ["1", "on", "true", "yes"].contains(midText) && midBudget >= 64 << 20,
+               let run = freeRuns(aEnd, b, minSize: 64 << 20).max(by: { $0.size < $1.size }) {
+                let msize = poolRunSize(available: run.size, wanted: vm_address_t(midBudget), pageFit: pageFit)
+                if msize >= 64 << 20 {
+                    var mplugs: [(vm_address_t, vm_size_t)] = []
+                    for h in freeRuns(0x100000000, run.base, minSize: msize) {
+                        var a = h.base
+                        if vm_allocate(mach_task_self_, &a, vm_size_t(h.size), 0 /* VM_FLAGS_FIXED */) == KERN_SUCCESS {
+                            if a == h.base { mplugs.append((a, vm_size_t(h.size))) } else { vm_deallocate(mach_task_self_, a, vm_size_t(h.size)) }
+                        }
+                    }
+                    let mgot = jit26_prepare_region(nil, Int(msize))
+                    for (a, sz) in mplugs { vm_deallocate(mach_task_self_, a, sz) }
+                    if let mp = mgot, mp != UnsafeMutableRawPointer(bitPattern: 0) {
+                        let m = vm_address_t(bitPattern: mp)
+                        if m >= run.base && m + msize <= run.base + run.size {
+                            poolMid = (base: m, size: msize)
+                            LogStore.shared.log(String(format: "[pool-split] pool-mid: third debugger region 0x%lx+%luMB in the free run "
+                                + "0x%lx+%luMB between the regions (pool-mid = 1)",
+                                Int(m), Int(msize >> 20), Int(run.base), Int(run.size >> 20)), level: .success)
+                        } else {
+                            let dkr = vm_deallocate(mach_task_self_, m, vm_size_t(msize))
+                            LogStore.shared.log(String(format: "[pool-split] pool-mid: the third region landed at 0x%lx, not in the run "
+                                + "at 0x%lx — released (kr=%d)", Int(m), Int(run.base), dkr), level: .error)
+                        }
+                    } else {
+                        LogStore.shared.log("[pool-split] pool-mid: the debugger did not allocate the third region (\(msize >> 20)MB)",
+                                            level: .error)
+                    }
+                }
+            }
+            // PROT_NONE placeholders over the free gaps between the regions.
+            var held = 0
+            for g in freeRuns(aEnd, b, minSize: 0x4000) {
+                var a = g.base
+                if vm_allocate(mach_task_self_, &a, vm_size_t(g.size), 0 /* VM_FLAGS_FIXED */) == KERN_SUCCESS {
+                    if a == g.base {
+                        _ = vm_protect(mach_task_self_, a, vm_size_t(g.size), 1, VM_PROT_NONE)
+                        held += Int(g.size)
+                    } else { vm_deallocate(mach_task_self_, a, vm_size_t(g.size)) }
+                }
+            }
+            LogStore.shared.log(String(format: "[pool-split] second debugger region 0x%lx+%luMB (free runs above the pool: %@); "
+                + "between the regions: %luKB, %luKB of it free and now held PROT_NONE",
+                Int(b), Int(size >> 20), desc, Int(b - aEnd) >> 10, held >> 10))
+            return (b, size)
+        }
+        if b < floor || b + size > ceiling || (floor < exeWindow.base + exeWindow.size && b > exeWindow.base) {
             let dkr = vm_deallocate(mach_task_self_, b, vm_size_t(size))
             LogStore.shared.log(String(format: "[pool-split] the second region landed at 0x%lx, not in the run at 0x%lx — "
-                + "released (kr=%d); the pool stays one region", Int(b), Int(best.base), dkr), level: .error)
+                + "released (kr=%d); retrying once with re-censused size", Int(b), Int(best.base), dkr), level: .error)
+            if let retryBest = freeRuns(floor, ceiling, minSize: 64 << 20).max(by: { $0.size < $1.size }) {
+                let retryAvail = retryBest.size > (68 << 20) ? retryBest.size - (4 << 20) : retryBest.size
+                let retrySize = poolRunSize(available: retryAvail, wanted: vm_address_t(want), pageFit: pageFit)
+                let retryGapHitsWindow = floor < exeWindow.base + exeWindow.size && retryBest.base > exeWindow.base
+                if retrySize >= 64 << 20 && !retryGapHitsWindow,
+                   let p2 = requestSecondRegion(below: retryBest.base, size: retrySize),
+                   p2 != UnsafeMutableRawPointer(bitPattern: 0) {
+                    let b2 = vm_address_t(bitPattern: p2)
+                    if b2 >= floor && b2 + retrySize <= ceiling && !(floor < exeWindow.base + exeWindow.size && b2 > exeWindow.base) {
+                        return finishSecond(b: b2, size: retrySize)
+                    }
+                    let dkr2 = vm_deallocate(mach_task_self_, b2, vm_size_t(retrySize))
+                    LogStore.shared.log(String(format: "[pool-split] second region retry landed at 0x%lx — released (kr=%d)",
+                                               Int(b2), dkr2), level: .error)
+                }
+            }
             return nil
         }
-        // madeira-bcd pool-mid: the largest free run between the regions, when the
-        // budget leaves 64MB for it, as a third debugger region M (see poolHole2).
-        // Placed first-fit like B, every lower run that could take it plugged.
-        poolMid = nil
-        let midText = (MadeiraConfig.gameValue("pool-mid") ?? MadeiraConfig.get("pool-mid") ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let midBudget = want - Int(size)
-        if ["1", "on", "true", "yes"].contains(midText) && midBudget >= 64 << 20,
-           let run = freeRuns(aEnd, b, minSize: 64 << 20).max(by: { $0.size < $1.size }) {
-            let msize = poolRunSize(available: run.size, wanted: vm_address_t(midBudget), pageFit: pageFit)
-            if msize >= 64 << 20 {
-                var mplugs: [(vm_address_t, vm_size_t)] = []
-                for h in freeRuns(0x100000000, run.base, minSize: msize) {
-                    var a = h.base
-                    if vm_allocate(mach_task_self_, &a, vm_size_t(h.size), 0 /* VM_FLAGS_FIXED */) == KERN_SUCCESS {
-                        if a == h.base { mplugs.append((a, vm_size_t(h.size))) } else { vm_deallocate(mach_task_self_, a, vm_size_t(h.size)) }
-                    }
-                }
-                let mgot = jit26_prepare_region(nil, Int(msize))
-                for (a, sz) in mplugs { vm_deallocate(mach_task_self_, a, sz) }
-                if let mp = mgot, mp != UnsafeMutableRawPointer(bitPattern: 0) {
-                    let m = vm_address_t(bitPattern: mp)
-                    if m >= run.base && m + msize <= run.base + run.size {
-                        poolMid = (base: m, size: msize)
-                        LogStore.shared.log(String(format: "[pool-split] pool-mid: third debugger region 0x%lx+%luMB in the free run "
-                            + "0x%lx+%luMB between the regions (pool-mid = 1)",
-                            Int(m), Int(msize >> 20), Int(run.base), Int(run.size >> 20)), level: .success)
-                    } else {
-                        let dkr = vm_deallocate(mach_task_self_, m, vm_size_t(msize))
-                        LogStore.shared.log(String(format: "[pool-split] pool-mid: the third region landed at 0x%lx, not in the run "
-                            + "at 0x%lx — released (kr=%d)", Int(m), Int(run.base), dkr), level: .error)
-                    }
-                } else {
-                    LogStore.shared.log("[pool-split] pool-mid: the debugger did not allocate the third region (\(msize >> 20)MB)",
-                                        level: .error)
-                }
-            }
-        }
-        // PROT_NONE placeholders over the free gaps between the regions.
-        var held = 0
-        for g in freeRuns(aEnd, b, minSize: 0x4000) {
-            var a = g.base
-            if vm_allocate(mach_task_self_, &a, vm_size_t(g.size), 0 /* VM_FLAGS_FIXED */) == KERN_SUCCESS {
-                if a == g.base {
-                    _ = vm_protect(mach_task_self_, a, vm_size_t(g.size), 1, VM_PROT_NONE)
-                    held += Int(g.size)
-                } else { vm_deallocate(mach_task_self_, a, vm_size_t(g.size)) }
-            }
-        }
-        LogStore.shared.log(String(format: "[pool-split] second debugger region 0x%lx+%luMB (free runs above the pool: %@); "
-            + "between the regions: %luKB, %luKB of it free and now held PROT_NONE",
-            Int(b), Int(size >> 20), desc, Int(b - aEnd) >> 10, held >> 10))
-        return (b, size)
+        return finishSecond(b: b, size: size)
     }
 
     /// madeira-bcd pool-low: region C, the third debugger region. It is a free run in
@@ -1476,10 +2071,14 @@ enum StikJITHelper {
                                       pageFit: Bool)
         -> (base: vm_address_t, size: vm_address_t)? {
         let lowFloor: vm_address_t = 0x119000000            // the pool's own low bound (mode A, see above)
-        let marginText = (MadeiraConfig.gameValue("pool-low-margin") ?? MadeiraConfig.get("pool-low-margin") ?? "")
+        let marginText = (configurationValue("pool-low-margin") ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let marginMB = max(0, min(Int(marginText) ?? 128, 4096))
         let margin = vm_address_t(marginMB) << 20
+        guard releaseEarlyRegion(MADEIRA_EARLY_REGION_C, reason: "C allocation begins; recheck loading margin") else {
+            LogStore.shared.log("[pool-low] early C hold could not be released; keeping it protected and using the main pool", level: .error)
+            return nil
+        }
         guard poolRx >= exeWindow.base + exeWindow.size else {
             LogStore.shared.log(String(format: "[pool-low] the pool starts at 0x%lx, not above the executable window -- "
                 + "no region C (the free run below the window is the pool's own)", Int(poolRx)), level: .error)
@@ -1505,38 +2104,81 @@ enum StikJITHelper {
             return nil
         }
         let target = best.base + best.size - size        // the run's top; the margin stays at its bottom
-        var plugs: [(vm_address_t, vm_size_t)] = []
-        var plugRuns = freeRuns(0x100000000, best.base, minSize: size)
-        if target > best.base { plugRuns.append((base: best.base, size: target - best.base)) }
-        for h in plugRuns {
-            var a = h.base
-            if vm_allocate(mach_task_self_, &a, vm_size_t(h.size), 0 /* VM_FLAGS_FIXED */) == KERN_SUCCESS {
-                if a == h.base { plugs.append((a, vm_size_t(h.size))) } else { vm_deallocate(mach_task_self_, a, vm_size_t(h.size)) }
+        func requestLowRegion(best: (base: vm_address_t, size: vm_address_t),
+                              target: vm_address_t,
+                              size: vm_address_t) -> UnsafeMutableRawPointer? {
+            var plugs: [(vm_address_t, vm_size_t)] = []
+            var plugRuns = freeRuns(0x100000000, best.base, minSize: size)
+            if target > best.base { plugRuns.append((base: best.base, size: target - best.base)) }
+            for h in plugRuns {
+                var a = h.base
+                if vm_allocate(mach_task_self_, &a, vm_size_t(h.size), 0 /* VM_FLAGS_FIXED */) == KERN_SUCCESS {
+                    if a == h.base { plugs.append((a, vm_size_t(h.size))) } else { vm_deallocate(mach_task_self_, a, vm_size_t(h.size)) }
+                }
             }
+            let ptr = jit26_prepare_region(nil, Int(size))
+            for (a, sz) in plugs { vm_deallocate(mach_task_self_, a, sz) }
+            return ptr
         }
-        let got = jit26_prepare_region(nil, Int(size))
-        for (a, sz) in plugs { vm_deallocate(mach_task_self_, a, sz) }
+        let got = requestLowRegion(best: best, target: target, size: size)
         guard let p = got, p != UnsafeMutableRawPointer(bitPattern: 0) else {
             LogStore.shared.log("[pool-low] the debugger did not allocate region C (\(size >> 20)MB) -- code buffers stay "
                 + "in the pool", level: .error)
             return nil
         }
         let c = vm_address_t(bitPattern: p)
+        var finalC = c
+        var finalSize = size
+        var finalBest = best
+        var finalTarget = target
+        var finalKeep = pick?.keep ?? margin
+        var finalDesc = desc
         if c < lowFloor || c + size > exeWindow.base || c + size > poolRx {
             let dkr = vm_deallocate(mach_task_self_, c, vm_size_t(size))
             LogStore.shared.log(String(format: "[pool-low] region C landed at 0x%lx, not below the window in the run at 0x%lx -- "
-                + "released (kr=%d); code buffers stay in the pool", Int(c), Int(best.base), dkr), level: .error)
-            return nil
+                + "released (kr=%d); retrying once with re-censused size", Int(c), Int(best.base), dkr), level: .error)
+            let retryRuns = freeRuns(lowFloor, exeWindow.base, minSize: 64 << 20)
+            let retryFits = retryRuns.map { r -> (run: (base: vm_address_t, size: vm_address_t), keep: vm_address_t, size: vm_address_t) in
+                let keep = retryRuns.contains(where: { $0.base < r.base && $0.size >= margin }) ? 0 : margin
+                let avail = r.size > keep ? r.size - keep : 0
+                let cushioned = avail > (68 << 20) ? avail - (4 << 20) : avail
+                return (r, keep, poolRunSize(available: cushioned, wanted: cushioned, pageFit: pageFit))
+            }
+            guard let retryPick = retryFits.max(by: { $0.size < $1.size }),
+                  retryPick.size >= 64 << 20 else {
+                LogStore.shared.log("[pool-low] no >=64MB run remained for region C retry; code buffers stay in the pool", level: .error)
+                return nil
+            }
+            let retryTarget = retryPick.run.base + retryPick.run.size - retryPick.size
+            guard let p2 = requestLowRegion(best: retryPick.run, target: retryTarget, size: retryPick.size),
+                  p2 != UnsafeMutableRawPointer(bitPattern: 0) else {
+                LogStore.shared.log("[pool-low] debugger did not allocate region C on retry (\(retryPick.size >> 20)MB) -- code buffers stay in the pool",
+                                    level: .error)
+                return nil
+            }
+            let c2 = vm_address_t(bitPattern: p2)
+            guard c2 >= lowFloor && c2 + retryPick.size <= exeWindow.base && c2 + retryPick.size <= poolRx else {
+                let dkr2 = vm_deallocate(mach_task_self_, c2, vm_size_t(retryPick.size))
+                LogStore.shared.log(String(format: "[pool-low] region C retry landed at 0x%lx -- released (kr=%d); code buffers stay in the pool",
+                                           Int(c2), dkr2), level: .error)
+                return nil
+            }
+            finalC = c2
+            finalSize = retryPick.size
+            finalBest = retryPick.run
+            finalTarget = retryTarget
+            finalKeep = retryPick.keep
+            finalDesc = retryRuns.map { String(format: "0x%lx+%luMB", Int($0.base), Int($0.size >> 20)) }.joined(separator: " ")
         }
         LogStore.shared.log(String(format: "[pool-low] region C 0x%lx+%luMB (free runs below the window: %@; %luMB of the "
             + "run left free for the low images, pool-low-margin = %ld%@)%@",
-            Int(c), Int(size >> 20), desc, Int((best.size - size) >> 20), marginMB,
-            (pick?.keep == 0 && margin > 0 ? ", held by a lower run" : "") as String,
-            c == target ? "" : String(format: " -- not at the run's top 0x%lx, a plug failed", Int(target))))
+            Int(finalC), Int(finalSize >> 20), finalDesc, Int((finalBest.size - finalSize) >> 20), marginMB,
+            (finalKeep == 0 && margin > 0 ? ", held by a lower run" : "") as String,
+            finalC == finalTarget ? "" : String(format: " -- not at the run's top 0x%lx, a plug failed", Int(finalTarget))))
         if pageFit {
-            LogStore.shared.log("[pool-low] page-fit C=\(size >> 10)KB; run remainder=\((best.size - size) >> 10)KB, pool-low-margin=\(margin >> 10)KB")
+            LogStore.shared.log("[pool-low] page-fit C=\(finalSize >> 10)KB; run remainder=\((finalBest.size - finalSize) >> 10)KB, pool-low-margin=\(margin >> 10)KB")
         }
-        return (c, size)
+        return (finalC, finalSize)
     }
 
     /// madeira-bcd pool-low: ONE RW reservation from region C's RX base to the pool's
@@ -1560,6 +2202,10 @@ enum StikJITHelper {
             kr = vm_allocate(mach_task_self_, &rw, vm_size_t(span), VM_FLAGS_ANYWHERE)
         } else if kr == KERN_SUCCESS && !rwAliasKeep(rw) {
             vm_deallocate(mach_task_self_, rw, vm_size_t(span))
+            rw = 0x7000000000
+            kr = vm_allocate(mach_task_self_, &rw, vm_size_t(span), VM_FLAGS_ANYWHERE)
+        }
+        if kr != KERN_SUCCESS && dropShortMapWowHold(kr) {
             rw = 0x7000000000
             kr = vm_allocate(mach_task_self_, &rw, vm_size_t(span), VM_FLAGS_ANYWHERE)
         }
@@ -1625,6 +2271,10 @@ enum StikJITHelper {
             rw = 0x7000000000
             kr = vm_allocate(mach_task_self_, &rw, vm_size_t(span), VM_FLAGS_ANYWHERE)
         }
+        if kr != KERN_SUCCESS && dropShortMapWowHold(kr) {
+            rw = 0x7000000000
+            kr = vm_allocate(mach_task_self_, &rw, vm_size_t(span), VM_FLAGS_ANYWHERE)
+        }
         if kr == KERN_NO_SPACE && MadeiraConfig.flag("MADEIRA_RW_ALIAS_RETRY") {
             rw = 0
             kr = vm_allocate(mach_task_self_, &rw, vm_size_t(span), VM_FLAGS_ANYWHERE)
@@ -1657,13 +2307,25 @@ enum StikJITHelper {
         return rw
     }
 
-    /// Detach the debugger. Call this after Wine is done loading PE DLLs.
-    static func detachDebugger() {
+    /// The prepared pool survives debugger departure. Never send a detach BRK
+    /// once entry preparation (or an earlier call) has already detached, or when
+    /// an external helper has already left while the user stayed on Home.
+    @discardableResult
+    static func detachDebugger() -> Bool {
+        allocationLock.lock()
+        defer { allocationLock.unlock() }
+        guard !detachSent, isDebuggerAttached() else {
+            setenv("MADEIRA_DETACHED", "1", 1)
+            LogStore.shared.log("[jit-entry-pool] debugger already detached; keeping the prepared pool without a detach request")
+            return false
+        }
         LogStore.shared.log("Detaching debugger...")
+        detachSent = true
         jit26_detach()
         // task #34: signal in-process waiters (share-probe poller). CS_DEBUGGED
         // is sticky post-detach, so an env flag is the reliable signal.
         setenv("MADEIRA_DETACHED", "1", 1)
         LogStore.shared.log("Debugger detached.", level: .success)
+        return true
     }
 }

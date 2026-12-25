@@ -1,0 +1,104 @@
+diff --git a/FEXCore/include/FEXCore/Utils/WritePriorityMutex.h b/FEXCore/include/FEXCore/Utils/WritePriorityMutex.h
+index 2a2040e2a..f0a647c10 100644
+--- a/FEXCore/include/FEXCore/Utils/WritePriorityMutex.h
++++ b/FEXCore/include/FEXCore/Utils/WritePriorityMutex.h
+@@ -2,6 +2,7 @@
+ #pragma once
+ #include <atomic>
+ #include <cstdint>
++#include <cstdlib>
+ #include <limits.h>
+ 
+ #if defined(__linux__)
+@@ -569,7 +570,17 @@ private:
+   //    Bits[30]: Read-waiter bit.
+   // Bits[29:16]: Write-waiter count.
+   //  Bits[15:0]: Read-owner count.
++#if defined(_WIN32)
++  /* mdeck: keep the lock word alone on its own 128-byte (Apple Silicon) cache line, away
++   * from the container's neighbouring fields and from the write-owner diagnostics below,
++   * so concurrent readers do not false-share with them. Padding (not alignas) leaves
++   * alignof(Mutex) at 8 for every allocator. */
++  uint8_t FutexHeadPad[128] {};
++#endif
+   uint32_t Futex {};
++#if defined(_WIN32)
++  uint8_t FutexTailPad[124] {};
++#endif
+ 
+ #if defined(_WIN32)
+   /* iOS-Madeira ml411: who holds it exclusive. Written after every successful
+@@ -588,24 +599,15 @@ private:
+    * waiter can say which path holds it. */
+   uint64_t OwnerRa[4] {};
+ 
+-  /* Walks the frame-record chain from the caller's frame. ARM64EC maps the guest's RBP to x29,
+-   * so a host function called from JIT code saved a guest value as its parent frame: stop at
+-   * any link that is not a little higher on the same stack instead of following it. */
++  /* ARM64EC can save a guest RBP as the parent x29. Alignment and distance do
++   * not prove that a parent record is readable. Keep only the compiler-owned
++   * return address so lock diagnostics never dereference a parent frame. */
+   static void IosFrameReturnAddresses(uint64_t (&Ra)[4]) {
+-#ifdef ARCHITECTURE_arm64
+-    uint64_t Fp = reinterpret_cast<uint64_t>(__builtin_frame_address(0));
+     for (auto& R : Ra) {
+-      if (!Fp || (Fp & 0xf)) {
+-        break;
+-      }
+-      const auto* Record = reinterpret_cast<const uint64_t*>(Fp);
+-      R = Record[1];
+-      const uint64_t Next = Record[0];
+-      if (Next <= Fp || Next - Fp > 0x10000) {
+-        break;
+-      }
+-      Fp = Next;
++      R = 0;
+     }
++#ifdef ARCHITECTURE_arm64
++    Ra[0] = reinterpret_cast<uint64_t>(__builtin_extract_return_addr(__builtin_return_address(0)));
+ #endif
+   }
+ 
+@@ -714,6 +716,22 @@ private:
+   uint64_t ReadHolderTeb[16] {};
+   uint32_t ReadHolderTid[16] {};
+ 
++  /* mdeck: the 16-slot CASAL scan over ReadHolderTeb[] ran on EVERY shared acquire and
++   * release (the top CPU hotspot of CEF and games). It is a diagnostic ring only; the
++   * per-thread TEB stamps (0x16f0 depth / 0x16f8 &Futex) that the unix-side
++   * [deliver-hold] / [exit-hold] / lock-reap paths use stay unconditional. Opt in with
++   * MADEIRA_FEX_LOCK_READ_RING=1. */
++  static bool IosReadHolderRingEnabled() {
++    static std::atomic<int8_t> Cached {-1};
++    int8_t Value = Cached.load(std::memory_order_relaxed);
++    if (__builtin_expect(Value < 0, 0)) {
++      const char* Env = std::getenv("MADEIRA_FEX_LOCK_READ_RING");
++      Value = (Env && Env[0] == '1' && Env[1] == '\0') ? 1 : 0;
++      Cached.store(Value, std::memory_order_relaxed);
++    }
++    return Value != 0;
++  }
++
+   static uint64_t IosSelfTeb() {
+     uint64_t Teb = 0;
+ #ifdef ARCHITECTURE_arm64
+@@ -734,6 +752,9 @@ private:
+     if (++*Depth == 1) {
+       *reinterpret_cast<uint64_t*>(Teb + 0x16f8) = reinterpret_cast<uint64_t>(&Futex);
+     }
++    if (!IosReadHolderRingEnabled()) {
++      return;
++    }
+     for (size_t i = 0; i < 16; i++) {
+       uint64_t ExpectedSlot = 0;
+       if (std::atomic_ref<uint64_t>(ReadHolderTeb[i]).compare_exchange_strong(ExpectedSlot, Teb, std::memory_order_acq_rel)) {
+@@ -752,6 +773,9 @@ private:
+     if (*Depth && --*Depth == 0) {
+       *reinterpret_cast<uint64_t*>(Teb + 0x16f8) = 0;
+     }
++    if (!IosReadHolderRingEnabled()) {
++      return;
++    }
+     for (size_t i = 0; i < 16; i++) {
+       if (std::atomic_ref<uint64_t>(ReadHolderTeb[i]).load(std::memory_order_relaxed) == Teb) {
+         ReadHolderTid[i] = 0;

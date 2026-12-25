@@ -76,6 +76,9 @@ uint64_t jit_available_memory(void);
 // Returns the prepared address (may differ from input on allocation).
 void *jit26_prepare_region(void *addr, size_t len);
 
+// [pool-addr-probe] test-only, log-only (madeira.cfg pool-addr-probe = 1|2). See JITAllocator.c.
+void madeira_pool_addr_probe(int mode);
+
 // iOS 26 BRK-based protocol: Tell the debugger to detach.
 void jit26_detach(void);
 
@@ -91,6 +94,25 @@ int64_t jit_test_execute(void);
 // Strategy 2 only: Let debugger allocate RX via _M, dual-map RW on top.
 // Returns 42 on success, -1 on failure, -2 if no debugger, -3 if fault loop.
 int64_t jit_test_execute_strategy2(void);
+
+// Borrow eight bytes at the end of each existing A/B/C region before Wine.
+// No allocation or reserved page: original bytes are restored after execution.
+typedef struct { uintptr_t rx, rw; size_t size; } JITEntryProbeRegion;
+typedef struct {
+    uint32_t available_mask, tested_mask, passed_mask;
+    int64_t a, b, c;
+} JITEntryProbeReport;
+// Exactly three descriptors, A/B/C order. Missing B/C are all-zero descriptors.
+// Bind once; idempotent rebinding never reopens the sealed Wine handoff.
+int64_t jit_entry_probe_bind(const JITEntryProbeRegion *regions, size_t count);
+void jit_entry_probe_copy_report(JITEntryProbeReport *report);
+// 42 all three passed; 1 allocated regions passed but B/C missing; -1 invalid
+// mapping/result, -2 signing status unavailable, -3 fault, -4 restore failed,
+// -5 busy, -6 not bound or already handed to Wine. No debugger/BRK request.
+int64_t jit_entry_probe_once(void);
+// Seal probing before Wine uses the pool. Never unmaps production memory.
+// Returns 0 on handoff, -4 original bytes not restored, -5 currently executing.
+int64_t jit_entry_probe_release(void);
 
 /// ml748: W^X A/B probe. Reports whether PROT_WRITE survives on FILE-BACKED
 /// mappings, which is what the ARM64EC loader needs when it patches an image's
@@ -117,7 +139,12 @@ extern unsigned long madeira_early_window_base;   /* 0x140000000 if held, else 0
 extern unsigned long madeira_early_window_size;
 extern unsigned long madeira_early_pool_base;     /* placeholder directly above the window, else 0 */
 extern unsigned long madeira_early_intruder_base, madeira_early_intruder_size;   /* ml1135: first mapping above the window (above the placeholder when one was taken) */
+extern unsigned long madeira_early_poolb_base, madeira_early_poolb_size;   /* [pool-b-hold]: run above the stack held at image load for pool-split region B, else 0 */
+extern unsigned madeira_early_poolb_state;   /* [pool-b-hold] 0 off, 1 held, 2 on (pool-b-hold = 1) but nothing held, 3 on but skipped (early-pool-above) */
 extern unsigned madeira_early_intruder_tag, madeira_early_intruder_prot;
+struct madeira_win_occ { unsigned long base, size; unsigned tag, prot; };
+extern struct madeira_win_occ madeira_early_win_occ[6];
+extern int madeira_early_win_occ_n;
 extern unsigned long madeira_early_pool_size;
 
 /* The same two facts, as functions. A C global `var` is shared mutable state
@@ -126,5 +153,28 @@ extern unsigned long madeira_early_pool_size;
  * thereafter, so no synchronisation is implied or needed. */
 void madeira_early_pool_placeholder(unsigned long *base, unsigned long *size);
 void madeira_early_pool_intruder(unsigned long *base, unsigned long *size, unsigned *tag);
+
+/* Additional PROT_NONE holds made before UIKit starts. B is above A, C is
+ * below the executable window. Release is one-shot: after handoff a repeated
+ * call cannot unmap the debugger's replacement. Failed release retains ownership. */
+#define MADEIRA_EARLY_REGION_B 1
+#define MADEIRA_EARLY_REGION_C 2
+void madeira_early_region_placeholder(int region, unsigned long *base, unsigned long *size);
+int madeira_early_region_release(int region, unsigned long *base, unsigned long *size);
+
+/* Four full-size CEF address holds prepared after the entry JIT pool, before
+ * Wine starts. Native ntdll registers these mappings directly on first use. */
+int madeira_steam_cef_prepare_pools(void);
+int madeira_steam_cef_prepare_pools_logged(void (*log)(const char *message));
+int madeira_steam_cef_prepared_pool_count(void);
+
+/* [main-stack-move] (opt-in, madeira.cfg main-stack-move = 1): run `fn` on a new main-thread stack
+ * below the executable window and free the old one, so a fixed-base program over ~730 MB (Civilization VII)
+ * can load. Returns 0 (nothing changed) when it cannot; does not return when it works. */
+int madeira_main_stack_move_wanted(void);
+int madeira_run_on_new_stack(void (*fn)(void));
+const char *madeira_stack_move_note(void);
+/* Removes the crash-guard marker; called a few seconds after the app has opened. */
+void madeira_stack_move_survived(void);
 
 #endif // JIT_ALLOCATOR_H

@@ -18,6 +18,19 @@ CONTRACT = json.loads((ROOT / 'tools/build/runtime-components.json').read_text()
 MANIFEST = 'runtime-build.json'
 
 
+def load_packaging_tool(name):
+    # Standalone component builders use a minimal snapshot. Only complete
+    # packages need the companion tools for additional app resources.
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(name + '.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def load_vcruntime():
+    return load_packaging_tool('vcruntime')
+
+
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -68,10 +81,19 @@ def safe_path(path):
     return path
 
 
+# DXMT src/d3d9/d3d9.def. Games can import exports by ordinal alone.
+D3D9_EXPORTS = {
+    'Direct3DCreate9': 16, 'Direct3DCreate9Ex': 20, 'D3DPERF_BeginEvent': 23,
+    'D3DPERF_EndEvent': 24, 'D3DPERF_GetStatus': 25, 'D3DPERF_QueryRepeatFrame': 26,
+    'D3DPERF_SetMarker': 27, 'D3DPERF_SetOptions': 28, 'D3DPERF_SetRegion': 29,
+    'DebugSetLevel': 30, 'DebugSetMute': 31, 'Direct3DShaderValidatorCreate9': 32,
+}
+
+
 def check_binary(path, data):
     if not data:
         raise ValueError(f'empty runtime file: {path}')
-    if path.endswith(('.dll', '.exe', '.drv', '.cpl', '.acm', '.ax', '.ocx')):
+    if path.lower().endswith(('.dll', '.exe', '.com', '.drv', '.cpl', '.acm', '.ax', '.ocx')):
         if len(data) < 64 or data[:2] != b'MZ':
             raise ValueError(f'not a PE binary: {path}')
         pe = struct.unpack_from('<I', data, 0x3c)[0]
@@ -81,56 +103,85 @@ def check_binary(path, data):
         expected = {0xa641, 0x8664} if path.startswith('arm64ec-windows/') else {0xaa64}
         if path.startswith(('x86_64-opengl/', 'compat/love/')):
             expected = {0x8664}
-        elif path.startswith('vulkan/'):
+        elif path.startswith(('vulkan/arm64ec-windows/', 'openal/arm64ec-windows/')):
             expected = {0xa641, 0x8664}
-        elif path.startswith('i386-windows/'):
+        elif path.startswith(('i386-windows/', 'openal/i386-windows/')):
             expected = {0x14c}
-        if path.endswith('/dockhost.exe'):
+        if path.lower().endswith(('/dockhost.exe', '/sdl3.dll')):
             expected = {0x8664}
         if machine not in expected:
             raise ValueError(f'wrong PE architecture 0x{machine:x}: {path}')
-        if path.startswith(('arm64ec-windows/', 'aarch64-windows/')) and PurePosixPath(path).name in {'ucrtbase.dll', 'msvcrt.dll'}:
+        if path in ('aarch64-windows/d3d9.dll', 'arm64ec-windows/ucrtbase.dll',
+                    'arm64ec-windows/msvcrt.dll', 'aarch64-windows/ucrtbase.dll', 'aarch64-windows/msvcrt.dll'):
             spec = importlib.util.spec_from_file_location('wine_pe', ROOT / 'tools/check-wine-media-dlls.py')
             reader = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(reader)
-            eager = reader.PE(data, machines=tuple(expected)).imports() & {'advapi32.dll', 'user32.dll'}
+            module = reader.PE(data, machines=tuple(expected))
+            if path == 'aarch64-windows/d3d9.dll':
+                imports = module.imports()
+                if ('winemetal.dll' not in imports or 'wined3d.dll' in imports | module.imports(delayed=True)
+                        or b'MADEIRA_D3D9_DESKTOP_MODE' not in data or module.exports(ordinals=True) != D3D9_EXPORTS):
+                    raise ValueError(f'{path}: expected DXMT D3D9 imports, desktop mode and export ordinals')
+                return
+            eager = module.imports() & {'advapi32.dll', 'user32.dll'}
             if eager:
                 raise ValueError(f'{path}: CRT startup dependency must stay delayed: {sorted(eager)}')
     elif path.endswith('.dylib'):
-        if len(data) < 32 or struct.unpack_from('<II', data) != (0xfeedfacf, 0x100000c):
-            raise ValueError(f'not an arm64 Mach-O dylib: {path}')
-        ncmds, size = struct.unpack_from('<II', data, 16)
-        if struct.unpack_from('<I', data, 12)[0] != 6:
-            raise ValueError(f'not a Mach-O dynamic library: {path}')
-        if size > len(data) - 32:
-            raise ValueError(f'invalid Mach-O commands: {path}')
-        offset, ios = 32, False
-        for _ in range(ncmds):
-            if offset + 8 > 32 + size:
-                raise ValueError(f'truncated Mach-O command: {path}')
-            cmd, length = struct.unpack_from('<II', data, offset)
-            if length < 8 or offset + length > 32 + size:
-                raise ValueError(f'invalid Mach-O command: {path}')
-            if cmd in (0xc, 0x80000018, 0x8000001f, 0x80000023):
-                if length < 24:
-                    raise ValueError(f'truncated dylib dependency: {path}')
-                start = struct.unpack_from('<I', data, offset + 8)[0]
-                end = data.find(b'\0', offset + start, offset + length)
-                if start < 24 or start >= length or end < 0:
-                    raise ValueError(f'invalid dylib dependency: {path}')
-                dependency = data[offset + start:end].decode('utf-8')
-                bundled = {PurePosixPath(p).name for spec in CONTRACT.values() for p in spec['required']}
-                if not dependency.startswith(('/usr/lib/', '/System/Library/')) and not (
-                    dependency.startswith(('@rpath/', '@loader_path/')) and PurePosixPath(dependency).name in bundled
-                ):
-                    raise ValueError(f'unbundled dylib dependency {dependency}: {path}')
-            if cmd == 0x32 and length >= 24:
-                ios = struct.unpack_from('<I', data, offset + 8)[0] == 2
-            elif cmd == 0x25:  # LC_VERSION_MIN_IPHONEOS, used by older recipes
-                ios = True
-            offset += length
-        if not ios:
-            raise ValueError(f'not built for an iOS device: {path}')
+        for dependency in macho_dependencies(path, data, 6):  # MH_DYLIB
+            bundled = {PurePosixPath(p).name for spec in CONTRACT.values() for p in spec['required']}
+            if not dependency.startswith(('/usr/lib/', '/System/Library/')) and not (
+                dependency.startswith(('@rpath/', '@loader_path/')) and PurePosixPath(dependency).name in bundled
+            ):
+                raise ValueError(f'unbundled dylib dependency {dependency}: {path}')
+
+
+def macho_dependencies(path, data, filetype):
+    if len(data) < 32 or struct.unpack_from('<II', data) != (0xfeedfacf, 0x100000c):
+        raise ValueError(f'not an arm64 Mach-O image: {path}')
+    ncmds, size = struct.unpack_from('<II', data, 16)
+    if struct.unpack_from('<I', data, 12)[0] != filetype:
+        raise ValueError(f'unexpected Mach-O file type: {path}')
+    if size > len(data) - 32:
+        raise ValueError(f'invalid Mach-O commands: {path}')
+    offset, ios = 32, False
+    dependencies = []
+    for _ in range(ncmds):
+        if offset + 8 > 32 + size:
+            raise ValueError(f'truncated Mach-O command: {path}')
+        cmd, length = struct.unpack_from('<II', data, offset)
+        if length < 8 or offset + length > 32 + size:
+            raise ValueError(f'invalid Mach-O command: {path}')
+        if cmd in (0xc, 0x80000018, 0x8000001f, 0x80000023):
+            if length < 24:
+                raise ValueError(f'truncated dylib dependency: {path}')
+            start = struct.unpack_from('<I', data, offset + 8)[0]
+            end = data.find(b'\0', offset + start, offset + length)
+            if start < 24 or start >= length or end < 0:
+                raise ValueError(f'invalid dylib dependency: {path}')
+            dependency = data[offset + start:end].decode('utf-8')
+            dependencies.append(dependency)
+        if cmd == 0x32 and length >= 24:
+            ios = struct.unpack_from('<I', data, offset + 8)[0] == 2
+        elif cmd == 0x25:  # LC_VERSION_MIN_IPHONEOS, used by older recipes
+            ios = True
+        offset += length
+    if offset != 32 + size:
+        raise ValueError(f'inconsistent Mach-O command size: {path}')
+    if not ios:
+        raise ValueError(f'not built for an iOS device: {path}')
+    return dependencies
+
+
+def validate_app_executable(archive, prefix):
+    # ENABLE_DEBUG_DYLIB=NO links directly into Madeira. With a split Debug
+    # build, the launcher must have its matching library in the app bundle.
+    deps = macho_dependencies('Madeira', archive.read(prefix + 'Madeira'), 2)  # MH_EXECUTE
+    debug = 'Madeira.debug.dylib'
+    linked = any(PurePosixPath(dep).name == debug for dep in deps)
+    if linked != (prefix + debug in archive.namelist()):
+        raise ValueError('Madeira.debug.dylib does not match the executable load commands')
+    if linked:
+        macho_dependencies(debug, archive.read(prefix + debug), 6)
 
 
 def missing_imports(files):
@@ -148,17 +199,27 @@ def missing_imports(files):
     return missing
 
 
+EXTRA_PREFIX = 'arm64ec-windows/extra-modules/arm64ec-windows/'
+
+
+def extra_paths(spec):
+    return {EXTRA_PREFIX + name for name in spec.get('extra_modules', [])}
+
+
 def validate_manifest(name, manifest, read, sdk):
     if manifest.get('schema') != 1 or manifest.get('key') != input_key(name, sdk):
         raise ValueError(f'{name}: source or SDK does not match')
     files = manifest.get('files', {})
     required = set(CONTRACT[name]['required'])
     if name == 'windows':
+        required |= extra_paths(CONTRACT[name])
         required |= {p.removeprefix('app/Madeira/') for p in git('ls-files', 'app/Madeira').splitlines()
                      if owns(name, p.removeprefix('app/Madeira/'))}
     if not isinstance(files, dict) or not required <= files.keys():
         raise ValueError(f'{name}: required runtime files are missing')
     farms = {'arm64ec-windows': {}, 'aarch64-windows': {}}
+    extra = {}
+    optional_paths = extra_paths(CONTRACT['windows'])
     for path, sha in files.items():
         safe_path(path)
         if not owns(name, path):
@@ -167,10 +228,23 @@ def validate_manifest(name, manifest, read, sdk):
         check_binary(path, data)
         if digest(data) != sha:
             raise ValueError(f'{name}: runtime checksum mismatch: {path}')
+        if name == 'windows' and path in CONTRACT[name]['prebuilt']:
+            if digest(read_regular(ROOT / 'app/Madeira', path)) != sha:
+                raise ValueError(f'Windows prebuilt differs from source: {path}')
         folder = str(PurePosixPath(path).parent)
+        if name == 'windows' and path.startswith('arm64ec-windows/extra-modules/'):
+            if path not in optional_paths:
+                raise ValueError('unexpected optional module: ' + path)
+            extra[PurePosixPath(path).name.lower()] = data
         if name == 'windows' and folder in farms:
             farms[folder][PurePosixPath(path).name.lower()] = data
     if name == 'windows':
+        # The default farm must not depend on hidden modules. Check both views.
+        base = farms['arm64ec-windows']
+        if base.keys() & extra.keys():
+            raise ValueError('optional module also installed in the default farm')
+        if extra:
+            farms['arm64ec with extras'] = {**base, **extra}
         for folder, contents in farms.items():
             missing = missing_imports(contents)
             if missing:
@@ -249,7 +323,35 @@ def bundle_manifest(bundle, sdk):
         components[name] = final
     (bundle / MANIFEST).write_text(json.dumps({
         'schema': 1, 'tree': git('rev-parse', 'HEAD^{tree}'), 'components': components,
+        'graphics216': load_packaging_tool('graphics-216').stage(bundle, check_binary),
     }, sort_keys=True, indent=2) + '\n')
+
+
+def validate_ipa_variant(archive, prefix):
+    # The build phase verifies the pinned inputs and nested signatures.
+    # Check the archive itself, including directories from an earlier build.
+    frameworks = ('ObeliskCore', 'DXMTNative')
+    guest = 'obelisk-guestfiles'
+    if not os.environ.get('MADEIRA_OBELISK_PAYLOAD'):
+        excluded = {guest, *(name.casefold() + '.framework' for name in frameworks)}
+        for path in archive.namelist():
+            if excluded.intersection(path.casefold().split('/')):
+                raise ValueError('universal IPA contains private Obelisk resources')
+        return True
+
+    # Match the guest files required at app launch in ObeliskLinux.swift.
+    required = [guest + '/' + name for name in (
+        'runtime-id.txt', 'dash', 'wine/bin/wine', 'wine/bin/wineserver', 'wine/lib/wine/x86_64-unix/ntdll.so')]
+    for name in frameworks:
+        required.extend(f'Frameworks/{name}.framework/{leaf}' for leaf in (name, 'Info.plist'))
+    for path in required:
+        try:
+            member = archive.getinfo(prefix + path)
+        except KeyError as exc:
+            raise ValueError(f'Obelisk IPA missing {path}') from exc
+        if not member.file_size:
+            raise ValueError(f'Obelisk IPA contains empty {path}')
+    return False
 
 
 def validate_ipa(ipa, sdk):
@@ -262,6 +364,7 @@ def validate_ipa(ipa, sdk):
             if (entry.external_attr >> 16) & 0o170000 == 0o120000:
                 raise ValueError(f'IPA symlink is not supported: {entry.filename}')
         prefix = 'Payload/Madeira.app/'
+        cacheable = validate_ipa_variant(archive, prefix)
         manifest = json.loads(archive.read(prefix + MANIFEST))
         if manifest.get('schema') != 1 or manifest.get('tree') != git('rev-parse', 'HEAD^{tree}'):
             raise ValueError('IPA manifest does not match this source tree')
@@ -269,13 +372,20 @@ def validate_ipa(ipa, sdk):
             raise ValueError('IPA is missing runtime components')
         for name in CONTRACT:
             validate_manifest(name, manifest['components'][name], lambda p: archive.read(prefix + p), sdk)
-        for path in ['Madeira', 'Madeira.debug.dylib', 'prefix-template.tar.gz',
-                     'x86_64-vcruntime/vcruntime140.dll', 'i386-windows/ntdll.dll']:
+        cacheable = load_packaging_tool('graphics-216').validate(archive, manifest.get('graphics216', {}), check_binary) and cacheable
+        validate_app_executable(archive, prefix)
+        for path in ['prefix-template.tar.gz', 'i386-windows/ntdll.dll']:
             if not archive.read(prefix + path):
                 raise ValueError(f'empty app resource: {path}')
+        vcruntime = load_vcruntime()
+        for dll in vcruntime.FILES:
+            member = prefix + 'x86_64-vcruntime/' + dll
+            if archive.getinfo(member).file_size > vcruntime.MAX_DLL_SIZE or not vcruntime.check_sig(archive.read(member)):
+                raise ValueError(f'invalid x64 runtime: {dll}')
         if archive.testzip():
             raise ValueError('corrupt IPA archive')
     print(f'Validated complete IPA: {ipa}')
+    return cacheable
 
 
 def main():
@@ -287,7 +397,11 @@ def main():
     if args.target not in (None, 'all') and args.action not in ('ipa', 'bundle') and args.target not in CONTRACT:
         parser.error('unknown runtime component: ' + args.target)
     if args.action == 'ipa':
-        validate_ipa(Path(args.target), sdk)
+        cacheable = validate_ipa(Path(args.target), sdk)
+        # Only grant cache eligibility after all component and archive checks.
+        if os.environ.get('GITHUB_OUTPUT'):
+            with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+                print('ipa_cacheable=' + ('true' if cacheable else 'false'), file=out)
     elif args.action == 'bundle':
         bundle_manifest(Path(args.target), sdk)
     else:

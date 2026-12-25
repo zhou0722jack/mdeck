@@ -34,9 +34,8 @@ enum EpicDownloadError: LocalizedError {
 
 /// Builds an install folder from an Epic manifest (docs/EPIC_GAMES.md, "A download").
 ///
-/// - Files that are already right are kept: a file the journal recorded for this
-///   build, a file an update leaves unchanged (same SHA-1 in both manifests) and,
-///   otherwise, any file whose size and SHA-1 match.
+/// - Resume and update verify existing files against the manifest. Journal entries
+///   and unchanged build metadata cannot establish that local bytes still match.
 /// - Chunks are fetched by up to `window` tasks ahead of the writer, in the order
 ///   the files need them, and are checked (GUID, size, SHA-1) before use. A chunk
 ///   that later files need again stays in memory up to `memoryBudget`, and on disk
@@ -94,20 +93,13 @@ final class EpicDownloader: @unchecked Sendable {
             all.append(Planned(file: file, parts: parts))
         }
         result.installBytes = all.reduce(0) { $0 + $1.file.size }
-        var unchanged = [String: Data]()
-        for file in previous?.files ?? [] { unchanged[file.name.lowercased()] = file.sha1 }
-
         var needed: [Planned] = []
         var toVerify: [(Planned, URL)] = []
         for item in all {
             let url = paths.existing(item.parts)
             let size = url.flatMap { (try? fm.attributesOfItem(atPath: $0.path)[.size] as? NSNumber)?.int64Value }
             guard let url, size == item.file.size else { needed.append(item); continue }
-            if !verifyAll && (journal.contains(item.file) || unchanged[item.file.name.lowercased()] == item.file.sha1) {
-                result.filesKept += 1
-            } else {
-                toVerify.append((item, url))
-            }
+            toVerify.append((item, url))
         }
         if !toVerify.isEmpty {
             var state = EpicDownloadProgress(phase: .verifying)
@@ -226,8 +218,10 @@ final class EpicDownloader: @unchecked Sendable {
                     try handle.close()
                 } catch { try? handle.close(); throw error }
                 if item.file.size > 0, Data(sha.finalize()) != item.file.sha1 { throw EpicFormatError.checksum("file") }
-                if fm.fileExists(atPath: target.path) { try fm.removeItem(at: target) }
-                try fm.moveItem(at: temp, to: target)
+                try Task.checkCancellation()
+                guard rename(temp.path, target.path) == 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
             } catch {
                 try? fm.removeItem(at: temp)
                 throw error
@@ -281,11 +275,16 @@ final class EpicDownloader: @unchecked Sendable {
 
     /// Free bytes on the volume of `url`, or nil when the volume does not say.
     static func freeSpace(at url: URL) -> Int64? {
+        #if os(Linux)
+        let attributes = try? FileManager.default.attributesOfFileSystem(forPath: url.path)
+        return (attributes?[.systemFreeSize] as? NSNumber)?.int64Value
+        #else
         guard let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
         else { return nil }
         let important = values.volumeAvailableCapacityForImportantUsage, plain = values.volumeAvailableCapacity.map(Int64.init)
         if important == nil && plain == nil { return nil }
         return max(important ?? 0, plain ?? 0)
+        #endif
     }
 
 

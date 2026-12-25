@@ -171,68 +171,71 @@ struct MadeiraDockView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section {
-                    Text("Madeira Dock starts an installed Steam game through Valve's own Steam client, without the Steam desktop window. Valve's client signs in with your account and decides whether the game may run.")
-                        .font(.footnote).foregroundStyle(.secondary)
-                }
-                Section("Steam account") {
-                    if let name = signIn.accountName {
-                        LabeledContent("Signed in", value: name)
-                    } else {
-                        Button("Sign in to Steam") { showSignIn = true }
-                    }
-                }
-                Section {
-                    if dock.clientInstalled {
-                        Label("Valve's client components are installed", systemImage: "checkmark.circle")
-                    } else if dock.preparing {
-                        HStack(spacing: 12) { ProgressView(); Text(dock.progress).foregroundStyle(.secondary) }
-                    } else {
-                        Button("Download Valve's client components (about 73 MB)") { dock.prepareClient() }
-                    }
-                } header: { Text("Steam client") } footer: {
-                    Text("Downloaded from Valve's update servers and checked against pinned SHA-256 sums. Existing Steam files are kept.")
-                }
-                Section {
-                    if dock.games.isEmpty {
-                        Text("No installed Steam games were found in the Steam library in drive_c.").foregroundStyle(.secondary)
-                    }
-                    ForEach(dock.games) { game in
-                        Button { start(game, dock.compactPool); dismiss() } label: {
-                            HStack {
-                                Text(game.name)
-                                Spacer()
-                                if !game.installed { Text("Not fully installed").font(.caption).foregroundStyle(.secondary) }
-                            }
-                        }
-                        .disabled(!game.installed || !dock.clientInstalled || !signIn.signedIn)
-                    }
-                    Toggle("Smaller JIT pool (512 MB) for this launch", isOn: $dock.compactPool)
-                } header: { Text("Installed games") } footer: {
-                    Text("Games Steam's client has installed in this prefix. Only Steam's default launch option is used.")
-                }
-                if !dock.installPrograms.isEmpty {
+                Group {
                     Section {
-                        ForEach(dock.games.filter { dock.installPrograms[$0.id] != nil }) { game in
-                            Picker(game.name, selection: Binding(get: { dock.installRunNext[game.id] ?? true },
-                                                                 set: { dock.setRunsInstallers(game.id, $0) })) {
-                                Text("Run at next start").tag(true)
-                                Text("Skip").tag(false)
-                            }
-                            .pickerStyle(.menu)
-                            DockInstallRequestRows(dock: dock, appID: game.id, name: game.name)
-                        }
-                    } header: { Text("One-time installs") } footer: {
-                        Text("Programs from a game's Steam install script, such as runtime setups, that Steam's desktop client runs before a first start. A Dock start runs the ones not yet recorded as done before Valve's client starts; the choice then changes to Skip. Record as done and Reset take effect at the game's next Dock start.")
+                        Text("Madeira Dock starts an installed Steam game through Valve's own Steam client, without the Steam desktop window. Valve's client signs in with your account and decides whether the game may run.")
+                            .font(.footnote).foregroundStyle(.secondary)
                     }
-                }
-                if let status = dock.status {
-                    Section("Dock status") { Text(status) }
-                }
-                if let error = dock.error {
-                    Section { Label(error, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red) }
-                }
+                    Section("Steam account") {
+                        if let name = signIn.accountName {
+                            LabeledContent("Signed in", value: name)
+                        } else {
+                            Button("Sign in to Steam") { showSignIn = true }
+                        }
+                    }
+                    Section {
+                        if dock.clientInstalled {
+                            Label("Valve's client components are installed", systemImage: "checkmark.circle")
+                        } else if dock.preparing {
+                            HStack(spacing: 12) { ProgressView(); Text(dock.progress).foregroundStyle(.secondary) }
+                        } else {
+                            Button("Download Valve's client components (about 73 MB)") { dock.prepareClient() }
+                        }
+                    } header: { Text("Steam client") } footer: {
+                        Text("Downloaded from Valve's update servers and checked against pinned SHA-256 sums. Existing Steam files are kept.")
+                    }
+                    Section {
+                        if dock.games.isEmpty {
+                            Text("No installed Steam games were found in the Steam library in drive_c.").foregroundStyle(.secondary)
+                        }
+                        ForEach(dock.games) { game in
+                            Button { start(game, dock.compactPool); dismiss() } label: {
+                                HStack {
+                                    Text(game.name)
+                                    Spacer()
+                                    if !game.installed { Text("Not fully installed").font(.caption).foregroundStyle(.secondary) }
+                                }
+                            }
+                            .disabled(!game.installed || !dock.clientInstalled || !signIn.signedIn)
+                        }
+                        Toggle("Smaller JIT pool (512 MB) for this launch", isOn: $dock.compactPool)
+                    } header: { Text("Installed games") } footer: {
+                        Text("Games Steam's client has installed in this prefix. Only Steam's default launch option is used.")
+                    }
+                    if !dock.installPrograms.isEmpty {
+                        Section {
+                            ForEach(dock.games.filter { dock.installPrograms[$0.id] != nil }) { game in
+                                Picker(game.name, selection: Binding(get: { dock.installRunNext[game.id] ?? true },
+                                                                     set: { dock.setRunsInstallers(game.id, $0) })) {
+                                    Text("Run at next start").tag(true)
+                                    Text("Skip").tag(false)
+                                }
+                                .pickerStyle(.menu)
+                                DockInstallRequestRows(dock: dock, appID: game.id, name: game.name)
+                            }
+                        } header: { Text("One-time installs") } footer: {
+                            Text("Programs from a game's Steam install script, such as runtime setups, that Steam's desktop client runs before a first start. A Dock start runs the ones not yet recorded as done before Valve's client starts; the choice then changes to Skip. Record as done and Reset take effect at the game's next Dock start.")
+                        }
+                    }
+                    if let status = dock.status {
+                        Section("Dock status") { Text(status) }
+                    }
+                    if let error = dock.error {
+                        Section { Label(error, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red) }
+                    }
+                }.listRowBackground(DeckAppearance.shared.palette().surface)
             }
+            .modifier(DeckFormSkin())
             .navigationTitle("Madeira Dock").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } } }
             .onAppear { dock.refresh(); signIn.refresh() }

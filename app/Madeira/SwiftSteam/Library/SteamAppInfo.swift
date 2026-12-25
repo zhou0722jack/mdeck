@@ -18,6 +18,44 @@ struct SteamAppInfo {
     var depots: [DepotInfo] = []
     var buildID: UInt32 = 0
     var freeToDownload = false
+    // Independent of freeToDownload, which controls the original depot owner.
+    // Only canonical text leaves are evidence. Never log the supplied text.
+    struct FreeMetadata: Codable {
+        enum Flag: String, Codable {
+            case missing, invalid, ambiguous
+            case yes = "1", no = "0"
+
+            init(_ section: [String: Any], _ name: String) {
+                let fields = section.filter { $0.key.lowercased() == name }
+                guard fields.count == 1 else {
+                    self = fields.isEmpty ? .missing : .ambiguous
+                    return
+                }
+                switch fields.first?.value as? String {
+                case "1": self = .yes
+                case "0": self = .no
+                default: self = .invalid
+                }
+            }
+        }
+        var common: Flag = .missing
+        var extended: Flag = .missing
+        var download: Flag = .missing
+        var ambiguous = false
+
+        enum Status: String { case free, negative, missing, invalid, conflict, ambiguous }
+        var status: Status {
+            let flags = [common, extended, download]
+            if ambiguous || flags.contains(.ambiguous) { return .ambiguous }
+            if flags.contains(.invalid) { return .invalid }
+            if flags.contains(.no) { return flags.contains(.yes) ? .conflict : .negative }
+            return flags.contains(.yes) ? .free : .missing
+        }
+    }
+    var freeMetadata = FreeMetadata()
+    var isFreeApp: Bool {
+        freeMetadata.status == .free && (freeMetadata.common == .yes || freeMetadata.extended == .yes)
+    }
     /// Apps owning depots this app installs through `depotfromapp`, so the
     /// install record names them the way Valve's client does.
     var sharedOwners: [UInt32: SharedOwner] = [:]
@@ -84,6 +122,10 @@ struct SteamAppInfo {
         var recursive: Bool
         /// Lower-cased platform names the entry is limited to; empty = all.
         var platforms: [String]
+        /// `siblings`: extensions Steam also syncs next to each matched file
+        /// (Portal: "tga", Quake 4: "txt;tga"); quick.sav with "tga" brings quick.tga.
+        /// Idea from GameNative 4f7f4c49d (GPL-3, ideas only, code written here).
+        var siblings: [String] = []
     }
 
     /// One `ufs.rootoverrides` entry: on `os`, files the cloud lists under
@@ -95,13 +137,13 @@ struct SteamAppInfo {
         var addPath: String
     }
 
-    struct SharedOwner: Equatable {
+    struct SharedOwner: Equatable, Codable {
         var name: String
         var installDir: String
         var buildID: UInt32
     }
 
-    enum AppType: String {
+    enum AppType: String, Codable {
         case game = "Game"
         case dlc = "DLC"
         case tool = "Tool"
@@ -123,7 +165,7 @@ struct SteamAppInfo {
         }
     }
 
-    struct DepotInfo {
+    struct DepotInfo: Codable {
         var depotID: UInt32
         var name: String = ""
         var maxSize: UInt64 = 0
@@ -149,6 +191,7 @@ struct SteamAppInfo {
         /// `depotfromapp`: the depot belongs to another app, and Valve's client
         /// installs it as that app ("required app N").
         var fromApp: UInt32? = nil
+        var ambiguousOwnership = false
 
         /// Check if depot is for the specified OS
         func supports(os: String) -> Bool {
@@ -347,8 +390,11 @@ struct SteamAppInfo {
 
     /// Parse app info from a PICS text-VDF buffer.
     static func parse(appID: UInt32, from data: Data) -> SteamAppInfo? {
-        let vdf = VDFParser.parseTextVDF(from: data)
-        return parse(appID: appID, from: vdf)
+        var ambiguous = false
+        let vdf = VDFParser.parseTextVDF(from: data) { ambiguous = true }
+        var info = parse(appID: appID, from: vdf)
+        if ambiguous { info?.freeMetadata.ambiguous = true }
+        return info
     }
 
     /// Parse app info from a VDF dictionary
@@ -365,12 +411,31 @@ struct SteamAppInfo {
             appInfo = vdf
         }
 
+        // Multiple wrappers or case aliases cannot establish public content.
+        let wrappers = vdf.keys.filter { $0 == String(appID) || $0.lowercased() == "appinfo" }
+        let sections = appInfo.filter { $0.key.lowercased() == "extended" }
+        info.freeMetadata.ambiguous = wrappers.count > 1 ||
+            (!wrappers.isEmpty && vdf.count != 1) ||
+            appInfo.keys.filter { $0.lowercased() == "common" }.count != 1 || sections.count > 1
+        if let value = sections.first?.value {
+            if let extended = value as? [String: Any] {
+                info.freeMetadata.extended = .init(extended, "isfreeapp")
+            } else {
+                info.freeMetadata.extended = .invalid
+            }
+        }
+
         // Common section
         if let common = appInfo["common"] as? [String: Any] {
             info.name = common["name"] as? String ?? ""
             info.type = AppType(pics: common["type"] as? String ?? "")
             info.oslist = common["oslist"] as? String ?? ""
             info.freeToDownload = (common["freetodownload"] as? String) == "1"
+            info.freeMetadata.common = .init(common, "isfreeapp")
+            info.freeMetadata.download = .init(common, "freetodownload")
+            if common.keys.filter({ $0.lowercased() == "type" }).count > 1 {
+                info.freeMetadata.ambiguous = true
+            }
             info.workshopVisible = (common["workshop_visible"] as? String) == "1"
             // Artwork names, English first, else any language.
             func asset(_ node: Any?) -> String? {
@@ -448,7 +513,10 @@ struct SteamAppInfo {
                 info.saveFiles.append(SaveFile(root: text(entry["root"]), path: text(entry["path"]),
                                                pattern: text(entry["pattern"]),
                                                recursive: (entry["recursive"] as? String) == "1",
-                                               platforms: platforms.sorted()))
+                                               platforms: platforms.sorted(),
+                                               // Steam splits this list on spaces, commas and semicolons.
+                                               siblings: text(entry["siblings"]).split(whereSeparator: { " ,;".contains($0) })
+                                                   .map(String.init).prefix(8).map { $0 }))
             }
             for entry in entries(ufs["rootoverrides"]) {
                 info.rootOverrides.append(RootOverride(root: text(entry["root"]), os: text(entry["os"]),
@@ -493,6 +561,16 @@ struct SteamAppInfo {
             di.isSharedInstall = (depot["sharedinstall"] as? String) == "1"
             if let from = (depot["depotfromapp"] as? String).flatMap(UInt32.init), from != appID {
                 di.fromApp = from
+            }
+            // Never interpret malformed or differently cased restrictions as
+            // a public base depot. Keep the normal selection rules unchanged.
+            di.ambiguousOwnership = depot.keys.contains { key in
+                switch key.lowercased() {
+                case "dlcappid": return key != "dlcappid" || di.dlcAppID == nil
+                case "depotfromapp": return key != "depotfromapp" || depot[key] as? String != String(appID)
+                case "sharedinstall": return key != "sharedinstall" || depot[key] as? String != "0"
+                default: return false
+                }
             }
             if let manifests = depot["manifests"] as? [String: Any] {
                 for (branch, entry) in manifests {
@@ -676,14 +754,13 @@ enum SteamLanguage {
     private static let gameChoicesKey = "steam-game-languages"
 
     static func gameChoice(_ appID: UInt32) -> String? {
-        let value = (UserDefaults.standard.dictionary(forKey: gameChoicesKey) as? [String: String])?[String(appID)]
+        let value = ConfigPreferences(scope: "steam.\(appID).store").string(forKey: gameChoicesKey)
         return value.flatMap { code in all.contains { $0.code == code } ? code : nil }
     }
 
     static func chooseForGame(_ appID: UInt32, _ code: String?) {
-        var choices = UserDefaults.standard.dictionary(forKey: gameChoicesKey) as? [String: String] ?? [:]
-        choices[String(appID)] = code
-        UserDefaults.standard.set(choices, forKey: gameChoicesKey)
+        let prefs = ConfigPreferences(scope: "steam.\(appID).store")
+        if let code { prefs.set(code, forKey: gameChoicesKey) } else { prefs.removeObject(forKey: gameChoicesKey) }
         SteamLog.event("[steam-language] app=\(appID) choice=\(code ?? "setting") download=\(download(for: appID))")
     }
 
@@ -730,16 +807,18 @@ enum SteamDLC {
 
     /// The DLC the player turned off for a game.
     static func off(_ appID: Int) -> Set<Int> {
-        let value = (UserDefaults.standard.dictionary(forKey: offKey) as? [String: [Int]])?[String(appID)] ?? []
+        let value = ConfigPreferences(scope: "steam.\(appID).store").array(forKey: offKey) as? [Int] ?? []
         return Set(value.prefix(1024))
     }
 
     static func setOn(_ dlcID: Int, _ on: Bool, for appID: Int) {
-        var all = UserDefaults.standard.dictionary(forKey: offKey) as? [String: [Int]] ?? [:]
-        var set = Set(all[String(appID)] ?? [])
-        if on { set.remove(dlcID) } else { set.insert(dlcID) }
-        all[String(appID)] = set.isEmpty ? nil : set.sorted()
-        UserDefaults.standard.set(all, forKey: offKey)
+        let scope = "steam.\(appID).store"
+        SettingsFile.shared.edit { doc in
+            let raw = MadeiraConfig.parse(doc.text(scope))[offKey] ?? "[]"
+            var set = Set(try JSONDecoder().decode([Int].self, from: Data(raw.utf8)))
+            if on { set.remove(dlcID) } else { set.insert(dlcID) }
+            try doc.update(scope, [(offKey, set.isEmpty ? nil : ConfigPreferences.json(set.sorted()))])
+        }
         SteamLog.event("[steam-dlc] app=\(appID) dlc=\(dlcID) on=\(on ? 1 : 0)")
     }
 
@@ -763,17 +842,31 @@ enum SteamBranch {
     private static let codesKey = "steam-beta-codes"
     private static let unlockedKey = "steam-beta-unlocked"
 
-    /// The branch the game's downloads take.
+    /// madeira steam-branch-default (camhawk): the Steam branch a game installs
+    /// on when the player has not picked one, for games whose public build does
+    /// not run here but an older branch does. Only branches Steam lists without
+    /// a password. RimWorld 1.7 (Dec 3 2026) moved to a .NET/Vulkan engine that
+    /// dies at start; its "version-1.6" branch ("Latest 1.6 version") still runs.
+    /// Off line: env.MADEIRA_STEAM_BRANCH_DEFAULT = 0 (default off until tested).
+    static let gameDefaults: [Int: String] = [294100: "version-1.6"]
+
+    static func defaultBranch(_ appID: Int) -> String? {
+        guard MadeiraConfig.flag("MADEIRA_STEAM_BRANCH_DEFAULT", fallback: false) else { return nil }
+        return gameDefaults[appID].flatMap { SteamAppInfo.validBranchName($0) ? $0 : nil }
+    }
+
+    /// The branch the game's downloads take: the player's pick (an explicit
+    /// "public" included), else the game's default above, else public.
     static func chosen(_ appID: Int) -> String {
-        let value = (UserDefaults.standard.dictionary(forKey: chosenKey) as? [String: String])?[String(appID)]
-        return value.flatMap { SteamAppInfo.validBranchName($0) ? $0 : nil } ?? SteamAppInfo.publicBranch
+        let value = ConfigPreferences(scope: "steam.\(appID).store").string(forKey: chosenKey)
+        return value.flatMap { SteamAppInfo.validBranchName($0) ? $0 : nil } ?? defaultBranch(appID) ?? SteamAppInfo.publicBranch
     }
 
     static func choose(_ branch: String, for appID: Int) {
         guard SteamAppInfo.validBranchName(branch) else { return }
-        var all = UserDefaults.standard.dictionary(forKey: chosenKey) as? [String: String] ?? [:]
-        all[String(appID)] = branch == SteamAppInfo.publicBranch ? nil : branch
-        UserDefaults.standard.set(all, forKey: chosenKey)
+        let prefs = ConfigPreferences(scope: "steam.\(appID).store")
+        // An explicit public selection also overrides a later compatibility default.
+        prefs.set(branch, forKey: chosenKey)
         SteamLog.event("[steam-branch] app=\(appID) choice=\(branch)")
     }
 

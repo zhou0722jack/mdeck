@@ -1,0 +1,25 @@
+diff --git a/dlls/opengl32/unix_private.h b/dlls/opengl32/unix_private.h
+index 2d13b0897b3..cc01f685025 100644
+--- a/dlls/opengl32/unix_private.h
++++ b/dlls/opengl32/unix_private.h
+@@ -118,13 +118,18 @@ extern void madeira_gl_count_call( const char *thunk ) __attribute__((weak));
+ 
+ #define get_teb64( teb32 ) get_teb64_from( (teb32), __func__ )
+ 
+-static inline TEB *get_teb64_from( ULONG teb32, const char *caller )
++static inline TEB *get_teb64_from( ULONG_PTR teb32, const char *caller )
+ {
+ #ifdef WINE_IOS
+     if (&madeira_gl_wow64_calls) __atomic_fetch_add( &madeira_gl_wow64_calls, 1, __ATOMIC_RELAXED );
+     if (madeira_gl_count_call) madeira_gl_count_call( caller );
++    /* A thread_attach argument has already crossed the outer unix-call
++     * boundary and is a full host pointer. Embedded PTR32 fields instead
++     * still need their process window. Do not truncate or add B twice. */
++    TEB32 *teb32_ptr = teb32 > ~(ULONG)0 ? (TEB32 *)teb32 : ios_wow_host_ptr( (ULONG)teb32 );
++#else
++    TEB32 *teb32_ptr = ULongToPtr( teb32 );
+ #endif
+-    TEB32 *teb32_ptr = ios_wow_host_ptr( teb32 );
+     return (TEB *)((char *)teb32_ptr + teb32_ptr->WowTebOffset);
+ }
+ 

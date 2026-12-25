@@ -50,6 +50,7 @@ final class ProMotionIntent {
     /// uncapped, so the 30 choice is offered only when this is true.
     static var has30Cap: Bool = {
         madeira_set_display_max_fps(Int32(panelMaxFPS), 0)
+        madeira_fg_set_panel_hz(Int32(panelMaxFPS))
         return madeira_dxmt_has_display_pacing() != 0
     }()
 
@@ -98,6 +99,7 @@ final class ProMotionIntent {
 
     /// The intent that belongs to a given pacing mode (0 = none). See the type comment.
     static func maxHz(for mode: Int32) -> Int {
+        if madeira_fg_hook_enabled() != 0 && mode != 2 { return panelMaxFPS }
         let floor = panelFloor ? min(60, panelMaxFPS) : 0                 // ml2020: see panelFloor
         if mode == 3 { return holdMaximum ? min(60, panelMaxFPS) : floor }   // 30 cap
         if mode == 1 { return holdMaximum ? panelMaxFPS : floor }            // 60 cap
@@ -110,6 +112,7 @@ final class ProMotionIntent {
         LogStore.shared.log("[promote] pacing mode \(mode): display intent \(hz) Hz (panel max \(panelMaxFPS), hold-maximum \(holdMaximum), floor \(panelFloor))")
         shared.setActive(hz > 0, maxHz: hz)
         madeira_set_display_max_fps(Int32(panelMaxFPS), Int32(hz))
+        madeira_fg_set_panel_hz(Int32(panelMaxFPS))
     }
 
     /// ml2021: what the link actually runs at. Log 71 ran with the 120 Hz link armed and
@@ -139,11 +142,10 @@ final class ProMotionIntent {
         guard !displaySyncApplied, now - armedAt >= 1 else { return }
         displaySyncApplied = true
         let layer = MetalHostView.shared.metalLayer
-        let sel = NSSelectorFromString("setDisplaySyncEnabled:")
-        guard layer.responds(to: sel) else { return }
         let on = MadeiraConfig.flag("MADEIRA_DISPLAY_SYNC", fallback: false)
-        layer.perform(sel, with: NSNumber(value: on))
-        LogStore.shared.log("[promote] game layer displaySyncEnabled=\(on ? "true (env.MADEIRA_DISPLAY_SYNC = 1)" : "false (default; env.MADEIRA_DISPLAY_SYNC = 1 keeps display sync)")")
+        guard MetalLayerPrivateAPI.setDisplaySyncEnabled(layer, on) else { return }
+        let confirmed = MetalLayerPrivateAPI.displaySyncEnabled(layer).map { " confirmed=\($0)" } ?? ""
+        LogStore.shared.log("[promote] game layer displaySyncEnabled=\(on ? "true (env.MADEIRA_DISPLAY_SYNC = 1)" : "false (default; env.MADEIRA_DISPLAY_SYNC = 1 keeps display sync)")\(confirmed)")
     }
 
     @objc private func tick(_ sender: CADisplayLink) {
@@ -317,7 +319,7 @@ struct FPSOverlay: View {
                 VStack(spacing: 4) {
                     Text(String(format: "%.1f", fps))
                         .foregroundColor(fpsColor)
-                    pacingPill
+                    if !ObeliskLinuxSession.shared.isGameSession { pacingPill }
                     capturePill
                     ecoPill
                     fencePill
@@ -349,7 +351,7 @@ struct FPSOverlay: View {
                     Text(String(format: "%.1f", fps))
                         .foregroundColor(fpsColor)
                         .frame(width: 40, alignment: .trailing)
-                    pacingPill
+                    if !ObeliskLinuxSession.shared.isGameSession { pacingPill }
                     capturePill
                     ecoPill
                     fencePill
@@ -393,6 +395,7 @@ struct FPSOverlay: View {
             .overlay(RoundedRectangle(cornerRadius: 4)
                 .stroke(pillColor, lineWidth: 1))
             .onTapGesture {
+                guard !ObeliskLinuxSession.shared.isGameSession else { return }
                 vsyncMode = Self.nextVsyncMode(vsyncMode)
                 fputs("[hud] tap fps-cap -> \(pillLabel(for: vsyncMode))\n", stderr)
                 ThermalPacing.shared.userChose()
@@ -516,16 +519,18 @@ struct FPSOverlay: View {
     private func startTimers() {
         stopTimers()
         let now = CFAbsoluteTimeGetCurrent()
-        let c = madeira_shown_frame_count()
+        let c = ObeliskLinuxSession.sessionShownFrames()
         samples = [(now, c)]
         presentCount = c
-        vsyncMode = madeira_get_vsync_locked()
-        ProMotionIntent.apply(mode: vsyncMode)
+        if !ObeliskLinuxSession.shared.isGameSession {
+            vsyncMode = madeira_get_vsync_locked()
+            ProMotionIntent.apply(mode: vsyncMode)
+        }
 
         // 100ms sampling — keeps the buffer fresh
         timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in
             let t = CFAbsoluteTimeGetCurrent()
-            let cur = madeira_shown_frame_count()
+            let cur = ObeliskLinuxSession.sessionShownFrames()
             samples.append((t, cur))
             if samples.count > bufferCapacity { samples.removeFirst() }
             presentCount = cur

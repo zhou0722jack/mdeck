@@ -31,6 +31,17 @@ def check(what, cond):
 
 # The fetch step exists only in the fork's workflow; upstream has no .github
 # (the DLLs are fetched by hand there, tools/fetch-vcruntime.md).
+sys.path.insert(0, str(root / "tools/build"))
+import vcruntime
+prepare = (root / "tools/build/prepare-vcruntime.sh").read_text()
+check("the active workflow prepares and verifies all 14 DLLs including both MFC variants",
+      "tools/build-ipa.sh" in (root / ".github/workflows/build.yml").read_text()
+      and "tools/build/prepare-vcruntime.sh" in (root / "tools/build-ipa.sh").read_text()
+      and "vcruntime.py" in prepare and '--select-from "$TMP/cabs"' in prepare
+      and len(set(vcruntime.FILES)) == 14 and {"mfc140.dll", "mfc140u.dll"} <= set(vcruntime.FILES))
+check("a numbered runtime variant cannot replace the base CRT",
+      vcruntime.matches("f_central_vcruntime140_1_x64", "vcruntime140_1.dll")
+      and not vcruntime.matches("f_central_vcruntime140_1_x64", "vcruntime140.dll"))
 wf_file = root / ".github/workflows/build-ipa.yml"
 step = None
 if wf_file.exists():
@@ -61,6 +72,9 @@ def found(base):
 
 check("mfc140 finds only mfc140's payloads", found("mfc140") == ["MFC140.DLL_AMD64", "mfc140.dll_amd64", "mfc140.dll_arm64"])
 check("mfc140u finds only mfc140u's payloads", found("mfc140u") == ["F_CENTRAL_mfc140u_x64", "mfc140u.dll_amd64"])
+for base in ["mfc140", "mfc140u"]:
+    check(base + " names match the production CAB selector",
+          found(base) == sorted(name for name in payload if vcruntime.matches(name.lower(), base + ".dll")))
 if step is not None:
     check("the arm64 build is then refused by the PE machine check", "== 0x8664" in step and "is_x64" in step)
 

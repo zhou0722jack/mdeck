@@ -11,7 +11,9 @@ end = swift.index('\nextension Binding', start)
 helper = swift[start:end]
 native = (root / 'app/Madeira/WineProcessBridge.m').read_text()
 start = native.index('static int madeira_split_launch_args(')
-end = native.index('\nstatic void *wine_process_thread', start)
+# Stop at the C parser's closing brace. Adjacent Objective-C helpers are not part of it.
+end = native.index('\n}', start) + 2
+assert native[end:].lstrip().startswith(('static ', '/*', '//'))
 cases = [('', True), ('--flag "two words"', True), ('""', True),
          (r'--title \"word\"', True), (r'"C:\some path\\"', True),
          ('"unclosed', False), ('bad\nline', False), ('bad\x7f', False),

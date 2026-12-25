@@ -19,7 +19,7 @@ B="$R/wine/build-macos"
 mkdir -p "$B"
 cd "$B"
 if [ ! -f config.status ]; then
-    ../configure --enable-archs=arm64ec --without-x --disable-tests --enable-winegstreamer
+    ../configure --enable-archs=arm64ec --without-x --disable-tests --enable-winegstreamer --enable-kerberos
 fi
 # Generate every IDL-derived header (builds widl first). -k: a few .idl files
 # have no header rule, which is harmless.

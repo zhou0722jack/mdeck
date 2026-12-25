@@ -7,11 +7,11 @@ import UIKit
 //
 // A layout is the landscape editor's `TouchControlsModel.controls`. The user's
 // own layouts ("Custom Layout 1", "Custom Layout 2", ...) are kept app-wide in
-// Documents/madeira-control-presets.json, beside madeira-controls.json, so a
+// Documents/madeira-control-presets.json, beside madeira.cfg, so a
 // device backup carries them. Built-ins ship in code and can be loaded but
 // never changed: there is one, a full XInput layout named "Xbox controller".
 //
-// madeira-controls.json stays the working copy the overlay draws; it records
+// The controls key in [ui] holds the working copy the overlay draws. It records
 // which layout it was loaded from (`TouchControlsModel.layoutID`) so edits made
 // in the editor are written back to that custom layout when editing ends.
 //
@@ -24,9 +24,8 @@ import UIKit
 //
 // Switches (Documents/madeira.cfg `env.NAME = value`, or the environment):
 //   MADEIRA_CONTROL_PRESETS=0        no layout menu, no write-back (default on)
-//   MADEIRA_CONTROLS_XBOX_DEFAULT=1  a user with no controls file gets the
-//                                    built-in once (default OFF: otherwise the
-//                                    built-in is only applied from the menu)
+//   MADEIRA_CONTROLS_XBOX_DEFAULT=1  show a transient built-in when controls
+//                                    are absent (default OFF)
 // ============================================================================
 
 // MARK: - Pure preset state (also compiled by the host regression test)
@@ -42,12 +41,12 @@ struct ControlPreset: Codable, Identifiable, Equatable {
 
 enum GestureZoneKind: String, Codable, CaseIterable {
     case stick, swipe, look
-    var title: String { switch self { case .stick: "Stick"; case .swipe: "Swipe"; case .look: L("Look") } }
+    var title: String { switch self { case .stick: L("Stick"); case .swipe: L("Swipe"); case .look: L("Look") } }
 }
 
 enum SwipeDirections: String, Codable, CaseIterable {
     case four, horizontal, vertical
-    var title: String { switch self { case .four: L("All"); case .horizontal: "Left/Right"; case .vertical: "Up/Down" } }
+    var title: String { switch self { case .four: L("All"); case .horizontal: L("Left/Right"); case .vertical: L("Up/Down") } }
 }
 
 struct GestureZone: Codable, Identifiable, Equatable {
@@ -59,6 +58,19 @@ struct GestureZone: Codable, Identifiable, Equatable {
     var kind: GestureZoneKind = .stick
     /// Stick zones: .pad("LS"), .pad("RS"), .joystickWASD or .joystickArrows.
     var stick: ControlAction = .pad("LS")
+    /// Stick zones: true sends relative mouse motion scaled by how far the stick is
+    /// pushed, instead of `stick` (GestureZones.swift). nil = off; old layouts decode.
+    var mouseStick: Bool?
+    /// Mouse stick: speed multiplier, 0.25...3 (nil = 1).
+    var mouseStickSpeed: Double?
+    /// Mouse stick: invert an axis. nil = Y follows the game's Invert Y setting, X is not inverted.
+    var mouseInvertX: Bool?
+    var mouseInvertY: Bool?
+    /// Stick zones: an extra action held while the stick is pushed past `thresholdAt`
+    /// (e.g. Shift for auto-sprint). nil/.none = off; old layouts decode.
+    var thresholdAction: ControlAction?
+    /// Fraction of full deflection where it fires, 0.5...1 (nil = 0.9).
+    var thresholdAt: Double?
     /// Swipe zones: what each direction presses.
     var swipe: [String: ControlAction] = ["up": .pad("D↑"), "down": .pad("D↓"),
                                           "left": .pad("D←"), "right": .pad("D→")]
@@ -75,9 +87,10 @@ struct GestureZone: Codable, Identifiable, Equatable {
     func rect(in size: CGSize) -> CGRect {
         CGRect(x: x * size.width, y: y * size.height, width: w * size.width, height: h * size.height)
     }
-    var feedsPad: Bool {
+    func feedsPad(thresholdEnabled: Bool) -> Bool {
         switch kind {
-        case .stick: return stick.isPad
+        case .stick:
+            return (mouseStick != true && stick.isPad) || (thresholdEnabled && thresholdAction?.isPad == true)
         case .swipe: return tap.isPad || swipe.values.contains { $0.isPad }
         case .look: return false
         }
@@ -414,7 +427,7 @@ final class ControlPresetsModel: ObservableObject {
         return m.layoutID == nil && (!m.controls.isEmpty || !GestureZonesModel.shared.zones.isEmpty)
     }
 
-    /// With MADEIRA_CONTROLS_XBOX_DEFAULT=1, a user with no madeira-controls.json gets the controller layout the
+    /// With MADEIRA_CONTROLS_XBOX_DEFAULT=1, a user with no configured controls gets the controller layout the
     /// first time the landscape overlay appears.
     var defaultPending: Bool {
         TouchControlsModel.shared.needsDefaultLayout && Self.enabled && Self.xboxDefault && Self.touchPad
@@ -449,14 +462,14 @@ final class ControlPresetsModel: ObservableObject {
         return s.landscape
     }
 
-    /// Never over a layout the user already has: only when no controls file existed.
+    /// Keep the fallback transient. Only a chosen layout replaces gesture zones.
     func applyDefaultIfNeeded(screen: ControlPresetScreen) {
         let m = TouchControlsModel.shared
         guard m.needsDefaultLayout else { return }
         let apply = defaultPending && m.controls.isEmpty
         m.needsDefaultLayout = false
-        guard apply else { return }
-        load(ControlPresetLayout.xboxID, screen: screen, reason: "new-user-default")
+        guard apply, let preset = store.preset(ControlPresetLayout.xboxID) else { return }
+        m.showDefaultLayout(ControlPresetStore.layout(of: preset, screen: screen), id: preset.id)
     }
 
     /// Replace the on-screen layout with this one.

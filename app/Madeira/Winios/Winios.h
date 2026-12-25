@@ -57,6 +57,12 @@ void winios_cancel_text(void);
  * dispatch inside. */
 void winios_set_compositor_frame(double x, double y, double w, double h);
 void winios_set_desktop_rect(double x, double y, double w, double h, int set);
+/* TV / AirPlay (ExternalDisplay), main thread: put the compositor on the TV's
+ * view (external = 1) or back on the phone window (external = 0). */
+void winios_compositor_set_host(void *view, int external);
+/* Scaling filter override for compositor GDI and Metal layers:
+ * -1 = default (linear Metal, nearest GDI), 0 = linear, 1 = nearest. */
+void winios_set_layer_filter(int mode);
 
 /* S2 trackpad pointer. (x, y) are ABSOLUTE wine-desktop pixels (the
  * Swift trackpad engine owns the cursor position); flags are raw
@@ -75,13 +81,30 @@ void winios_cursor_move(int x, int y);
  * (points, main thread) to desktop pixels through the compositor's own
  * mapping (0 when there is no desktop). */
 unsigned long long winios_surface_present_count(void);
+/* Main thread: a visible, on-screen GDI/CEF window has received image content.
+ * Creating a layer or a swapchain, or a hidden window repaint, is not a frame. */
+int winios_window_has_visible_frame(unsigned long long hwnd);
+/* Main thread: Explorer initialized its launchers and its desktop has painted
+ * after that point. The compositor backdrop alone never satisfies this. */
+int winios_desktop_is_ready(void);
 int winios_compositor_set_hidden(int hidden);
 
 /* Game-mode windows (Winios.m). The window a game session's swapchain
  * presents from (IOSDisplayShim) is never drawn as a GDI window; a Wine
  * session start clears the overlay. */
 void winios_note_game_metal_hwnd(void *hwnd);
+/* cover-window: the OpenGL presenter took the game layer (WiniosGL.m). */
+void winios_note_game_picture(void);
 void winios_session_reset(void);
+/* Session worker, after effective env config is applied. Independent of the
+ * first-frame census; 0 also cancels its timer and invalidates queued samples. */
+void winios_surface_stats_configure(int enabled);
+/* Separate allocation sampler, controlled by MADEIRA_STEAM_ALLOC_STATS. */
+void winios_allocation_stats_configure(int enabled);
+/* Independent finite CEF PC capture; prepare on App.init's main thread. */
+void winios_hotspot_prepare(void);
+void winios_hotspot_stop(void);
+void winios_compile_reason_stop(void);
 /* Ends a Dock session: explorer's desktop is asked to close (its own thread posts WM_CLOSE). */
 void winios_close_desktop(void);
 int winios_desktop_point_from_window(double wx, double wy, int *px, int *py);
@@ -117,6 +140,7 @@ struct winios_census_window {
     unsigned char restore_sent;   /* born minimized; SC_RESTORE posted */
     unsigned char caption;        /* WS_CAPTION: a title bar (a message box or a dialog) */
     char image[WINIOS_CENSUS_IMAGE];
+    unsigned short steam_title[96]; /* ephemeral, never logged */
 };
 
 /* Main thread. on=1 starts an empty census (and forgets cached process paths,
@@ -124,6 +148,29 @@ struct winios_census_window {
  * running census but keeps the windows it knows and only goes on restoring a
  * window first shown minimized, for the rest of the session. */
 void winios_window_census_enable(int on);
+/* diagnostics bits: 1 legacy session logs, 2 bounded crash history. */
+void winios_cs2_begin(int enabled, int diagnostics);
+void winios_look_session(int enabled);
+void winios_look_reader(int motion);
+unsigned winios_look_poll(int allowed, int automatic, int gc);
+void winios_look_choice(int mode);
+int winios_look_pinned(void);
+/* source is used only for aggregate counters. 0 finger, 1 GCMouse, 2 UIKit pointer. */
+void winios_look_move(unsigned epoch, int dx, int dy, int source);
+/* Independent of first-frame handoff. Main thread, once per library poll. */
+void winios_cs2_diag_tick(void);
+void winios_cs2_diag_end(int haveStatus, unsigned status);
+/* Main thread: 0 waiting, 1 parked, 2 visible, 3 waiting for output. */
+int winios_cs2_poll(int manual, unsigned long long *identity);
+int madeira_child_report(char *buf, int len);
+
+/* Own installer GUI thread -> host progress layer. percent=-1 is unknown.
+ * blocked: 0 normal, 1 unknown page, 2 unexpected folder, 3 control failure,
+ * 4 modal confirmation/error dialog. */
+struct winios_steam_setup_progress { int step, percent, blocked; };
+void winios_steam_setup_reset(void);
+void winios_steam_setup_note(int step, int percent, int blocked);
+void winios_steam_setup_snapshot(struct winios_steam_setup_progress *out);
 
 /* Main thread. Copies up to `max` entries; returns how many were copied. */
 int winios_window_census(struct winios_census_window *out, int max);

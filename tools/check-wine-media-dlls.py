@@ -56,7 +56,7 @@ class PE:
         self.offset(rva, end - offset + 1)
         return self.data[offset:end].decode('ascii')
 
-    def exports(self):
+    def exports(self, *, ordinals=False):
         rva, size = self.directories[0]
         if not rva or size < 40:
             raise ValueError('missing export directory')
@@ -74,6 +74,8 @@ class PE:
             result[name] = bool(address and not rva <= address < rva + size)
             if result[name]:
                 self.offset(address)
+                if ordinals:
+                    result[name] = fields[5] + ordinal
         return result
 
     def imports(self, delayed=False):

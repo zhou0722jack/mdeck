@@ -26,3 +26,14 @@ WINE_MONO_SRC_SHA256=c504cb0b91ce09b72869e063844ce114564d4ac340479a82aa6789f5151
 # lib/mono/4.5/mscorlib.dll of that build, before and after bundle.sh's patch (ml1281).
 WINE_MONO_MSCORLIB_SHA256=ea40cb9dcad1bd96221ab9a826dd0cce298e57d75f06087b8c7b69319c0e6137
 WINE_MONO_MSCORLIB_PATCHED_SHA256=cfc4fb50c0e4f93d6e2c5fd827e2d7b3f215d3b183df024db68d6784c5388bc6
+
+# Optional download from Madeira 0.2.215 WineMonoBuild.v113. The app bundle
+# and --source remain pinned to the verified 11.0.0 release above.
+wine_mono_pin_113() {
+    WINE_MONO_VER=11.3.0
+    WINE_MONO_TAR_SHA256=54a1b0111c3fe4b785eae688af94d27e64995707ad648b6fee8000381b80d298
+    WINE_MONO_MSCORLIB_SHA256=b715602dfd62e0eec01c8f2167fb6afee859ea7e6513eed2c7b8aeafc6da33d9
+    WINE_MONO_MSCORLIB_PATCHED_SHA256=5affb26c82c6499d46074d904f130a1a1c8de8b774372ebdac6fc03720b10105
+    WINE_MONO_PATCH_OFFSET=0x53BA4
+    unset WINE_MONO_SRC_SHA256
+}

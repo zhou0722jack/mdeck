@@ -2,3 +2,16 @@ app/Frameworks/StikJIT.xcframework/** -whitespace
 # Unified-diff context markers precede upstream tabs and blank lines. Check the
 # applied source separately; these two diagnostics are artifacts in patch text.
 build/vulkan-ios/patches/*.patch whitespace=-blank-at-eol,-space-before-tab
+# Keep imported patch context, indentation and format-patch trailers verbatim.
+[attr]upstream-patch whitespace=-blank-at-eol,-space-before-tab,-blank-at-eof
+build/fex-patches/*.patch upstream-patch
+build/dock-patches/*.patch upstream-patch
+build/dxmt-patches/*.patch upstream-patch
+build/dxvk/patches/*.patch upstream-patch
+build/mesa-ios/patches/*.patch upstream-patch
+build/openal-soft/patches/*.patch upstream-patch
+build/vkd3d-proton/patches/*.patch upstream-patch
+build/patches/**/*.patch upstream-patch
+build/windows-runtime/patches/*.patch upstream-patch
+build/ntdll-unix/patches/*.patch upstream-patch
+patches/*.patch upstream-patch

@@ -4,6 +4,7 @@ from pathlib import Path
 import collections
 import plistlib
 import re
+import shutil
 import subprocess
 import tempfile
 
@@ -27,10 +28,18 @@ assert not duplicates, duplicates
 objects = plistlib.loads(subprocess.check_output(['plutil', '-convert', 'xml1', '-o', '-', str(project)]))['objects']
 sources = objects['A3000002']['files']
 paths = [objects[objects[key]['fileRef']]['path'] for key in sources]
-for name in ['PhonePointer.m', 'GestureZones.swift']:
+for name in ['PhonePointer.m', 'GestureZones.swift', 'ObeliskLinux.swift', 'ObeliskLinuxDisplay.swift',
+             'LinuxRuntimeInstaller.swift', 'LinuxRuntimeStore.swift', 'SessionInput.swift',
+             'SwiftWCP/wcp_untar.c', 'SwiftSteam/Content/DualNetworkDownload.swift']:
     if (root / 'app/Madeira' / name).exists():
         assert paths.count(name) == 1, (name, paths.count(name))
-print('PASS unique project IDs and source membership for present pointer/gesture files')
+for name in ['SwiftWCP/wcp_untar.c', 'LinuxRuntimeStore.swift', 'ObeliskLinux.swift', 'ObeliskLinuxDisplay.swift']:
+    assert paths.count(name) == 1
+resources = [objects[objects[key]['fileRef']]['path'] for key in objects['A3000003']['files']]
+for name in ('game-config-folders.txt', 'run-status.json', 'openal', 'nls', 'gl', 'vulkan', 'arm64ec-windows'):
+    assert resources.count(name) == 1
+assert not any('ObeliskCore.framework' in p or 'DXMTNative.framework' in p for p in paths + resources)
+print('PASS unique project IDs, bridge and source membership, resources and optional Linux bundle separation')
 
 virtual = (root / 'build/ntdll-unix/virtual_ios.c').read_text()
 adapter_path = root / 'build/win32u-unix/vulkan_ios.c'
@@ -53,22 +62,108 @@ with tempfile.TemporaryDirectory(prefix='madeira-app-link-') as folder:
         subprocess.run(['xcrun', 'clang', '-x', 'c', '-c', '-', '-o', str(folder / f'{module}_unixlib.o')],
                        input=source, text=True, check=True)
 
-    for module in ['bcrypt', 'secur32', 'crypt32']:
+    tls_modules = ['secur32', 'crypt32']
+    for module in tls_modules:
         compile_tls(module)
     result = subprocess.run(['bash', '-c', tls_probe, 'tls-probe', str(folder)], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
-    for module in ['bcrypt', 'secur32', 'crypt32']:
+    for module in tls_modules:
         for table in ['unix_call_funcs', 'unix_call_wow64_funcs']:
             compile_tls(module, f'{module}_{table}')
             result = subprocess.run(['bash', '-c', tls_probe, 'tls-probe', str(folder)], capture_output=True, text=True)
             assert result.returncode != 0 and f'{module} did not build its {table} table' in result.stderr, result.stderr
         compile_tls(module)
-    for module in ['bcrypt', 'secur32', 'crypt32']:
+    for module in tls_modules:
         (folder / f'{module}_unixlib.o').unlink()
     result = subprocess.run(['bash', '-c', tls_probe.replace('GNUTLS_DEFS=(enabled)', 'GNUTLS_DEFS=()'),
                              'tls-probe', str(folder)], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
-    print('PASS real TLS objects require all six defined backend tables; disabled GnuTLS skips the check')
+    print('PASS real TLS objects require all four defined backend tables (secur32, crypt32); disabled GnuTLS skips the check')
+
+    # Compile the actual CEF owners, execute the production ar command, and
+    # link their APIs. Other archive members are placeholders: this gate
+    # specifically catches compiled-but-not-archived CEF translation units.
+    cef = folder / 'cef-archive'
+    cef.mkdir()
+    archive_head = 'ar rcs "$OBJ_DIR/libntdll_unix.a"'
+    archive_command = archive_head + native_build.split(archive_head, 1)[1].split('\n\n', 1)[0]
+    members = re.findall(r'"\$OBJ_DIR/([^"/]+\.o)"', archive_command)
+    real_modules = ['steam_cef_guard', 'steam_cef_pools', 'steam_hotspot', 'steam_compile_log',
+                    'proc_qos_ios', 'memory_policy_ios']
+    owners = [module + '.o' for module in real_modules] + ['virtual.o']
+    for member in owners:
+        assert members.count(member) == 1, (member, 'required once in production archive')
+    export_check = native_build.split('# Verify CEF APIs in the archive,', 1)[1]
+    export_check = export_check[export_check.index('cef_symbols='):export_check.index('# End CEF export check.')]
+    # Reference every symbol in the production loop, including new APIs as they are added.
+    symbols = export_check.split('for symbol in ', 1)[1].split('; do', 1)[0].replace('\\\n', ' ').split()
+    assert symbols and all(re.fullmatch(r'\w+', name) for name in symbols), symbols
+    archive_probe = 'set -euo pipefail\nOBJ_DIR=$1\n' + archive_command + '\n' + export_check
+    export_probe = 'set -euo pipefail\nOBJ_DIR=$1\n' + export_check
+    empty = cef / 'empty.o'
+    subprocess.run(['xcrun', 'clang', '-x', 'c', '-c', '-', '-o', str(empty)],
+                   input='void fixture_unused_archive_member(void) {}\n', text=True, check=True)
+    for member in members:
+        shutil.copyfile(empty, cef / member)
+    # virtual_ios.c needs the full Wine runtime. Model only its exports and
+    # dependencies here, while compiling all standalone owners from production.
+    subprocess.run(['xcrun', 'clang', '-x', 'c', '-c', '-', '-o', str(cef / 'virtual.o')],
+                   input='''#include <stdint.h>
+volatile int ios_eco_gen = 1;
+void *ios_jit_current_peb(void) { return 0; }
+void ios_steam_cef_grants_mark_dead(void *peb) { (void)peb; }
+void ios_steam_cef_reap_dead(void) {}
+void ios_steam_cef_reap_dead_wait(uint64_t ms) { (void)ms; }
+int ios_steam_cef_has_va_footprint(void) { return 0; }
+void ios_steam_cef_reap_dead_for_game(int skip_grace) { (void)skip_grace; }
+void ios_dead_reclaim_register_peb(void *peb, int initial) { (void)peb; (void)initial; }
+uint32_t ios_dead_reclaim_peb_gen(void *peb) { (void)peb; return 0; }
+''', text=True, check=True)
+    for module in real_modules:
+        subprocess.run(['xcrun', 'clang', '-O2', '-fvisibility=hidden', '-c',
+                        str(root / 'build/ntdll-unix' / (module + '.c')), '-o', str(cef / (module + '.o'))], check=True)
+    subprocess.run(['bash', '-c', archive_probe, 'cef-archive', str(cef)], check=True)
+    link_source = cef / 'Link.c'
+    link_source.write_text('''#include <stdint.h>
+#include <assert.h>
+#include <pthread.h>
+#include "steam_cef_guard.h"
+#include "steam_cef_pools.h"
+#include "steam_hotspot.h"
+#include "steam_compile_log.h"
+#include "proc_qos_ios.h"
+#include "../madeira_mem_policy.h"
+void ios_dead_reclaim_register_peb(void *peb, int initial);
+uint32_t ios_dead_reclaim_peb_gen(void *peb);
+/* The host link has neither wineserver nor the iOS memory headroom API. */
+void madeira_memory_notify_wake_server(void) {}
+size_t os_proc_available_memory(void) { return 0; }
+void madeira_steam_cef_address_failure(const char *run) { (void)run; }
+void madeira_steam_initial_window_failure(const char *run) { (void)run; }
+/* Runtime owners are deliberately placeholders in this archive fixture.
+ * Supply their real dependency surface; the sampler itself is production. */
+pthread_key_t ios_teb_tls_key;
+void *ios_jit_rx_base_global;
+size_t ios_jit_pool_size_global;
+int ios_jit_low_contains(uintptr_t pc) { (void)pc; return 0; }
+int ios_jit_pool_image_pc(uintptr_t pc, uintptr_t *out) { (void)pc; (void)out; return 0; }
+static volatile const uintptr_t required[] = {
+''' + ',\n'.join(f'    (uintptr_t){name}' for name in symbols) + '''
+};
+int main(void) { for (unsigned i=0;i<sizeof(required)/sizeof(required[0]);i++) assert(required[i]); return 0; }
+''')
+    link_command = ['xcrun', 'clang', '-I', str(root / 'build/ntdll-unix'), str(link_source),
+                    str(cef / 'libntdll_unix.a'), '-o', str(cef / 'linked')]
+    subprocess.run(link_command, check=True)
+    subprocess.run([str(cef / 'linked')], check=True)
+    for missing in owners:
+        subprocess.run(['xcrun', 'ar', '-d', str(cef / 'libntdll_unix.a'), missing], check=True)
+        absent = subprocess.run(['bash', '-c', export_probe, 'cef-export', str(cef)], capture_output=True, text=True)
+        assert absent.returncode != 0 and 'is missing ' in absent.stderr, absent.stderr
+        absent = subprocess.run(link_command, capture_output=True, text=True)
+        assert absent.returncode != 0 and 'Undefined symbols' in absent.stderr, absent.stderr
+        subprocess.run(['bash', '-c', archive_probe, 'cef-archive', str(cef)], check=True)
+    print(f'PASS production archive links all {len(symbols)} exports and rejects each missing owner ({len(owners)} objects)')
 
     def run_probe(name, source, flags=()):
         path = folder / name
@@ -133,21 +228,37 @@ with tempfile.TemporaryDirectory(prefix='madeira-app-link-') as folder:
     typedef void *HANDLE;
     typedef struct { int value; } PEB;
     typedef struct { PEB *Peb; struct { HANDLE UniqueProcess, UniqueThread; } ClientId; } TEB;
+    static PEB initial;
+    static PEB *peb = &initial;
+    static unsigned int pid = 32;
+    struct thread_data { unsigned int tid; };
+    static _Thread_local struct thread_data native;
+    static struct thread_data *get_thread_data(void) { return &native; }
+    #define ULongToHandle(value) ((HANDLE)(uintptr_t)(unsigned int)(value))
     static _Thread_local TEB *active_teb;
     static TEB *NtCurrentTeb(void) { return active_teb; }
     ''' + '\n'.join(function(env_source, head) for head in heads) + '''
     static void *check_guest(void *arg)
     {
         uintptr_t id = (uintptr_t)arg;
-        PEB peb = {0};
+        native.tid = (unsigned int)id;
+        assert(!active_teb && RtlGetCurrentPeb() == &initial);
+        assert(PsGetCurrentProcessId() == ULongToHandle(pid));
+        assert(PsGetCurrentThreadId() == ULongToHandle(id));
+        PEB peb = {0}, other = {0};
         TEB first = { &peb, { (void *)(id * 10), (void *)(id * 10 + 1) } };
-        TEB second = { &peb, { (void *)(id * 100), (void *)(id * 100 + 1) } };
+        TEB second = { &other, { (void *)(id * 100), (void *)(id * 100 + 1) } };
         for (int i = 0; i < 10000; ++i)
         {
             active_teb = i & 1 ? &first : &second;
+            native.tid = (unsigned int)(uintptr_t)active_teb->ClientId.UniqueThread;
             assert(RtlGetCurrentPeb() == active_teb->Peb);
             assert(PsGetCurrentProcessId() == active_teb->ClientId.UniqueProcess);
             assert(PsGetCurrentThreadId() == active_teb->ClientId.UniqueThread);
+            /* Wine 11.22 takes the tid from thread_data even if the TEB is stale. */
+            native.tid += 4;
+            assert(PsGetCurrentThreadId() == ULongToHandle(native.tid));
+            assert(PsGetCurrentThreadId() != active_teb->ClientId.UniqueThread);
         }
         return 0;
     }
@@ -160,9 +271,14 @@ with tempfile.TemporaryDirectory(prefix='madeira-app-link-') as folder:
         assert(!pthread_join(second, 0));
     }
     ''')
-        print('PASS Wine 11 exports follow guest TEB changes across threads; ALPC/input build inputs are present')
+        print('PASS Wine 11.22 exports follow guest TEB and native tid changes across threads; ALPC/input build inputs are present')
 
     if 'static NSString *madeira_vulkan_library(' in bridge:
+        win32u = root / 'build/win32u-unix'
+        build = (win32u / 'build.sh').read_text()
+        for unit, hook in [('vk_bc_emul', 'madeira_vkbc_wrap_sym'), ('vk_gpu_card_ios', 'madeira_vkgpu_wrap_sym')]:
+            assert 'compile_one "$BUILD_DIR/' + unit + '.c" "' + unit + '"' in build
+            assert 'void *' + hook + '(' in (win32u / (unit + '.c')).read_text()
         vulkan = '''
     #import <Foundation/Foundation.h>
     #include <assert.h>
@@ -184,6 +300,15 @@ with tempfile.TemporaryDirectory(prefix='madeira-app-link-') as folder:
     #if MADEIRA_MOLTENVK
     void *madeira_vulkan_symbol(const char *name) { assert(!strcmp(name, "probe")); return (void *)42; }
     #endif
+    /* A non-Vulkan symbol passes through the BC wrapper and then the
+     * adapter wrapper, including a NULL result with the static route off. */
+    static int wrapped;
+    static void *madeira_vkbc_wrap_sym(const char *name, void *ptr) {
+        assert(!strcmp(name, "probe") && !wrapped); wrapped = 1; return ptr;
+    }
+    static void *madeira_vkgpu_wrap_sym(const char *name, void *ptr) {
+        assert(!strcmp(name, "probe") && wrapped == 1); wrapped = 2; return ptr;
+    }
     static char ios_vulkan_token;
     ''' + '\n'.join(function(adapter, head) for head in [
             'int madeira_vulkan_static_available(', 'static void *ios_vulkan_open(',
@@ -204,6 +329,7 @@ with tempfile.TemporaryDirectory(prefix='madeira-app-link-') as folder:
                 assert(!library && !ios_vulkan_open("madeira-static-moltenvk", RTLD_NOW));
                 assert(!ios_vulkan_sym(&ios_vulkan_token, "probe"));
     #endif
+                assert(wrapped == 2); wrapped = 0;
                 assert(ios_vulkan_close(&ios_vulkan_token) == 0);
             }
             wants_d3d = YES;
@@ -214,6 +340,8 @@ with tempfile.TemporaryDirectory(prefix='madeira-app-link-') as folder:
             assert([madeira_vulkan_library(bundle) isEqualToString:@"/bundle/gl/libMoltenVK.dylib"]);
             setting = "kosmickrisp";
             assert([madeira_vulkan_library(bundle) isEqualToString:@"/bundle/gl/libvulkan_kosmickrisp.dylib"]);
+            setting = "gl/libvulkan_kosmickrisp-26.2.4.dylib";
+            assert([madeira_vulkan_library(bundle) isEqualToString:@"/bundle/gl/libvulkan_kosmickrisp-26.2.4.dylib"]);
             setting = "gl/custom.dylib";
             assert([madeira_vulkan_library(bundle) isEqualToString:@"/bundle/gl/custom.dylib"]);
             setting = "/custom.dylib";

@@ -8,7 +8,7 @@ ios_xp_name_native (server_ios.c) against stubs:
     back to 30, and 5 brings back the old cadence (walk every 5, inventory
     every 15);
   - a native thread is named once in [xp-names], however often it is busy;
-and textually that the warmer still warms every cycle, gates both sweeps on the
+and textually that the warmer retains both aliases, gates both sweeps on the
 helper, reports the walk's time, and that [xp-t] names native rows only.
 Needs python3 and a C compiler with pthreads (CC, default cc).
 """
@@ -27,6 +27,7 @@ def function(source, signature):
     return body[:body.index('\n}\n') + 3]
 
 sweep = function(virt, 'static unsigned ios_warmer_sweep_cycles( void )')
+lean = function(virt, 'static int ios_lean_diag_virtual( void )')   # diag-quiet-defaults: the sweep asks it
 name = function(srv, 'static void ios_xp_name_native( pthread_t pt, uint64_t tid )')
 warmer = function(virt, 'static void *ios_pool_warmer_thread( void *arg )')
 
@@ -44,7 +45,8 @@ static void wine_log_write( const char *fmt, ... )
 {
     va_list ap; va_start( ap, fmt ); vsnprintf( last, sizeof(last), fmt, ap ); va_end( ap ); lines++;
 }
-''' + sweep + name + r'''
+unsigned long long ios_last_footprint_mb;   /* 0: below the 2400 MB lean threshold */
+''' + lean + sweep + name + r'''
 int main( int argc, char **argv )
 {
     unsigned want = (unsigned)atoi( argv[1] ), c, walks = 0, inventories = 0;
@@ -86,10 +88,10 @@ with tempfile.TemporaryDirectory() as tmp:
               f'{inventories} inventories in 300 cycles (~10 min)')
 
 # --- textual wiring -----------------------------------------------------------
-assert len(re.findall(r'for \(o = (?:0|total - tail); o < (?:head|total); o \+= 0x4000\) \{ (?:if \(IOS_POOL_IN_HOLE\(o\)\) continue; )?sink \+= r[wx]\[o\]; touched\+\+; \}', warmer)) == 4, 'pages are still warmed every cycle'
+assert len(re.findall(r'for \(o = (?:0|total - tail); o < (?:head|total); o \+= 0x4000\) \{ (?:if \(IOS_POOL_IN_HOLE\(o\)\) continue; )?sink \+= r[wx]\[o\]; touched\+\+; \}', warmer)) == 4, 'both aliases and pool ends remain covered'
 assert 'if (cycle == 2 || (cycle % ios_warmer_sweep_cycles()) == 0)' in warmer
 assert 'if (cycle == 1 || (ios_warmer_sweep_cycles() == 5 ? (cycle % 15) == 0' in warmer
 assert 'if ((cycle % 5) == 0 && rx)' in warmer, 'the .text sweep keeps its cadence'
 assert '(walk %ld ms; next in %u ' in warmer
 assert 'if (!w && pt_ && pt + et >= 2.0) ios_xp_name_native( pt_, idi.thread_id );' in srv
-print('PASS: pages are warmed every cycle; only the address-space sweeps slow down; native [xp-t] rows get a name once')
+print('PASS: all four page walks remain (pace in check-lean-diag); native [xp-t] rows get a name once')

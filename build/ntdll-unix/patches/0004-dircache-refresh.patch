@@ -1,0 +1,231 @@
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -1195,8 +1195,9 @@
+  * Each directory's names are kept per unix path and matched with the same
+  * wcsnicmp the scan uses. An entry is trusted for dircache_ttl_ms after it was
+  * last checked, as long as no create, rename, link or delete went through
+- * Wine since (dircache_gen); otherwise one stat compares the directory's
+- * device, inode and mtime, and it is read again only if they changed. Only
++ * Wine since (dircache_gen). Refresh after a change or expiry even when
++ * directory timestamps alias. With a zero window, a positive hit may
++ * instead be checked directly against the on-disk directory entry. Only
+  * lookups from the root (absolute paths) are cached; a directory that cannot
+  * be listed falls back to the scan. MADEIRA_DIRCACHE=0 turns it off;
+  * MADEIRA_DIRCACHE_TTL_MS sets the trust window (default 1000, 0 checks the
+@@ -1225,6 +1226,7 @@
+     ino_t                 ino;
+     struct timespec       mtime;
+     unsigned int          gen;       /* dircache_gen when last checked */
++    ULONGLONG             serial;    /* order reads started, not completed */
+     ULONGLONG             checked;   /* monotonic ms when last checked */
+     BOOL                  unlisted;  /* opendir failed: let the scan answer */
+     unsigned int          count;
+@@ -1241,6 +1243,7 @@
+ static struct dircache_dir *dircache_table[DIRCACHE_BUCKETS];
+ static unsigned int dircache_dirs, dircache_names;
+ static volatile unsigned int dircache_gen;
++static ULONGLONG dircache_serial;
+ static int dircache_on = -1;
+ static ULONGLONG dircache_ttl_ms = 1000;
+ static struct
+@@ -1256,17 +1259,22 @@
+     return (ULONGLONG)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+ }
+
++static void dircache_init(void)
++{
++    const char *v = getenv( "MADEIRA_DIRCACHE" );
++    const char *ttl = getenv( "MADEIRA_DIRCACHE_TTL_MS" );
++
++    if (ttl && *ttl) dircache_ttl_ms = strtoul( ttl, NULL, 10 );
++    dircache_on = !(v && v[0] == '0' && !v[1]);
++    ERR( "[dircache] %s, trust window %u ms (MADEIRA_DIRCACHE=0 disables)\n",
++         dircache_on ? "on" : "off", (unsigned int)dircache_ttl_ms );
++}
++
+ static BOOL dircache_enabled(void)
+ {
+-    if (dircache_on < 0)
+-    {
+-        const char *v = getenv( "MADEIRA_DIRCACHE" );
+-        const char *ttl = getenv( "MADEIRA_DIRCACHE_TTL_MS" );
+-        if (ttl && *ttl) dircache_ttl_ms = strtoul( ttl, NULL, 10 );
+-        dircache_on = !(v && v[0] == '0' && !v[1]);
+-        ERR( "[dircache] %s, trust window %u ms (MADEIRA_DIRCACHE=0 disables)\n",
+-             dircache_on ? "on" : "off", (unsigned int)dircache_ttl_ms );
+-    }
++    static pthread_once_t once = PTHREAD_ONCE_INIT;
++
++    pthread_once( &once, dircache_init );
+     return dircache_on;
+ }
+
+@@ -1345,12 +1353,11 @@
+         struct dircache_dir *old = *p;
+         if (old->path_hash != dir->path_hash || old->path_len != dir->path_len ||
+             memcmp( old->path, dir->path, dir->path_len )) continue;
+-        dir->next = old->next;
+-        *p = dir;
++        *p = old->next;
++        dircache_dirs--;
+         dircache_names -= old->count;
+-        dircache_names += dir->count;
+         dircache_free_dir( old );
+-        return;
++        break;
+     }
+     if (dircache_dirs >= DIRCACHE_MAX_DIRS || dircache_names + dir->count > DIRCACHE_MAX_NAMES)
+     {
+@@ -1380,6 +1387,7 @@
+     struct dirent *de;
+     struct stat dst;
+     unsigned int cap = 64, wcap = 1024, ucap = 1024, wused = 0, uused = 0;
++    unsigned int seen = 0;
+     DIR *d;
+
+     if (!(dir = calloc( 1, sizeof(*dir) ))) return NULL;
+@@ -1415,14 +1423,19 @@
+     dir->ubuf = malloc( ucap );
+     if (!dir->names || !dir->wbuf || !dir->ubuf) goto failed;
+
+-    while ((de = readdir( d )))
+-    {
+-        unsigned int ulen = strlen( de->d_name ) + 1;
+-        int ret = ntdll_umbstowcs( de->d_name, ulen - 1, buffer, MAX_DIR_ENTRY_LEN );
++    for (;;)
++    {
++        unsigned int ulen;
+         struct dircache_name *n;
+-
+-        if (ret <= 0) continue;
+-        if (dir->count == DIRCACHE_MAX_DIR_NAMES)
++        int ret;
++
++        errno = 0;
++        if (!(de = readdir( d )))
++        {
++            if (errno) goto failed;  /* never cache a partial listing */
++            break;
++        }
++        if (++seen > DIRCACHE_MAX_DIR_NAMES)
+         {
+             dir->unlisted = TRUE;  /* too big to keep: the scan answers */
+             dir->count = 0;
+@@ -1434,6 +1447,10 @@
+             dir->ubuf = NULL;
+             break;
+         }
++        ulen = strlen( de->d_name ) + 1;
++        if (ulen > MAX_DIR_ENTRY_LEN + 1) goto failed;  /* cannot fit in out */
++        ret = ntdll_umbstowcs( de->d_name, ulen - 1, buffer, MAX_DIR_ENTRY_LEN );
++        if (ret <= 0) continue;
+         if (dir->count == cap)
+         {
+             void *p = realloc( dir->names, (cap *= 2) * sizeof(*dir->names) );
+@@ -1513,6 +1530,42 @@
+          dircache_stats.flushes, dircache_dirs, dircache_names );
+ }
+
++/* A zero trust window still allows checking a cached positive without
++ * enumerating the directory. Never extend trust in the other names this
++ * way. On a case-insensitive Apple volume, stat alone would also accept
++ * the old spelling after a case-only rename. Do not follow symlinks. */
++static BOOL dircache_present( const char *path, const char *name )
++{
++    char entry[PATH_MAX];
++    int len = snprintf( entry, sizeof(entry), "%s/%s", path, name );
++
++    if (len < 0 || (size_t)len >= sizeof(entry)) return FALSE;
++#ifdef __APPLE__
++    {
++        struct attrlist attrs = {0};
++        struct
++        {
++            uint32_t length;
++            struct attrreference ref;
++            char bytes[NAME_MAX * 3 + 1];
++        } result;
++        size_t size = strlen( name ) + 1;
++
++        attrs.bitmapcount = ATTR_BIT_MAP_COUNT;
++        attrs.commonattr = ATTR_CMN_NAME;
++        if (getattrlist( entry, &attrs, &result, sizeof(result), FSOPT_NOFOLLOW )) return FALSE;
++        return result.length >= sizeof(result.length) + sizeof(result.ref) + size &&
++               result.ref.attr_dataoffset == sizeof(result.ref) && result.ref.attr_length == size &&
++               size <= sizeof(result.bytes) && !memcmp( result.bytes, name, size );
++    }
++#else
++    {
++        struct stat st;
++        return !lstat( entry, &st );
++    }
++#endif
++}
++
+ /* Looks name up in the directory dir[0..len), which must be an absolute path.
+  * 1: found, its on-disk name copied to out (room for MAX_DIR_ENTRY_LEN + 1);
+  * 0: the directory has no such name; -1: not answered, use the scan. */
+@@ -1521,7 +1574,8 @@
+     unsigned int hash = dircache_hash_path( dir_path, len ), gen;
+     struct dircache_dir *dir, *fresh;
+     struct stat st;
+-    ULONGLONG now = dircache_now_ms();
++    ULONGLONG now = dircache_now_ms(), serial;
++    BOOL probe;
+     char path[PATH_MAX];
+     int r;
+
+@@ -1548,23 +1602,40 @@
+     if (stat( path, &st ) || !S_ISDIR( st.st_mode )) return -1;  /* the scan reports the error */
+
+     pthread_mutex_lock( &dircache_mutex );
+-    if ((dir = dircache_get( dir_path, len, hash )) && dircache_same( dir, &st ))
+-    {
+-        dir->gen = gen;
+-        dir->checked = now;
+-        r = dircache_count( dircache_match( dir, name, length, out ) );
+-        pthread_mutex_unlock( &dircache_mutex );
+-        return r;
+-    }
+-    dircache_stats.reads++;
++    serial = ++dircache_serial;
++    probe = !dircache_ttl_ms && (dir = dircache_get( dir_path, len, hash )) &&
++            dir->gen == gen && dircache_same( dir, &st ) &&
++            dircache_match( dir, name, length, out ) == 1;
+     pthread_mutex_unlock( &dircache_mutex );
+
+-    if (!(fresh = dircache_read( path, len, hash, &st, gen ))) return -1;
++    /* Metadata cannot prove a negative, even at nanosecond resolution.
++     * Refresh once, outside the mutex, with the usual directory size cap. */
++    fresh = NULL;
++    if (!probe || !dircache_present( path, out ))
++    {
++        if (!(fresh = dircache_read( path, len, hash, &st, gen ))) return -1;
++        fresh->serial = serial;
++    }
+
+     pthread_mutex_lock( &dircache_mutex );
+-    dircache_put( fresh );
+-    r = dircache_count( dircache_match( fresh, name, length, out ) );
++    if (fresh)
++    {
++        dircache_stats.reads++;
++        r = dircache_match( fresh, name, length, out );
++        /* A slow reader must not replace a newer snapshot. A change during
++         * enumeration makes this result private to the overlapping lookup. */
++        dir = dircache_get( dir_path, len, hash );
++        if (gen == __atomic_load_n( &dircache_gen, __ATOMIC_ACQUIRE ) &&
++            (!dir || dir->serial < serial))
++        {
++            dircache_put( fresh );
++            fresh = NULL;
++        }
++    }
++    else r = 1;
++    r = dircache_count( r );
+     pthread_mutex_unlock( &dircache_mutex );
++    if (fresh) dircache_free_dir( fresh );
+     return r;
+ }
+ #endif /* WINE_IOS */

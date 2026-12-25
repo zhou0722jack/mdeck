@@ -107,10 +107,14 @@ def tar_xz(entries, fmt):
     return lzma.compress(raw.getvalue(), format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC64)
 
 
-with tempfile.TemporaryDirectory(prefix='madeira-wine-mono-') as tmp:
-    tmp = Path(tmp)
-    (tmp / 'driver.swift').write_text(driver)
-    built = subprocess.run(['xcrun', 'swiftc', '-O', str(tmp / 'driver.swift'), '-o', str(tmp / 'driver')],
+def compiled_checks():
+    with tempfile.TemporaryDirectory(prefix='madeira-wine-mono-') as tmp:
+        installer_checks(Path(tmp))
+
+
+def installer_checks(tmp):
+    (tmp / 'main.swift').write_text(driver)
+    built = subprocess.run(['xcrun', 'swiftc', '-O', str(root / 'app/Madeira/Localization.swift'), str(tmp / 'main.swift'), '-o', str(tmp / 'driver')],
                            capture_output=True, text=True)
     check(built.returncode == 0, 'the installer part of WineMono.swift compiles on the host (Foundation, Compression, CryptoKit only)'
           + ('' if built.returncode == 0 else '\n' + built.stderr[-2000:]))
@@ -170,6 +174,14 @@ with tempfile.TemporaryDirectory(prefix='madeira-wine-mono-') as tmp:
             size = sum((out / f).stat().st_size for f in got)
             print('NOTE: installed size %.0f MB' % (size / 1e6))
 
+if '--static-only' not in sys.argv:
+    compiled_checks()
+
+check('wine-mono-11.3.0-x86.tar.xz' in swift and 'patchOffset: 0x53BA4' in swift
+      and 'MADEIRA_WINE_MONO_113", fallback: false' in swift
+      and 'patchMscorlib(in: staging, build: build)' in swift
+      and 'let off = build.patchOffset' in swift and '== build.mscorlibPatchedSHA256' in swift,
+      '11.3.0 is opt-in and patch verification follows the build selected at download start')
 # ------------------------------------------------------------------ 3. wiring
 link = bridge[bridge.index('static void madeira_link_wine_mono'):]
 link = link[:link.index('\n}\n')]
@@ -179,12 +191,14 @@ check('stringByAppendingPathComponent:@"WineMono/wine-mono"' in link and 'NSAppl
 check('static var runtime: URL { root.appendingPathComponent("wine-mono", isDirectory: true) }' in swift
       and '.appendingPathComponent("WineMono", isDirectory: true)' in swift and 'isExcludedFromBackup = true' in swift,
       'the download lives in Library/Application Support/WineMono/wine-mono, out of backups')
-check('guard try WineMonoInstaller.sha256(of: archive) == WineMonoPin.tarSHA256' in swift
+check('guard try WineMonoInstaller.sha256(of: archive) == build.tarSHA256' in swift
       and swift.index('WineMonoInstaller.sha256(of: archive)') < swift.index('WineMonoInstaller.unpack(tarXZ: archive')
-      and 'try fm.moveItem(at: staging, to: runtime)' in swift,
+      and 'try RuntimeInstall.replace(staging, at: runtime)' in swift
+      and 'try fm.moveItem(at: staging, to: runtime)' in (root / 'app/Madeira/VCRedist.swift').read_text(),
       'the download is checked before it is unpacked, and installed by one rename')
-check('case .wineMono: wineMonoPage' in onboarding and 'mono.install()' in onboarding,
-      'setup: the Wine Mono page downloads it')
+startup = (root / 'app/Madeira/DeckStartup.swift').read_text()
+check('case .mono: WineMonoModel.shared.install()' in startup and 'return WineMonoModel.available' in startup,
+      'first launch downloads missing Wine Mono through the existing verified installer')
 check('WineMonoSettingsSection()' in library, 'Settings: .NET Framework')
 check('A1000711 /* WineMono.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000711' in project
       and 'path = "WineMono.swift"' in project and project.count('A2000711 /* WineMono.swift */,') == 1

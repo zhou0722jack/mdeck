@@ -41,6 +41,37 @@ enum WineMonoPin {
     static let patchBytes: [UInt8] = [0x2A, 0x00, 0x00, 0x00]
 }
 
+/// (wine-mono-113, Dec 11) One Wine Mono build as values, so a second pin can sit beside the
+/// first. `pinned` is WineMonoPin above (11.0.0, the default). `v113` is 11.3.0, the version
+/// Wine 11.22's mscoree names (WINE_MONO_VERSION), used only with env.MADEIRA_WINE_MONO_113 = 1
+/// (OFF by default). Its tarball was downloaded from WineHQ on 2026-12-11; its files equal,
+/// file for file, those of wine-mono-11.3.0-x86.msi, whose SHA-256 Wine pins in
+/// dlls/appwiz.cpl/addons.c (df2dfc16...d418d3). The ml1281 patch site has the same 20 bytes
+/// of context, once, at the new offset.
+struct WineMonoBuild: Equatable, Sendable {
+    let version: String
+    let url: URL
+    let tarSHA256: String
+    let tarBytes: Int64
+    let tarStreamBytes: Int64
+    let mscorlibSHA256: String
+    let mscorlibPatchedSHA256: String
+    let patchOffset: Int
+
+    static let pinned = WineMonoBuild(
+        version: WineMonoPin.version, url: WineMonoPin.url, tarSHA256: WineMonoPin.tarSHA256,
+        tarBytes: WineMonoPin.tarBytes, tarStreamBytes: WineMonoPin.tarStreamBytes,
+        mscorlibSHA256: WineMonoPin.mscorlibSHA256, mscorlibPatchedSHA256: WineMonoPin.mscorlibPatchedSHA256,
+        patchOffset: WineMonoPin.patchOffset)
+    static let v113 = WineMonoBuild(
+        version: "11.3.0", url: URL(string: "https://dl.winehq.org/wine/wine-mono/11.3.0/wine-mono-11.3.0-x86.tar.xz")!,
+        tarSHA256: "54a1b0111c3fe4b785eae688af94d27e64995707ad648b6fee8000381b80d298",
+        tarBytes: 39_412_620, tarStreamBytes: 231_864_320,
+        mscorlibSHA256: "b715602dfd62e0eec01c8f2167fb6afee859ea7e6513eed2c7b8aeafc6da33d9",
+        mscorlibPatchedSHA256: "5affb26c82c6499d46074d904f130a1a1c8de8b774372ebdac6fc03720b10105",
+        patchOffset: 0x53BA4)
+}
+
 enum WineMonoInstallError: LocalizedError {
     case message(String)
     var errorDescription: String? { if case .message(let text) = self { return text }; return nil }
@@ -127,21 +158,21 @@ enum WineMonoInstaller {
 
     /// bundle.sh's ml1281 patch of lib/mono/4.5/mscorlib.dll under `runtime`, checked
     /// against both pinned hashes; an already patched file is left as it is.
-    static func patchMscorlib(in runtime: URL) throws {
+    static func patchMscorlib(in runtime: URL, build: WineMonoBuild = .pinned) throws {
         let file = runtime.appendingPathComponent("lib/mono/4.5/mscorlib.dll")
         var data = try Data(contentsOf: file)
         let digest = { (d: Data) in SHA256.hash(data: d).map { String(format: "%02x", $0) }.joined() }
         let before = digest(data)
-        if before == WineMonoPin.mscorlibPatchedSHA256 { return }
-        guard before == WineMonoPin.mscorlibSHA256 else {
+        if before == build.mscorlibPatchedSHA256 { return }
+        guard before == build.mscorlibSHA256 else {
             throw WineMonoInstallError.message(L("mscorlib.dll is not the pinned build."))
         }
-        let off = WineMonoPin.patchOffset
+        let off = build.patchOffset
         guard data.count >= off + 14, Array(data[(off - 6)..<(off + 14)]) == WineMonoPin.patchContext else {
             throw WineMonoInstallError.message(L("mscorlib.dll does not have the expected bytes to patch."))
         }
         data.replaceSubrange(off..<(off + 4), with: WineMonoPin.patchBytes)
-        guard digest(data) == WineMonoPin.mscorlibPatchedSHA256 else {
+        guard digest(data) == build.mscorlibPatchedSHA256 else {
             throw WineMonoInstallError.message(L("The patched mscorlib.dll does not match the pinned result."))
         }
         try data.write(to: file, options: .atomic)
@@ -296,6 +327,23 @@ private struct TarReader {
     /// Either way, .NET Framework programs can start.
     static var available: Bool { bundled || downloaded }
 
+    /// (wine-mono-113) env.MADEIRA_WINE_MONO_113 = 1: Wine Mono 11.3.0 (the version Wine 11.22 names)
+    /// instead of 11.0.0. OFF by default: nothing changes without it.
+    static var build: WineMonoBuild { MadeiraConfig.flag("MADEIRA_WINE_MONO_113", fallback: false) ? .v113 : .pinned }
+    /// The downloaded copy's version (its MADEIRA-VERSION file); nil without a download or without the file.
+    static var downloadedVersion: String? {
+        (try? String(contentsOf: runtime.appendingPathComponent("MADEIRA-VERSION"), encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    /// The downloaded copy is another version than the one this device is set to use (the switch was
+    /// turned on, or off again). Settings then offers the other version; nothing changes by itself.
+    static var changeAvailable: Bool {
+        guard !bundled, downloaded, let have = downloadedVersion else { return false }
+        return have != build.version
+    }
+    /// The build the running download and install are for (fixed when install() starts).
+    private var installing: WineMonoBuild = .pinned
+
     var busy: Bool { phase != .idle }
 
     private init() { refresh() }
@@ -305,19 +353,22 @@ private struct TarReader {
     var status: String {
         switch phase {
         case .downloading(let f):
-            let total = Double(WineMonoPin.tarBytes) / 1_000_000
-            return "Downloading… \(Int((f * total).rounded())) of \(Int(total.rounded())) MB"
-        case .installing(let f): return "Installing… \(Int((f * 100).rounded()))%"
+            let total = Double(installing.tarBytes) / 1_000_000
+            return LF("Downloading… %@ / %@ MB", String(Int((f * total).rounded())), String(Int(total.rounded())))
+        case .installing(let f): return LF("Installing… %@%%", String(Int((f * 100).rounded())))
         case .idle:
             if Self.bundled { return L("Included in this build") }
-            return installed ? LF("Wine Mono %@ is installed", String(describing: (WineMonoPin.version))) : "Not installed"
+            return installed ? LF("Wine Mono %@ is installed", Self.downloadedVersion ?? WineMonoPin.version) : L("Not installed")
         }
     }
 
     private func log(_ line: String) { LogStore.shared.log("[wine-mono] " + line) }
 
     func install() {
-        guard !busy, !Self.available else { return }
+        guard !busy, !Self.available || Self.changeAvailable else { return }
+        guard RuntimeInstall.idle else { error = RuntimeInstall.sessionError; return }
+        let build = Self.build
+        installing = build
         error = nil
         let root = Self.root
         do {
@@ -332,10 +383,10 @@ private struct TarReader {
         } catch {
             fail(LF("Could not prepare the Wine Mono folder: %@", String(describing: (error.localizedDescription)))); return
         }
-        log("download \(WineMonoPin.url.absoluteString)")
+        log("download \(build.url.absoluteString)")
         phase = .downloading(0)
         let archive = root.appendingPathComponent("download.tar.xz")
-        let task = URLSession.shared.downloadTask(with: WineMonoPin.url) { temp, response, failure in
+        let task = URLSession.shared.downloadTask(with: build.url) { temp, response, failure in
             // The temporary file is removed when this returns: move it first.
             var moved: Error? = failure
             if failure == nil, let temp {
@@ -365,26 +416,27 @@ private struct TarReader {
             fail(LF("The download failed: %@", String(describing: (failure.localizedDescription)))); return
         }
         phase = .installing(0)
-        let root = Self.root, runtime = Self.runtime
+        let root = Self.root, runtime = Self.runtime, build = installing
         Task.detached(priority: .userInitiated) {
             let staging = root.appendingPathComponent("wine-mono.partial", isDirectory: true)
             let fm = FileManager.default
             do {
-                guard try WineMonoInstaller.sha256(of: archive) == WineMonoPin.tarSHA256 else {
-                    throw WineMonoInstallError.message(LF("The download does not match the pinned Wine Mono %@.", String(describing: (WineMonoPin.version))))
+                guard try WineMonoInstaller.sha256(of: archive) == build.tarSHA256 else {
+                    throw WineMonoInstallError.message(LF("The download does not match the pinned Wine Mono %@.", build.version))
                 }
                 try? fm.removeItem(at: staging)
                 var last = -1
                 let files = try WineMonoInstaller.unpack(tarXZ: archive, into: staging) { read in
-                    let percent = Int(read * 100 / WineMonoPin.tarStreamBytes)
+                    let percent = Int(min(read * 100 / build.tarStreamBytes, 100))
                     guard percent != last else { return }
                     last = percent
                     Task { @MainActor in WineMonoModel.shared.phase = .installing(Double(percent) / 100) }
                 }
-                try WineMonoInstaller.patchMscorlib(in: staging)
-                try Data((WineMonoPin.version + "\n").utf8).write(to: staging.appendingPathComponent("MADEIRA-VERSION"))
-                try? fm.removeItem(at: runtime)
-                try fm.moveItem(at: staging, to: runtime)
+                try WineMonoInstaller.patchMscorlib(in: staging, build: build)
+                try Data((build.version + "\n").utf8).write(to: staging.appendingPathComponent("MADEIRA-VERSION"))
+                try await MainActor.run {
+                    try RuntimeInstall.replace(staging, at: runtime)
+                }
                 try? fm.removeItem(at: archive)
                 await MainActor.run { WineMonoModel.shared.installedNow(files: files) }
             } catch {
@@ -399,7 +451,7 @@ private struct TarReader {
     private func installedNow(files: Int) {
         phase = .idle
         refresh()
-        log("installed \(WineMonoPin.version) files=\(files)")
+        log("installed \(installing.version) files=\(files)")
     }
 
     private func fail(_ message: String) {
@@ -410,9 +462,10 @@ private struct TarReader {
 
     /// Settings › .NET Framework › Remove. Not while a session runs: it may be using it.
     func remove() {
-        guard !busy, wine_process_is_running() == 0 else { return }
+        guard !busy, RuntimeInstall.idle else { error = RuntimeInstall.sessionError; return }
         try? FileManager.default.removeItem(at: Self.runtime)
         refresh()
+        RuntimesAuto.noteRemoved(.wineMono)
         log("removed")
     }
 }
@@ -422,6 +475,7 @@ private struct TarReader {
 struct WineMonoSettingsSection: View {
     @ObservedObject private var mono = WineMonoModel.shared
     @State private var confirmRemove = false
+    @State private var use113 = WineMonoModel.build == .v113
 
     var body: some View {
         Section {
@@ -432,7 +486,16 @@ struct WineMonoSettingsSection: View {
                 Text(error).font(.caption).foregroundStyle(.red)
             }
             if !WineMonoModel.bundled && !mono.busy {
+                Toggle("Wine Mono 11.3.0", isOn: Binding(
+                    get: { use113 },
+                    set: { selected in
+                        if MadeiraConfig.set("env.MADEIRA_WINE_MONO_113", selected ? "1" : "0") { use113 = selected }
+                        else { mono.error = L("Could not save settings.") }
+                    }))
                 if mono.installed {
+                    if WineMonoModel.changeAvailable {
+                        Button(LF("Change to Wine Mono %@", WineMonoModel.build.version)) { mono.install() }
+                    }
                     Button("Remove Wine Mono", role: .destructive) { confirmRemove = true }
                 } else {
                     Button { mono.install() } label: {

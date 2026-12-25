@@ -27,6 +27,10 @@ def function(signature):
 
 helpers = ''.join(function(sig) for sig in (
     'static int ios_pool_big_layout(',
+    'static __thread int ios_pool_under_vmutex;',  # includes the child reserve globals and reader
+    'void ios_pool_child_boot_set(',
+    'static size_t ios_pool_child_limit(',
+    'static int ios_pool_grace_steps(',
     'static size_t ios_pool_parse_head_reserve(',
     'static size_t ios_pool_hole_head_place(',
     'static size_t ios_pool_hole_tail_start(',
@@ -76,6 +80,7 @@ static __thread int ios_pool_last_same_image;
 static size_t jit_pool_offset, ios_jit_hole_off_eff, ios_jit_hole_end_eff;
 static size_t ios_jit_hole2_off, ios_jit_hole2_end;   /* pool-mid: no second hole here */
 static size_t ios_pool_big_off, ios_pool_big_size;
+static size_t ios_pool_full_lost;
 static int ios_pool_big_taken;
 static time_t ios_pool_big_freed_at;
 static pthread_mutex_t ios_pool_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -224,6 +229,17 @@ static int imports_411_case(int fit_c)
 
 int main(void)
 {
+    /* A child can consume the reserved gap, ordinary allocations cannot.
+     * The layout fixtures below exercise the full gap with the opt-out. */
+    unsetenv("MADEIRA_POOL_CHILD_RESERVE");
+    CHECK(ios_pool_child_limit(16 * MB) == 8 * MB);
+    CHECK(ios_pool_child_limit(MB) == 1 && ios_pool_child_limit(0) == 0);
+    ios_pool_child_boot_set(1);
+    CHECK(ios_pool_child_limit(16 * MB) == 16 * MB);
+    ios_pool_child_boot_set(0);
+    ios_pool_child_reserve_cached = (size_t)-1;
+    setenv("MADEIRA_POOL_CHILD_RESERVE", "0", 1);
+    CHECK(ios_pool_child_limit(16 * MB) == 16 * MB);
     size_t slot = 11, lo = 12, hi = 13;
     CHECK(ios_pool_big_layout(total, native_lo, native_hi, 240 * MB, 0, &slot, &lo, &hi));
     CHECK(slot == native_hi && lo == native_lo && hi == native_hi + 240 * MB);
@@ -252,9 +268,11 @@ int main(void)
         size_t hole = ios_pool_hole_between(total, head, tail, native_lo, native_hi + 240 * MB);
         size_t room = total > head + tail + hole + 48 * MB ? total - head - tail - hole - 48 * MB : 0;
         size_t old = 16 * MB;
-        while (old < 128 * MB && old * 2 <= room) old *= 2;
+        while (old < 256 * MB && old * 2 <= room) old *= 2;
         CHECK(ios_pool_code_cap(total, head, tail, native_lo, native_hi + 240 * MB, 48 * MB) == old);
     }
+    CHECK(ios_pool_code_cap(512 * MB, 0, 0, 0, 0, 256 * MB) == 256 * MB);
+    CHECK(ios_pool_code_cap(384 * MB, 0, 0, 0, 0, 256 * MB) == 128 * MB);
     puts("PASS: bounded headroom parser and 10,000 default-budget comparisons, including exhausted cursors");
 
     CHECK(!launch_case(0, 48 * MB));

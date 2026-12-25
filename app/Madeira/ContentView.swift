@@ -2,6 +2,7 @@ import SwiftUI
 import UIKit
 import QuartzCore
 import Metal
+import ObjectiveC
 import os.log
 
 // 2026-07-03 window-hosted Metal layer.
@@ -22,6 +23,179 @@ import os.log
 // the window but has interaction disabled, so touches fall through to the
 // SwiftUI hierarchy (and thus to the placeholder's touch handlers).
 
+/// ABI-safe invocations for private scalar/BOOL Objective-C selectors on
+/// CAMetalLayer. Calling `NSObject.perform(_:with:)` with an `NSNumber` passes
+/// the object pointer in x2 instead of a C BOOL / scalar on ARM64, feeding a
+/// 64-bit pointer address into setters such as `setNominalFramesPerSecond:` and
+/// relying on undefined pointer-bit behavior for `setDisplaySyncEnabled:`.
+enum MetalLayerPrivateAPI {
+    private static let setDisplaySyncSel = NSSelectorFromString("setDisplaySyncEnabled:")
+    private static let displaySyncSel = NSSelectorFromString("displaySyncEnabled")
+    private static let setNominalFPSSel = NSSelectorFromString("setNominalFramesPerSecond:")
+    private static let nominalFPSSel = NSSelectorFromString("nominalFramesPerSecond")
+
+    private static func baseEncoding(_ raw: String) -> Character? {
+        // Strip Objective-C method type qualifiers (const/in/inout/out/bycopy/byref/oneway/atomic).
+        let qualifiers: Set<Character> = ["r", "n", "N", "o", "O", "R", "V", "A"]
+        return raw.first { !qualifiers.contains($0) }
+    }
+
+    private static func argumentEncoding(_ method: Method, index: UInt32) -> Character? {
+        guard index < method_getNumberOfArguments(method) else { return nil }
+        var buf = [CChar](repeating: 0, count: 64)
+        method_getArgumentType(method, index, &buf, buf.count)
+        return baseEncoding(String(cString: buf))
+    }
+
+    private static func returnEncoding(_ method: Method) -> Character? {
+        var buf = [CChar](repeating: 0, count: 64)
+        method_getReturnType(method, &buf, buf.count)
+        return baseEncoding(String(cString: buf))
+    }
+
+    @discardableResult
+    static func setDisplaySyncEnabled(_ layer: NSObject, _ enabled: Bool) -> Bool {
+        let sel = setDisplaySyncSel
+        guard layer.responds(to: sel),
+              let cls: AnyClass = object_getClass(layer),
+              let method = class_getInstanceMethod(cls, sel),
+              method_getNumberOfArguments(method) == 3,
+              returnEncoding(method) == "v",
+              let argType = argumentEncoding(method, index: 2),
+              let imp = layer.method(for: sel) else {
+            return false
+        }
+        switch argType {
+        case "B":
+            typealias Setter = @convention(c) (AnyObject, Selector, ObjCBool) -> Void
+            unsafeBitCast(imp, to: Setter.self)(layer, sel, ObjCBool(enabled))
+            return true
+        case "c":
+            typealias Setter = @convention(c) (AnyObject, Selector, CChar) -> Void
+            unsafeBitCast(imp, to: Setter.self)(layer, sel, enabled ? 1 : 0)
+            return true
+        default:
+            return false
+        }
+    }
+
+    static func displaySyncEnabled(_ layer: NSObject) -> Bool? {
+        let sel = displaySyncSel
+        guard layer.responds(to: sel),
+              let cls: AnyClass = object_getClass(layer),
+              let method = class_getInstanceMethod(cls, sel),
+              method_getNumberOfArguments(method) == 2,
+              let retType = returnEncoding(method),
+              let imp = layer.method(for: sel) else {
+            return nil
+        }
+        switch retType {
+        case "B":
+            typealias Getter = @convention(c) (AnyObject, Selector) -> ObjCBool
+            return unsafeBitCast(imp, to: Getter.self)(layer, sel).boolValue
+        case "c":
+            typealias Getter = @convention(c) (AnyObject, Selector) -> CChar
+            return unsafeBitCast(imp, to: Getter.self)(layer, sel) != 0
+        default:
+            return nil
+        }
+    }
+
+    @discardableResult
+    static func setNominalFramesPerSecond(_ layer: NSObject, _ fps: Int) -> Bool {
+        let sel = setNominalFPSSel
+        guard layer.responds(to: sel),
+              let cls: AnyClass = object_getClass(layer),
+              let method = class_getInstanceMethod(cls, sel),
+              method_getNumberOfArguments(method) == 3,
+              returnEncoding(method) == "v",
+              let argType = argumentEncoding(method, index: 2),
+              let imp = layer.method(for: sel) else {
+            return false
+        }
+        switch argType {
+        case "q":
+            typealias Setter = @convention(c) (AnyObject, Selector, Int) -> Void
+            unsafeBitCast(imp, to: Setter.self)(layer, sel, fps)
+            return true
+        case "Q":
+            typealias Setter = @convention(c) (AnyObject, Selector, UInt) -> Void
+            unsafeBitCast(imp, to: Setter.self)(layer, sel, UInt(max(0, fps)))
+            return true
+        case "l":
+            typealias Setter = @convention(c) (AnyObject, Selector, CLong) -> Void
+            unsafeBitCast(imp, to: Setter.self)(layer, sel, CLong(fps))
+            return true
+        case "L":
+            typealias Setter = @convention(c) (AnyObject, Selector, CUnsignedLong) -> Void
+            unsafeBitCast(imp, to: Setter.self)(layer, sel, CUnsignedLong(max(0, fps)))
+            return true
+        case "i":
+            typealias Setter = @convention(c) (AnyObject, Selector, Int32) -> Void
+            unsafeBitCast(imp, to: Setter.self)(layer, sel, Int32(clamping: fps))
+            return true
+        case "I":
+            typealias Setter = @convention(c) (AnyObject, Selector, UInt32) -> Void
+            unsafeBitCast(imp, to: Setter.self)(layer, sel, UInt32(clamping: max(0, fps)))
+            return true
+        case "d":
+            typealias Setter = @convention(c) (AnyObject, Selector, Double) -> Void
+            unsafeBitCast(imp, to: Setter.self)(layer, sel, Double(fps))
+            return true
+        case "f":
+            typealias Setter = @convention(c) (AnyObject, Selector, Float) -> Void
+            unsafeBitCast(imp, to: Setter.self)(layer, sel, Float(fps))
+            return true
+        case "@":
+            typealias Setter = @convention(c) (AnyObject, Selector, AnyObject) -> Void
+            unsafeBitCast(imp, to: Setter.self)(layer, sel, NSNumber(value: fps))
+            return true
+        default:
+            return false
+        }
+    }
+
+    static func nominalFramesPerSecond(_ layer: NSObject) -> Int? {
+        let sel = nominalFPSSel
+        guard layer.responds(to: sel),
+              let cls: AnyClass = object_getClass(layer),
+              let method = class_getInstanceMethod(cls, sel),
+              method_getNumberOfArguments(method) == 2,
+              let retType = returnEncoding(method),
+              let imp = layer.method(for: sel) else {
+            return nil
+        }
+        switch retType {
+        case "q":
+            typealias Getter = @convention(c) (AnyObject, Selector) -> Int
+            return unsafeBitCast(imp, to: Getter.self)(layer, sel)
+        case "Q":
+            typealias Getter = @convention(c) (AnyObject, Selector) -> UInt
+            return Int(clamping: unsafeBitCast(imp, to: Getter.self)(layer, sel))
+        case "l":
+            typealias Getter = @convention(c) (AnyObject, Selector) -> CLong
+            return Int(unsafeBitCast(imp, to: Getter.self)(layer, sel))
+        case "L":
+            typealias Getter = @convention(c) (AnyObject, Selector) -> CUnsignedLong
+            return Int(clamping: unsafeBitCast(imp, to: Getter.self)(layer, sel))
+        case "i":
+            typealias Getter = @convention(c) (AnyObject, Selector) -> Int32
+            return Int(unsafeBitCast(imp, to: Getter.self)(layer, sel))
+        case "I":
+            typealias Getter = @convention(c) (AnyObject, Selector) -> UInt32
+            return Int(unsafeBitCast(imp, to: Getter.self)(layer, sel))
+        case "d":
+            typealias Getter = @convention(c) (AnyObject, Selector) -> Double
+            return Int(unsafeBitCast(imp, to: Getter.self)(layer, sel).rounded())
+        case "f":
+            typealias Getter = @convention(c) (AnyObject, Selector) -> Float
+            return Int(unsafeBitCast(imp, to: Getter.self)(layer, sel).rounded())
+        default:
+            return nil
+        }
+    }
+}
+
 /// Raw window-level host for the presenting CAMetalLayer.
 final class MetalHostView: UIView {
     // Process-lifetime singleton. The CAMetalLayer is registered with DXMT's
@@ -31,7 +205,7 @@ final class MetalHostView: UIView {
     // one layer, forever; only its FRAME is re-parented/resized.
     static let shared = MetalHostView(frame: CGRect(x: 0, y: 0, width: 800, height: 600))
 
-    override class var layerClass: AnyClass { return CAMetalLayer.self }
+    override class var layerClass: AnyClass { return NSClassFromString("MadeiraWindowMetalLayer") ?? CAMetalLayer.self }
     var metalLayer: CAMetalLayer { return layer as! CAMetalLayer }
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -53,12 +227,12 @@ final class MetalHostView: UIView {
         // itself ticked at 120 Hz) and still parked 18-72 ms a frame in nextDrawable with
         // the GPU idle; a layer taken OUT of display sync is one of the two remaining
         // suspects for drawables that come back late (the other is MADEIRA_PROMOTE_KICK).
-        let syncSel = NSSelectorFromString("setDisplaySyncEnabled:")
         if MadeiraConfig.flag("MADEIRA_DISPLAY_SYNC", fallback: false) {
-            LogStore.shared.log("MetalLayer: displaySyncEnabled left on (env.MADEIRA_DISPLAY_SYNC = 1)")
-        } else if metalLayer.responds(to: syncSel) {
-            metalLayer.perform(syncSel, with: NSNumber(value: false))
-            LogStore.shared.log("MetalLayer: displaySyncEnabled=false (private API, MeloNX pattern)")
+            let confirmed = MetalLayerPrivateAPI.displaySyncEnabled(metalLayer).map { " confirmed=\($0)" } ?? ""
+            LogStore.shared.log("MetalLayer: displaySyncEnabled left on (env.MADEIRA_DISPLAY_SYNC = 1)\(confirmed)")
+        } else if MetalLayerPrivateAPI.setDisplaySyncEnabled(metalLayer, false) {
+            let confirmed = MetalLayerPrivateAPI.displaySyncEnabled(metalLayer).map { " confirmed=\($0)" } ?? ""
+            LogStore.shared.log("MetalLayer: displaySyncEnabled=false (private API, MeloNX pattern)\(confirmed)")
         }
         /* ml651: was hardcoded 60, which contradicted everything around it —
          * FPSOverlay asks the display link for CAFrameRateRange(preferred: 120)
@@ -69,11 +243,10 @@ final class MetalHostView: UIView {
          * value may well be inert. It is one line and it removes a genuine
          * contradiction; if the A/B shows nothing, the cap is elsewhere and we
          * have eliminated it rather than argued about it. */
-        let fpsSel = NSSelectorFromString("setNominalFramesPerSecond:")
-        if metalLayer.responds(to: fpsSel) {
-            let hz = UIScreen.main.maximumFramesPerSecond
-            metalLayer.perform(fpsSel, with: hz as NSNumber)
-            LogStore.shared.log("MetalLayer: ml651 nominalFPS=\(hz) (was hardcoded 60; "
+        let hz = UIScreen.main.maximumFramesPerSecond
+        if MetalLayerPrivateAPI.setNominalFramesPerSecond(metalLayer, hz) {
+            let confirmed = MetalLayerPrivateAPI.nominalFramesPerSecond(metalLayer).map { " confirmed=\($0)" } ?? ""
+            LogStore.shared.log("MetalLayer: ml651 nominalFPS=\(hz)\(confirmed) (was hardcoded 60; "
                                 + "display link asks preferred=120)")
         }
         UIApplication.shared.isIdleTimerDisabled = true
@@ -192,6 +365,7 @@ final class MetalBackedView: UIView {
     /// from MADEIRA_SCREEN_W/H once; a mode change re-lays-out through
     /// `observeModeChanges`. It is 1024x768 unless a session chose otherwise.
     func guestSize() -> CGSize {
+        if ObeliskLinuxSession.shared.isGameSession { return ObeliskLinuxSession.shared.desktopSize }
         Self.observeModeChanges()
         var w: Int32 = 0, h: Int32 = 0
         winios_screen_size(&w, &h)
@@ -202,6 +376,7 @@ final class MetalBackedView: UIView {
     /// Windows screen coordinates represented by the fullscreen game layer.
     /// A windowed game's client can be smaller than its rendered backbuffer.
     func pointerRect() -> CGRect {
+        if ObeliskLinuxSession.shared.isGameSession { return CGRect(origin: .zero, size: guestSize()) }
         var x: Int32 = 0, y: Int32 = 0, w: Int32 = 0, h: Int32 = 0
         if winios_game_client_rect(&x, &y, &w, &h) != 0 {
             return CGRect(x: Int(x), y: Int(y), width: Int(w), height: Int(h))
@@ -221,6 +396,7 @@ final class MetalBackedView: UIView {
     /// presented into it (before that it is the 800x600 seed or the last
     /// session's size, and Aspect would letterbox against the wrong shape).
     private func drawableAspect() -> CGSize {
+        if ObeliskLinuxSession.shared.isGameSession { return ObeliskLinuxSession.shared.desktopSize }
         guard madeira_frame_count() != Self.presentCountAtLaunch else { return .zero }
         let d = MetalHostView.shared.metalLayer.drawableSize
         return (d.width > 0 && d.height > 0) ? d : .zero
@@ -235,8 +411,10 @@ final class MetalBackedView: UIView {
     /// mapping uses the same rect, so letterboxing, cropping and stretching
     /// never skew input.
     private func gameRect() -> CGRect {
+        let scale = window?.screen.scale ?? UIScreen.main.scale
         let r = GameSurfaceLayout.rect(guest: guestSize(), aspect: drawableAspect(),
-                                       bounds: bounds, mode: effectiveDisplayMode())
+                                       bounds: bounds, mode: effectiveDisplayMode(),
+                                       screenScale: scale)
         return CGRect(x: r.minX, y: r.minY, width: max(r.width, 1), height: max(r.height, 1))
     }
 
@@ -244,18 +422,44 @@ final class MetalBackedView: UIView {
     private static var pendingSettle: DispatchWorkItem?
     private static var lastApplied = ""
 
-    /// Sizes the presented layer's host view to gameRect(). `[display] apply`
-    /// is logged when the result changes.
+    /// Sizes the presented layer's host view to gameRect() and updates layer
+    /// magnification/minification filtering. `[display] apply` is logged when changed.
     private func applyDisplayMode(reason: String) {
         guard let w = window else { return }
         let r = gameRect()
-        MetalHostView.shared.frame = convert(r, to: w)
+        let host = MetalHostView.shared
+        host.frame = convert(r, to: w)
+        if ObeliskLinuxSession.shared.isGameSession, let desktop = ObeliskLinuxSession.shared.desktopLayer() {
+            // The process-lifetime raw window host owns the presenting WSD layer.
+            // SwiftUI placeholders may disappear without detaching a new owner's layer.
+            if desktop.superlayer !== host.layer { host.layer.addSublayer(desktop) }
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            desktop.frame = host.bounds
+            desktop.contentsScale = w.screen.scale
+            CATransaction.commit()
+            return
+        }
         // The desktop compositor lays the guest display out in the same rect,
-        // so Aspect / Fill / Stretch / Fit apply to desktop sessions as well.
+        // so Aspect / Fill / Stretch / Fit / Integer apply to desktop sessions as well.
         winios_set_desktop_rect(r.minX - bounds.minX, r.minY - bounds.minY, r.width, r.height, 1)
         let guest = guestSize(), mode = effectiveDisplayMode()
-        let line = String(format: "mode=%@ guest=%.0fx%.0f bounds=%.0fx%.0f -> rect=(%.0f,%.0f %.0fx%.0f)",
-                          mode.rawValue, guest.width, guest.height, bounds.width, bounds.height,
+        // Display scaling / upscaling backend (metalfx, fsr1, metalfx+rcas, bilinear, nearest, area, bicubic, lanczos, nis).
+        let backend = LibraryModel.shared.activeEntry?.upscaleBackend
+            ?? getenv("MADEIRA_UPSCALE_BACKEND").map { String(cString: $0) }
+        let filterMode: Int32
+        if backend == "nearest" || (mode == .integer && (backend == nil || backend == "nearest")) {
+            filterMode = 1
+        } else if backend == "bilinear" {
+            filterMode = 0
+        } else {
+            filterMode = -1
+        }
+        let layerFilter: CALayerContentsFilter = (filterMode == 1) ? .nearest : .linear
+        MetalHostView.shared.metalLayer.magnificationFilter = layerFilter
+        MetalHostView.shared.metalLayer.minificationFilter = layerFilter
+        winios_set_layer_filter(filterMode)
+        let line = String(format: "mode=%@ filter=%d guest=%.0fx%.0f bounds=%.0fx%.0f -> rect=(%.0f,%.0f %.0fx%.0f)",
+                          mode.rawValue, filterMode, guest.width, guest.height, bounds.width, bounds.height,
                           r.minX, r.minY, r.width, r.height)
         if line != Self.lastApplied {
             Self.lastApplied = line
@@ -289,7 +493,15 @@ final class MetalBackedView: UIView {
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        guard let w = window else { return }   // detach: leave the host be
+        let center = NotificationCenter.default
+        for name in [UIApplication.willResignActiveNotification, GamepadInput.sessionEnding] {
+            center.removeObserver(self, name: name, object: nil)
+            if window != nil {
+                center.addObserver(self, selector: #selector(cancelSurfaceInput), name: name, object: nil)
+            }
+        }
+        guard let w = window else { cancelSurfaceInput(); return }
+        installPencilMouse()
         MetalBackedView.keyboardTarget = self  // keyboard button targets the live view
         // SwiftUI ancestors attach gesture recognizers that can delay or
         // cancel raw touch delivery (double-tap timing is exactly what
@@ -308,13 +520,14 @@ final class MetalBackedView: UIView {
             host.removeFromSuperview()
             w.addSubview(host)
         }
+        TouchControlsHost.attach()
         applyDisplayMode(reason: "attach")
         // S2 desktop mode: the winios compositor renders the wine virtual
         // desktop aspect-fit inside THIS placeholder's area, exactly like
         // the games' Metal layer — never over the whole phone screen.
         let full = convert(bounds, to: w)
         winios_set_compositor_frame(full.minX, full.minY, full.width, full.height)
-        if !Self.layerRegistered {
+        if !Self.layerRegistered && !ObeliskLinuxSession.shared.isGameSession {
             Self.layerRegistered = true
             madeira_display_set_layer(host.metalLayer)
             // DXMT writes drawableSize off the main thread; Aspect and Fill
@@ -404,11 +617,39 @@ final class MetalBackedView: UIView {
         return CGPoint(x: pts.reduce(0) { $0 + $1.x } / n, y: pts.reduce(0) { $0 + $1.y } / n)
     }
 
+    // drag-premove (Balatro, Dec 18; CAUSE UNPROVEN): an Absolute-mode finger-down sent the
+    // pointer jump and the left press in ONE event (`winios_post_touch_down`:
+    // MOVE|LEFTDOWN|ABSOLUTE), and so did a Touch-mode drag start. A game that works out what is
+    // under the pointer once per frame (Balatro picks the card it hovered last frame) sees the
+    // press before the pointer has arrived, so a drag only works after a tap has moved the
+    // pointer there first (Discord report, Dec 17, 212/215). Now the pointer moves first and the
+    // press follows `env.MADEIRA_DRAG_PREMOVE_MS` later; finger moves in between are held and
+    // sent after the press. Default 0 = off (the old single event). Same idea as tap-premove.
+    private var dragPremoveDown: (Int32, Int32)?
+    private var dragPremoveLast: (Int32, Int32)?
+    private var dragPremoveToken = 0
+    private static var dragPremoveLogged = 0
+    private static func dragPremove() -> Double {
+        let raw = MouseTuning.gameValue("env.MADEIRA_DRAG_PREMOVE_MS") ?? MadeiraConfig.get("env.MADEIRA_DRAG_PREMOVE_MS")
+        let ms = raw.flatMap(Double.init) ?? 0
+        return ms.isFinite ? max(0, min(ms, 300)) / 1000 : 0
+    }
+    /// Sends a press still held back by drag-premove (then the last held move). Safe to call any time.
+    private func flushDragPremove() {
+        guard let down = dragPremoveDown else { return }
+        dragPremoveDown = nil
+        dragPremoveToken &+= 1
+        postSurfaceTouchDown(down.0, down.1)
+        if let last = dragPremoveLast { postSurfaceTouchMove(last.0, last.1) }
+        dragPremoveLast = nil
+    }
+
     private func tmCommitDrag(_ t: UITouch) {
         guard !tmResolved else { return }
         tmResolved = true
         tmDragTouch = t
         let (x, y) = mapPoint(tmGestureDownPoint)
+        flushTapUp()
         postSurfaceTouchDown(x, y)
     }
 
@@ -416,8 +657,169 @@ final class MetalBackedView: UIView {
     /// left-button only, so these go through winios_pointer with ABSOLUTE.
     private func tmAbsoluteClick(down: UInt32, up: UInt32, at p: CGPoint) {
         let (x, y) = mapPoint(p)
-        postSurfacePointer(x, y, down | F_ABS)
-        postSurfacePointer(x, y, up | F_ABS)
+        let tuning = MouseTuning.current
+        tapClick(pre: premoveAt(x, y),
+                 down: { $0.postSurfacePointer(x, y, tuning.swapped(down) | $0.F_ABS) },
+                 up: { $0.postSurfacePointer(x, y, tuning.swapped(up) | $0.F_ABS) })
+    }
+
+    // Keep a tap visible across input drains. A second tap finishes the
+    // preceding pair first. Cancellation discards a press still waiting for
+    // its pre-move and always releases a press that already reached the guest.
+    private var pendingTapDown: ((MetalBackedView) -> Void)?
+    private var pendingTapUp: ((MetalBackedView) -> Void)?
+    private var tapUpToken = 0
+    private static var tapHoldLogged = 0
+
+    private static func tapClickHold() -> Double {
+        let on = MouseTuning.gameValue("env.MADEIRA_TAP_CLICK_HOLD").map { $0 != "0" }
+            ?? MadeiraConfig.flag("MADEIRA_TAP_CLICK_HOLD")
+        return on ? TouchControlButton.minimumHold : 0
+    }
+
+    /// Pre-move if requested, then hold for the configured minimum. Finish
+    /// an earlier tap first so down and up events never interleave.
+    private func tapClick(pre: ((MetalBackedView) -> Void)? = nil,
+                          down: @escaping (MetalBackedView) -> Void, up: @escaping (MetalBackedView) -> Void) {
+        flushTapUp()
+        let lead = pre == nil ? 0 : Self.tapPremove()
+        guard lead > 0, let pre else { pressAndRelease(down: down, up: up); return }
+        // tap-premove: the pointer arrives first, the press follows after `lead` seconds.
+        pre(self)
+        pendingTapDown = down
+        pendingTapUp = up
+        tapUpToken &+= 1
+        let token = tapUpToken
+        if Self.tapPremoveLogged < 5 {
+            Self.tapPremoveLogged += 1
+            fputs("[tap-premove] move first, press after \(Int(lead * 1000)) ms\n", stderr)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + lead) { [weak self] in
+            guard let self, self.tapUpToken == token, let dn = self.pendingTapDown, let release = self.pendingTapUp else { return }
+            pendingTapDown = nil
+            pendingTapUp = nil
+            tapUpToken &+= 1
+            pressAndRelease(down: dn, up: release)
+        }
+    }
+
+    private static var tapPremoveLogged = 0
+
+    /// pointer-premove (R-W1): trackpad taps, two-finger right click and Touch-mode
+    /// right/middle taps (tmAbsoluteClick) sent the pointer jump and the press back
+    /// to back; only the Touch-mode left tap moved first. Off: `env.MADEIRA_POINTER_PREMOVE = 0`
+    /// (game config or madeira.cfg). Lead time is the same env.MADEIRA_TAP_PREMOVE_MS.
+    private static func pointerPremoveOn() -> Bool {
+        MouseTuning.gameValue("env.MADEIRA_POINTER_PREMOVE").map { $0 != "0" }
+            ?? MadeiraConfig.flag("MADEIRA_POINTER_PREMOVE")
+    }
+    private func premoveAt(_ x: Int32, _ y: Int32) -> ((MetalBackedView) -> Void)? {
+        guard Self.pointerPremoveOn() else { return nil }
+        return { $0.postSurfacePointer(x, y, $0.F_MOVE | $0.F_ABS) }
+    }
+    private static func tapPremove() -> Double {
+        let raw = MouseTuning.gameValue("env.MADEIRA_TAP_PREMOVE_MS") ?? MadeiraConfig.get("env.MADEIRA_TAP_PREMOVE_MS")
+        let ms = raw.flatMap(Double.init) ?? 80
+        return ms.isFinite ? max(0, min(ms, 500)) / 1000 : 0.08
+    }
+
+    private func pressAndRelease(down: (MetalBackedView) -> Void, up: @escaping (MetalBackedView) -> Void) {
+        down(self)
+        let hold = Self.tapClickHold()
+        if Self.tapHoldLogged < 5 {
+            Self.tapHoldLogged += 1
+            fputs("[tap-click-hold] release after \(Int(hold * 1000)) ms\n", stderr)
+        }
+        guard hold > 0 else { up(self); return }
+        pendingTapUp = up
+        tapUpToken &+= 1
+        let token = tapUpToken
+        // On detach cancelSurfaceInput sends any outstanding release.
+        DispatchQueue.main.asyncAfter(deadline: .now() + hold) { [weak self] in
+            guard let self, self.tapUpToken == token else { return }
+            flushTapUp()
+        }
+    }
+
+    private func flushTapUp(cancel: Bool = false) {
+        let down = pendingTapDown
+        pendingTapDown = nil
+        guard let up = pendingTapUp else { return }
+        pendingTapUp = nil
+        tapUpToken &+= 1
+        if let down {
+            guard !cancel else { return }
+            down(self)
+        }
+        up(self)
+    }
+
+    // ==================================================================
+    // Apple Pencil as a mouse (madeira.cfg or a game's own config:
+    // `pencil-mouse = 1`). Off by default.
+    //   Pencil touching the glass — already a left press/drag/release through
+    //                               the touch paths above, unchanged
+    //   Pencil hovering above it  — moves the pointer, no button pressed
+    //   Pencil Pro squeeze        — right click where the Pencil is
+    // A hovering Pencil is told apart from a mouse or trackpad by its height
+    // (UIHoverGestureRecognizer.zOffset > 0), the same test HardwareInput's
+    // pointer hover uses to ignore it. Skipped in mouse-look (relative) mode,
+    // where the pointer position is not what the program reads.
+    // ==================================================================
+    private var pencilMouseOn = false
+    private var pencilHover: UIHoverGestureRecognizer?
+    private var pencilInteraction: UIPencilInteraction?
+    private var pencilLastPoint: CGPoint?
+
+    /// Read at every attach, so a game's own `pencil-mouse` line applies to that game.
+    private static func pencilMouseWanted() -> Bool {
+        let v = MouseTuning.gameValue("pencil-mouse") ?? MadeiraConfig.get("pencil-mouse")
+        return ["1", "on", "true", "yes"].contains(v ?? "")
+    }
+
+    private func installPencilMouse() {
+        pencilMouseOn = Self.pencilMouseWanted()
+        pencilLastPoint = nil
+        pencilHover?.isEnabled = pencilMouseOn
+        pencilInteraction?.isEnabled = pencilMouseOn
+        guard pencilMouseOn else { return }
+        if pencilHover == nil {
+            let hover = UIHoverGestureRecognizer(target: self, action: #selector(pencilHovered(_:)))
+            addGestureRecognizer(hover)
+            pencilHover = hover
+            let interaction = UIPencilInteraction()
+            interaction.delegate = self
+            addInteraction(interaction)
+            pencilInteraction = interaction
+        }
+        LogStore.shared.log("[pencil] Apple Pencil mouse enabled")
+    }
+
+    @objc private func pencilHovered(_ g: UIHoverGestureRecognizer) {
+        guard pencilMouseOn, !HardwareInput.shared.surfaceRelative else { return }
+        // Pencil only: mouse and trackpad hover have no height.
+        guard #available(iOS 16.1, *), g.zOffset > 0 else { return }
+        guard g.state == .began || g.state == .changed else { return }
+        let p = g.location(in: self)
+        pencilLastPoint = p
+        movePencilPointer(to: p)
+    }
+
+    private func movePencilPointer(to p: CGPoint) {
+        let (x, y) = mapPoint(p)
+        if touchPointerMode { winios_cursor_move(x, y) }   // the drawn cursor follows the Pencil
+        if desktopMode {
+            postPointer(F_MOVE | F_ABS)                     // mapPoint left the cursor at (x, y)
+        } else {
+            postSurfacePointer(x, y, F_MOVE | F_ABS)
+        }
+    }
+
+    fileprivate func pencilSqueezed(at hover: CGPoint?) {
+        guard pencilMouseOn, !HardwareInput.shared.surfaceRelative,
+              let p = hover ?? pencilLastPoint else { return }
+        pencilLastPoint = p
+        tmAbsoluteClick(down: F_RDOWN, up: F_RUP, at: p)
     }
 
     private func touchModeBegan(_ touches: Set<UITouch>) {
@@ -430,6 +832,7 @@ final class MetalBackedView: UIView {
             tmGestureDownPoint = t.location(in: self)
             let (x, y) = mapPoint(tmGestureDownPoint)
             winios_cursor_move(x, y)
+            if Self.dragPremove() > 0 { postSurfaceTouchMove(x, y) }   // drag-premove
             tmGeneration += 1
             let gen = tmGeneration
             DispatchQueue.main.asyncAfter(deadline: .now() + Self.tmHoldDelay) { [weak self, weak t] in
@@ -496,8 +899,8 @@ final class MetalBackedView: UIView {
         switch peak {
         case 1:
             let (x, y) = mapPoint(mid)
-            postSurfaceTouchDown(x, y)
-            postSurfaceTouchUp(x, y)
+            tapClick(pre: { $0.postSurfaceTouchMove(x, y) },
+                     down: { $0.postSurfaceTouchDown(x, y) }, up: { $0.postSurfaceTouchUp(x, y) })
         case 2: tmAbsoluteClick(down: F_RDOWN, up: F_RUP, at: mid)
         case 3: tmAbsoluteClick(down: F_MDOWN, up: F_MUP, at: mid)
         default: break
@@ -563,20 +966,94 @@ final class MetalBackedView: UIView {
         guard let v = getenv(name), let i = Int(String(cString: v)) else { return def }
         return i
     }
+    /// Sync even the first press to the drawn trackpad cursor. A program
+    /// with a separate raw-input cursor may also need the two relative moves.
+    private static func trackpadClickSync() -> Bool {
+        MouseTuning.gameValue("env.MADEIRA_TRACKPAD_CLICK_SYNC").map { $0 != "0" }
+            ?? MadeiraConfig.flag("MADEIRA_TRACKPAD_CLICK_SYNC")
+    }
+    private static var trackpadClickSyncLogged = 0
+    /// raw-abs-delta: see postPointer. Default OFF (a raw-mouse 3D game would see its camera jump on a touch-pad
+    /// tap); `env.MADEIRA_RAW_ABS_DELTA = 1` in the game's config (Batman: Arkham Asylum) or madeira.cfg turns it on.
+    /// Even then it only acts while the program has raw mouse input registered.
+    private static func rawAbsDelta() -> Bool {
+        MouseTuning.gameValue("env.MADEIRA_RAW_ABS_DELTA").map { $0 == "1" }
+            ?? MadeiraConfig.flag("MADEIRA_RAW_ABS_DELTA", fallback: false)
+    }
+    private static var rawAbsDeltaLogged = 0
+
     private func postPointer(_ flags: UInt32, data: Int32 = 0) {
-        postSurfacePointer(Int32(Self.cursor.x), Int32(Self.cursor.y), flags, data: UInt32(bitPattern: data))
+        if flags & (F_LDOWN | F_RDOWN) != 0, Self.trackpadClickSync() {
+            if Self.trackpadClickSyncLogged < 5 {
+                Self.trackpadClickSyncLogged += 1
+                fputs("[trackpad-click-sync] synced before press\n", stderr)
+            }
+            postSurfacePointer(Int32(Self.cursor.x), Int32(Self.cursor.y), F_MOVE | F_ABS)
+            if Self.rawAbsDelta(), HardwareInput.shared.readsRawMouse,
+               !HardwareInput.shared.hardwareOwnsRelativeMotion {
+                let x = Int32(Self.cursor.x), y = Int32(Self.cursor.y)
+                if Self.rawAbsDeltaLogged < 5 {
+                    Self.rawAbsDeltaLogged += 1
+                    fputs("[raw-abs-delta] resynced before press\n", stderr)
+                }
+                postSurfacePointer(-30000, -30000, F_MOVE)
+                postSurfacePointer(x, y, F_MOVE)
+                postSurfacePointer(x, y, F_MOVE | F_ABS) // put Wine's own cursor back
+            }
+        }
+        // The touch pad's clicks follow the game's "swap left and right buttons".
+        postSurfacePointer(Int32(Self.cursor.x), Int32(Self.cursor.y), MouseTuning.current.swapped(flags), data: UInt32(bitPattern: data))
     }
 
     private func postSurfacePointer(_ x: Int32, _ y: Int32, _ flags: UInt32, data: UInt32 = 0) {
         guard let event = HardwareInput.shared.surfacePointerEvent(x: x, y: y, flags: flags, data: data) else { return }
-        winios_pointer(event.x, event.y, event.flags, event.data)
+        SessionInput.pointer(event.x, event.y, event.flags, event.data)
     }
 
+    /// direct-relative-touch: a direct (non-Dock) session with "Relative" pointer mode on
+    /// sends finger motion as scaled deltas (sensRel * speed), like the Dock path, instead of
+    /// absolute positions. Absolute positions against a game that locks the cursor become huge,
+    /// position-dependent deltas that ignore sensRel (player report: finger camera far too
+    /// sensitive, sensRel 0.01 no effect). Off: env.MADEIRA_DIRECT_RELATIVE_TOUCH = 0.
+    private func directRelativeTouch() -> Bool {
+        guard HardwareInput.shared.surfaceRelative else { return false }
+        return MouseTuning.gameValue("env.MADEIRA_DIRECT_RELATIVE_TOUCH").map { $0 != "0" }
+            ?? MadeiraConfig.flag("MADEIRA_DIRECT_RELATIVE_TOUCH")
+    }
+    private var directRelLast: CGPoint = .zero
+    /// The one finger driving a relative camera; decided at touch-down so a mode change mid-touch cannot strand a button.
+    private weak var directRelTouch: UITouch?
+    private func directRelativeMove(_ t: UITouch) {
+        let p = t.location(in: self)
+        let dx = p.x - directRelLast.x, dy = p.y - directRelLast.y
+        directRelLast = p
+        relativeMove(dx: dx, dy: dy)
+    }
+
+    private func relativeMove(dx: CGFloat, dy: CGFloat) {
+        let tuning = MouseTuning.current
+        let sens = CGFloat(InputSettings.shared.sensRel * tuning.speed)
+        relCarryX += dx * sens
+        relCarryY += dy * sens * CGFloat(tuning.yFactor)
+        let ix = Int32(max(-30000, min(30000, relCarryX)))
+        let iy = Int32(max(-30000, min(30000, relCarryY)))
+        relCarryX -= CGFloat(ix)
+        relCarryY -= CGFloat(iy)
+        if ix != 0 || iy != 0 { postSurfacePointer(ix, iy, F_MOVE) }
+    }
+
+    // A cancelled absolute drag can lose its UIKit touch before an up
+    // callback. Remember the actual button, including a game's swap.
+    private var surfaceButtonUp: UInt32?
     private func postSurfaceTouchDown(_ x: Int32, _ y: Int32) {
-        if HardwareInput.shared.hardwareOwnsRelativeMotion {
+        let tuning = MouseTuning.current
+        surfaceButtonUp = tuning.swapped(F_LUP)
+        if tuning.swapButtons {
+            postSurfacePointer(x, y, F_MOVE | F_RDOWN | F_ABS)
+        } else if HardwareInput.shared.hardwareOwnsRelativeMotion {
             postSurfacePointer(x, y, F_MOVE | F_LDOWN | F_ABS)
         } else {
-            winios_post_touch_down(x, y)
+            SessionInput.touchDown(x, y)
         }
     }
 
@@ -584,15 +1061,18 @@ final class MetalBackedView: UIView {
         if HardwareInput.shared.hardwareOwnsRelativeMotion {
             postSurfacePointer(x, y, F_MOVE | F_ABS)
         } else {
-            winios_post_touch_move(x, y)
+            SessionInput.touchMove(x, y)
         }
     }
 
     private func postSurfaceTouchUp(_ x: Int32, _ y: Int32) {
-        if HardwareInput.shared.hardwareOwnsRelativeMotion {
+        defer { surfaceButtonUp = nil }
+        if surfaceButtonUp == F_RUP {
+            postSurfacePointer(x, y, F_RUP | F_ABS)
+        } else if HardwareInput.shared.hardwareOwnsRelativeMotion {
             postSurfacePointer(x, y, F_LUP | F_ABS)
         } else {
-            winios_post_touch_up(x, y)
+            SessionInput.touchUp(x, y)
         }
     }
     private func avgPoint(_ touches: [UITouch]) -> CGPoint {
@@ -608,9 +1088,61 @@ final class MetalBackedView: UIView {
     // Direct touches that began while TouchMouseGate was suppressing stay
     // swallowed until they lift, so a change of the gate never leaves a button held.
     private var tmgSwallowed: Set<ObjectIdentifier> = []
+    private var lookSwipe = CS2Swipe<ObjectIdentifier>()
+    private var surfaceFingers = Set<ObjectIdentifier>()
+
+    @objc private func cancelSurfaceInput() {
+        pencilLastPoint = nil
+        resetLookGesture()
+    }
+
+    func resetLookGesture() {
+        flushTapUp(cancel: true)
+        dragPremoveToken &+= 1
+        dragPremoveDown = nil
+        dragPremoveLast = nil
+        directRelTouch = nil
+        relCarryX = 0; relCarryY = 0
+        if let up = surfaceButtonUp {
+            surfaceButtonUp = nil
+            SessionInput.pointer(0, 0, up, 0)
+        }
+        if dragActive { postPointer(F_LUP) }
+        tmResetGesture()
+        touchGeneration += 1
+        dragActive = false
+        dragTouch = nil
+        twoFingerActive = false
+        lookSwipe = CS2Swipe()
+        // Do not turn a finger already down into a new drag, tap or jump.
+        tmgSwallowed.formUnion(surfaceFingers)
+        surfaceFingers.removeAll()
+    }
+
+    private func routeLook(_ touches: Set<UITouch>, _ phase: UITouch.Phase) -> Bool {
+        let epoch = HardwareInput.shared.lookEpoch
+        for touch in touches {
+            let id = ObjectIdentifier(touch)
+            if phase == .began { surfaceFingers.insert(id) }
+            if phase == .ended || phase == .cancelled { surfaceFingers.remove(id) }
+            guard epoch != 0, touch.type == .direct else { continue }
+            switch phase {
+            case .began: lookSwipe.begin(id, at: touch.location(in: self))
+            case .moved, .ended:
+                // UIKit can deliver the last bit of a fast stroke only on lift.
+                let d = lookSwipe.move(id, to: touch.location(in: self), gain: InputSettings.shared.sensRel)
+                winios_look_move(epoch, d.dx, d.dy, 0)
+                if phase == .ended { lookSwipe.end(id) }
+            case .cancelled: lookSwipe.end(id)
+            default: break
+            }
+        }
+        return epoch != 0
+    }
     /// Returns the touches that should still be handled (nil = nothing left).
     private func tmgFilter(_ touches: Set<UITouch>, _ phase: UITouch.Phase) -> Set<UITouch>? {
         if phase == .began {
+            for t in touches { tmgSwallowed.remove(ObjectIdentifier(t)) }
             _ = TouchMouseGate.mode   // logs the mode once
             guard TouchMouseGate.suppressing(touchpad: touchPointerMode, desktop: desktopMode) else { return touches }
             let direct = touches.filter { $0.type == .direct }
@@ -632,16 +1164,53 @@ final class MetalBackedView: UIView {
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         if HardwareInput.shared.interceptTouches(touches, event, .began) { return }
         guard let touches = tmgFilter(touches, .began) else { return }
+        if routeLook(touches, .began) { return }
+        if directRelTouch != nil {
+            let ignored = touches.map { ObjectIdentifier($0) }
+            surfaceFingers.subtract(ignored)
+            tmgSwallowed.formUnion(ignored)
+            return
+        }
         if touchPointerMode { touchModeBegan(touches); return }
         guard desktopMode else {
             guard let t = touches.first else { return }
+            flushTapUp()
+            if t.type == .direct, surfaceButtonUp == nil, dragPremoveDown == nil, directRelativeTouch() {
+                directRelTouch = t
+                directRelLast = t.location(in: self)
+                relCarryX = 0; relCarryY = 0
+                // A second finger that outlives the camera finger cannot
+                // become an absolute pointer or release its mouse button.
+                for other in touches where other !== t {
+                    surfaceFingers.remove(ObjectIdentifier(other))
+                    tmgSwallowed.insert(ObjectIdentifier(other))
+                }
+                return
+            }
             let (x, y) = mapTouch(t)
-            postSurfaceTouchDown(x, y)
+            flushDragPremove()
+            let lead = Self.dragPremove()
+            guard lead > 0 else { postSurfaceTouchDown(x, y); return }
+            // drag-premove: the pointer arrives first, the press follows after `lead` seconds.
+            postSurfaceTouchMove(x, y)
+            dragPremoveDown = (x, y)
+            dragPremoveLast = nil
+            dragPremoveToken &+= 1
+            let token = dragPremoveToken
+            if Self.dragPremoveLogged < 5 {
+                Self.dragPremoveLogged += 1
+                fputs("[drag-premove] move first, press after \(Int(lead * 1000)) ms\n", stderr)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + lead) { [weak self] in
+                guard let self, self.dragPremoveToken == token else { return }
+                self.flushDragPremove()
+            }
             return
         }
         let now = Date().timeIntervalSinceReferenceDate
         let active = activeTouches(event)
         touchGeneration += 1
+        if dragActive { return }
         if active.count >= 2 {
             twoFingerActive = true
             twoFingerMoved = false
@@ -667,7 +1236,8 @@ final class MetalBackedView: UIView {
                   !self.movedBeyondSlop, !self.twoFingerActive,
                   // ml643: in mouse-look the finger is the CAMERA, not a pointer.
                   // Holding still to line up a shot must not press the mouse.
-                  !InputSettings.shared.relative else { return }
+                  !HardwareInput.shared.surfaceRelative else { return }
+            self.flushTapUp()
             self.dragActive = true
             self.dragTouch = t
             self.postPointer(self.F_LDOWN)
@@ -679,10 +1249,16 @@ final class MetalBackedView: UIView {
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         if HardwareInput.shared.interceptTouches(touches, event, .moved) { return }
         guard let touches = tmgFilter(touches, .moved) else { return }
+        if routeLook(touches, .moved) { return }
+        if let d = directRelTouch {
+            if touches.contains(d) { directRelativeMove(d) }
+            return
+        }
         if touchPointerMode { touchModeMoved(touches, event); return }
         guard desktopMode else {
             guard let t = touches.first else { return }
             let (x, y) = mapTouch(t)
+            if dragPremoveDown != nil { dragPremoveLast = (x, y); return }   // drag-premove: sent after the press
             postSurfaceTouchMove(x, y)
             return
         }
@@ -735,19 +1311,12 @@ final class MetalBackedView: UIView {
          * slides left, so a target to the RIGHT of the crosshair is pulled onto it
          * by dragging RIGHT. That is the same sign as a mouse. Negate both terms
          * for content-drag (finger-follows-world) feel. */
-        if InputSettings.shared.relative {
-            let sens = CGFloat(InputSettings.shared.sensRel)
-            relCarryX += dx * sens
-            relCarryY += dy * sens
-            let ix = Int32(max(-30000, min(30000, relCarryX)))
-            let iy = Int32(max(-30000, min(30000, relCarryY)))
-            relCarryX -= CGFloat(ix)
-            relCarryY -= CGFloat(iy)
-            if ix != 0 || iy != 0 { postSurfacePointer(ix, iy, F_MOVE) }
+        if HardwareInput.shared.surfaceRelative {
+            relativeMove(dx: dx, dy: dy)
             return
         }
 
-        let sens = CGFloat(InputSettings.shared.sensAbs)   // desktop px per view pt
+        let sens = CGFloat(InputSettings.shared.sensAbs * MouseTuning.current.speed)   // desktop px per view pt
         // The live desktop size: a program's display-mode change resizes it.
         var deskW: Int32 = 0, deskH: Int32 = 0
         winios_screen_size(&deskW, &deskH)
@@ -761,10 +1330,20 @@ final class MetalBackedView: UIView {
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         if HardwareInput.shared.interceptTouches(touches, event, .ended) { return }
         guard let touches = tmgFilter(touches, .ended) else { return }
+        if routeLook(touches, .ended) { return }
+        if let d = directRelTouch {
+            if touches.contains(d) {
+                directRelativeMove(d)
+                directRelTouch = nil
+                relCarryX = 0; relCarryY = 0
+            }
+            return
+        }
         if touchPointerMode { touchModeEnded(touches, event); return }
         guard desktopMode else {
             guard let t = touches.first else { return }
             let (x, y) = mapTouch(t)
+            flushDragPremove()
             postSurfaceTouchUp(x, y)
             return
         }
@@ -772,9 +1351,9 @@ final class MetalBackedView: UIView {
         if twoFingerActive {
             if activeTouches(event).isEmpty {
                 if !twoFingerMoved && now - twoFingerStartTime < 0.40
-                    && !InputSettings.shared.relative {   // ml643: see touchesBegan
-                    postPointer(F_RDOWN)
-                    postPointer(F_RUP)
+                    && !HardwareInput.shared.surfaceRelative {   // ml643: see touchesBegan
+                    tapClick(pre: premoveAt(Int32(Self.cursor.x), Int32(Self.cursor.y)),
+                             down: { $0.postPointer($0.F_RDOWN) }, up: { $0.postPointer($0.F_RUP) })
                 }
                 twoFingerActive = false
             }
@@ -795,20 +1374,34 @@ final class MetalBackedView: UIView {
         // stationary release before the 0.5s drag threshold = click.
         // ml643: NOT in relative mode — every small aim adjustment would fire the
         // weapon. Left/right click are on-screen buttons there instead.
-        if !movedBeyondSlop && now - touchStartTime < 0.5 && !InputSettings.shared.relative {
+        if !movedBeyondSlop && now - touchStartTime < 0.5 && !HardwareInput.shared.surfaceRelative {
             fputs("[trackpad] ended: click\n", stderr)
-            postPointer(F_LDOWN)
-            postPointer(F_LUP)
+            tapClick(pre: premoveAt(Int32(Self.cursor.x), Int32(Self.cursor.y)),
+                     down: { $0.postPointer($0.F_LDOWN) }, up: { $0.postPointer($0.F_LUP) })
         }
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         if HardwareInput.shared.interceptTouches(touches, event, .cancelled) { return }
         guard let touches = tmgFilter(touches, .cancelled) else { return }
+        if routeLook(touches, .cancelled) { return }
+        if let d = directRelTouch {
+            if touches.contains(d) {
+                directRelTouch = nil
+                relCarryX = 0; relCarryY = 0
+            }
+            return
+        }
         if touchPointerMode { touchModeCancelled(touches); return }
         guard desktopMode else {
             guard let t = touches.first else { return }
             let (x, y) = mapTouch(t)
+            if dragPremoveDown != nil {
+                dragPremoveToken &+= 1
+                dragPremoveDown = nil
+                dragPremoveLast = nil
+                return
+            }
             postSurfaceTouchUp(x, y)
             return
         }
@@ -817,6 +1410,16 @@ final class MetalBackedView: UIView {
         if dragActive { postPointer(F_LUP); dragActive = false }
         dragTouch = nil
         twoFingerActive = false
+    }
+}
+
+/// Apple Pencil Pro squeeze (see "Apple Pencil as a mouse" in MetalBackedView).
+extension MetalBackedView: UIPencilInteractionDelegate {
+    @available(iOS 17.5, *)
+    func pencilInteraction(_ interaction: UIPencilInteraction, didReceiveSqueeze squeeze: UIPencilInteraction.Squeeze) {
+        // One right click per squeeze, on release.
+        guard squeeze.phase == .ended else { return }
+        pencilSqueezed(at: squeeze.hoverPose?.location)
     }
 }
 
@@ -841,12 +1444,12 @@ struct HoldKeyView: View {
                     .onChanged { _ in
                         if !isDown {
                             isDown = true
-                            winios_post_key(vk, 1)
+                            SessionInput.key(vk, 1)
                         }
                     }
                     .onEnded { _ in
                         isDown = false
-                        winios_post_key(vk, 0)
+                        SessionInput.key(vk, 0)
                     }
             )
     }
@@ -1081,8 +1684,8 @@ struct JoystickKeyView: View {
     private func apply(_ next: Int) {
         guard next != dir else { return }
         let old = Set(keys(for: dir)), new = Set(keys(for: next))
-        for vk in old.subtracting(new) { winios_post_key(vk, 0) }
-        for vk in new.subtracting(old) { winios_post_key(vk, 1) }
+        for vk in old.subtracting(new) { SessionInput.key(vk, 0) }
+        for vk in new.subtracting(old) { SessionInput.key(vk, 1) }
         dir = next
         JoystickPadState.shared.dir = next
     }
@@ -1171,18 +1774,18 @@ extension MetalBackedView: UIKeyInput {
         HardwareInput.shared.cancelPaste()
         for ch in text {
             guard let (vk, shift) = MetalBackedView.vkForChar(ch) else { continue }
-            if shift { winios_post_key(0x10, 1) }   // VK_SHIFT down
-            winios_post_key(vk, 1)
-            winios_post_key(vk, 0)
-            if shift { winios_post_key(0x10, 0) }    // VK_SHIFT up
+            if shift { SessionInput.key(0x10, 1) }   // VK_SHIFT down
+            SessionInput.key(vk, 1)
+            SessionInput.key(vk, 0)
+            if shift { SessionInput.key(0x10, 0) }    // VK_SHIFT up
         }
     }
 
     func deleteBackward() {
         if HardwareInput.shared.handlesTyping { return }
         HardwareInput.shared.cancelPaste()
-        winios_post_key(0x08, 1)   // VK_BACK down
-        winios_post_key(0x08, 0)
+        SessionInput.key(0x08, 1)   // VK_BACK down
+        SessionInput.key(0x08, 0)
     }
 
     // Traits: keep iOS from rewriting path characters.
@@ -1205,9 +1808,7 @@ extension MetalBackedView: UIKeyInput {
 ///     is depends on the GAME's own sensitivity and FOV, which we cannot see, so
 ///     it has to be calibrated by hand once. See the comment in touchesMoved.
 ///
-/// Stored as JSON in Documents/ rather than UserDefaults: that is the container
-/// we already know survives reinstall (verified), and it can be pulled and
-/// edited with the same devicectl command we use for the log.
+/// Pointer preferences are one JSON object under [ui] in madeira.cfg.
 final class InputSettings: ObservableObject {
     static let shared = InputSettings()
 
@@ -1226,26 +1827,25 @@ final class InputSettings: ObservableObject {
     @Published var sensMouse: Double = 1.0 { didSet { save() } }
     /// Drop AssistiveTouch's synthesised clicks while a hardware mouse is live
     /// (HardwareInput.shouldIgnore). `"ignoreTouchesWithMouse": false` in
-    /// madeira-input.json turns the filter off.
+    /// the input object turns the filter off.
     @Published var ignoreTouchesWithMouse = true { didSet { save() } }
     /// "Right stick controls mouse" (HardwareInput.swift, PadStickMouse). Off by
     /// default: a program that reads the controller already gets the stick.
     @Published var padRightStickMouse = false { didSet { save() } }
+    @Published var commandIsControl = false { didSet { save() } }
 
     /// didSet fires for assignments made in init() because the properties are
     /// already initialised by then; without this the first launch would write
     /// the defaults back over a file it had only half-read.
     private var loading = false
 
-    private static var url: URL {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("madeira-input.json")
-    }
 
-    private init() {
+    private init() { reload() }
+    func reload() {
         loading = true
-        if let d = try? Data(contentsOf: Self.url),
-           let j = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] {
+
+        let d = ConfigPreferences.standard.data("input") ?? Data("{}".utf8)
+        if let j = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] {
             relative = j["relative"] as? Bool   ?? false
             sensAbs  = j["sensAbs"]  as? Double ?? 2.0
             sensRel  = j["sensRel"]  as? Double ?? 2.0
@@ -1254,6 +1854,7 @@ final class InputSettings: ObservableObject {
             sensMouse = j["sensMouse"] as? Double ?? 1.0
             ignoreTouchesWithMouse = j["ignoreTouchesWithMouse"] as? Bool ?? true
             padRightStickMouse = j["padRightStickMouse"] as? Bool ?? false
+            commandIsControl = j["commandIsControl"] as? Bool ?? false
         }
         loading = false
         madeira_set_diag_enabled(diagnostics ? 1 : 0)   // push the restored value down
@@ -1263,10 +1864,15 @@ final class InputSettings: ObservableObject {
         guard !loading else { return }
         let j: [String: Any] = ["relative": relative, "sensAbs": sensAbs, "sensRel": sensRel, "diagnostics": diagnostics,
                                 "sensMouse": sensMouse, "ignoreTouchesWithMouse": ignoreTouchesWithMouse,
-                                "padRightStickMouse": padRightStickMouse,
+                                "padRightStickMouse": padRightStickMouse, "commandIsControl": commandIsControl,
                                 "touchMode": touchMode]
-        guard let d = try? JSONSerialization.data(withJSONObject: j) else { return }
-        try? d.write(to: Self.url, options: .atomic)
+        SettingsFile.shared.edit { doc in
+            let raw = MadeiraConfig.parse(doc.text("ui"))["input"] ?? "{}"
+            guard let old = try JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any] else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            try doc.update("ui", [("input", ConfigPreferences.json(old.merging(j) { $1 }))])
+        }
     }
 }
 
@@ -1284,13 +1890,16 @@ struct ContentView: View {
         return false
     }
     @State private var devSheet: SettingsSheet?
-    @StateObject private var logStore = LogStore.shared
+    private var logStore: LogStore { LogStore.shared }
     @StateObject private var jitCoordinator = JITCoordinator.shared
+    @ObservedObject private var steamPreparation = DeckSteamLaunchPreparation.shared
     @State private var jitStatus: JITStatus = .unknown
     /// Play without JIT: the start that waits for Enable JIT (jitReadyForLaunch).
     @State private var launchAfterJIT: (() -> Void)?
+    @State private var jitRequest: UUID?
+    @State private var jitAttempt: UUID?
     @State private var entitlements: EntitlementStatus?
-    @State private var debuggerAttached = isDebuggerAttached()
+    @State private var debuggerAttached = StikJITHelper.ready
     @ObservedObject private var input = InputSettings.shared
     @State private var pointerPanel = false
     @State private var desktopSizeTick = 0   // ml1157: bumps after a Resolution pick
@@ -1330,7 +1939,7 @@ struct ContentView: View {
                     developerBody
                 }
             }
-            .navigationTitle("Madeira")
+            .navigationTitle("mdeck")
             .navigationBarTitleDisplayMode(.inline)
             .toolbarBackground(.regularMaterial, for: .navigationBar)
             // The library keeps a material bar only before iOS 26. From iOS 26 the
@@ -1343,6 +1952,8 @@ struct ContentView: View {
                                                             set: { if !$0 { library.restartNotice = nil } })) {
                 Button("Close Madeira") {
                     LogStore.shared.log("[session-once] closed by the user for a restart")
+                    LogTrail.userClosing()
+                    GamepadInput.endSessionInput()
                     exit(0)
                 }
                 Button("Later", role: .cancel) { library.restartNotice = nil }
@@ -1354,6 +1965,29 @@ struct ContentView: View {
                 Button("Later", role: .cancel) { library.jitNotice = nil }
             } message: { Text(library.jitNotice ?? "") }
             .sheet(isPresented: $jitCoordinator.showSetup) { JITSetupView() }
+            .onChange(of: jitCoordinator.showSetup) { _, _ in
+                TouchControlsHost.restore()
+            }
+            .onChange(of: library.error) { _, message in
+                if let message { steamPreparation.fail(message) }
+            }
+            .onChange(of: library.restartNotice) { _, message in
+                if let message { steamPreparation.fail(message) }
+            }
+            .onChange(of: library.jitNotice) { _, message in
+                if let message { steamPreparation.fail(message) }
+            }
+            .onChange(of: steamPreparation.presented) { _, visible in
+                if !visible && !steamPreparation.presented {
+                    DeckSteamNativeFrames.end()
+                    if jitRequest != nil {
+                        launchAfterJIT = nil; jitRequest = nil; jitAttempt = nil
+                        library.startingJIT = nil
+                        jitStatus = StikJITHelper.ready ? .available : .unknown
+                    }
+                }
+                TouchControlsHost.restore()
+            }
             // A Steam game's saves may not be the latest (cloudClear).
             .alert(library.cloudNotice?.title ?? L("Steam Cloud"), isPresented: Binding(get: { library.cloudNotice != nil },
                                                                                      set: { if !$0 { library.cloudNotice = nil } })) {
@@ -1378,6 +2012,7 @@ struct ContentView: View {
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
                 library.refreshFlag()
                 if library.enabled && library.current == nil { MetalHostView.shared.isHidden = true }
+                TouchControlsHost.restore()
             }
             .onAppear {
                 jit_install_trap_handler()
@@ -1401,6 +2036,10 @@ struct ContentView: View {
             // now or, from a cold start, once the library is up.
             .onReceive(ShortcutRouter.shared.$pendingExe) { _ in launchPendingShortcut() }
             .onChange(of: library.enabled) { _, _ in launchPendingShortcut() }
+        }
+        .background(ControlsAnchor().allowsHitTesting(false))
+        .onReceive(NotificationCenter.default.publisher(for: UIScene.didActivateNotification)) { _ in
+            TouchControlsHost.restore()
         }
     }
 
@@ -1621,7 +2260,7 @@ struct ContentView: View {
     /// independently and both persist.
     private var pointerSensSlider: some View {
         HStack(spacing: 8) {
-            Slider(value: input.relative ? $input.sensRel : $input.sensAbs, in: 0.10...8.0)
+            DeckLiquidGlassSlider(value: input.relative ? $input.sensRel : $input.sensAbs, in: 0.10...8.0)
             Text(String(format: "%.2f", input.relative ? input.sensRel : input.sensAbs))
                 .font(.system(size: 12, design: .monospaced))
                 .foregroundColor(.secondary)
@@ -1674,7 +2313,7 @@ struct ContentView: View {
         .padding(.top, 4)
         .padding(.bottom, 8)
         .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { _ in
-            debuggerAttached = isDebuggerAttached()
+            debuggerAttached = StikJITHelper.ready
         }
     }
 
@@ -1727,270 +2366,7 @@ struct ContentView: View {
                 .buttonStyle(.borderedProminent)
 
                 Button("Steam Testing") {
-                    // Steam S3 first boot: virtual desktop (Steam needs a
-                    // window manager) + services.exe (SCM → rpcss for Steam's
-                    // COM, the chain proven in the rpcss milestone) + steam.exe
-                    // itself, all launched by C:\steam-launch.bat (pushed to
-                    // the prefix). Batch avoids quote-escaping hell; combase's
-                    // 5s OpenSCManager retry covers the services-vs-steam race.
-                    // Steam install = CrossOver copy at C:\Program Files (x86)\
-                    // Steam (all boot binaries verified x86-64; steamwebhelper
-                    // /libcef = 209MB → watch pool: first webhelper may fit,
-                    // multiples need .text sharing). Flags: -no-cef-sandbox
-                    // (sandbox can't work in Wine), -cef-disable-gpu (software
-                    // render), -console (Steam's own log → our stderr). Steam
-                    // WILL try to self-update through our GnuTLS stack — that
-                    // attempt is itself an informative S0 re-test.
-                    let deskW = 1024, deskH = 768
-                    // ml589: find Steam and (re)write the launch batch. Returns
-                    // false — having logged why — when there is nothing to run.
-                    guard prepareSteamLaunch() else { return }
-                    // ml590 STEP 1 (one-run phase check, NOT a timing measurement):
-                    // arm the ml578 sock-wire probe. It answers exactly one
-                    // question — does today's ~1s CM failure reach the same TLS
-                    // phase ml578 did (ServerHello -> client Finished -> server
-                    // encrypted records), or does it die earlier?
-                    //
-                    // Its numbers are NOT trustworthy as timings: no monotonic
-                    // clock, a getpeername() before EVERY send/recv even after the
-                    // 12-line budget is spent, and synchronous dprintf() on a path
-                    // whose whole ping budget is 1000ms — it perturbs what it
-                    // measures, which is why ml579 gated it off. Step 2 replaces it
-                    // with a per-socket timeline (cached peer, generation counter,
-                    // one line at close) that can be trusted for timing.
-                    //
-                    // COLD LAUNCH REQUIRED: ios_sock_wire() latches this env into a
-                    // static on its FIRST call (socket.c:842), so if any earlier
-                    // Wine session in this app process already touched a socket the
-                    // flag is stuck off. Force-quit, launch, press this first.
-                    // ml591: the phase question is ANSWERED, so the per-event
-                    // probe goes back off — it distorts the very budget step 2
-                    // measures. [sock-tl] replaces it and needs no env var.
-                    unsetenv("MADEIRA_SOCK_WIRE")
-                    // ml594 A/B: post-login hang = FEX optimizer NONTERMINATION.
-                    // Chrome_InProcRendererThread (wtid 0208) sampled 9x at
-                    // 97-100% CPU (cpu=277 -> 918, run=1) inside
-                    // DeadFlagCalculationEliminination::ProcessBlock while EVERY
-                    // other thread sat at cpu=0 and Steam presented ZERO further
-                    // frames. One CompileBlock entered that pass and never came
-                    // back, and the thread holds a fexlock read ref, so it can
-                    // stall other FEX threads too. NOT a network/cryptnet/wineserver
-                    // wait — our new guards never fired.
-                    //
-                    // FEX_O0 disables the default x87 + dead-flag passes
-                    // (FEXCore/Source/Interface/IR/PassManager.cpp:70). Slower, but
-                    // if the hang disappears the pass is convicted and the next step
-                    // is disabling ONLY CreateDeadFlagCalculationEliminination().
-                    // ml596: FEX_O0 has NEVER ACTUALLY BEEN TESTED, and my earlier
-                    // comment here blaming it for an execute fault was WRONG.
-                    // ml595 died because the JIT pool never existed: all three
-                    // placement attempts returned 0x7000000000 (the forbidden guest
-                    // 64G window), we logged "continuing without it", and Wine then
-                    // ran with `pool not initialised` -- so LdrInitializeThunk stayed
-                    // at its PE address 0x71ffd77654 instead of being redirected into
-                    // the pool (a healthy run logs `redirected PC 0x71ffd77654 ->
-                    // 0x12078f654`). The execute fault was the guaranteed consequence
-                    // of launching without the execution substrate, and pool placement
-                    // happens HERE in Swift before FEX reads any env var -- FEX_O0
-                    // cannot influence it. (Caught by Sol.)
-                    //
-                    // Convict the dead-flag pass with a targeted FEX build that
-                    // disables ONLY CreateDeadFlagCalculationEliminination(); broad O0
-                    // also drops the x87 pass and proves less. unsetenv keeps a stale
-                    // value from a previous launch out of play.
-                    unsetenv("FEX_O0")
-                    // ml597 A/B: remove ONLY DeadFlagCalculationEliminination, the pass
-                    // the renderer thread was pinned inside during the ml594 hang.
-                    // Everything else in the pipeline (incl. x87) stays exactly as in a
-                    // known-good run, so a result here implicates or clears this one pass.
-                    // The [dfe-guard] bounds ship active in BOTH arms — if the pass is
-                    // exonerated and the hang recurs, they still name the failure mode.
-                    // ml598 ISOLATION RUN: gate OFF, same rebuilt FEX.
-                    // ml597 crashed with c000001d (ILLEGAL INSTRUCTION) after the
-                    // desktop came up, but that run changed TWO things at once: my
-                    // DFE gate AND ~107 lines of FEX source committed today that had
-                    // never been built — the shipped xtajit64.dll dated Aug 6 while
-                    // Core.cpp/IosJitAlias.cpp/TSOHandlerConfig.h and a net rewrite of
-                    // WinAPI/IO.cpp were newer. Any of those can produce a
-                    // miscompilation-shaped fault, so ml597 convicts nothing.
-                    //   crashes again -> the REBUILD is at fault, DFE still untested
-                    //   runs fine     -> disabling DFE is what breaks it
-                    unsetenv("MADEIRA_NO_DFE")
-                    // ml599: name the pass that corrupts the IR list.
-                    //
-                    // ml598 settled the mechanism: FEX hangs walking a block
-                    // BACKWARDS because the intrusive Previous chain never reaches
-                    // CodeBegin. Two passes make that assumption —
-                    // DeadFlagCalculationEliminination::ProcessBlock and
-                    // ConstrainedRAPass::Run — and the store-page freeze was the
-                    // second one (PC pinned inside libarm64ecfex.dll RVA
-                    // 0x100b0c-0x100cdc, all within ConstrainedRAPass::Run, for
-                    // minutes at ~100% CPU while frames stayed at 4,114).
-                    //
-                    // Both now validate the block BEFORE touching it and repair the
-                    // Previous chain from the forward chain when that is intact, so
-                    // the hang should be gone either way. This var adds the sweep
-                    // that reports WHICH pass first breaks the list, so the run also
-                    // produces the root cause and not just the containment.
-                    // ml601: SWEEP OFF. Two runs checked 118M and 47M blocks and found
-                    // corruption exactly once (block 260, ml599b) — the after-every-pass
-                    // sweep is not earning its cost, and it taxes every large compile.
-                    // The unconditional parts STAY ON regardless of this variable: the
-                    // cheap backward check at DFE and RA entry, the repair, and the
-                    // bounded-walk guards. Only the attribution sweep is disabled.
-                    // Set it again for a run that is specifically hunting the corrupter.
-                    unsetenv("MADEIRA_IR_TOPO")
-                    // ml623: TARGETED IR/RA CAPTURE for the ULTRAKILL Mono wall.
-                    //
-                    // FEX miscompiles ONE instruction in Mono's x86-64 emitter:
-                    //   mono-2.0-bdwgc.dll+0x4db25b   mov byte ptr [rcx+2], al
-                    // With RCX=0x7040140010 (valid, a fresh RWX code buffer) and AL=0x4c,
-                    // it emitted `movz w6,#0x44 ; orr x8,x8,x6 ; dmb ish ; strb w8,[x6,xzr]`
-                    // -- the address register still held the IMMEDIATE because the
-                    // `add x6, x0, #2` that BOTH sibling branches emit was never generated,
-                    // so the store landed on 0x44.
-                    //
-                    // This prints that instruction's IR after the frontend and after every
-                    // pass, plus the emitted host bytes. The last stage at which the address
-                    // computation still exists names the culprit: frontend/decoder, a named
-                    // pass, RA liveness, or the ARM emitter.
-                    //
-                    // Compile-time only, capped at 4 captures. Unset it for a normal run.
-                    setenv("MADEIRA_IRCAP_RVA", "0x4db25b", 1)
-                    setenv("MADEIRA_IRCAP_MODULE", "mono-2.0-bdwgc.dll", 1)
-                    setenv("MADEIRA_EXE", "explorer.exe", 1)
-                    setenv("MADEIRA_ARGS",
-                           "/desktop=shell,\(deskW)x\(deskH) cmd /c C:\\steam-launch.bat", 1)
-                    setenv("MADEIRA_DESKTOP", "1", 1)
-                    setenv("MADEIRA_SCREEN_W", String(deskW), 1)
-                    setenv("MADEIRA_SCREEN_H", String(deskH), 1)
-                    winios_display_mode_changed(Int32(deskW), Int32(deskH))
-                    // ml371: surfdump ground truth — the "frozen desktop"
-                    // question (fresh pixels never presented vs nothing
-                    // painting upstream) is undecidable from the log alone
-                    // because the [winios] present line caps at 12.
-                    // ml556: surface PNG dumping also off for the clean baseline —
-                    // it encodes a PNG on the present path. Restore "1" to re-enable.
-                    unsetenv("MADEIRA_DUMP_SURFACES")
-                    // ml493: bursts of N CONSECUTIVE frames per window. The
-                    // login window's black regions change every frame, which
-                    // the 2s-throttled first/latest dump can never show —
-                    // adjacent frames are the only way to measure what moves.
-                    setenv("MADEIRA_SURF_SEQ", "10", 1)
-                    // ml515: SRCWATCH RE-ENABLED, now hooked in the MACH
-                    // exception handler (where guest faults are actually
-                    // delivered) instead of segv_handler. It consumes its own
-                    // faults BEFORE every other classification and marks them
-                    // handled via the canonical thread_set_state path, so a
-                    // protection fault can no longer reach the guest as an AV.
-                    // ml514 hooked the wrong path: 0 faults, black window 2/2.
-                    /* ml530 (#78): srcwatch subject = the assembled steamui JS buffer, not the
-                     // render bitmap. "1" would mean the legacy render subject, and the
-                     // watch arms only ONCE — so with both call sites live, whichever ran
-                     // first would silently win and the other would never arm at all.
-                     //
-                     // Target: V8 reports `SyntaxError: Invalid or unexpected token` on
-                     // steamui JS that our file reads deliver byte-perfect (ml489: 73/73
-                     // MATCH, the failing file 100% verified through NtReadFile). That is
-                     // the DOMINANT Steam variance — 27 of 45 attempts stall right after
-                     // BrowserReady because the UI script never parses — and the same
-                     // corrupter family as the render glitch, so it buys both. */
-                    /* ml533: back to the RENDER subject — the js subject is structurally
-                    // blocked (the failing steamui files are read through a reused 64KB
-                    // chunk buffer, so no assembled buffer exists in our view). The render
-                    // watch now names the CALLER via the guest return address at [RSP],
-                    // which is what the block-granular RIP could never do. */
-                    // ml556 CLEAN-BASELINE TEST: srcwatch OFF.
-                    //
-                    // It write-protects the render bitmap and takes a Mach fault
-                    // per page ON THE RENDER HOT PATH, and the correlation across
-                    // this session is stark:
-                    //     attributions 1824/2370/426/2721 -> run dies at 36-52 s
-                    //     attributions 0/0/0              -> run reaches 94-106 s
-                    // Runs carrying our instrumentation die in roughly half the
-                    // time. Before attributing the crash to Steam or to FEX we owe
-                    // ourselves the one-variable control: does it still crash with
-                    // the probe off? Re-enable by restoring "render".
-                    // ml574: arm the dead-release detector in wineserver.
-                    // O(n) walk of object_list on every release_object — slow by
-                    // design, diagnostic only. Set to "0" to disarm.
-                    // ml579: DISABLED. It walks the global wineserver object list on
-                    // EVERY release_object() — O(n) in the single-threaded server. It
-                    // already caught the free_async_queue over-release (ml574) and that
-                    // fix is shipped; leaving the detector armed just starves the server,
-                    // and Steam allows each CM ping only 1000 ms. Set to "1" to re-arm.
-                    setenv("MADEIRA_DEAD_RELEASE", "0", 1)
-                    setenv("MADEIRA_SRCWATCH", "off", 1)
-                    // ml548: restrict srcwatch to the row band where displacement
-                    // was actually MEASURED, so the 400-attribution budget is not
-                    // spent on the full-frame clear (which touches every page
-                    // first and made the content painters invisible in ml517).
-                    // Band from ml543 frame 009: the Steam logo core landed at
-                    // (96,188) instead of (350,188) — exactly -254 px, one tile
-                    // pitch — so rows 150..230 bracket the displaced element.
-                    // ml550: was "150,230" — chosen for the SPLASH logo. On a
-                    // login-window run that band produced ZERO attributions
-                    // (426 on the splash run), because nothing painted there.
-                    // Widen to most of the surface so the watch follows whatever
-                    // the frame actually draws; the per-page budget still bounds
-                    // the fault cost.
-                    setenv("MADEIRA_SRCWATCH_ROWS", "0,400", 1)
-                    // ml527 (#82 RETEST, ONE VARIABLE): run V8 with its JIT on.
-                    //
-                    // ml526's phase timeline made the case concrete — of ~39s to
-                    // the login window, the single biggest block is 13.0s of
-                    // BrowserReady -> GetDesiredSteamUIWindows, i.e. Steam's UI
-                    // JavaScript booting, and interpreted V8 costs 5-20x there.
-                    //
-                    // #82 convicted jitless-off because both trial runs parked
-                    // CrBrowserMain shortly after BrowserReady (ml474b +104s,
-                    // ml475 +4s). ⚠️ Both ran with StikDebug attached and
-                    // spinning, when every trap was a round-trip to a starved
-                    // debugger — the overhead that made webhelper bring-up 89s
-                    // instead of 9s (b439be6). V8's JIT emits runtime x86, the
-                    // heaviest trap/compile workload in the process, so it is
-                    // exactly what that overhead punished worst. The verdict may
-                    // not survive early detach.
-                    //
-                    // ⛔ VERDICT (ml527, 2 runs): #82 SURVIVES early detach — jitless
-                    // stays ON. Both jitless-off runs died in the SAME window ml474b
-                    // and ml475 died in: right after BrowserReady, before
-                    // GetDesiredSteamUIWindows was ever reached (13:20:19 and
-                    // 13:22:45), so 4/4 across two completely different debugger
-                    // regimes. The failure MODE changed — a c0000005 ->
-                    // chrome_elf.dll+0xd4153 -> ffff7001 Crashpad termination rather
-                    // than #82's park in NtWaitForAlertByThreadId — but the window is
-                    // identical, and jitless-ON reaches the login window repeatedly
-                    // through that same window.
-                    //
-                    // No consolation prize either: BrowserReady took 12s and 10s with
-                    // the JIT on vs 8-11s (median 9s) with it off, because V8's JIT
-                    // emits runtime x86 that FEX must then compile. So the debugger
-                    // overhead was NOT what convicted jitless-off, and the 13s of
-                    // Steam UI JavaScript stays unmeasured — neither run survived to
-                    // reach it.
-                    //
-                    // Flip to "0" only alongside a fix for the post-BrowserReady death.
-                    setenv("MADEIRA_JITLESS", "1", 1)
-                    // ml514 note (kept for the record): The ml514 watch
-                    // armed correctly (76 pages protected) but logged ZERO
-                    // faults and produced an all-black window on two runs: the
-                    // hook went in the BSD segv_handler, while guest faults in
-                    // this port are handled IN-MACH by the exception server, so
-                    // the protection fault was delivered to the guest as an AV
-                    // and killed Chromium's paint. A probe must never break the
-                    // path it measures. To revive it, hook the Mach exception
-                    // server (where ios_emulate_unaligned_guest_access already
-                    // runs), not segv_handler, and re-enable this env var.
-                    // ml502 sentinel: DELIBERATELY NOT ENABLED. It stamps
-                    // magenta into currently-black pixels, and on windows
-                    // Chromium does not fully rewrite it SURVIVES and reaches
-                    // the screen (console 0x200bc hit untouched=177891 in one
-                    // round). It answered its question in ml503/ml504 —
-                    // untouched=0 on the login window proved Chromium writes
-                    // every pixel — so it must not ship enabled. Re-enable
-                    // with MADEIRA_SURF_SENTINEL=1 if the question returns.
-                    runWineFullSequence()
+                    launchLibraryEntry(SteamClient.entry(install: !SteamClient.installed))
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.green)
@@ -2200,6 +2576,7 @@ struct ContentView: View {
             case .gogSignIn: GOGSignInView()
             case .epicSignIn: EpicSignInView()
             case .eaSignIn: EASignInView()
+            case .storageDelete: StorageConfirmSheet()
             case .dock: MadeiraDockView { startDock($0, compactPool: $1) }
             case .allSettings: AllSettingsView()
             }
@@ -2216,38 +2593,44 @@ struct ContentView: View {
     }
 
     private var logConsole: some View {
-        let entries = logStore.entries.sorted(by: { $0.lastTimestamp > $1.lastTimestamp })
-        return List(entries) { entry in
-            HStack(alignment: .top, spacing: 8) {
-                // Timestamp of LAST occurrence
-                Text(timeString(entry.lastTimestamp))
-                    .font(.system(.caption2, design: .monospaced))
-                    .foregroundColor(.secondary)
-                    .frame(width: 64, alignment: .leading)
-                // Level chip
-                Text(entry.level.rawValue)
-                    .font(.system(.caption2, design: .monospaced))
-                    .foregroundColor(colorForLevel(entry.level))
-                    .frame(width: 28, alignment: .leading)
-                // Last raw message (the most recent line that matched this signature)
-                Text(entry.lastRaw)
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundColor(.primary)
-                    .lineLimit(2)
-                // Count badge (only if count > 1)
-                if entry.count > 1 {
-                    Text("×\(entry.count)")
-                        .font(.system(.caption2, design: .monospaced).weight(.semibold))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.secondary.opacity(0.2))
-                        .cornerRadius(4)
+        DeveloperLogConsoleView(timeString: timeString, colorForLevel: colorForLevel)
+    }
+
+    private struct DeveloperLogConsoleView: View {
+        @ObservedObject private var logStore = LogStore.shared
+        let timeString: (Date) -> String
+        let colorForLevel: (LogStore.LogEntry.Level) -> Color
+
+        var body: some View {
+            let entries = logStore.entries.sorted(by: { $0.lastTimestamp > $1.lastTimestamp })
+            List(entries) { entry in
+                HStack(alignment: .top, spacing: 8) {
+                    Text(timeString(entry.lastTimestamp))
+                        .font(.system(.caption2, design: .monospaced))
                         .foregroundColor(.secondary)
+                        .frame(width: 64, alignment: .leading)
+                    Text(entry.level.rawValue)
+                        .font(.system(.caption2, design: .monospaced))
+                        .foregroundColor(colorForLevel(entry.level))
+                        .frame(width: 28, alignment: .leading)
+                    Text(entry.lastRaw)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundColor(.primary)
+                        .lineLimit(2)
+                    if entry.count > 1 {
+                        Text("×\(entry.count)")
+                            .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.secondary.opacity(0.2))
+                            .cornerRadius(4)
+                            .foregroundColor(.secondary)
+                    }
                 }
+                .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
             }
-            .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
+            .listStyle(.plain)
         }
-        .listStyle(.plain)
     }
 
     // ml540: ONE formatter for the whole app, built once on first use.
@@ -2374,6 +2757,7 @@ struct ContentView: View {
     }
 
     private func runFEXTest() {
+        guard !ObeliskLinuxSession.shared.requiresRestart else { library.restartNotice = "Restart Madeira before using Wine iOS."; return }
         logStore.log("Starting FEX-Emu integration test...")
         jitStatus = .testing
 
@@ -2424,7 +2808,17 @@ struct ContentView: View {
         jitStatus = .testing
         logStore.log("Requesting JIT with \(jitCoordinator.resolvedMethod.title)...")
 
-        jitCoordinator.enable { result in
+        let attempt = UUID()
+        jitAttempt = attempt
+        AppEntryJIT.shared.enable { result in
+            guard jitAttempt == attempt else { return }
+            jitAttempt = nil
+            if let request = jitRequest, !steamPreparation.permitsLaunch(request) {
+                launchAfterJIT = nil; jitRequest = nil; library.startingJIT = nil
+                jitStatus = StikJITHelper.ready ? .available : .unknown
+                return
+            }
+            TouchControlsHost.restore()
             switch result {
             case .success:
                 jitStatus = .available
@@ -2432,6 +2826,10 @@ struct ContentView: View {
                 launchAfterJITEnded(started: true)
             case .failure(let failure):
                 launchAfterJITEnded(started: false)
+                if failure is CancellationError {
+                    jitStatus = .unknown
+                    return
+                }
                 if let coordinatorError = failure as? JITCoordinator.CoordinatorError,
                    case .setupRequired = coordinatorError {
                     jitStatus = .unknown
@@ -2450,7 +2848,13 @@ struct ContentView: View {
     private func launchAfterJITEnded(started: Bool) {
         guard let launch = launchAfterJIT else { return }
         launchAfterJIT = nil
+        jitRequest = nil
         library.startingJIT = nil
+        if !started, steamPreparation.phase == .starting {
+            steamPreparation.fail(steamPreparation.kind == .steam
+                ? L("JIT was not enabled. Steam has not started.")
+                : L("JIT was not enabled. The session has not started."))
+        }
         guard started, StikJITHelper.ready, library.current == nil, wine_process_is_running() == 0 else {
             logStore.log("[jit-on-play] JIT did not come on: the game was not started")
             // A failure has its own error; this one closes the details page as well.
@@ -2472,8 +2876,11 @@ struct ContentView: View {
         if inLibrary, let launch {
             logStore.log("[jit-on-play] JIT is not on: enabling it, then starting the game")
             launchAfterJIT = launch
+            jitRequest = steamPreparation.requestID
             library.startingJIT = entry
-            if jitStatus != .testing { enableJIT() }   // a second Play while it runs only replaces the game
+            // AppEntryJIT coalesces pending attachments. A new launch gets a
+            // fresh callback even when an earlier launch was cancelled.
+            enableJIT()
             return false
         }
         if StikJITHelper.flaggedWithoutDebugger {
@@ -2539,9 +2946,16 @@ struct ContentView: View {
         if let exe = ShortcutRouter.shared.pendingExe {
             ShortcutRouter.shared.pendingExe = nil
             _ = NextSteamApp.take()
+            _ = JITPoolAuto.takeRetry()
             launchShortcut(exe); return
         }
-        guard LibraryModel.sessionsThisRun == 0, let appID = NextSteamApp.take() else { return }
+        guard LibraryModel.sessionsThisRun == 0 else { return }
+        if let retry = JITPoolAuto.takeRetry(), let game = library.entries.first(where: { $0.id == retry }) {
+            _ = NextSteamApp.take()
+            launchLibraryEntry(game)
+            return
+        }
+        guard let appID = NextSteamApp.take() else { return }
         guard let entry = library.entries.first(where: { $0.steamAppID == appID }) else {
             LogStore.shared.log("[dock-steam-run] app \(appID) is not in the library: not started", level: .error); return
         }
@@ -2564,25 +2978,286 @@ struct ContentView: View {
     /// Play in the library (Library.swift): checks that a session can start,
     /// applies the entry's launch profile and runs the same full sequence as the
     /// developer interface's buttons.
+    private func startWineLinuxEntry(_ entry: LibraryEntry) {
+        // A JIT continuation can resume after a different launch. Check again
+        // before requesting an Epic code or creating the EA local service.
+        guard !ObeliskLinuxSession.shared.running, !ObeliskLinuxSession.shared.requiresRestart,
+              library.current == nil, LibraryModel.sessionsThisRun == 0, !StikJITHelper.poolTaken,
+              wine_process_is_running() == 0, wineserver_is_running() == 0 else {
+            library.restartNotice = "请重新打开 Madeira 后再启动 Wine Linux。"
+            return
+        }
+        if entry.isAddedByHand { startWineLinuxCustomEntry(entry); return }
+        if entry.eaOfferID != nil { startWineLinuxEAEntry(entry); return }
+        guard let app = entry.epicAppName, let record = EpicLibrary.shared.installed[app] else {
+            library.error = "此 Epic 游戏没有可用的安装记录，请先完成安装。"; return
+        }
+        guard !record.requiresOwnershipToken else {
+            library.error = "This Epic game needs an ownership token, which Wine Linux does not pass yet."; return
+        }
+        let size = entry.resolution.split(separator: "x").compactMap { Int($0) }
+        var game = ObeliskLinuxGame(
+            key: app, title: entry.title,
+            folder: LibraryModel.drive.appendingPathComponent(record.folder, isDirectory: true),
+            program: LibraryEntry.wineLinuxEpicProgram[app] ?? record.launchExe,
+            arguments: [], width: size.count == 2 ? size[0] : 1280, height: size.count == 2 ? size[1] : 720,
+            arenaMB: 768)
+        if let problem = ObeliskLinuxSession.missing(for: game) { library.error = problem; return }
+        logStore.log("[obelisk-linux] play \(app) program=\(game.program)")
+        Task { @MainActor in
+            do {
+                game.arguments = try await EpicLibrary.shared.launchArgumentList(appName: app)
+            } catch {
+                library.error = "Epic sign-in arguments failed: \(error.localizedDescription)"; return
+            }
+            ObeliskLinuxSession.shared.startGame(game, entry: entry)
+            game.arguments = []
+            if !ObeliskLinuxSession.shared.running { library.error = ObeliskLinuxSession.shared.status }
+        }
+    }
+
+    /// Local test build: a game added by hand under Wine Linux. Its top folder under drive_c is
+    /// mounted read-only at /opt/game, it gets its own Linux prefix (made by Wine on the first
+    /// start) and its Launch arguments, split on spaces with "double quotes" kept together.
+    private func startWineLinuxCustomEntry(_ entry: LibraryEntry) {
+        guard let split = entry.wineLinuxCustomFolderAndProgram else {
+            library.error = "Wine Linux needs the program inside a folder of C:\\ (not at its root)."; return
+        }
+        let size = entry.resolution.split(separator: "x").compactMap { Int($0) }
+        let game = ObeliskLinuxGame(
+            key: entry.wineLinuxCustomKey, title: entry.title,
+            folder: LibraryModel.drive.appendingPathComponent(split.folder, isDirectory: true),
+            program: split.program,
+            arguments: Self.splitLinuxArguments(entry.arguments),
+            width: size.count == 2 ? size[0] : 1280, height: size.count == 2 ? size[1] : 720,
+            arenaMB: 768)
+        if let problem = ObeliskLinuxSession.missing(for: game) { library.error = problem; return }
+        logStore.log("[obelisk-linux] play custom \(entry.title) folder=\(split.folder) program=\(split.program) args=\(game.arguments.count)")
+        ObeliskLinuxSession.shared.startGame(game, entry: entry)
+        if !ObeliskLinuxSession.shared.running { library.error = ObeliskLinuxSession.shared.status }
+    }
+
+    /// Local test build: an EA game under Wine Linux. EALibrary.prepareLaunch does what it does for
+    /// Wine iOS (licence for this machine, sign-in, the EA app's environment, the local service on
+    /// 127.0.0.1, which the guest's loopback reaches); the guest then gets that environment, the
+    /// licences, the EA registry keys and its install folder linked at its drive_c path.
+    /// Unverified: the licence is bound to the hardware Madeira's Wine iOS reports.
+    private func startWineLinuxEAEntry(_ entry: LibraryEntry) {
+        guard let id = entry.eaOfferID, let record = EALibrary.shared.installed[id] else {
+            library.error = "This EA game is not installed."; return
+        }
+        Task { @MainActor in
+            // No session starts when the prefix, guest program or renderer is
+            // unavailable. Stop the prepared service on every such return.
+            defer { EALibrary.shared.reconcileSession() }
+            do { try await EALibrary.shared.prepareLaunch(entry) } catch {
+                library.error = "This EA game could not be prepared: \(error.localizedDescription)"; return
+            }
+            var environment: [String: String] = [:]
+            for name in EALibrary.environmentNames { if let value = getenv(name) { environment[name] = String(cString: value) } }
+            let installPath = record.windowsInstallPath.replacingOccurrences(of: "\\", with: "\\\\") + "\\\\"
+            var registry = "REGEDIT4\r\n\r\n"
+            registry += "[HKEY_LOCAL_MACHINE\\Software\\Electronic Arts\\EA Desktop]\r\n\"InstallSuccessful\"=\"true\"\r\n\r\n"
+            registry += "[HKEY_LOCAL_MACHINE\\Software\\Electronic Arts\\Origin]\r\n\"InstallSuccessful\"=\"true\"\r\n"
+            registry += "\"ClientPath\"=\"C:\\\\Windows\\\\System32\\\\conhost.exe\"\r\n\r\n"
+            if let key = record.registryKey, let name = record.registryValue, !key.isEmpty {
+                registry += "[HKEY_LOCAL_MACHINE\\\(key)]\r\n\"\(name)\"=\"\(installPath)\"\r\n\r\n"
+                registry += "[HKEY_LOCAL_MACHINE\\Software\\WOW6432Node\\\(key.lowercased().hasPrefix("software\\") ? String(key.dropFirst(9)) : key)]\r\n\"\(name)\"=\"\(installPath)\"\r\n\r\n"
+            }
+            let size = entry.resolution.split(separator: "x").compactMap { Int($0) }
+            var game = ObeliskLinuxGame(
+                key: "ea-" + EALibrary.safeName(id), title: entry.title,
+                folder: LibraryModel.drive.appendingPathComponent(record.folder, isDirectory: true),
+                program: record.launchExe,
+                arguments: Self.splitLinuxArguments(record.arguments + " " + entry.arguments),
+                width: size.count == 2 ? size[0] : 1280, height: size.count == 2 ? size[1] : 720,
+                arenaMB: 768)
+            game.environment = environment
+            game.registry = registry
+            game.licenseFolder = LibraryModel.drive.appendingPathComponent(EALicense.relativeFolder, isDirectory: true)
+            game.driveCLink = record.folder
+            if let problem = ObeliskLinuxSession.missing(for: game) { library.error = problem; return }
+            logStore.log("[obelisk-linux] play EA \(id) folder=\(record.folder) program=\(record.launchExe) env=\(environment.count)")
+            ObeliskLinuxSession.shared.startGame(game, entry: entry)
+            game.environment = [:]
+            if !ObeliskLinuxSession.shared.running { library.error = ObeliskLinuxSession.shared.status }
+        }
+    }
+
+    private static func splitLinuxArguments(_ line: String) -> [String] {
+        var out: [String] = [], current = "", quoted = false, started = false
+        for c in line {
+            if c == "\"" { quoted.toggle(); started = true }
+            else if c.isWhitespace && !quoted { if started { out.append(current); current = ""; started = false } }
+            else { current.append(c); started = true }
+        }
+        if started { out.append(current) }
+        return out
+    }
+
+    @State private var installChecked: Set<Int> = []
+    @State private var steamPreflightRunning = false
+
+    /// Run the bounded size check once per game in this app run. A second Play
+    /// after a warning skips it. Workshop files can change between starts.
+    private func steamPreflight(_ game: DockGame, dock: Bool, resume: @escaping () -> Void) -> Bool {
+        guard !steamPreflightRunning else { return false }
+        let appID = game.id
+        let check = MadeiraConfig.flag("MADEIRA_INSTALL_CHECK") && !installChecked.contains(appID)
+        let workshop = appID == 550 && MadeiraConfig.flag("MADEIRA_L4D2_WORKSHOP_SYNC")
+        guard check || workshop else { return true }
+        let steamApps = MadeiraDock.drive.appendingPathComponent(game.library, isDirectory: true)
+        steamPreflightRunning = true
+        Task { @MainActor in
+            if check {
+                let answer = await Task.detached(priority: .userInitiated) {
+                    SteamInstallFiles.installCheck(appID: appID, installDir: game.installDir, steamApps: steamApps)
+                }.value
+                installChecked.insert(appID)
+                switch answer {
+                case .short(let gap):
+                    let gb = { (size: Int64) in String(format: "%.1f", Double(size) / 1_000_000_000) }
+                    let warning = LF("%@ may be missing files. Steam lists %@ GB installed, but the folder contains %@ GB. Verify the game files in Steam, or press Play again to start anyway.", game.name, gb(gap.recorded), gb(gap.found))
+                    logStore.log("[install-check] app=\(appID) recorded=\(gap.recorded) found=\(gap.found)")
+                    if dock { MadeiraDockModel.shared.status = warning }
+                    if !dock || library.enabled { library.error = warning }
+                    steamPreflightRunning = false
+                    return
+                case .notChecked(let why): logStore.log("[install-check] app=\(appID) skipped: \(why)")
+                case .fine: break
+                }
+            }
+            if workshop {
+                let result = await Task.detached(priority: .userInitiated) {
+                    L4D2Workshop.sync(steamApps: steamApps, gameFolder: steamApps.appendingPathComponent("common/" + game.installDir))
+                }.value
+                logStore.log("[l4d2-workshop-sync] copied=\(result.copied) present=\(result.present) failed=\(result.failed)")
+            }
+            steamPreflightRunning = false
+            resume()
+        }
+        return false
+    }
+
     private func launchLibraryEntry(_ entry: LibraryEntry) {
-        // madeira-bcd: a game seen for the first time starts with Madeira's recommended
-        // settings (GameRecommendationsApply.swift).
-        var entry = entry
-        let isNew = !library.entries.contains { $0.id == entry.id }
-        if GameRecommendations.prepare(&entry, new: isNew) { library.save(entry) }
-        // A Steam game starts through Madeira Dock with its own launch profile (SteamGames.swift),
-        // unless its Game details page chose "The game": then its own program starts below, like
-        // any library game (SteamDirectStart).
+        launchLibraryEntry(entry, checkedSteam: nil)
+    }
+
+    private func launchLibraryEntry(_ entry: LibraryEntry, checkedSteam: DockGame?) {
+        guard !ObeliskLinuxSession.shared.requiresRestart else {
+            library.restartNotice = "Restart Madeira before launching another engine."
+            return
+        }
+        guard SteamOwnedLibrary.shared.deleting.isEmpty else {
+            library.error = L("Wait for the file operation to finish."); return
+        }
+        guard !steamPreparation.presented else { return }
+        guard !steamPreflightRunning else { return }
+        if let appID = entry.steamAppID, SteamOwnedLibrary.shared.downloads[appID] == nil,
+           let game = SteamGamesModel.shared.games.first(where: { $0.id == appID && $0.installed }),
+           game != checkedSteam {
+            guard steamPreflight(game, dock: false, resume: { launchLibraryEntry(entry, checkedSteam: game) }) else { return }
+        }
         if let appID = entry.steamAppID, !entry.startsSteamGameDirectly {
-            guard let game = MadeiraDock.games(drive: MadeiraDock.drive).first(where: { $0.id == appID }) else {
+            guard MadeiraDock.validAppID(appID),
+                  let game = SteamGamesModel.shared.games.first(where: { $0.id == appID }), game.installed else {
                 library.error = L("Steam no longer lists this game as installed. Refresh the library and try again."); return
             }
-            LogStore.shared.log("[steam-games] play app=\(appID)")
-            // madeira-bcd: the game's own options (AVX, NVIDIA, Wine's C++ runtime, its
-            // config file) -- this path never reached BCDLaunch, so a Steam game ran without them.
-            BCDLaunch.applyLibrary(entry)
-            startDock(game, compactPool: MadeiraDockModel.shared.compactPool, profile: entry)
+            guard SteamOwnedLibrary.shared.downloads[appID] == nil else {
+                library.error = L("This game's update has not finished. Resume it and wait for it to complete before playing."); return
+            }
+            guard cloudClear(appID, name: entry.title, retry: { launchLibraryEntry(entry) }) else { return }
+            library.save(entry)
+            launchLibraryEntry(SteamClient.entry(install: !SteamClient.installed, appID: appID))
             return
+        }
+        if SteamClient.owns(entry) {
+            guard library.current == nil, wine_process_is_running() == 0, wineserver_is_running() == 0 else {
+                library.error = L("A session is already running.")
+                return
+            }
+            if LibraryModel.sessionsThisRun > 0, MadeiraConfig.flag("MADEIRA_ONE_SESSION_PER_RUN") {
+                library.restartNotice = LibraryModel.restartMessage
+                return
+            }
+            library.error = nil
+            if !library.entries.contains(where: { $0.id == SteamClient.clientID }) {
+                library.save(SteamClient.settingsEntry)
+            }
+            let selectedArchitecture = SteamClient.architecture
+            let steamGameID = entry.steamClientAppID
+            let steamCover = steamGameID.flatMap { id in library.entries.first(where: { $0.steamAppID == id })?.coverFile }
+            steamPreparation.request(target: SteamClient.windowsExecutable, installer: false,
+                                     kind: steamGameID == nil ? .steam : .steamGame,
+                                     title: steamGameID == nil ? nil : entry.title,
+                                     coverFile: steamCover,
+                                     prepareClient: { try await SteamClient.prepareSelectedClient(selectedArchitecture) }) { request in
+                library.error = nil
+                library.restartNotice = nil
+                library.jitNotice = nil
+                // Components can take minutes; inspect the exact client folder
+                // after they finish, not before starting their downloads.
+                guard selectedArchitecture == SteamClient.architecture, SteamClient.installed else {
+                    steamPreparation.fail(L("Steam architecture changed. Start Steam again."))
+                    return
+                }
+                let resolved = SteamClient.entry(install: false, appID: entry.steamClientAppID)
+                launchPreparedLibraryEntry(resolved, steamRequest: request)
+                if let message = library.error ?? library.restartNotice ?? library.jitNotice {
+                    steamPreparation.fail(message)
+                }
+            }
+            TouchControlsHost.attach()
+        } else {
+            if let appID = entry.steamAppID {
+                guard cloudClear(appID, name: entry.title, retry: { launchLibraryEntry(entry) }) else { return }
+            }
+            library.error = nil
+            library.restartNotice = nil
+            library.jitNotice = nil
+            let launchKind: DeckSteamLaunchPreparation.LaunchKind = (entry.desktop == true && entry.bigPicture != true) ? .desktop : .game
+            steamPreparation.request(target: entry.launchWindowsPath, installer: false,
+                                     kind: launchKind, title: entry.title, coverFile: entry.coverFile,
+                                     skipComponents: true) { request in
+                library.error = nil
+                library.restartNotice = nil
+                library.jitNotice = nil
+                launchPreparedLibraryEntry(entry, steamRequest: request)
+                if let message = library.error ?? library.restartNotice ?? library.jitNotice {
+                    steamPreparation.fail(message)
+                }
+            }
+            TouchControlsHost.attach()
+        }
+    }
+
+    private func launchPreparedLibraryEntry(_ entry: LibraryEntry, steamRequest: UUID? = nil) {
+        var entry = entry
+        if !SteamClient.owns(entry), entry.settingsBase != nil, let fresh = try? entry.reloaded() { entry = fresh }
+        SteamClient.normalizeLaunch(&entry)
+        guard !ObeliskLinuxSession.shared.requiresRestart else {
+            library.restartNotice = "Restart Madeira before launching another engine."
+            return
+        }
+        if entry.hasAutomaticLinuxChoice, entry.engine == nil { entry.sessionEngine = entry.defaultEngine }
+        if entry.runsOnWineLinux {
+            guard !EpicCloud.shared.isBusy, !LinuxRuntimeModel.shared.busy else {
+                library.error = "Wait for saves or the runtime installation to finish."
+                return
+            }
+            guard ObeliskLinuxSession.installed else {
+                library.error = "Wine Linux 运行时缺失、不完整或版本不符。请在“运行时”中安装匹配版本，或在游戏详情中改用 Wine iOS。"
+                return
+            }
+            let target = entry
+            guard jitReadyForLaunch(inLibrary: true, entry: entry.id, then: { startWineLinuxEntry(target) }) else { return }
+            startWineLinuxEntry(target)
+            return
+        }
+        // A resumed/retried game request must pass the same component and
+        // interactive-client route as the initial library button.
+        if entry.steamAppID != nil, !entry.startsSteamGameDirectly {
+            launchLibraryEntry(entry); return
         }
         if let appID = entry.steamAppID {
             guard cloudClear(appID, name: entry.title, retry: { launchLibraryEntry(entry) }) else { return }
@@ -2603,8 +3278,12 @@ struct ContentView: View {
         // The same precondition runWineFullSequence checks: the JIT pool is
         // taken at launch, through the debugger. Without it, Play enables JIT and
         // continues from here once it is on.
-        guard jitReadyForLaunch(inLibrary: true, entry: entry.id, then: { startLibraryEntry(entry) }) else { return }
-        startLibraryEntry(entry)
+        let launch = {
+            if let steamRequest, !steamPreparation.permitsLaunch(steamRequest) { return }
+            startLibraryEntry(entry, steamRequest: steamRequest)
+        }
+        guard jitReadyForLaunch(inLibrary: true, entry: entry.id, then: launch) else { return }
+        launch()
     }
 
     /// The rest of Play, with JIT on: checks the entry's launch profile and starts it.
@@ -2612,7 +3291,12 @@ struct ContentView: View {
     /// (EpicLibrary.launchArguments), for this launch only. An EA game first gets its
     /// licence, the EA app's environment and Madeira's stand-in for the EA app's local
     /// service (EALibrary.prepareLaunch); every other launch starts without that environment.
-    private func startLibraryEntry(_ entry: LibraryEntry, epicReady: Bool = false, eaReady: Bool = false) {
+    private func startLibraryEntry(_ entry: LibraryEntry, steamRequest: UUID? = nil, epicReady: Bool = false, eaReady: Bool = false) {
+        if let steamRequest, !steamPreparation.permitsLaunch(steamRequest) { return }
+        guard SteamOwnedLibrary.shared.deleting.isEmpty else {
+            library.preparing = nil
+            library.error = L("Wait for the file operation to finish."); return
+        }
         guard !EpicCloud.shared.isBusy else {
             library.error = L("Wait for Epic Cloud save sync to finish before starting a game.")
             return
@@ -2622,7 +3306,7 @@ struct ContentView: View {
             Task { @MainActor in
                 do {
                     try await EALibrary.shared.prepareLaunch(entry)
-                    startLibraryEntry(entry, epicReady: epicReady, eaReady: true)
+                    startLibraryEntry(entry, steamRequest: steamRequest, epicReady: epicReady, eaReady: true)
                 } catch {
                     LogStore.shared.log("[ea-launch] offer=\(offer) not started: \(error.localizedDescription)", level: .error)
                     library.error = LF("This EA game could not be prepared: %@", String(describing: (error.localizedDescription)))
@@ -2635,7 +3319,7 @@ struct ContentView: View {
                 do {
                     let arguments = try await EpicLibrary.shared.launchArguments(appName: app)
                     LibraryEntry.setTransientArguments(arguments, for: entry.id)
-                    startLibraryEntry(entry, epicReady: true)
+                    startLibraryEntry(entry, steamRequest: steamRequest, epicReady: true)
                 } catch {
                     LogStore.shared.log("[epic-launch] app=\(app) not started: no sign-in arguments", level: .error)
                     library.error = LF("This Epic game could not get its sign-in from Epic: %@", String(describing: (error.localizedDescription)))
@@ -2657,7 +3341,34 @@ struct ContentView: View {
             LibraryEntry.setGOGSetup(GOGLibrary.shared.setupBatch(for: entry), for: entry.id)
             GOGGalaxy.shared.prepare(entry)
         }
-        do { if entry.desktop != true { _ = try LibraryModel.executable(entry.launchRelativePath) }; try entry.validate() }
+        if entry.usesLaunchOptions {
+            // Keep GOG prerequisites ahead of PhysX. Regenerate even when an earlier attempt finished.
+            let gog = entry.gogProductID == nil ? nil : LibraryEntry.gogSetup(for: entry.id)
+            let file = GameProfile(windowsPath: entry.settingsWindowsPath)
+            let own = file.scope == "steam" ? "" : [entry.gameConfigText, file.text]
+                .compactMap { $0 }.joined(separator: "\n")
+            let physx = PhysXInstaller.setupBatch(gameConfig: own, drive: LibraryModel.drive,
+                                                  hasMsiexec: DockInstallers.bundleHasMsiexec,
+                                                  log: { LogStore.shared.log("[physx-parts] " + $0) })
+            let setup = [gog, physx].compactMap { $0 }.joined(separator: "\r\n")
+            LibraryEntry.setGOGSetup(setup.isEmpty ? nil : setup, for: entry.id)
+        }
+        // A manually added Dock steam.exe can also start through the library.
+        // Apply the bootstrap flag only to this launch, never to saved arguments.
+        let savedArguments = entry.arguments
+        var entry = entry
+        do {
+            try SteamClient.prepare(entry)
+            if entry.desktop != true { _ = try LibraryModel.executable(entry.launchRelativePath) }
+            if ["program files (x86)/steam/steam.exe", "program files/steam/steam.exe"].contains(entry.launchRelativePath.lowercased()),
+               MadeiraConfig.flag("MADEIRA_STEAM_PIN_CLIENT"),
+               !entry.arguments.lowercased().split(whereSeparator: { $0.isWhitespace }).contains("-nobootstrapperupdate"),
+               let exe = LibraryEntry.hostURL(ofWindowsPath: entry.launchWindowsPath),
+               SteamRuntimeFiles.isPinnedClient(atPath: exe.deletingLastPathComponent().appendingPathComponent("steamclient64.dll").path) {
+                entry.arguments = "-nobootstrapperupdate " + savedArguments
+            }
+            try entry.validate()
+        }
         catch {
             LibraryEntry.setTransientArguments(nil, for: entry.id)
             library.error = error.localizedDescription
@@ -2673,6 +3384,7 @@ struct ContentView: View {
             library.error = L("The executable path or launch arguments are too long."); return
         }
         entry.configureLaunch()
+        entry.arguments = savedArguments
         // madeira-bcd: the game's own options (LibraryBCD.swift).
         BCDLaunch.applyLibrary(entry)
         exportBCDDesktopProfile(entry)
@@ -2681,7 +3393,20 @@ struct ContentView: View {
         let program = entry.desktop == true ? "explorer.exe"
             : entry.launchWindowsPath.split(separator: "\\").last.map(String.init) ?? entry.launchWindowsPath
         LogStore.shared.startSessionLog(program: program)
-        library.begin(entry)
+        // A client route is transient: never save -applaunch into the global
+        // client profile or replace a game's own launch/settings record.
+        if let appID = entry.steamClientAppID,
+           var game = library.entries.first(where: { $0.steamAppID == appID }) {
+            game.lastPlayed = Date(); library.save(game)
+        }
+        library.begin(entry, remember: entry.steamClientAppID == nil, request: steamRequest)
+        if let steamRequest, steamPreparation.sessionStarted(entry.id, request: steamRequest),
+           SteamClient.owns(entry) {
+            DeckSteamNativeFrames.begin(appID: entry.steamClientAppID, request: steamRequest)
+        }
+        TouchControlsHost.attach()
+        let runtimeGame = entry.steamClientAppID.flatMap { id in library.entries.first { $0.steamAppID == id } }
+        RuntimeLaunch.prepare(RuntimeLaunch.folders(for: runtimeGame ?? entry))
         runWineFullSequence(profile: entry)
     }
 
@@ -2690,17 +3415,19 @@ struct ContentView: View {
     /// what its own fields do not choose). For the Desktop entry too: Game details
     /// writes them for every entry, and BCDLaunch.applyLibrary clears them there.
     static func reassertBCDSwitches(_ entry: LibraryEntry) {
-        let path = entry.windowsPath
+        let path = entry.settingsWindowsPath
         var on: [String] = []
-        if LibraryPrefs.avx(path) { setenv("MADEIRA_FEX_AVX", "1", 1); on.append("avx") }
-        if LibraryPrefs.wineVCRT(path) { setenv("MADEIRA_WINE_VCRT", "1", 1); on.append("wine-vcrt") }
-        let card = GPUCards.card(LibraryPrefs.gpuCard(path))
-        if LibraryPrefs.nvidia(path), card == nil {
+        let steam = entry.steamClientAppID != nil || entry.steamAppID != nil
+        if LibraryPrefs.avx(path, steam: steam) { setenv("MADEIRA_FEX_AVX", "1", 1); on.append("avx") }
+        if LibraryPrefs.wineVCRT(path, steam: steam) { setenv("MADEIRA_WINE_VCRT", "1", 1); on.append("wine-vcrt") }
+        let gpu = BCDLaunch.resolvedGPU(for: entry)
+        let card = gpu.card
+        if gpu.nvidia, card == nil {
             setenv("DXMT_ENABLE_NVEXT", "1", 1)
             setenv("DXMT_WSI_MONITOR_IDENTITY", "1", 1)
             setenv("DXMT_WSI_MODE_TABLE", "1", 1)
             if entry.desktop == true, getenv("MADEIRA_DXMT_EXTRA") == nil { setenv("MADEIRA_DXMT_EXTRA", "dxgi.customDeviceId=2544", 1) }
-            on.append("nvidia")
+            on.append(gpu.inheritedSteamGPU ? "nvidia(steam)" : "nvidia")
         }
         // "Graphics card the game sees" replaces the NVIDIA switch (BCDLaunch.applyExtras);
         // applyEnvironment unset its NVAPI and monitor switches. The Desktop entry gets
@@ -2713,7 +3440,7 @@ struct ContentView: View {
             if entry.desktop == true {   // applyLibrary left the Desktop entry without any
                 setenv("MADEIRA_DXMT_EXTRA", GPUCards.dxmtOptions(card, metalName: metalName).joined(separator: ";"), 1)
             }
-            on.append("gpu-card=\(card.id)")
+            on.append(gpu.inheritedSteamGPU ? "gpu-card=\(card.id)(steam)" : "gpu-card=\(card.id)")
         }
         if !on.isEmpty { LogStore.shared.log("[bcd] game switches: \(on.joined(separator: " "))") }
     }
@@ -2724,21 +3451,28 @@ struct ContentView: View {
     private func exportBCDDesktopProfile(_ entry: LibraryEntry) {
         guard entry.desktop == true else { return }
         let file = GameProfile(windowsPath: entry.windowsPath)
-        guard file.hasSettings, let url = file.url else { return }
-        setenv("MADEIRA_CFG_GAME", url.path, 1)
-        logStore.log("[bcd] Desktop: its own settings file \(url.lastPathComponent)")
+        MadeiraConfig.stage(profile: file.text)
     }
 
     /// Full sequence: allocate JIT pool, start wineserver, start Wine.
     /// Debugger stays attached during PE loading so mprotect_exec can use BRK
     /// to prepare code pages. Detach happens after Wine finishes + recovery.
     /// `profile` is a library entry whose launch profile applies to this run.
-    private func runWineFullSequence(profile: LibraryEntry? = nil) {
+    private func runWineFullSequence(profile: LibraryEntry? = nil, dockConfig: String? = nil) {
+        guard !ObeliskLinuxSession.shared.requiresRestart else { library.restartNotice = "Restart Madeira before using Wine iOS."; return }
         guard jit_check_debugged() else {
+            wine_steam_launcher_session_clear()
             logStore.log("JIT not enabled. Press 'Enable JIT' first.", level: .error)
             if profile != nil { LibraryModel.shared.launchFailed() }
             return
         }
+        if AppEntryJIT.shared.deferLaunchUntilProbeFinishes({ runWineFullSequence(profile: profile, dockConfig: dockConfig) },
+                                                          failed: { LibraryModel.shared.launchFailed($0) }) { return }
+        let selectedSession = LibraryModel.shared.current
+        if SteamClientSignInSync.shared.deferWindowsLaunch({
+            guard LibraryModel.shared.current == selectedSession else { return }
+            runWineFullSequence(profile: profile, dockConfig: dockConfig)
+        }) { return }
         // Steam downloads wait for the session, and the app's own Steam connection closes
         // before Valve's client signs in with the same account (SteamOwnedLibrary).
         SteamOwnedLibrary.shared.sessionChanged(active: true)
@@ -2746,18 +3480,18 @@ struct ContentView: View {
         ItchLibrary.shared.sessionChanged(active: true)
         EpicLibrary.shared.sessionChanged(active: true)
         EALibrary.shared.sessionChanged(active: true)
-        /* ml1095: one config file. Written once from any legacy madeira-*.txt. */
-        MadeiraConfig.migrateLegacy { self.logStore.log($0) }
-        MadeiraConfig.deleteLegacyFiles { self.logStore.log($0) }   /* ml1096: the old files go once the cfg exists */
         /* ml2100: XInput (default) or the HID controller; before the wineserver starts. */
+        GamepadInput.sessionGameFolder = profile.flatMap {
+            GamepadInput.gameFolder(relativePath: $0.relativePath, startsDirectly: $0.startsSteamGameDirectly, drive: LibraryModel.drive)
+        }
         GamepadInput.shared.beginPadSession()
         /* ml1990: player 1 exists before the game enumerates XInput. */
         GamepadInput.shared.reserveSessionSlot(touchControls: TouchControlsModel.shared.offersControllerInput)
         if MadeiraConfig.present {
             let cfg = MadeiraConfig.all().sorted { $0.key < $1.key }
-            logStore.log("madeira.cfg: " + (cfg.isEmpty ? "(empty)" : cfg.map { "\($0.key)=\($0.value)" }.joined(separator: " ")))
+            logStore.log("madeira.cfg: \(cfg.count) global keys")
         } else {
-            logStore.log("madeira.cfg absent: legacy madeira-*.txt files apply")
+            logStore.log("madeira.cfg absent: using built-in defaults")
         }
 
         logStore.log("Running full Wine sequence...")
@@ -2782,6 +3516,10 @@ struct ContentView: View {
         DispatchQueue.global(qos: .userInitiated).async {
             // A library entry's launch profile (executable, arguments, x87
             // precision, frame limit).
+            if let dockConfig {
+                // The Dock sheet can start a game without a library launch profile.
+                MadeiraConfig.stage(profile: dockConfig, steam: SettingsFile.shared.text("steam"))
+            }
             if let profile {
                 profile.applyEnvironment()
                 // madeira-bcd: applyEnvironment sets or unsets AVX and "Report an NVIDIA
@@ -2789,7 +3527,16 @@ struct ContentView: View {
                 // game's LibraryPrefs switches before, on the main thread (Game details
                 // writes those). Either one turns a switch on.
                 Self.reassertBCDSwitches(profile)
+                SteamClient.configureSession(profile)
+                if SteamClient.owns(profile) || profile.desktop == true {
+                    DispatchQueue.main.async { SteamClientSignInSync.shared.beginSteamSession() }
+                }
                 logStore.log("[launch-route] library profile applied")
+            } else {
+                if dockConfig == nil { MadeiraConfig.stage() }
+                _ = try? MadeiraConfig.applyGame(nil)
+            }
+            if dockConfig != nil {
                 // madeira-bcd: a Dock session of one-time installs runs without the game's
                 // address-space holds, which leave its 32-bit setups no room.
                 let dropped = DockInstallers.applyInstallSessionConfig()
@@ -2797,8 +3544,13 @@ struct ContentView: View {
                     logStore.log("[dock-installers] this session of one-time installs leaves out the game's " +
                                  dropped.sorted().joined(separator: ", ") + " (MADEIRA_DOCK_INSTALL_LAYOUT=0 keeps them)")
                 }
+            }
+            // Build 153: pass explicit typed Steam library-wrapper route state before Wine starts.
+            if let steamSwap = SteamClient.launcherSwapSession(for: profile) {
+                wine_steam_launcher_session_configure(1, steamSwap.appID, steamSwap.clientWindowsDir)
+                logStore.log("[steam-swap] armed library-client route app_id=\(steamSwap.appID)")
             } else {
-                _ = try? MadeiraConfig.applyGame(nil)   // no library game: no game's own lines
+                wine_steam_launcher_session_clear()
             }
 
             // Step 1: Allocate JIT pool (BRK suspends entire process)
@@ -2926,9 +3678,9 @@ struct ContentView: View {
             // comparison needs one rebuild, not two. The previous gate read
             // container paths that can never exist, so it silently forced
             // ENABLED and no A/B was actually possible.
-            if let txt = MadeiraConfig.get("wx") {
+            if let txt = MadeiraConfig.runtime("wx") {
                 let v = txt.trimmingCharacters(in: .whitespacesAndNewlines)
-                setenv("MADEIRA_WX", v, 1)
+                madeira_config_export("MADEIRA_WX", v)
                 logStore.log("W^X override: MADEIRA_WX=\(v) via madeira.cfg wx")
             }
 
@@ -2941,10 +3693,10 @@ struct ContentView: View {
             // Worth arming here: the dominant fault site emits SWPAL, which is exactly
             // what FEX generates for a guest XCHG, and the patching XCHGs sit inside
             // libmono -- so the bridge's "RIP must lie inside Mono" test should pass.
-            if let txt = MadeiraConfig.get("mono-bridge") {
+            if let txt = MadeiraConfig.runtime("mono-bridge") {
                 let v = txt.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !v.isEmpty {
-                    setenv("MADEIRA_WINEMONO_BRIDGE", v, 1)
+                    madeira_config_export("MADEIRA_WINEMONO_BRIDGE", v)
                     logStore.log("Mono bridge: MADEIRA_WINEMONO_BRIDGE=\(v) via madeira.cfg mono-bridge")
                 }
             }
@@ -2954,10 +3706,10 @@ struct ContentView: View {
             // using its saved Wine syscall frame (TEB+0x378) instead of the Mach-O
             // registers it happens to be executing. Off by default; native code reads
             // only the environment variable.
-            if let txt = MadeiraConfig.get("ctx-frame") {
+            if let txt = MadeiraConfig.runtime("ctx-frame") {
                 let v = txt.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !v.isEmpty {
-                    setenv("MADEIRA_CTX_FRAME", v, 1)
+                    madeira_config_export("MADEIRA_CTX_FRAME", v)
                     logStore.log("Context source: MADEIRA_CTX_FRAME=\(v) via madeira.cfg ctx-frame")
                 }
             }
@@ -2982,17 +3734,25 @@ struct ContentView: View {
                     logStore.log("DXMT config: \(parts.joined(separator: ";")) via \(source) (\(parts.count) option\(parts.count == 1 ? "" : "s"))")
                 }
             }
-            // MetalFX spatial upscaling (metalfx-upscale; Game details › MetalFX
-            // upscaling writes it to the game's own lines). The D3D12 runtime reads
-            // the key itself; D3D11 games get DXMT's MetalFX swapchain at the same
-            // factor (DXMT takes 1 to 2).
+            // Spatial upscaling (metalfx-upscale; Game details › MetalFX upscaling).
+            // Exported to DXMT (D3D11), madeira-d3d12 (D3D12), and MadeiraFSR1 (all APIs incl. D3D9/GL).
             if let txt = MadeiraConfig.gameValue("metalfx-upscale") ?? MadeiraConfig.get("metalfx-upscale"),
                let factor = Double(txt), factor >= 1.1 {
+                let clamped = min(factor, 2.5)
                 setenv("DXMT_METALFX_SPATIAL_SWAPCHAIN", "1", 1)
+                setenv("MADEIRA_UPSCALE_FACTOR", String(format: "%.3g", clamped), 1)
                 dxmtOptions.append("d3d11.metalSpatialUpscaleFactor=\(min(factor, 2))")
-                logStore.log("MetalFX upscaling: \(txt)x via metalfx-upscale")
+                let backend = getenv("MADEIRA_UPSCALE_BACKEND").map { String(cString: $0) } ?? "metalfx"
+                logStore.log("Spatial upscaling: \(txt)x via metalfx-upscale (backend=\(backend))")
             } else {
                 unsetenv("DXMT_METALFX_SPATIAL_SWAPCHAIN")
+                unsetenv("MADEIRA_UPSCALE_FACTOR")
+                if let envBackend = getenv("MADEIRA_UPSCALE_BACKEND") {
+                    let backend = String(cString: envBackend)
+                    if !backend.isEmpty {
+                        logStore.log("Display scaling filter: \(backend) (1x filter-only)")
+                    }
+                }
             }
             // A library entry's "Report an NVIDIA GPU" (LibraryEntry.applyEnvironment):
             // DXGI's device id is the GeForce RTX 3060 win32u registers as the
@@ -3050,10 +3810,10 @@ struct ContentView: View {
             // d3d9 (shipped as d3d9-wined3d.dll) on wined3d's OpenGL renderer, i.e.
             // opengl32 and the winios WGL driver on Zink/MoltenVK (gl-backend = zink).
             // WineProcessBridge.m re-points the session's d3d9.dll links to it.
-            if let txt = MadeiraConfig.get("d3d9") {
+            if let txt = MadeiraConfig.runtime("d3d9") {
                 let v = txt.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !v.isEmpty {
-                    setenv("MADEIRA_D3D9", v, 1)
+                    madeira_config_export("MADEIRA_D3D9", v)
                     logStore.log("D3D9 frontend: MADEIRA_D3D9=\(v) via madeira.cfg d3d9")
                 }
             }
@@ -3066,10 +3826,10 @@ struct ContentView: View {
             // leaves VideoContext. File EOF is not decoder EOS, and a call
             // count cannot tell "tf_eos returns false forever" from "it returns
             // true and the managed side ignores it". Only the return value can.
-            if let txt = MadeiraConfig.get("tf-trace") {
+            if let txt = MadeiraConfig.runtime("tf-trace") {
                 let v = txt.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !v.isEmpty {
-                    setenv("MADEIRA_TF_TRACE", v, 1)
+                    madeira_config_export("MADEIRA_TF_TRACE", v)
                     logStore.log("Theorafile tracer: MADEIRA_TF_TRACE=\(v) via madeira.cfg tf-trace")
                 }
             }
@@ -3081,10 +3841,10 @@ struct ContentView: View {
             // every time-gated transition in a managed game waits forever while the
             // renderer keeps drawing. Opt-in only because the old code claimed the
             // write faulted; this should become unconditional once proven.
-            if let txt = MadeiraConfig.get("usd-time") {
+            if let txt = MadeiraConfig.runtime("usd-time") {
                 let v = txt.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !v.isEmpty {
-                    setenv("MADEIRA_USD_TIME", v, 1)
+                    madeira_config_export("MADEIRA_USD_TIME", v)
                     logStore.log("Shared-data clock: MADEIRA_USD_TIME=\(v) via madeira.cfg usd-time")
                 }
             }
@@ -3122,30 +3882,30 @@ struct ContentView: View {
             // mid-JIT-block, and that path has never been exercised under FEX. It may
             // trade a deadlock for a worse failure. If it does get in-game, that is NOT
             // evidence for any particular theory of the deadlock.
-            if let txt = MadeiraConfig.get("mono-suspend") {
+            if let txt = MadeiraConfig.runtime("mono-suspend") {
                 let v = txt.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !v.isEmpty {
-                    setenv("MONO_THREADS_SUSPEND", v, 1)
+                    madeira_config_export("MONO_THREADS_SUSPEND", v)
                     logStore.log("Mono suspend policy: MONO_THREADS_SUSPEND=\(v) via madeira.cfg mono-suspend")
                 }
             }
 
             winios_phase("pool-alloc-begin")
-            logStore.log("Allocating \(poolSizeMB)MB JIT pool (BRK will suspend process)...")
+            logStore.log("Preparing \(poolSizeMB)MB JIT pool (reuse the entry pool when available)...")
             let t0 = CFAbsoluteTimeGetCurrent()
             let pool = StikJITHelper.allocatePool(poolSize: poolSizeMB * 1024 * 1024)
             let elapsed = CFAbsoluteTimeGetCurrent() - t0
             winios_phase("pool-ready")
-            logStore.log("BRK suspension lasted \(String(format: "%.2f", elapsed))s")
+            logStore.log("JIT pool preparation/reuse took \(String(format: "%.2f", elapsed))s")
 
             // Arena carver self-test. Documents/madeira-arena-test.txt holds
             // "churn:N", "ramp:N" or "random:N". Deliberately a SEPARATE file
             // from madeira-arena.txt: a test that only runs when the feature is
             // enabled cannot be used to decide whether to enable it.
-            if let txt = MadeiraConfig.get("arena-test") {
+            if let txt = MadeiraConfig.runtime("arena-test") {
                 let v = txt.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !v.isEmpty {
-                    setenv("MADEIRA_ARENA_TEST", v, 1)
+                    madeira_config_export("MADEIRA_ARENA_TEST", v)
                     logStore.log("arena carver self-test: \(v)", level: .success)
                 }
             }
@@ -3157,10 +3917,10 @@ struct ContentView: View {
             // half occurs at all -- an untested cleanup path is an assumption,
             // so this makes both reproducible on demand. Absent the file
             // nothing is injected.
-            if let txt = MadeiraConfig.get("fexfail") {
+            if let txt = MadeiraConfig.runtime("fexfail") {
                 let v = txt.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !v.isEmpty {
-                    setenv("MADEIRA_FEX_FAIL_CALLRET", v, 1)
+                    madeira_config_export("MADEIRA_FEX_FAIL_CALLRET", v)
                     logStore.log("call-ret failure injection: \(v) via madeira.cfg fexfail", level: .error)
                 }
             }
@@ -3171,12 +3931,12 @@ struct ContentView: View {
             // process: flipping it later would leave handles from two address
             // spaces alive at the same time, which is precisely what the handle
             // tag exists to make impossible.
-            if let txt = MadeiraConfig.get("remote") {
+            if let txt = MadeiraConfig.runtime("remote") {
                 let parts = txt.trimmingCharacters(in: .whitespacesAndNewlines)
                                 .split(separator: " ", maxSplits: 1).map(String.init)
                 if parts.count == 2 {
-                    setenv("DXMT_REMOTE_METAL", parts[0], 1)
-                    setenv("RMETAL_TOKEN", parts[1], 1)
+                    madeira_config_export("DXMT_REMOTE_METAL", parts[0])
+                    madeira_config_export("RMETAL_TOKEN", parts[1])
                     logStore.log("remote Metal: host=\(parts[0]) via madeira.cfg remote", level: .success)
                 } else if !parts.isEmpty {
                     logStore.log("madeira.cfg remote needs '<host-ip> <token>'", level: .error)
@@ -3192,7 +3952,7 @@ struct ContentView: View {
             // declines to run is indistinguishable from one that never executed,
             // which cost a device run to work out.
             if let d = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
-                let raw = MadeiraConfig.get("d3d12")   /* ml1095 */
+                let raw = MadeiraConfig.runtime("d3d12")   /* ml1095 */
                 let val = raw ?? ""
                 if val == "1" {
                     let dir = Bundle.main.bundlePath + "/d3d12"
@@ -3220,9 +3980,9 @@ struct ContentView: View {
             // baseline: with the file absent the process behaves exactly as
             // ml820 did. Round-trip COUNT is the cost being attacked -- one
             // gameplay frame spent 369 ms of 524 ms on 2,197 serialized calls.
-            if let txt = MadeiraConfig.get("remote-batch"),
+            if let txt = MadeiraConfig.runtime("remote-batch"),
                txt.trimmingCharacters(in: .whitespacesAndNewlines) == "1" {
-                setenv("DXMT_REMOTE_BATCH", "1", 1)
+                madeira_config_export("DXMT_REMOTE_BATCH", "1")
                 logStore.log("remote Metal: message coalescing ON via madeira.cfg remote-batch", level: .success)
             }
 
@@ -3233,9 +3993,9 @@ struct ContentView: View {
             // batch carries GUEST handles -- raw pointer casts, meaningless on
             // another machine -- so every handle producer and consumer has to
             // be redirected together.
-            if let txt = MadeiraConfig.get("apicensus") {
+            if let txt = MadeiraConfig.runtime("apicensus") {
                 let v = txt.trimmingCharacters(in: .whitespacesAndNewlines)
-                setenv("DXMT_API_CENSUS", v, 1)
+                madeira_config_export("DXMT_API_CENSUS", v)
                 logStore.log("API census: DXMT_API_CENSUS=\(v) via madeira.cfg apicensus")
             }
 
@@ -3246,9 +4006,9 @@ struct ContentView: View {
             // check that matters is packed counts equalling census counts: a
             // silently skipped command would otherwise surface as a subtly wrong
             // frame on another machine.
-            if let txt = MadeiraConfig.get("shadow") {
+            if let txt = MadeiraConfig.runtime("shadow") {
                 let v = txt.trimmingCharacters(in: .whitespacesAndNewlines)
-                setenv("DXMT_SHADOW_PACK", v, 1)
+                madeira_config_export("DXMT_SHADOW_PACK", v)
                 logStore.log("shadow pack: DXMT_SHADOW_PACK=\(v) via madeira.cfg shadow")
             }
 
@@ -3258,9 +4018,9 @@ struct ContentView: View {
             // before serialising wmtcmd_* for the remote Metal transport --
             // building a schema for all 59 on speculation would be weeks of
             // work for commands no title may ever issue.
-            if let txt = MadeiraConfig.get("census") {
+            if let txt = MadeiraConfig.runtime("census") {
                 let v = txt.trimmingCharacters(in: .whitespacesAndNewlines)
-                setenv("DXMT_CMD_CENSUS", v, 1)
+                madeira_config_export("DXMT_CMD_CENSUS", v)
                 logStore.log("wmtcmd census: DXMT_CMD_CENSUS=\(v) via madeira.cfg census")
             }
 
@@ -3271,9 +4031,9 @@ struct ContentView: View {
             // x64 before the first window. Proven correct on the research VM
             // (8GB held, 0 of 123 guest images inside it) -- turn on only once
             // FEX consumes WINE_IOS_FEX_ARENA_BASE/SIZE instead of choosing.
-            if let txt = MadeiraConfig.get("arena") {
+            if let txt = MadeiraConfig.runtime("arena") {
                 let v = txt.trimmingCharacters(in: .whitespacesAndNewlines)
-                setenv("MADEIRA_FEX_ARENA", v, 1)
+                madeira_config_export("MADEIRA_FEX_ARENA", v)
                 logStore.log("FEX arena placeholder: MADEIRA_FEX_ARENA=\(v) via madeira.cfg arena")
             }
 
@@ -3288,7 +4048,7 @@ struct ContentView: View {
             // machines can. Runs here because it needs the real container, the
             // real sandbox and a live cs_wx_enabled map -- a standalone binary
             // over SSH already answered this wrongly once.
-            if let txt = MadeiraConfig.get("wxprobe"),
+            if let txt = MadeiraConfig.runtime("wxprobe"),
                txt.trimmingCharacters(in: .whitespacesAndNewlines) == "1" {
                 logStore.log("W^X probe armed via madeira.cfg wxprobe", level: .success)
                 jit_wx_probe()
@@ -3334,6 +4094,7 @@ struct ContentView: View {
                 // the lines above this one in the log carry the detail.
                 let reason = StikJITHelper.poolFailure
                 logStore.log("  " + (reason ?? "No reason was recorded; see the pool lines above."), level: .info)
+                wine_steam_launcher_session_clear()
                 logStore.uiPaused = false
                 // A library session that never started returns to the library.
                 let offerJIT = reason == StikJITHelper.noDebuggerMessage
@@ -3388,6 +4149,13 @@ struct ContentView: View {
             JITNetworkShortcut.restoreBlocking()
 
             // Step 2: Start wineserver
+            guard ExternalDrives.prepareForWine(relativePath: profile?.relativePath) else {
+                wine_steam_launcher_session_clear()
+                logStore.uiPaused = false
+                let name = profile.flatMap { ExternalDrives.driveName(library: $0.relativePath) } ?? L("External drives")
+                DispatchQueue.main.async { LibraryModel.shared.launchFailed(LF("%@ is not connected.", name)) }
+                return
+            }
             self.startWineserver()
             winios_phase("wineserver-up")
 
@@ -3406,7 +4174,12 @@ struct ContentView: View {
                 Thread.sleep(forTimeInterval: 2.0)
             }
             winios_phase("wine-start")
-            self.startWineProcess()
+            let graphics = MadeiraGraphicsLaunch(
+                vrr_entry: profile?.vrrMode == nil ? -1 : Int32(profile?.effectiveVRRMode ?? 0),
+                fg_entry: profile?.frameGeneration == nil ? -1 : Int32(profile?.effectiveFrameGenerationMode ?? 0),
+                vrr_profile_source: MadeiraConfig.graphicsProfileSource("env.MADEIRA_VRR").rawValue,
+                fg_profile_source: MadeiraConfig.graphicsProfileSource("env.MADEIRA_FRAMEGEN").rawValue)
+            self.startWineProcess(graphics: graphics, session: selectedSession)
 
             // Step 4: Wait for Wine to finish instead of fixed timer
             // Poll wine_process_is_running() — it clears when __wine_main returns
@@ -3502,10 +4275,17 @@ struct ContentView: View {
     /// show in the library, and the session gets the full-screen game view.
     /// `profile` is a Steam game's library entry (its Game details page): the
     /// session then takes that entry's display, performance and on-screen settings.
-    private func startDock(_ game: DockGame, compactPool: Bool, profile: LibraryEntry? = nil) {
+    private func startDock(_ game: DockGame, compactPool: Bool, profile: LibraryEntry? = nil, preflightComplete: Bool = false) {
+        guard !ObeliskLinuxSession.shared.requiresRestart else { library.restartNotice = "Restart Madeira before using Wine iOS."; return }
         let inLibrary = library.enabled
         guard jitReadyForLaunch(inLibrary: inLibrary, entry: profile?.id,
                                 then: { startDock(game, compactPool: compactPool, profile: profile) }) else { return }
+        if let problem = SteamOwnedLibrary.shared.useOwner(of: game.id) {
+            logStore.log("[steam-account] Dock start held: could not switch to the game's owner account", level: .error)
+            if inLibrary { library.error = problem }
+            MadeiraDockModel.shared.status = problem
+            return
+        }
         guard cloudClear(game.id, name: game.name, retry: { startDock(game, compactPool: compactPool, profile: profile) }) else { return }
         guard wine_process_is_running() == 0, wineserver_is_running() == 0, !inLibrary || library.current == nil else {
             logStore.log("[madeira-dock] a session already ran in this app run; restart Madeira first", level: .error)
@@ -3516,6 +4296,11 @@ struct ContentView: View {
             LogStore.shared.log("[session-once] Dock launch held: \(LibraryModel.sessionsThisRun) session(s) already ran in this app run")
             library.restartNotice = LibraryModel.restartMessage
             return
+        }
+        if !preflightComplete {
+            guard steamPreflight(game, dock: true, resume: {
+                startDock(game, compactPool: compactPool, profile: profile, preflightComplete: true)
+            }) else { return }
         }
         func fail(_ error: Error) {
             MadeiraDock.cleanup()
@@ -3536,13 +4321,14 @@ struct ContentView: View {
         Task { @MainActor in
             // Resolve the original config.launch key before closing the native connection.
             // A filtered launch array can start at 1 (or have gaps); its offset is not the key.
-            // Without a choice (no configuration to be had, or no entry whose .exe is on disk:
-            // a launcher started through a .bat, say) it is key 0, which every Dock start
-            // used before; Dock stops at once if Steam names that entry missing.
-            let options = await SteamOwnedLibrary.shared.launchOptions(appID: game.id)
+            let options = await SteamOwnedLibrary.shared.launchOptions(appID: game.id, allowNetwork: true)
             let installFolder = MadeiraDock.drive.appendingPathComponent(game.library + "/common/" + game.installDir)
-            let steamEntry = options.flatMap { SteamDirectStart.choose($0, installFolder: installFolder) }
-            let chosen = steamEntry?.launchIndex
+            let branch = SteamInstallFiles.betaKey(appID: game.id, steamApps: MadeiraDock.drive.appendingPathComponent(game.library))
+            let steamEntry = options.flatMap { SteamDirectStart.choose($0, installFolder: installFolder, branch: branch) }
+            var chosen = steamEntry?.launchIndex
+            if chosen == nil, MadeiraConfig.flag("MADEIRA_DOCK_LAUNCH_FALLBACK"), let options {
+                chosen = SteamDirectStart.dockFallbackIndex(options)
+            }
             // madeira-bcd exe-window-mb: measure the game's own fixed-base exe now, so the
             // JIT pool is placed above it (StikJITHelper.allocatePool reads this once).
             if let need = StikJITHelper.fixedBaseWindowMB(in: installFolder) {
@@ -3571,7 +4357,9 @@ struct ContentView: View {
             // one Steam's launch entry names, or the kept launcher goes back. No session runs.
             let program = DockStartProgram.chosen(game.id)
             if let launcher = steamEntry?.program {
-                let outcome = DockStartProgram.apply(launcher: launcher, program: program, folder: installFolder)
+                let outcome = DockStartProgram.apply(launcher: launcher, program: program, folder: installFolder,
+                                                     dllLinks: MadeiraConfig.flag("MADEIRA_DOCK_START_DLL_LINKS"),
+                                                     unityData: MadeiraConfig.flag("MADEIRA_DOCK_START_UNITY_DATA"))
                 if case .failed(let why) = outcome {
                     logStore.log("[dock-start-program] app=\(game.id) launcher=\(launcher) program=\(program ?? "steam") failed: \(why)", level: .error)
                 } else if outcome != .unchanged || program != nil {
@@ -3582,10 +4370,11 @@ struct ContentView: View {
             }
             // The game's one-time installs (its Steam install script) run first, in the same
             // session. No session runs yet, so the registry files can be read and written.
-            // madeira-bcd: they run in a session of their own (DockInstallers.installsOnly), and
-            // a Reset takes out what they installed; the other games share those installs.
+            // A game with conflicting address-space reservations gets a separate install session.
+            let dockEntry = profile ?? library.steamEntry(game)
+            let dockConfig = GameProfile(windowsPath: dockEntry.settingsWindowsPath).text
             DockInstallers.prepare(game, drive: MadeiraDock.drive, prefix: MadeiraDock.prefix,
-                                   others: MadeiraDock.games(drive: MadeiraDock.drive))
+                                   others: MadeiraDock.games(drive: MadeiraDock.drive), gameConfig: dockConfig)
             if DockInstallers.installsOnly {
                 // No host runs in this session: nothing will take the sign-in transfer.
                 MadeiraDock.cleanup()
@@ -3600,7 +4389,7 @@ struct ContentView: View {
             // MADEIRA_DOCK_GAME_SCM, else the prefix's system.reg decides). Decided here, before
             // the session, because such a session must also leave madsync (below).
             let scm = DockGameSession.decide(prefix: MadeiraDock.prefix,
-                                             gameConfig: profile.map { GameProfile(windowsPath: $0.windowsPath).text },
+                                             gameConfig: dockConfig,
                                              thirdPartyInstalls: DockInstallers.thirdPartyInstalls)
             setenv("MADEIRA_DOCK_GAME_SCM", scm.exported, 1)
             logStore.log(scm.logLine)
@@ -3697,65 +4486,13 @@ struct ContentView: View {
                 if let profile { library.begin(profile, dock: game) }
                 else { library.begin(.dockSession(title: game.name, width: width, height: height), remember: false, dock: game) }
             }
-            runWineFullSequence(profile: profile)
+            RuntimeLaunch.prepare(DockInstallers.installsOnly ? [] :
+                RuntimeLaunch.folders(root: gameFolder, program: steamEntry?.program))
+            runWineFullSequence(profile: profile, dockConfig: dockConfig)
         }
     }
 
-    /// ml589: locate an installed Steam inside the prefix and (re)generate
-    /// C:\steam-launch.bat to match. Returns false, having logged the reason,
-    /// when there is nothing runnable.
-    ///
-    /// Generating the batch here fixes a gap that only showed on FRESH prefixes:
-    /// steam-launch.bat was never part of prefix-template.tar.gz, it had only
-    /// ever been hand-pushed to the dev device, so a new install ran
-    /// `cmd /c C:\steam-launch.bat` against a file that did not exist.
-    ///
-    /// The generated batch launches steam.exe DIRECTLY rather than through
-    /// start.exe. That wrapper's teardown is what killed services.exe's RPC
-    /// listener in every broken run (ml579/580/584/585) and took the Start menu
-    /// with it; launching directly also keeps cmd+conhost alive for the session.
-    private func prepareSteamLaunch() -> Bool {
-        let fm = FileManager.default
-        let prefix = fm.urls(for: .documentDirectory, in: .userDomainMask).first!
-            .appendingPathComponent("wine").path
-
-        // (windows dir, unix dir) — Steam installs to Program Files (x86) by
-        // default, but honour a 64-bit-tree install too.
-        let candidates = [
-            ("C:\\Program Files (x86)\\Steam", "\(prefix)/drive_c/Program Files (x86)/Steam"),
-            ("C:\\Program Files\\Steam",       "\(prefix)/drive_c/Program Files/Steam"),
-        ]
-
-        guard let (winDir, _) = candidates.first(where: {
-            fm.fileExists(atPath: "\($0.1)/steam.exe")
-        }) else {
-            logStore.log("Steam is not installed in this prefix.", level: .error)
-            logStore.log("  Searched: Program Files (x86)\\Steam and Program Files\\Steam", level: .info)
-            logStore.log("  Valve's SteamSetup.exe cannot be used to install it here: the", level: .info)
-            logStore.log("  installer AND the Steam.exe it lays down are 32-bit x86, and this", level: .info)
-            logStore.log("  build runs x86-64 only (ARM64EC + FEX, no 32-bit emulator).", level: .info)
-            logStore.log("  Copy an existing 64-bit Steam folder into the prefix instead.", level: .info)
-            return false
-        }
-
-        let bat = """
-        @echo off\r
-        rem Generated by Madeira (ml589) — do not hand-edit; rewritten every launch.\r
-        start "" "C:\\windows\\system32\\services.exe"\r
-        cd /d "\(winDir)"\r
-        "\(winDir)\\steam.exe" -no-cef-sandbox -cef-disable-gpu -console -nocrashmonitor -cef-disable-features=SegmentationPlatform,OptimizationTargetPrediction,OptimizationHints\r
-        """
-
-        let batPath = "\(prefix)/drive_c/steam-launch.bat"
-        do {
-            try bat.write(toFile: batPath, atomically: true, encoding: .utf8)
-        } catch {
-            logStore.log("Could not write steam-launch.bat: \(error.localizedDescription)", level: .error)
-            return false
-        }
-        logStore.log("Steam found at \(winDir)", level: .success)
-        return true
-    }
+    // Steam Testing uses the same native preflight as library and Deck launches.
 
     /// ml1127: `desktop-size = WxH` from madeira.cfg, or `def` when absent or out of range.
     /// ml1157: the desktop resolution menu. Saves `desktop-size` to madeira.cfg;
@@ -3796,6 +4533,7 @@ struct ContentView: View {
     }
 
     private func startWineserver() {
+        guard !ObeliskLinuxSession.shared.requiresRestart else { library.restartNotice = "Restart Madeira before using Wine iOS."; return }
         logStore.log("Starting wineserver...")
 
         let documentsPath = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
@@ -3803,8 +4541,19 @@ struct ContentView: View {
 
         logStore.log("Wine prefix: \(winePrefixPath)")
 
-        // Link external drives before the server lists dosdevices.
-        ExternalDrives.shared.mountAll()
+        // The desktop and Start menu can also run steam.exe. Pin only the Dock
+        // folders with a matching client build. The interactive clients are separate.
+        if wineserver_is_running() == 0, wine_process_is_running() == 0 {
+            // Library, transient Steam client, Dock (including installs only) and
+            // developer launches all reach this point with the session config applied.
+            GamePrefixSettings.prepare(prefix: URL(fileURLWithPath: winePrefixPath)) { self.logStore.log($0) }
+            SteamRuntimeFiles.syncPinCfg(prefix: winePrefixPath,
+                                         enabled: MadeiraConfig.flag("MADEIRA_STEAM_PIN_CLIENT"),
+                                         log: { self.logStore.log($0) })
+            MadeiraDock.syncUpdateHold(drive: MadeiraDock.drive,
+                                       enabled: MadeiraConfig.flag("MADEIRA_STEAM_UPDATE_HOLD", fallback: false),
+                                       log: { self.logStore.log($0) })
+        }
         let result = wineserver_start(winePrefixPath)
         if result == 0 {
             logStore.log("Wineserver thread launched successfully", level: .success)
@@ -3813,10 +4562,11 @@ struct ContentView: View {
         }
     }
 
-    private func startWineProcess() {
+    private func startWineProcess(graphics: MadeiraGraphicsLaunch, session: UUID?) {
         logStore.log("Starting Wine process...")
 
         if wineserver_is_running() == 0 {
+            wine_steam_launcher_session_clear()
             logStore.log("Wineserver not running! Start it first.", level: .error)
             return
         }
@@ -3825,10 +4575,15 @@ struct ContentView: View {
         let winePrefixPath = documentsPath.appendingPathComponent("wine").path
 
         // Call synchronously — caller already waited for wineserver to be ready
-        let result = wine_process_start(winePrefixPath)
+        let result = wine_process_start(winePrefixPath, graphics) { vrr, fg in
+            DispatchQueue.main.async {
+                LibraryModel.shared.resolveLaunchGraphics(vrr: Int(vrr), fg: Int(fg), session: session)
+            }
+        }
         if result == 0 {
             logStore.log("Wine process thread launched", level: .success)
         } else {
+            wine_steam_launcher_session_clear()
             logStore.log("Failed to start Wine process (error: \(result))", level: .error)
         }
     }
@@ -3976,6 +4731,7 @@ enum ControlAction: Codable, Equatable, Hashable {
     case key(Int32)          // Windows virtual-key code
     case mouseLeft
     case mouseRight
+    case mouseMiddle, scrollUp, scrollDown
     case joystickWASD        // renders as a stick, posts W/A/S/D
     case joystickArrows      // renders as a stick, posts the arrow keys
     case keyboardToggle      // raises the iOS keyboard, as in portrait
@@ -4000,6 +4756,14 @@ enum ControlAction: Codable, Equatable, Hashable {
         default:              return nil
         }
     }
+    var canLatch: Bool {
+        switch self {
+        case .key, .mouseLeft, .mouseRight, .mouseMiddle: return true
+        default: return false
+        }
+    }
+    var wheelDelta: UInt32 { self == .scrollUp ? 120 : UInt32(bitPattern: -120) }
+
     var isPad: Bool { if case .pad = self { return true }; return false }
     var padName: String? { if case .pad(let name) = self { return name }; return nil }
     var isPadStick: Bool { padName == "LS" || padName == "RS" }
@@ -4057,6 +4821,9 @@ enum ControlAction: Codable, Equatable, Hashable {
         case .none:            return "—"
         case .mouseLeft:       return "L"
         case .mouseRight:      return "R"
+        case .mouseMiddle:     return "M"
+        case .scrollUp:        return "Sc▲"
+        case .scrollDown:      return "Sc▼"
         case .keyboardToggle:  return "⌨"
         case .joystickWASD:    return "WASD"
         case .joystickArrows:  return "↕"
@@ -4104,6 +4871,13 @@ struct TouchControl: Codable, Identifiable, Equatable {
     /// (PadKeyboardMouse): "A", "RT", "D↑", ...; "LS"/"RS" for a key stick.
     /// Optional, so layouts saved before it existed still decode.
     var padBinding: String?
+    var gyroHold: Bool?
+    /// Latch: a tap holds the key or mouse button down, the next tap lets go
+    /// (sprint, crouch, aim). nil = off; old layouts decode.
+    var latch: Bool?
+    /// A second key or mouse button pressed and released together with `action`
+    /// (Shift+Click, Ctrl+Space). nil = none.
+    var extra: ControlAction?
     /// Locked in place: the editor selects it but will not move or resize it.
     var locked: Bool?
 }
@@ -4129,7 +4903,7 @@ final class TouchControlsModel: ObservableObject {
     /// ml1970: the named layout (TouchControlPresets.swift) these controls were
     /// loaded from; nil for controls no layout holds.
     @Published var layoutID: String?            { didSet { save() } }
-    /// ml1970: no controls file existed at launch, so the built-in controller
+    /// No controls were configured at launch, so the built-in controller
     /// layout may be applied once (ControlPresetsModel.applyDefaultIfNeeded).
     var needsDefaultLayout = false
     private var editBaseline: [TouchControl] = []
@@ -4150,24 +4924,29 @@ final class TouchControlsModel: ObservableObject {
     static func size(_ c: TouchControl) -> CGSize { c.action.controlSize(diameter: diameter(c)) }
 
     private var loading = false
-    private static var url: URL {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("madeira-controls.json")
-    }
 
     /// `layout` is optional so files written before it existed still decode.
     private struct Saved: Codable { var controls: [TouchControl]; var visible: Bool; var layout: String?; var haptics: Bool? }
 
-    private init() {
+    private init() { reload() }
+    func reload() {
         loading = true
-        if let d = try? Data(contentsOf: Self.url),
+        controls = []; visible = true; layoutID = nil; hapticsEnabled = true
+        if let d = ConfigPreferences.standard.data("controls"),
            let s = try? JSONDecoder().decode(Saved.self, from: d) {
             controls = s.controls
             visible  = s.visible
             layoutID = s.layout
             hapticsEnabled = s.haptics ?? true
         }
-        needsDefaultLayout = !FileManager.default.fileExists(atPath: Self.url.path)
+        needsDefaultLayout = ConfigPreferences.standard.data("controls") == nil
+        loading = false
+    }
+
+    func showDefaultLayout(_ layout: [TouchControl], id: String) {
+        loading = true
+        controls = layout
+        layoutID = id
         loading = false
     }
 
@@ -4175,7 +4954,8 @@ final class TouchControlsModel: ObservableObject {
         guard !loading else { return }
         guard let d = try? JSONEncoder().encode(Saved(controls: controls, visible: visible, layout: layoutID, haptics: hapticsEnabled))
         else { return }
-        try? d.write(to: Self.url, options: .atomic)
+        guard LibraryModel.shared.current == nil else { return }
+        SettingsFile.shared.update("ui", [("controls", String(decoding: d, as: UTF8.self))])
     }
 
     /// ml1990: touch controls will feed player 1 this session (visible
@@ -4228,8 +5008,15 @@ final class TouchControlsModel: ObservableObject {
 /// lands on the hosting root view means empty space, and empty space belongs to
 /// the game underneath — mouse-look must keep working between the buttons.
 final class ControlsWindow: UIWindow {
+    override var canBecomeKey: Bool { false }
+
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         let m = TouchControlsModel.shared
+        if JITCoordinator.shared.showSetup { return nil }
+        if DeckSteamLaunchPreparation.shared.presented {
+            // Pairing/setup must remain usable while a Steam request waits for JIT.
+            return super.hitTest(point, with: event)
+        }
         // Edit mode owns the whole screen: drags and the scale pinch must not
         // leak through and swing the camera while you are arranging buttons.
         if m.editing { return super.hitTest(point, with: event) }
@@ -4262,33 +5049,94 @@ final class ControlsWindow: UIWindow {
     }
 }
 
-enum TouchControlsHost {
+/// Follow the actual content window while Steam is being downloaded, even
+/// before SwiftUI mounts the Metal view. UIKit re-lays this out on resizing.
+private struct ControlsAnchor: UIViewRepresentable {
+    final class Anchor: UIView {
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if let window { TouchControlsHost.bind(window) }
+        }
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            if let window { TouchControlsHost.bind(window) }
+        }
+    }
+    func makeUIView(context: Context) -> Anchor { Anchor() }
+    func updateUIView(_ uiView: Anchor, context: Context) {}
+}
+
+@MainActor enum TouchControlsHost {
     private static var window: ControlsWindow?
+    private static weak var anchor: UIWindow?
+    private static var notes = 0
+    static var safeArea: UIEdgeInsets { window?.safeAreaInsets ?? .zero }
+    static var statusBarHeight: CGFloat { window?.windowScene?.statusBarManager?.statusBarFrame.height ?? 0 }
+
+    static func bind(_ content: UIWindow) {
+        guard content.windowScene != nil, !(content is ControlsWindow) else { return }
+        anchor = content
+        restore()
+    }
+
+    static func restore() {
+        if window != nil || LibraryModel.shared.current != nil || DeckSteamLaunchPreparation.shared.presented {
+            attach()
+        }
+    }
+
+    static func note(_ event: String) {
+        guard notes < 24 else { return }
+        notes += 1
+        let model = LibraryModel.shared
+        let visible = window.map { !$0.isHidden && $0.alpha > 0 && $0.isUserInteractionEnabled } ?? false
+        let hit = window?.bounds.intersects(model.menuButtonRect) == true
+        LogStore.shared.log("[session-hud] event=\(event) visible=\(visible) starting=\(model.startingScreen) menuHit=\(hit) covered=\(DeckSteamLaunchPreparation.shared.presented) jitSetup=\(JITCoordinator.shared.showSetup)")
+    }
 
     static func attach() {
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        guard let scene = scenes.first(where: { $0.activationState == .foregroundActive })
-                        ?? scenes.first else { return }
+        let surface = MetalBackedView.keyboardTarget?.window
+        let preferSurface = surface?.isHidden == false && surface?.windowScene != nil &&
+            surface?.windowScene?.activationState != .unattached &&
+            (surface?.windowScene?.activationState == .foregroundActive || anchor?.windowScene?.activationState != .foregroundActive)
+        let host = preferSurface ? surface : anchor
+        guard let scene = host?.windowScene, scene.activationState != .unattached,
+              !scene.coordinateSpace.bounds.isEmpty else { return }
+        let moved = window?.windowScene !== scene
+        if moved || window?.rootViewController == nil {
+            window?.isHidden = true
+            window?.rootViewController = nil
+            window = nil
+        }
         if window == nil {
             // ml644: orientationDidChangeNotification is NOT posted unless
             // generation has been switched on, so without this the overlay would
             // keep a portrait-sized frame after the first rotation.
-            UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+            if !UIDevice.current.isGeneratingDeviceOrientationNotifications {
+                UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+            }
             let w = ControlsWindow(windowScene: scene)
             // Above the joystick pad's +100. A higher windowLevel is the only
             // ordering nothing inside the app window can undo.
-            w.windowLevel = .normal + 101
             w.backgroundColor = .clear
-            w.isHidden = false        // deliberately never made key
+            window = w
             let host = UIHostingController(rootView: TouchControlsOverlay())
             host.view.backgroundColor = .clear
             w.rootViewController = host
             PointerLock.register(host)
-            window = w
         }
-        window?.frame = scene.coordinateSpace.bounds
-        fputs("[controls] ml644 overlay attached frame=\(window?.frame ?? .zero) " +
-              "controls=\(TouchControlsModel.shared.controls.count)\n", stderr)
+        guard let window else { return }
+        let bounds = scene.coordinateSpace.bounds
+        let repair = window.isHidden || window.alpha != 1 || !window.isUserInteractionEnabled
+        let resized = window.frame != bounds
+        if resized { window.frame = bounds }
+        if window.windowLevel != .normal + 101 { window.windowLevel = .normal + 101 }
+        if repair {
+            window.alpha = 1
+            window.isUserInteractionEnabled = true
+            window.isHidden = false
+        }
+        if moved || resized || repair { note(moved ? "attach" : resized ? "resize" : "restore") }
     }
 }
 
@@ -4296,6 +5144,8 @@ struct TouchControlsOverlay: View {
     @ObservedObject private var m = TouchControlsModel.shared
     @ObservedObject private var library = LibraryModel.shared
     @ObservedObject private var zones = GestureZonesModel.shared
+    @ObservedObject private var steamLoading = DeckSteamLaunchPreparation.shared
+    @ObservedObject private var steamJIT = JITCoordinator.shared
     @State private var pinchBase: Double?
 
     var body: some View {
@@ -4307,24 +5157,28 @@ struct TouchControlsOverlay: View {
             let session = library.current != nil || library.preparing != nil
             let landscape = geo.size.width > geo.size.height || session
             ZStack(alignment: .top) {
-                // The library between sessions (the window came up for a start that did not
-                // happen) draws nothing over the library's own screens.
-                if landscape && !(library.enabled && !session && !m.editing) {
-                    if m.editing {
-                        Color.clear.contentShape(editorCanvas(geo.size))
-                            .onTapGesture { m.selected = nil; zones.selected = nil }
-                    }
-                    if (m.visible || m.editing) && !library.blocksGameplayTouch {
-                        if GestureZonesModel.enabled {
-                            GestureZonesLayer(screen: geo.size, editing: m.editing)
+                if steamLoading.presented && !steamJIT.showSetup {
+                    DeckSteamPreparationView()
+                } else if !steamLoading.presented && !steamJIT.showSetup {
+                    // The library between sessions (the window came up for a start that did not
+                    // happen) draws nothing over the library's own screens.
+                    if landscape && !(library.enabled && !session && !m.editing) {
+                        if m.editing {
+                            Color.clear.contentShape(editorCanvas(geo.size))
+                                .onTapGesture { m.selected = nil; zones.selected = nil }
                         }
-                        controls(geo.size, session: session)
-                    }
-                    if session && !m.editing { LibraryHUD() } else { topBar }
-                    if m.editing, let i = m.index(of: m.selected) {
-                        MappingPanel(control: m.controls[i], screen: geo.size)
-                    } else if m.editing, let i = zones.index(of: zones.selected) {
-                        GestureZonePanel(zone: zones.zones[i], screen: geo.size)
+                        if (m.visible || m.editing) && !library.blocksGameplayTouch {
+                            if GestureZonesModel.enabled {
+                                GestureZonesLayer(screen: geo.size, editing: m.editing)
+                            }
+                            controls(geo.size, session: session)
+                        }
+                        if session && !m.editing { LibraryHUD() } else { topBar }
+                        if m.editing, let i = m.index(of: m.selected) {
+                            MappingPanel(control: m.controls[i], screen: geo.size)
+                        } else if m.editing, let i = zones.index(of: zones.selected) {
+                            GestureZonePanel(zone: zones.zones[i], screen: geo.size)
+                        }
                     }
                 }
             }
@@ -4392,7 +5246,7 @@ struct TouchControlsOverlay: View {
     private func configureGamepad(landscape: Bool) {
         let ids = landscape && m.visible
             ? m.controls.filter { $0.action.padName.map(TouchPadAction.supported) ?? false }.map(\.id)
-                + (GestureZonesModel.enabled ? zones.zones.filter(\.feedsPad).map(\.id) : []) : []
+                + (GestureZonesModel.enabled ? Array(zones.padZoneIDs) : []) : []
         // Menus and the control editor keep the pad connected but take no input (#204);
         // a touch that misses the controls is no mouse only while they do (#150).
         let accepting = !m.editing && !library.blocksGameplayTouch
@@ -4509,7 +5363,7 @@ struct TouchControlsOverlay: View {
                 .font(.system(size: 18, weight: .regular))
                 .foregroundStyle(.white.opacity(dim ? 0.35 : 1.0))
                 .frame(width: 44, height: 44)
-                .background(GlassShape(circle: true))
+                .glassFace(GlassShape(circle: true, interactive: true))
         }
         .buttonStyle(.plain)
     }
@@ -4528,6 +5382,7 @@ struct GlassShape: View {
     /// The touch controls' Solid button style (TouchControlStyle): a plain opaque
     /// disc in place of the glass, the tint as its colour.
     var solid = false
+    var interactive = false
     fileprivate var shape: AnyShape {
         if circle { return AnyShape(Circle()) }
         if capsule { return AnyShape(Capsule()) }
@@ -4548,11 +5403,8 @@ extension View {
         if g.solid {
             self.background(g.shape.fill(g.tint ?? TouchControlStyle.solidFill))
         } else if #available(iOS 26.0, *) {
-            if let tint = g.tint {
-                self.glassEffect(.regular.tint(tint.opacity(0.55)), in: g.shape)
-            } else {
-                self.glassEffect(.regular, in: g.shape)
-            }
+            let base: Glass = g.tint.map { .regular.tint($0.opacity(0.55)) } ?? .regular
+            self.glassEffect(g.interactive ? base.interactive() : base, in: g.shape)
         } else {
             self.background {
                 g.shape.fill(.ultraThinMaterial)
@@ -4591,11 +5443,17 @@ struct TouchControlButton: View {
     let control: TouchControl
     let screen: CGSize
     @ObservedObject private var m = TouchControlsModel.shared
-    @AppStorage(TouchControlStyle.key) private var style = "glass"
+    @ConfigStorage(TouchControlStyle.key) private var style = "glass"
     @State private var isDown = false
     @State private var dragBase: CGPoint?
     @State private var stickDir: Int = -1
     @State private var padVector = CGSize.zero
+    @State private var heldActions: [ControlAction] = []
+    @State private var downAt: CFTimeInterval = 0
+    @State private var holdToken = 0
+    @State private var scrollToken = 0
+    @State private var latched = false
+    static var latchEnabled: Bool { MadeiraConfig.flag("MADEIRA_BUTTON_LATCH") }
 
     private var solid: Bool { TouchControlStyle.isSolid(style) }
     private var diameter: CGFloat { TouchControlsModel.diameter(control) }
@@ -4688,8 +5546,9 @@ struct TouchControlButton: View {
                 Text(L(control.action.label))
                     .font(.system(size: diameter * (control.action.label.count > 2 ? 0.22 : 0.34),
                                   weight: .medium))
-                    .foregroundStyle(.white.opacity(isDown ? 1.0 : 0.85))
+                    .foregroundStyle(.white.opacity(isDown || latched ? 1.0 : 0.85))
                     .frame(width: size.width, height: size.height)
+                    .overlay(Circle().stroke(.white.opacity(latched ? 0.9 : 0), lineWidth: 2.5))
                     .glassFace(GlassShape(circle: true, solid: solid))
             }
         }
@@ -4729,12 +5588,14 @@ struct TouchControlButton: View {
                 }
             }
         }
-        .onDisappear { if control.action.isPad { padVector = .zero; isDown = false } }
-        .onChange(of: m.editing) { _, _ in if control.action.isPad { padVector = .zero; isDown = false } }
-        .onChange(of: screen) { _, _ in if control.action.isPad { padVector = .zero; isDown = false } }
-        .onChange(of: control.action) { old, new in
-            if old.isPad || new.isPad { padVector = .zero; isDown = false }
-        }
+        .onDisappear { cancelPress() }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in cancelPress() }
+        .onReceive(NotificationCenter.default.publisher(for: GamepadInput.sessionEnding)) { _ in cancelPress() }
+        .onChange(of: m.editing) { _, _ in cancelPress() }
+        .onChange(of: screen) { _, _ in cancelPress() }
+        .onChange(of: control.action) { old, _ in cancelPress(previous: old) }
+        .onChange(of: control.extra) { _, _ in cancelPress() }
+        .onChange(of: control.latch) { _, _ in cancelPress() }
         .position(x: CGFloat(control.nx) * screen.width,
                   y: CGFloat(control.ny) * screen.height)
         .gesture(
@@ -4807,8 +5668,8 @@ struct TouchControlButton: View {
     private func applyStick(_ next: Int, _ q: [Int32]) {
         guard next != stickDir else { return }
         let old = Set(stickKeys(stickDir, q)), new = Set(stickKeys(next, q))
-        for vk in old.subtracting(new) { winios_post_key(vk, 0) }
-        for vk in new.subtracting(old) { winios_post_key(vk, 1) }
+        for vk in old.subtracting(new) { SessionInput.key(vk, 0) }
+        for vk in new.subtracting(old) { SessionInput.key(vk, 1) }
         if stickDir == -1, next != -1, TouchControlsModel.shared.hapticsEnabled {
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
         }
@@ -4818,16 +5679,45 @@ struct TouchControlButton: View {
     /// Haptic on the DOWN edge only — a held movement key would otherwise buzz
     /// continuously for as long as you walk.
     private func press(_ down: Bool) {
+        if control.gyroHold == true && MadeiraConfig.flag("MADEIRA_GYRO_BUTTONS") {
+            GyroTouchGate.shared.set(control.id, down)
+        }
         if down && TouchControlsModel.shared.hapticsEnabled {
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
         }
         switch control.action {
-        case .key(let vk):
-            winios_post_key(vk, down ? 1 : 0)
-        case .mouseLeft:
-            winios_pointer(0, 0, down ? 0x0002 : 0x0004, 0)   // LEFTDOWN / LEFTUP
-        case .mouseRight:
-            winios_pointer(0, 0, down ? 0x0008 : 0x0010, 0)   // RIGHTDOWN / RIGHTUP
+        case .scrollUp, .scrollDown:
+            scrollToken &+= 1
+            if down {
+                send(control.action, down: true)      // one notch a tap
+                scrollRepeat(scrollToken, after: 0.4)
+            }
+        case .key, .mouseLeft, .mouseRight, .mouseMiddle:
+            if down {
+                let options = Self.latchEnabled
+                let toggle = options && control.latch == true
+                let turnOff = toggle && latched
+                releaseHeldNow()
+                if turnOff { return }
+                latched = toggle
+                downAt = CACurrentMediaTime()
+                // Snapshot both actions. Modifiers precede the primary button
+                // and are released last, even after a live remap.
+                var actions = [control.action]
+                if options, let extra = control.extra, extra.canLatch, extra != control.action {
+                    actions.insert(extra, at: 0)
+                }
+                heldActions = actions
+                for action in actions { send(action, down: true) }
+                return
+            }
+            guard !latched, !heldActions.isEmpty else { return }
+            let left = Self.minimumHold - (CACurrentMediaTime() - downAt)
+            guard left > 0 else { releaseHeldNow(); return }
+            let token = holdToken
+            DispatchQueue.main.asyncAfter(deadline: .now() + left) {
+                if holdToken == token { releaseHeldNow() }
+            }
         case .keyboardToggle:
             if down { MetalBackedView.toggleKeyboard() }
         case .none, .joystickWASD, .joystickArrows:
@@ -4835,6 +5725,61 @@ struct TouchControlButton: View {
         case .pad:
             break     // TouchPadSurface owns pad presses and cancellation.
         }
+    }
+
+    private func send(_ action: ControlAction, down: Bool) {
+        switch action {
+        case .key(let vk):
+            SessionInput.key(vk, down ? 1 : 0)
+        case .mouseLeft:
+            SessionInput.pointer(0, 0, MouseTuning.current.swapped(down ? 0x0002 : 0x0004), 0)   // LEFTDOWN / LEFTUP
+        case .mouseRight:
+            SessionInput.pointer(0, 0, MouseTuning.current.swapped(down ? 0x0008 : 0x0010), 0)   // RIGHTDOWN / RIGHTUP
+        case .mouseMiddle:
+            SessionInput.pointer(0, 0, down ? 0x0020 : 0x0040, 0)   // MIDDLEDOWN / MIDDLEUP
+        case .scrollUp, .scrollDown:
+            if down { SessionInput.pointer(0, 0, 0x0800, action.wheelDelta) }   // one WHEEL notch
+        default:
+            break
+        }
+    }
+
+    /// While a scroll button stays down, another notch every 0.1 s after `delay`.
+    private func scrollRepeat(_ token: Int, after delay: Double) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            guard scrollToken == token else { return }
+            send(control.action, down: true)
+            scrollRepeat(token, after: 0.1)
+        }
+    }
+
+    private func releaseHeldNow() {
+        holdToken &+= 1
+        latched = false
+        for action in heldActions.reversed() { send(action, down: false) }
+        heldActions = []
+    }
+
+    private func cancelPress(previous: ControlAction? = nil) {
+        scrollToken &+= 1
+        releaseHeldNow()
+        if let keys = (previous ?? control.action).stickKeys { applyStick(-1, keys) }
+        GyroTouchGate.shared.set(control.id, false)
+        padVector = .zero
+        isDown = false
+    }
+
+    /// The shortest press a touch key or mouse button sends:
+    /// `env.MADEIRA_TOUCH_KEY_MIN_HOLD_MS` in milliseconds (0 to 500; a game's
+    /// own config can set it), 60 ms by default, about two frames at 30 fps.
+    /// 0: a release is sent the moment the finger lifts, as before. Returned in
+    /// seconds. The per-game override also works without a Wine environment.
+    static var minimumHold: Double {
+        let raw = MouseTuning.gameValue("env.MADEIRA_TOUCH_KEY_MIN_HOLD_MS")
+            ?? getenv("MADEIRA_TOUCH_KEY_MIN_HOLD_MS").map { String(cString: $0) }
+            ?? MadeiraConfig.get("env.MADEIRA_TOUCH_KEY_MIN_HOLD_MS")
+        let ms = raw.flatMap { Int($0.trimmingCharacters(in: .whitespaces)) } ?? 60
+        return Double(min(max(ms, 0), 500)) / 1000
     }
 }
 
@@ -4865,7 +5810,7 @@ struct MappingPanel: View {
             }
             HStack(spacing: 8) {
                 Text("Size").font(.system(size: 12))
-                Slider(value: Binding(get: { control.scale }, set: { value in
+                DeckLiquidGlassSlider(value: Binding(get: { control.scale }, set: { value in
                     if let i = m.index(of: control.id), m.controls[i].locked != true {
                         m.controls[i].scale = value
                     }
@@ -4980,13 +5925,48 @@ struct MappingPanel: View {
            ("N.", .key(0x6E)), ("N/", .key(0x6F))]
     }
 
+    private var secondaryActions: [(String, ControlAction)] {
+        [("Shift", .key(0x10)), ("Ctrl", .key(0x11)), ("Alt", .key(0x12)),
+         ("Space", .key(0x20)), ("L click", .mouseLeft), ("R click", .mouseRight)]
+    }
+
+    private var latchOptions: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle("Latch (tap on, tap off)", isOn: Binding(get: { control.latch == true }, set: { on in
+                if let i = m.index(of: control.id) { m.controls[i].latch = on ? true : nil }
+            }))
+            HStack {
+                Text("Also press")
+                Spacer()
+                Menu {
+                    Button("None") { if let i = m.index(of: control.id) { m.controls[i].extra = nil } }
+                    ForEach(secondaryActions, id: \.0) { item in
+                        Button(L(item.0)) {
+                            if let i = m.index(of: control.id) { m.controls[i].extra = item.1 }
+                        }.disabled(item.1 == control.action)
+                    }
+                } label: {
+                    let name = secondaryActions.first { $0.1 == control.extra }?.0
+                    Text(L(name ?? control.extra?.label ?? "None")).fontWeight(.semibold)
+                }
+            }
+        }.font(.subheadline)
+    }
+
     private var keyboardTab: some View {
         VStack(alignment: .leading, spacing: 12) {
+            if TouchControlButton.latchEnabled && control.action.canLatch { latchOptions }
             if GamepadInput.keyboardMouseAvailable, !control.action.isPad, control.action != .none, control.action != .keyboardToggle {
                 bindingSection
             }
+            if MadeiraConfig.flag("MADEIRA_GYRO_BUTTONS"), !control.action.isPad, control.action.stickKeys == nil {
+                Toggle("Gyro button (hold to aim)", isOn: Binding(get: { control.gyroHold == true }, set: { on in
+                    if let i = m.index(of: control.id) { m.controls[i].gyroHold = on ? true : nil }
+                }))
+            }
             section("Pointer, sticks & special", [
                 ("L click", .mouseLeft), ("R click", .mouseRight),
+                ("中键", .mouseMiddle), ("向上滚动", .scrollUp), ("向下滚动", .scrollDown),
                 ("WASD", .joystickWASD), ("Arrows", .joystickArrows),
                 ("Keyboard", .keyboardToggle), ("None", .none),
             ])

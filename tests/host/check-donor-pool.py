@@ -50,7 +50,8 @@ check('void madeira_swap_overlay_stats( unsigned long long *file_mb, unsigned lo
       'madeira_swap_overlay_stats reports file-backed MB, donor MB, the pool size and guarded takes')
 check('void madeira_swap_overlay_stats(unsigned long long *file_mb, unsigned long long *donor_mb, unsigned long long *donor_pool_mb,' in bridge,
       'the bridging header declares it for Swift')
-check('"RAM", "JIT memory", "Swap & donor", "Battery"' in swift, 'the overlay settings offer the Swap & donor field')
+check('mbPicker(L("Donor pool"), key: "donor-pool-mb"' in swift
+      and 'Text("Memory & sync")' in swift, 'the memory settings offer the donor pool field')
 check('madeira_swap_overlay_stats(&file, &donated, &pool, &guarded)' in swift
       and 'if model.overlayFields.contains("Swap & donor") {' in swift,
       'the metrics view samples it once a second while the field is shown')

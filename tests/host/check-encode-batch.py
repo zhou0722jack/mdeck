@@ -216,6 +216,48 @@ static void fence(obj_handle_t enc, int update) {
     f.type = update ? WMTRenderCommandUpdateFence : WMTRenderCommandWaitForFence; f.fence = 0xfe; f.stages = update ? WMTRenderStageFragment : WMTRenderStageVertex;
     MTLRenderCommandEncoder_encodeCommands(enc, (const struct wmtcmd_base *)&f);
 }
+/* These commands carry handles and inline data only. Check the full copy
+   before flushing, then force an unknown command between two queued ones. */
+static void extensions(void) {
+    struct mad_eb *b = mad_es_begin();
+    unsigned seq = 0;
+#define VERIFY_COPY(K, S, T) do { \
+    struct wmtcmd_##S cmd, saved; \
+    struct wmtcmd_base unknown = {0}; \
+    unsigned first = nev, calls = ncalls; \
+    const void *payload; size_t len; \
+    memset(&cmd, ++seq, sizeof cmd); cmd.type = WMT##K##Command##T; cmd.next.ptr = NULL; \
+    memcpy(&saved, &cmd, sizeof cmd); \
+    EXPECT(mad_eb_size(kind_##K, (const void *)&cmd, &payload, &len) == sizeof cmd && !len && !payload, #T " size"); \
+    MTL##K##CommandEncoder_encodeCommands(77, (const void *)&cmd); \
+    memset(&cmd, 0, sizeof cmd); \
+    EXPECT(nev == first && b->head && !memcmp(b->head, &saved, sizeof saved), #T " deferred copy"); \
+    unknown.type = 0xffff; \
+    MTL##K##CommandEncoder_encodeCommands(77, &unknown); \
+    EXPECT(nev == first + 2 && ncalls == calls + 2 && evs[first].type == saved.type && \
+           evs[first + 1].type == 0xffff && !b->head, #T " flush before fallback"); \
+    MTL##K##CommandEncoder_encodeCommands(77, (const void *)&saved); \
+    EXPECT(nev == first + 2, #T " batching resumes"); \
+    MTLCommandEncoder_endEncoding(77); \
+    EXPECT(nev == first + 4 && evs[first + 2].type == saved.type && evs[first + 3].op == EV_END, #T " before end"); \
+    for (unsigned i = first; i < first + 3; ++i) \
+        EXPECT(evs[i].op == EV_CMD && evs[i].kind == kind_##K && evs[i].enc == 77, #T " encoder"); \
+} while (0)
+    enum { kind_Render = MAD_EB_RENDER, kind_Compute = MAD_EB_COMPUTE, kind_Blit = MAD_EB_BLIT };
+    VERIFY_COPY(Render, render_dispatch_threads_per_tile, DispatchThreadsPerTile);
+    VERIFY_COPY(Render, render_executecommands, ExecuteCommandsInBuffer);
+    VERIFY_COPY(Render, render_setstencilref, SetStencilRef);
+    VERIFY_COPY(Render, render_setdepthstencilstate, SetDepthStencilState);
+    VERIFY_COPY(Compute, compute_memory_barrier, MemoryBarrier);
+    VERIFY_COPY(Compute, compute_executecommands, ExecuteCommandsInBuffer);
+    VERIFY_COPY(Blit, blit_resolvecounters, ResolveCounters);
+    VERIFY_COPY(Blit, blit_copy_from_buffer_to_texture_withblitoption, CopyFromBufferToTextureWithBlitOption);
+    VERIFY_COPY(Blit, blit_copy_from_texture_to_buffer_withblitoption, CopyFromTextureToBufferWithBlitOption);
+    VERIFY_COPY(Blit, blit_resetcommands, ResetCommandsInBuffer);
+    VERIFY_COPY(Blit, blit_copy_texture, CopyTexture);
+#undef VERIFY_COPY
+    mad_es_finish(b);
+}
 static void scenario(int with_finish_tail) {
     unsigned char bytes[64]; struct WMTViewport vps[8]; unsigned k, j;
     struct mad_eb *b = mad_es_begin();
@@ -228,7 +270,7 @@ static void scenario(int with_finish_tail) {
         draw(r, k, bytes, vps, k % 3 ? 0 : 1 + k % 8);
         memset(bytes, 0xee, sizeof bytes); memset(vps, 0xdd, sizeof vps);   /* the caller reuses its memory at once */
         if (k == 12) NSObject_release(0x7777);   /* a release mid-encoder: everything before it goes first */
-        if (k == 20) { struct wmtcmd_render_nop u; memset(&u, 0, sizeof u); u.type = (enum WMTRenderCommandType)41;   /* an unknown type */
+        if (k == 20) { struct wmtcmd_render_nop u; memset(&u, 0, sizeof u); u.type = (enum WMTRenderCommandType)0xffff;   /* an unknown type */
                        MTLRenderCommandEncoder_encodeCommands(r, (const struct wmtcmd_base *)&u); }
         if (k == 30) MTLCommandEncoder_setLabel(r, 0x1abe1);
     }
@@ -308,6 +350,7 @@ int main(void) {
     printf("note: %u encodeCommands calls batched vs %u one per chain; longest chain %u\n", ncalls, ref_calls, maxchain);
     EXPECT(g_eb_why[EBF_RELEASE] >= 1 && g_eb_why[EBF_FULL] >= 1 && g_eb_why[EBF_END] >= 3 && g_eb_alone >= 1 && g_eb_why[EBF_ENCODER] >= 1,
            "sent at release, arena full, encoder end, another encoder; the unknown type alone");
+    extensions();
     /* finish without the tail: the end of a replay flushes too */
     nev = 0; ncalls = 0; next_handle = 0x1000; scenario(0);
     memcpy(ref, evs, nev * sizeof evs[0]); nref = nev;

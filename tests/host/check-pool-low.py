@@ -26,7 +26,7 @@ the split-pool helpers) with AddressSanitizer/UBSan and checks:
     alone it would fall back to layout 1;
   - a build-374-shaped model: without C the tail carves eat the pool's head room and
     the head fails; with C every carve lands in C, the head gets the whole span, and
-    WoW64 carves still go to the tail;
+    ARM64EC and WoW64 carves both use C;
 and textually that every "is this JIT code?" decision in virtual_ios.c,
 signal_arm64_ios.c and server_ios.c that the audit found asks about region C, and that
 the app takes C only on request and exports it only when it has it.
@@ -64,10 +64,10 @@ assert native.index('const char *big = getenv( "MADEIRA_POOL_BIG_SLOT_MB" );') <
 
 ec = native[native.index('size_t alloc_size = (*size_ptr + 0x3FFF) & ~0x3FFFUL;'):]
 ec = ec[:ec.index('size_t pool_tail_off = ios_jit_pool_size_global - reserve_offset - alloc_size;')]
-assert 'int low_ok = ios_jit_low_size_global && !ios_wow_base();' in ec, 'WoW64 never gets a C carve'
+assert 'int low_ok = ios_jit_low_size_global != 0;' in ec, 'both paths may use a validated C region'
 assert 'if (alloc_size > cap && !low_fits) {' in ec, 'the tail cap does not refuse what C can take'
 assert ec.count('(low_ok || !ios_tail_carve_in_low( ios_tail_carves[') == 2, \
-    'a freed C carve is neither reused by nor counted for a WoW64 process'
+    'free C carves participate in reuse and budget accounting when C is enabled'
 low_carve = ec[ec.index('if (low_ok)\n'):]
 assert ec.index('/* ml438 (#74): serve from the free-list first') < ec.index('if (low_ok)\n') < \
     ec.index('size_t reserve_offset, tail_added, tail_skipped = 0;'), 'reuse first, then C, then the tail'
@@ -93,14 +93,16 @@ if 'IOS_DC_INLINE int ios_dc_prepare(' in native:   # the decommit helpers (neve
     assert 'if (ios_jit_low_overlaps( p, host_page_size )) return 0;' in function(native, 'IOS_DC_INLINE int ios_dc_prepare(')
 assert '!ios_jit_low_contains( (uintptr_t)block_begin )' in function(native, 'void ios_mono_bridge_capture(')
 floor = function(native, 'static inline ULONG_PTR ios_usable_va_floor_get(void)')
-assert 'if (ios_jit_low_size_global && sz)' in floor, 'the furniture floor follows the moved pool alias'
+floor_big = function(native, 'static inline ULONG_PTR ios_usable_va_floor_big(void)')
+assert 'return ios_usable_va_floor_big();' in floor, 'ios_usable_va_floor_get delegates to ios_usable_va_floor_big'
+assert 'if (ios_jit_low_size_global && sz)' in floor_big, 'the furniture floor follows the moved pool alias'
 layout = function(native, 'static int ios_sc_layout(void)')
 assert 'ios_pool_alias_extent( x, a, n, lrx, lsz, &lo, &span );' in layout and 'm = ios_sc_layout_pick( e, lo, span );' in layout
 print('PASS: ntdll takes region C only when its alias proves out, carves code buffers there first (never for WoW64), '
       'frees, reuses, warms and skips it')
 
 # --- the handlers: every pool-PC / pool-store decision also asks about C -----
-assert 'if ((rx && pc >= rx && pc < rx + sz) || ios_jit_low_contains( pc ))\n    {\n        REGn_sig(17, context) = pc;' \
+assert 'if ((rx && ios_jit_rx_in_pool( (uintptr_t)pc )) || ios_jit_low_contains( pc ))\n    {\n        REGn_sig(17, context) = pc;' \
     in signal, 'x18 is restored for interrupted code in C (ios_fixup_x18_for_return)'
 deliver = function(signal, 'static int ios_mach_deliver_guest_exception_inner(')
 assert 'ios_jit_low_contains( (uintptr_t)pc ) ||   /* madeira-bcd pool-low: FEX code in region C */' in deliver, \
@@ -108,7 +110,7 @@ assert 'ios_jit_low_contains( (uintptr_t)pc ) ||   /* madeira-bcd pool-low: FEX 
 assert 'ios_jit_low_contains( (uintptr_t)pc );   /* madeira-bcd pool-low */' in deliver, 'native-thread decline'
 assert 'ios_jit_low_contains( (uintptr_t)frame->pc ))' in signal, 'NtContinue keeps a native resume into C native'
 assert 'int in_low = rx && rw && sz && ios_jit_low_contains( (uintptr_t)fault_addr );' in signal
-assert 'fault_addr >= rx && fault_addr < rx + sz) || in_low;' in signal, 'Mach store emulation into C'
+assert 'ios_jit_rx_in_pool( (uintptr_t)fault_addr )) || in_low;' in signal, 'Mach store emulation into C'
 assert 'fault_addr - ios_jit_low_rx_global <= ios_jit_low_size_global - cas_width' in signal, 'CASAL lock word in C, bounded by C'
 # #461: STP Q (and a store crossing a 16 KB page) writes through ios_alias_write, which resolves
 # every fragment's alias, C included, and refuses one whose last byte is not at the same distance
@@ -118,8 +120,8 @@ assert '|| ios_jit_low_contains( addr )) return 0;' in function(signal, 'static 
     'C is pool code, never a guest-protected page'
 assert 'ios_write_alias( at + length - 1 ) != rw + length - 1) return 0;' in \
     function(signal, 'static int ios_alias_write('), 'STP Q never leaves C'
-assert 'ios_alias_write( effective, values, sizeof(values), &alias_fault, honor_guest_prot )' in signal, \
-    'STP Q goes through the fragment check'
+assert 'ios_alias_write( effective, values, nval, &alias_fault, honor_guest_prot )' in signal, \
+    'STP S/D/Q goes through the fragment check'
 assert 'ios_write_alias( a + len - 1 ) != part_rw[parts] + len - 1' in \
     function(signal, 'int ios_store_split_crossing('), 'a page-crossing store never leaves C either'
 assert signal.count('ios_jit_low_contains( (uintptr_t)fault_pc )') >= 2, 'Mach exec-fault branch and LDAPR backpatch'
@@ -138,8 +140,9 @@ print('PASS: x18 restore, guest-fault claim, native resume, store/CAS/STP/backpa
       'foreign-thread test, sub-floor gate and SIGBUS paths all treat region C as pool code')
 
 # --- the app ------------------------------------------------------------------
-assert 'MadeiraConfig.gameValue("pool-low") ?? MadeiraConfig.get("pool-low")' in swift
-assert 'MadeiraConfig.gameValue("pool-low-margin") ?? MadeiraConfig.get("pool-low-margin")' in swift
+assert 'configurationValue("pool-low")' in swift
+assert 'configurationValue("pool-low-margin")' in swift
+assert 'return MadeiraConfig.gameValue(key) ?? MadeiraConfig.get(key)' in swift
 take = function(swift, 'private static func takeLowRegion(')
 assert 'Int(marginText) ?? 128' in take, 'the margin defaults to 128 MB'
 assert 'guard poolRx >= exeWindow.base + exeWindow.size else {' in take, 'C only with the pool above the window'
@@ -224,7 +227,8 @@ static unsigned low_carves, tail_carves;
 static int code_alloc( size_t size, int wow )
 {
     size_t loff, cur = tail_resv, start, off;
-    int low_ok = ios_jit_low_size_global && !wow;
+    int low_ok = ios_jit_low_size_global != 0;
+    (void)wow;
     if (low_ok && size <= IOS_POOL_LOW_CARVE_MAX &&
         ios_pool_low_take( &ios_jit_low_reserved, ios_jit_low_size_global, size, &loff ))
     {
@@ -349,9 +353,9 @@ int main( void )
         if (lc != 7 || tc != 0) FAIL("with C: %u C carves, %u tail carves\n", low_carves, tail_carves);
         if (with < without + 7 * 16 - 16) FAIL("head %zu MB with C vs %zu MB without\n", with, without);
         wow = gta374( 1, 2 );
-        if (low_carves != 3 || tail_carves != 4) FAIL("WoW64 carves went to C (%u C, %u tail)\n", low_carves, tail_carves);
+        if (low_carves != 7 || tail_carves != 0) FAIL("mixed ARM64EC/WoW64 carves did not use C (%u C, %u tail)\n", low_carves, tail_carves);
         printf("PASS: build 374 shape: head %zu MB without region C, %zu MB with it (%zu C carves, %zu tail); "
-               "WoW64 carves stay in the tail (head %zu MB)\n", without, with, lc, tc, wow);
+               "mixed ARM64EC/WoW64 carves use C (head %zu MB)\n", without, with, lc, tc, wow);
     }
     return 0;
 }

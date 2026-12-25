@@ -49,6 +49,7 @@ enum ClaudeHelp {
     static let skippedEntryKeys: Set<String> = [
         "id", "coverFile", "folderBytes", "metadataChecked", "metadataRevision", "steamMetadataInstall",
         "controls", "zones", "controlLayout", "controllerBinds", "config",
+        "settingsBase", "arguments", "steamProgramArguments", "steamSettingsPath",
     ]
 
     /// What to share: the guide, the summary, the logs, madeira.cfg and, for a
@@ -57,34 +58,43 @@ enum ClaudeHelp {
         install()
         let fm = FileManager.default
         guard let docs = documents else { return [] }
-        let folder = fm.temporaryDirectory.appendingPathComponent("ClaudeHelp", isDirectory: true)
-        try? fm.removeItem(at: folder)
-        try? fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let folder = fm.temporaryDirectory.appendingPathComponent("ClaudeHelp-" + UUID().uuidString, isDirectory: true)
+        do { try fm.createDirectory(at: folder, withIntermediateDirectories: false) }
+        catch { return [] }
 
         var out: [URL] = []
-        let guide = docs.appendingPathComponent(fileName)
-        if fm.fileExists(atPath: guide.path) { out.append(guide) } else if let copy = bundled { out.append(copy) }
+        // Share the bundled guide. A mutable copy in Documents may contain private additions.
+        if let guide = bundled { out.append(guide) }
 
         if let entry {
-            let name = safeName(entry.title) + " - game cfg and settings.txt"
+            let name = "game cfg and settings.txt"
             let file = folder.appendingPathComponent(name)
-            if (try? gameText(entry).write(to: file, atomically: true, encoding: .utf8)) != nil { out.append(file) }
+            if (try? PrivacyScrub.text(gameText(entry)).write(to: file, atomically: true, encoding: .utf8)) != nil { out.append(file) }
         }
         // Chats take .txt files more readily than .cfg ones.
-        let cfg = docs.appendingPathComponent(MadeiraConfig.fileName)
         let cfgCopy = folder.appendingPathComponent("madeira.cfg.txt")
-        if let text = try? String(contentsOf: cfg, encoding: .utf8),
-           (try? ("# Documents/madeira.cfg (global settings)\n" + text).write(to: cfgCopy, atomically: true, encoding: .utf8)) != nil {
+        let text = SettingsFile.shared.text("global")
+        if (try? ("# Documents/madeira.cfg (global settings)\n" + PrivacyScrub.text(text)).write(to: cfgCopy, atomically: true, encoding: .utf8)) != nil {
             out.append(cfgCopy)
         }
-        // The logs are shared where they are: they can be tens of MB.
+        // Always share a scrubbed snapshot. A failed export must never fall back to the raw log.
         // The last log with a game in it, then this run's log (a session may be
         // running or just ended). madeira-log.prev.txt is often a run with no game.
         for log in [LogSummary.fileName, LogSummary.gameLogName, "madeira-log.txt"] {
             let url = docs.appendingPathComponent(log)
-            if fm.fileExists(atPath: url.path) { out.append(url) }
+            let copy = folder.appendingPathComponent(log)
+            if fm.isReadableFile(atPath: url.path), (try? PrivacyScrub.copy(from: url, to: copy)) != nil { out.append(copy) }
         }
-        LogStore.shared.log("[claude-help] share: \(out.map(\.lastPathComponent).joined(separator: ", "))")
+        // The summary only reads the scrubbed copy. Include the matching game
+        // settings in this manual export, never in an automatic network request.
+        if let log = out.first(where: { $0.lastPathComponent == "madeira-log.txt" }) {
+            let report = HelpReport.text(build: BuildStamp.text, device: LogRuns.device,
+                                         log: HelpReport.read(log), game: entry.map(gameText),
+                                         cfg: text, title: entry?.title)
+            let summary = folder.appendingPathComponent("session-report.txt")
+            if (try? report.write(to: summary, atomically: true, encoding: .utf8)) != nil { out.append(summary) }
+        }
+        LogStore.shared.log("[claude-help] prepared files=\(out.count)")
         return out
     }
 
@@ -147,10 +157,21 @@ struct ClaudeHelpFiles: Identifiable {
 struct ClaudeHelpButton: View {
     let entry: LibraryEntry?
     @State private var files: ClaudeHelpFiles?
+    @State private var busy = false
+    @State private var failed = false
     var body: some View {
         Button("Get Help from Claude", systemImage: "questionmark.bubble") {
-            files = ClaudeHelpFiles(urls: ClaudeHelp.files(for: entry))
+            busy = true
+            let snapshot = entry
+            Task {
+                let urls = await Task.detached(priority: .utility) { ClaudeHelp.files(for: snapshot) }.value
+                busy = false
+                failed = urls.isEmpty
+                if !failed { files = ClaudeHelpFiles(urls: urls) }
+            }
         }
+        .disabled(busy)
+        .alert("无法生成脱敏报告", isPresented: $failed) { Button("OK", role: .cancel) {} }
         .sheet(item: $files) { ActivitySheet(items: $0.urls) }
     }
 }

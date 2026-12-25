@@ -39,8 +39,8 @@ for name, text in [('MadeiraDock.swift', dock), ('MadeiraDockView.swift', view),
     literals = set(re.findall(r'"([^"\n]*?\.exe)\\?"', text)) | set(re.findall(r'\\"([^"\n]*?\.exe)\\"', text))
     names = {l.replace('/', '\\').split('\\')[-1].lower() for l in literals}
     # DockInstallers.swift checks the ".exe" suffix of install-script programs and whether the
-    # bundle has Windows Installer (msiexec.exe); it keys nothing on a program's name.
-    require(names <= {'dockhost.exe', 'explorer.exe', 'steam.exe', '.exe', 'msiexec.exe'}, f'{name}: no program-name list ({sorted(names)})')
+    # bundle has Windows Installer (msiexec.exe); the DirectX redist is skipped where Wine provides it.
+    require(names <= {'dockhost.exe', 'explorer.exe', 'steam.exe', '.exe', 'msiexec.exe'} | ({'dxsetup.exe'} if name == 'DockInstallers.swift' else set()), f'{name}: no program-name list ({sorted(names)})')
     for line in text.splitlines():
         if re.search(r'SteamLog\.(event|trace)|LogStore|print\(|NSLog', line):
             require(re.search(r'\\\((account|token|signIn|secret|data|url|name)\b', line) is None,
@@ -102,6 +102,15 @@ import Glibc
 #else
 import Darwin
 #endif
+final class LogStore { static let shared = LogStore(); func log(_ m: String) {} }
+@MainActor final class JITNetworkShortcut { static let shared = JITNetworkShortcut(); let cellularOffOnPurpose = false }
+#if os(Linux)
+let F_FULLFSYNC: Int32 = -1
+#endif
+enum MadeiraConfig {
+    static func get(_ key: String) -> String? { nil }
+    static func gameValue(_ key: String) -> String? { nil }
+}
 enum SteamSignIn {
     static func flag(_ name: String, default fallback: Bool) -> Bool { getenv(name).map { String(cString: $0) != "0" } ?? fallback }
 }
@@ -175,12 +184,40 @@ func jwt(_ claims: String) -> String {
         try write(apps.appendingPathComponent("appmanifest_11.acf"), "\"AppState\" { \"appid\" \"11\" \"installdir\" \"../escape\" }")
         try write(apps.appendingPathComponent("libraryfolders.vdf"),
                   "\"libraryfolders\" { \"0\" { \"path\" \"C:\\\\Program Files (x86)\\\\Steam\" } \"1\" { \"path\" \"C:\\\\Other\\\\Lib\" } \"2\" { \"path\" \"D:\\\\Games\" } }")
+        let docs = drive.deletingLastPathComponent()
+        let held = apps.appendingPathComponent("appmanifest_6789.acf")
+        let original = "\"AppState\"\n{\n\"appid\" \"6789\"\n\"installdir\" \"Test\"\n\"AutoUpdateBehavior\"\t\t\"0\"\n}\n"
+        try write(held, original)
+        let edited = original.replacingOccurrences(of: "\t\t\"0\"", with: "\t\t\"1\"")
+        let unrelated = apps.appendingPathComponent("appmanifest_6790.acf")
+        try write(unrelated, edited.replacingOccurrences(of: "6789", with: "6790"))
+        MadeiraDock.syncUpdateHold(drive: drive, enabled: true, documents: docs, log: { _ in })
+        require((try? Data(contentsOf: held)) == Data(edited.utf8), "only update behavior changes")
+        MadeiraDock.syncUpdateHold(drive: drive, enabled: false, documents: docs, log: { _ in })
+        require((try? Data(contentsOf: held)) == Data(original.utf8) &&
+                (try? Data(contentsOf: unrelated)) == Data(edited.replacingOccurrences(of: "6789", with: "6790").utf8),
+                "only the manifest changed by the app is restored")
+        try FileManager.default.removeItem(at: held)
+        try FileManager.default.removeItem(at: unrelated)
         let other = drive.appendingPathComponent("Other/Lib/steamapps")
         try write(other.appendingPathComponent("appmanifest_30.acf"), "\"AppState\" { \"appid\" \"30\" \"name\" \"Mid\" \"installdir\" \"M\" \"StateFlags\" \"4\" }")
         try write(other.appendingPathComponent("appmanifest_10.acf"), "\"AppState\" { \"appid\" \"10\" \"name\" \"dup\" \"installdir\" \"A\" \"StateFlags\" \"4\" }")
         let found = MadeiraDock.games(drive: drive)
         require(found.map(\.id) == [10, 30, 20], "games from both C: libraries, sorted by name, invalid and duplicate skipped (\(found.map(\.id)))")
         require(found.first { $0.id == 30 }!.library == "Other/Lib/steamapps", "a game keeps its own library")
+
+        let interactive = drive.appendingPathComponent("Program Files/Steam Client")
+        try write(interactive.appendingPathComponent("steamapps/appmanifest_10.acf"),
+                  "\"AppState\" { \"appid\" \"10\" \"name\" \"alpha\" \"installdir\" \"A\" \"StateFlags\" \"4\" }")
+        try write(interactive.appendingPathComponent("config/libraryfolders.vdf"),
+                  "\"libraryfolders\" { \"0\" { \"path\" \"C:\\\\ClientGames\" } }")
+        try write(drive.appendingPathComponent("ClientGames/steamapps/appmanifest_70.acf"),
+                  "\"AppState\" { \"appid\" \"70\" \"name\" \"New client game\" \"installdir\" \"New\" \"StateFlags\" \"4\" }")
+        let both = MadeiraDock.games(drive: drive)
+        require(both.first { $0.id == 10 }?.library == "Program Files/Steam Client/steamapps",
+                "interactive client wins duplicate App IDs without a Dock download")
+        require(both.contains { $0.id == 70 && $0.library == "ClientGames/steamapps" },
+                "interactive client's config VDF discovers its extra game libraries")
 
         // Shared depots: an app that only lends depots to another install has nothing to
         // start and is left out; one that lends depots but has its own installed stays.
@@ -257,8 +294,11 @@ func jwt(_ claims: String) -> String {
         require(!MadeiraDock.launchArguments(width: 1280, height: 720).contains("\""), "no quotes: MADEIRA_ARGS is split at spaces and passed on as is")
         require(!MadeiraDock.executable.contains(" "), "the host path has no spaces")
         require(MadeiraDock.launchArguments(width: 1280, height: 720, installers: "C:\\i.cmd") ==
-                "/desktop=madeira,1280x720 C:\\windows\\system32\\cmd.exe /c call C:\\i.cmd & C:\\windows\\system32\\dockhost.exe",
+                "/desktop=madeira,1280x720 C:\\windows\\system32\\cmd.exe /c call C:\\i.cmd & C:\\windows\\system32\\dockhost.exe <nul >nul 2>nul",
                 "with one-time installs: cmd.exe runs them, then the host, in the same session")
+        require(MadeiraDock.launchArguments(width: 1280, height: 720, installers: "C:\\i.cmd", host: false) ==
+                "/desktop=madeira,1280x720 C:\\windows\\system32\\cmd.exe /c call C:\\i.cmd",
+                "installs-only mode still runs the command file without starting Dock")
         require(MadeiraDock.handoffGuestPath(URL(fileURLWithPath: "/var/x/launch.auth")) == "\\\\?\\unix\\var\\x\\launch.auth", "transfer path through Wine's Unix namespace")
 
         if failures > 0 { print("FAILURES: \(failures)"); exit(1) }

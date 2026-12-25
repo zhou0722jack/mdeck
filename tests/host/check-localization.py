@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check Chinese coverage, format arguments and the real compiled string bundle."""
 import json
+import argparse
 import os
 from pathlib import Path
 import plistlib
@@ -9,6 +10,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--static-only", action="store_true",
+                    help="Check source/catalog consistency without invoking Xcode or Swift.")
+args = parser.parse_args()
 
 ROOT = Path(__file__).resolve().parents[2]
 APP = ROOT / "app/Madeira"
@@ -62,15 +68,18 @@ for source in APP.rglob("*.swift"):
         chinese(key)
 print("PASS: every L/LF call resolves to a translated catalog entry")
 
-# The onboarding helpers accept localized keys but are not recognized as SwiftUI
-# APIs by the extractor. Keep their static titles and interpolated steps covered.
-onboarding = (APP / "Onboarding.swift").read_text()
-for match in re.finditer(r'\b(?:point|header|primary|secondary)\(\s*(?:\d+\s*,\s*)?(' + literal + ')', onboarding):
-    raw_key = re.sub(r'\\\([^)]*\)', '%@', match[1])
-    key = json.loads(raw_key)
-    assert key in strings, f"Onboarding helper: missing {key}"
-    chinese(key)
-print("PASS: onboarding helper titles, steps and linked instructions are translated")
+# The startup choice helper receives localization keys as arguments.
+startup = (APP / "DeckStartup.swift").read_text()
+for title, detail in re.findall(r'choice\(\.\w+, title: (' + literal + r'), symbol: ' + literal + r',\s*detail: (' + literal + r')', startup):
+    for raw in [title, detail]:
+        key = json.loads(raw)
+        assert key in strings, f"Startup choice: missing {key}"
+        chinese(key)
+print("PASS: startup JIT choice titles and descriptions have Chinese translations")
+
+if args.static_only:
+    print("SKIP: Xcode compilation and runtime bundle checks (--static-only)")
+    sys.exit(0)
 
 if sys.platform != "darwin":
     print("SKIP: compiled Apple bundle check requires Xcode on macOS")

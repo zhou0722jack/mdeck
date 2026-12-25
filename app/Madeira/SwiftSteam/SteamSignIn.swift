@@ -16,6 +16,7 @@ import UIKit
 enum SteamSignIn {
     /// Posted on the main queue after a sign-in is stored or removed.
     static let didChange = Notification.Name("MadeiraSteamSignInDidChange")
+    static let didSignOut = Notification.Name("MadeiraSteamSignOutRequested")
 
     /// `env.NAME` from madeira.cfg, then the process environment. "0" is off.
     static func flag(_ name: String, default fallback: Bool) -> Bool {
@@ -41,14 +42,41 @@ enum SteamSignIn {
     }
 
     static func signOut() {
+        NotificationCenter.default.post(name: didSignOut, object: nil)
         SteamTokenStore().clearTokens()
         SteamLog.event("[steam-signin] signed out")
+        // steam-multi-account: the next saved account, if any, becomes the signed-in one.
+        if SteamAccounts.enabled, let next = SteamAccounts.saved().first(where: {
+            usable(accountName: $0.accountName, refreshToken: $0.refreshToken, now: Date()) != nil
+        }), SteamAccounts.switchTo(next.accountName) {
+            SteamLog.event("[steam-account] signed out; a saved account is now signed in")
+        }
+        notifyChange()
+    }
+
+    /// steam-multi-account: makes a saved account the signed-in one (the current
+    /// one is kept). False when it could not (expired sign-in, Keychain refused).
+    @discardableResult
+    static func switchAccount(to name: String) -> Bool {
+        guard SteamAccounts.switchTo(name) else {
+            SteamLog.event("[steam-account] switch failed")
+            return false
+        }
+        SteamLog.event("[steam-account] switched")
+        notifyChange()
+        return true
+    }
+
+    /// steam-multi-account: forgets a saved (not signed-in) account.
+    static func removeSavedAccount(_ name: String) {
+        SteamAccounts.remove(name)
         notifyChange()
     }
 
     /// Stores a sign-in. Returns false when the Keychain did not keep it.
     static func store(accountName: String, refreshToken: String, accessToken: String) -> Bool {
         let store = SteamTokenStore()
+        guard SteamAccounts.parkActive(incoming: accountName) else { return false }
         store.saveTokens(accountName: accountName, refreshToken: refreshToken, accessToken: accessToken, steamID: 0)
         let saved = store.loadTokens()?.refreshToken == refreshToken
         notifyChange()
@@ -120,6 +148,8 @@ final class SteamSignInModel: ObservableObject {
     enum SignInMethod: String { case password, qr }
 
     @Published private(set) var accountName: String?
+    /// steam-multi-account: the other saved accounts (empty when the switch is off).
+    @Published private(set) var savedAccounts: [String] = []
     @Published private(set) var qrImage: UIImage?
     @Published private(set) var qrLink: URL?
     @Published private(set) var guardPrompt: SteamGuardPrompt?
@@ -129,12 +159,44 @@ final class SteamSignInModel: ObservableObject {
     private let credentials = SteamCredentialAuth()
     private let qr = SteamQRAuth()
     private var signInTask: Task<Void, Never>?
+    private var signInObserver: NSObjectProtocol?
 
     var signedIn: Bool { accountName != nil }
 
-    init() { refresh() }
+    init() {
+        refresh()
+        signInObserver = NotificationCenter.default.addObserver(forName: SteamSignIn.didChange, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if SteamSignIn.isSignedIn {
+                    self.cancelSignIn()
+                    self.signInError = nil
+                }
+                self.refresh()
+            }
+        }
+    }
 
-    func refresh() { accountName = SteamSignIn.accountName }
+    func refresh() {
+        accountName = SteamSignIn.accountName
+        savedAccounts = SteamAccounts.enabled ? SteamAccounts.savedNames : []
+    }
+
+    /// steam-multi-account: Settings › Steam › Other accounts › Switch.
+    func switchAccount(to name: String) {
+        cancelSignIn()
+        if !SteamSignIn.switchAccount(to: name) {
+            signInError = "Madeira could not switch to \(name). Its sign-in may have expired: remove it and add it again."
+        } else {
+            signInError = nil
+        }
+        refresh()
+    }
+
+    func removeSavedAccount(_ name: String) {
+        SteamSignIn.removeSavedAccount(name)
+        refresh()
+    }
 
     func beginQR() {
         cancelSignIn()

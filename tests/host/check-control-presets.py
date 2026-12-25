@@ -135,6 +135,25 @@ require(ControlAction.joystickWASD.stickKeys == [0x57, 0x44, 0x53, 0x41]
 
 // --- Encode / decode round trip.
 var store = ControlPresetStore()
+var optionalActions = TouchControl()
+optionalActions.action = .mouseLeft
+optionalActions.latch = true
+optionalActions.extra = .key(0x10)
+var mouseZone = GestureZone()
+mouseZone.mouseStick = true
+mouseZone.mouseInvertX = true
+mouseZone.mouseStickSpeed = 2
+mouseZone.thresholdAt = 0.75
+require(!mouseZone.feedsPad(thresholdEnabled: true), "mouse stick replaces the default pad stick")
+mouseZone.thresholdAction = .pad("RT")
+require(mouseZone.feedsPad(thresholdEnabled: true) && !mouseZone.feedsPad(thresholdEnabled: false), "threshold alone can own a pad")
+let mouseLayout = ControlPreset(id: "test", name: "test", controls: [optionalActions], zones: [mouseZone])
+let decodedMouse = try! JSONDecoder().decode(ControlPreset.self, from: JSONEncoder().encode(mouseLayout))
+require(mouseLayout == decodedMouse, "mouse stick, threshold, latch and chord survive sharing")
+let oldButtonData = try! JSONEncoder().encode(TouchControl())
+let oldButton = try! JSONDecoder().decode(TouchControl.self, from: oldButtonData)
+require(oldButton.latch == nil && oldButton.extra == nil, "old button layouts remain momentary")
+
 var custom = TouchControl()
 custom.nx = 0.2; custom.ny = 0.7; custom.scale = 1.4; custom.action = .key(0x20)
 var stick = TouchControl(); stick.action = .pad("LS")
@@ -300,21 +319,26 @@ with tempfile.TemporaryDirectory(prefix='madeira-presets-') as tmp:
 gamepad = (app / 'GamepadInput.swift').read_text()
 for flag, where in (('MADEIRA_CONTROL_PRESETS', presets), ('MADEIRA_CONTROLS_EDITOR_DONE', content)):
     assert f'.flag("{flag}")' in where, flag + ' is a kill switch'
-# Defaults an existing user would notice are opt-in: the built-in is never applied
-# automatically and player 1 is not reserved unless the switch is set to 1.
-for flag, where in (('MADEIRA_CONTROLS_XBOX_DEFAULT', presets), ('MADEIRA_PAD_EARLY_SLOT', gamepad)):
-    assert f'.optIn("{flag}")' in where and f'.flag("{flag}")' not in where, flag + ' is opt-in'
+# The built-in touch layout still requires opt-in. A paired physical pad
+# can reserve player one by default, unless the session routes it elsewhere.
+assert '.optIn("MADEIRA_CONTROLS_XBOX_DEFAULT")' in presets
+assert '.flag("MADEIRA_CONTROLS_XBOX_DEFAULT")' not in presets
+assert 'let setting = MadeiraConfig.gameValue("env.MADEIRA_PAD_EARLY_SLOT")' in gamepad
+assert 'let touch = optedIn && touchControls && Self.touchEnabled' in gamepad
 assert '!= "0"' in function(gamepad, 'static func flag('), 'only "0" disables'
 assert '== "1"' in function(gamepad, 'static func optIn('), 'only "1" enables'
 assert 'Self.xboxDefault' in function(presets, 'var defaultPending: Bool {'), 'the automatic built-in needs the opt-in'
 
 model = content[content.index('final class TouchControlsModel'):content.index('/// Click-through EXCEPT')]
 assert 'ControlPresetsModel.shared.editingEnded(baseline: editBaseline, zoneBaseline: editZoneBaseline)' in model
-assert 'needsDefaultLayout = !FileManager.default.fileExists(atPath: Self.url.path)' in model, 'default only without a file'
+assert 'needsDefaultLayout = ConfigPreferences.standard.data("controls") == nil' in model
+fallback = function(model, 'func showDefaultLayout(')
+assert fallback.index('loading = true') < fallback.index('controls = layout') < fallback.index('layoutID = id') < fallback.index('loading = false')
 assert 'var layout: String?' in model, 'older controls files still decode'
 ended = function(presets, 'func editingEnded(baseline: [TouchControl], zoneBaseline: [GestureZone]) {')
 assert ended.index('guard Self.enabled else { return }') < ended.index('s.overwrite(id: id'), 'write-back is switchable'
 default = function(presets, 'func applyDefaultIfNeeded(screen: ControlPresetScreen) {')
+assert 'm.showDefaultLayout(' in default and 'load(' not in default and 'zones =' not in default
 assert 'm.controls.isEmpty' in default and 'm.needsDefaultLayout = false' in default, 'applied once, never over controls'
 assert 'Self.touchPad' in function(presets, 'var defaultPending: Bool {'), 'no controller default without touch XInput'
 overlay = function(content, 'struct TouchControlsOverlay: View {')
@@ -327,8 +351,9 @@ window = function(content, 'final class ControlsWindow: UIWindow {')
 assert window.index('if m.editing {') < window.index('!hit.isDescendant(of: root)') \
     < window.index('guard m.hitsInteractive('), 'menu and dialog presentations take their touches in play mode'
 reserve = function(gamepad, '@MainActor func reserveSessionSlot(touchControls: Bool) {')
-assert reserve.index('guard Self.enabled, Self.optIn("MADEIRA_PAD_EARLY_SLOT")') < reserve.index('touchState.reserved = true')
-run = function(content, 'private func runWineFullSequence(profile: LibraryEntry? = nil) {')
+assert reserve.index('guard Self.enabled') < reserve.index('if setting == "0"') < reserve.index('touchState.reserved = true')
+assert 'guard touch || paired' in reserve and 'if !optedIn, hidActive' in reserve and 'if !optedIn, keyboardMouse != nil' in reserve
+run = function(content, 'private func runWineFullSequence(profile: LibraryEntry? = nil, dockConfig: String? = nil) {')
 assert run.index('GamepadInput.shared.reserveSessionSlot(') < run.index('DispatchQueue.global'), 'reserved before Wine starts'
 
 # The built-in reaches a library session: LibraryHUD replaces the overlay's top bar there, so the
@@ -352,7 +377,8 @@ model_lib = function(lib, 'final class LibraryModel: ObservableObject {')
 begin = function(model_lib, 'func begin(_ entry: LibraryEntry')
 assert 'store.resolvedID(entry.controlLayout)' in begin and 'savedLayout = controls.layoutID' in begin
 assert begin.index('if let profile = entry.controls') < begin.index('resolvedID'), "the layout follows the game's own controls only"
-assert 'entry.controlLayout = controls.layoutID' in function(model_lib, 'func saveCurrentProfile()')
+assert 'entry = sessionProfile(profile)' in function(model_lib, 'func saveCurrentProfile()')
+assert 'entry.controlLayout = controls.layoutID' in function(model_lib, 'private func sessionProfile(')
 fin = function(model_lib, 'private func finish()')
 assert fin.index('saveCurrentProfile()') < fin.index('controls.layoutID = savedLayout'), 'the session restores the shared layout after saving'
 

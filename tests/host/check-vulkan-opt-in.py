@@ -76,6 +76,11 @@ int main(void){
   subprocess.run([str(exe)],check=True)
 print('PASS real driver entry keeps default failure and opt-in native result')
 project=(root/'app/Madeira.xcodeproj/project.pbxproj').read_text()
-assert project.count('"OTHER_LDFLAGS[sdk=iphoneos*]" = ("$(inherited)", "$(MADEIRA_VULKAN_LDFLAGS)");')==2
+# Both app configurations must preserve the conditional Vulkan flags and
+# expose the executable header required by the optional dynamically loaded core.
+assert project.count('"OTHER_LDFLAGS[sdk=iphoneos*]" = ("$(inherited)", "$(MADEIRA_VULKAN_LDFLAGS)", "-Wl,-export_dynamic");') == 2
+for name in ('ObeliskCore', 'DXMTNative'):
+ assert name + '.framework in Frameworks' not in project
+assert 'tools/obelisk/bundle-core.sh' in project
 assert 'libmadeira_vulkan.a in Frameworks' not in project
 print('PASS no unconditional Vulkan archive dependency in app project')

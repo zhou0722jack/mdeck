@@ -3,9 +3,20 @@
 // to the already-running wineserver thread.
 
 #import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
 #import <os/log.h>
 #import <pthread.h>
 #import "WineProcessBridge.h"
+#import "SwiftWCP/wcp_untar.h"
+
+/* quit-ends-children: set by wine_session_quit_asked() (Quit game), cleared per launch. */
+static int g_madeira_quit_asked;
+void wine_session_quit_asked(void) { __atomic_store_n(&g_madeira_quit_asked, 1, __ATOMIC_RELEASE); }
+
+static int madeira_wpb_off_word(const char *s)
+{
+    return s && (!strcmp(s, "0") || !strcasecmp(s, "off") || !strcasecmp(s, "no") || !strcasecmp(s, "false"));
+}
 /* AVFoundation: AVAudioSession activation for the Tier-2 audio driver
  * (audio_null_ios.c RemoteIO backend). AudioToolbox: pulls the framework
  * in via autolink — the static-lib driver code can't autolink itself. */
@@ -20,8 +31,10 @@
 #include <errno.h>
 #include <dirent.h>
 #include "../../build/madeira_cfg.h"   /* ml1095: one config file */
+#include "../../build/madeira_debug.h"
 #include "../../build/madeira_redact.h"   /* the arguments are logged with credential-like values redacted */
 #include <sys/stat.h>
+#include <sys/statvfs.h>   /* (flight-recorder 2) free space check, as Wine's flight_init does */
 #include <pwd.h>
 #include <limits.h>
 #include <string.h>
@@ -36,6 +49,52 @@
 #include "WineServerBridge.h"
 #include "PrefixExtractor.h"
 #include "FEXBridge.h"  // fex_get_jit_write_offset()
+#include "ChineseFonts.h"
+#include <CommonCrypto/CommonDigest.h>
+#include "Winios/MadeiraVRR.h"
+#include "Winios/MadeiraFrameGen.h"
+
+extern void madeira_prepare_desktop_applications(const char *prefix) __attribute__((weak));
+extern void winios_surface_stats_configure(int enabled);
+extern void winios_allocation_stats_configure(int enabled);
+extern void ios_steam_hotspot_configure(int enabled);
+extern void madeira_fsr_reset_session(void);
+extern void madeira_proc_qos_reload_rules(void);
+extern void madeira_proc_qos_reset_session(void);
+extern void ios_steam_compile_log_configure(int enabled);
+
+static MadeiraGraphicsLaunch g_graphics_launch;
+static MadeiraGraphicsResolved g_graphics_resolved;
+
+static const char *graphics_profile_source(int source) {
+    return source == MADEIRA_GRAPHICS_PROFILE_STEAM_BASE ? "steam-base" : "game-profile";
+}
+
+static char *graphics_export_entry(const char *key, int mode) {
+    const char *inherited = getenv(key);
+    char *saved = inherited ? strdup(inherited) : NULL;
+    if (mode >= 0) {
+        char value[16];
+        snprintf(value, sizeof(value), "%d", mode);
+        setenv(key, value, 1);
+    }
+    return saved;
+}
+
+static void graphics_restore_environment(char *vrr, char *fg, char *diag, char *load_pass) {
+    unsetenv("MADEIRA_VRR"); unsetenv("MADEIRA_FRAMEGEN"); unsetenv("MADEIRA_VRR_DIAG");
+    unsetenv("MADEIRA_VRR_LOAD_PASS");
+    if (vrr) setenv("MADEIRA_VRR", vrr, 1);
+    if (fg) setenv("MADEIRA_FRAMEGEN", fg, 1);
+    if (diag) setenv("MADEIRA_VRR_DIAG", diag, 1);
+    if (load_pass) setenv("MADEIRA_VRR_LOAD_PASS", load_pass, 1);
+    free(load_pass);
+    free(vrr);
+    free(fg);
+    free(diag);
+    madeira_vrr_reset_session();
+    madeira_fg_reset_session();
+}
 
 /* Write end of the pipe on fd 0, or -1 when stdin was left alone. The app's
  * host writes the guest's keystrokes here. */
@@ -344,6 +403,48 @@ extern void wine_log_set_file(const char *path);
 volatile int g_madeira_srv_fgetpath = 0;
 static pthread_t g_wine_thread;
 static volatile int g_wine_running = 0;
+
+/* Build 153: staged Steam library-wrapper session route passed from Swift before
+ * starting Wine. Protected by g_steam_launcher_lock and mirrored into ntdll's
+ * memory_policy_ios.c. Never derived from raw command-line strings. */
+static pthread_mutex_t g_steam_launcher_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_steam_launcher_active = 0;
+static uint32_t g_steam_launcher_app_id = 0;
+static char g_steam_launcher_dir[256] = {0};
+
+void wine_steam_launcher_session_configure(int active, uint32_t app_id, const char *client_windows_dir) {
+    extern void madeira_mem_policy_set_steam_launcher_session(int active, uint32_t app_id, const char *client_windows_dir);
+    extern void madeira_mem_policy_clear_steam_launcher_session(void);
+    int eff_active = (active && app_id > 0 && client_windows_dir && client_windows_dir[0]) ? 1 : 0;
+
+    pthread_mutex_lock(&g_steam_launcher_lock);
+    if (eff_active) {
+        g_steam_launcher_active = 1;
+        g_steam_launcher_app_id = app_id;
+        snprintf(g_steam_launcher_dir, sizeof(g_steam_launcher_dir), "%s", client_windows_dir);
+    } else {
+        g_steam_launcher_active = 0;
+        g_steam_launcher_app_id = 0;
+        g_steam_launcher_dir[0] = '\0';
+    }
+    pthread_mutex_unlock(&g_steam_launcher_lock);
+
+    if (eff_active) {
+        madeira_mem_policy_set_steam_launcher_session(1, app_id, client_windows_dir);
+    } else {
+        madeira_mem_policy_clear_steam_launcher_session();
+    }
+}
+
+void wine_steam_launcher_session_clear(void) {
+    extern void madeira_mem_policy_clear_steam_launcher_session(void);
+    pthread_mutex_lock(&g_steam_launcher_lock);
+    g_steam_launcher_active = 0;
+    g_steam_launcher_app_id = 0;
+    g_steam_launcher_dir[0] = '\0';
+    pthread_mutex_unlock(&g_steam_launcher_lock);
+    madeira_mem_policy_clear_steam_launcher_session();
+}
 /* madeira-bcd: the server's per-launch switches (fd_ios.c, request_ios.c; ntdll's
  * server_ios.c reads g_madeira_srv_direct too), for the in-app wineserver, which is
  * running before a game's env lines are set. Set after they are applied, cleared when
@@ -365,6 +466,10 @@ static uint64_t g_launch_exit = 0;
  * (steam://run/<App ID>); ntdll's process gate (build/ntdll-unix/process_ios.c)
  * refuses steam.exe and reports the App ID here. 0: none since the last reset. */
 static uint32_t g_steam_run_app = 0;
+/* The session's own program ended while a Steam launcher child still ran: a Steam
+ * game started without Madeira Dock that hands itself to Steam and quits. */
+static int g_handed_to_steam = 0;
+int wine_handed_to_steam(void) { return __atomic_load_n(&g_handed_to_steam, __ATOMIC_ACQUIRE); }
 void wine_steam_run_requested(unsigned int appid) {
     __atomic_store_n(&g_steam_run_app, appid, __ATOMIC_RELEASE);
 }
@@ -374,13 +479,25 @@ int wine_steam_run_request(uint32_t *appid) {
     if (appid) *appid = value;
     return 1;
 }
+/* madeira-log-trail: the launched program's exit status, whatever it is (0, a game's own
+ * code, an NTSTATUS), for the log's [game-end] line. Same rules as g_launch_exit: stored only. */
+static uint64_t g_launch_exit_any = 0;
 void wine_launched_process_did_exit(int status) {
+    __atomic_store_n(&g_launch_exit_any, (UINT64_C(1) << 32) | (uint32_t)status, __ATOMIC_RELEASE);
     if ((uint32_t)status >= 0xC0000000u)
         __atomic_store_n(&g_launch_exit, (UINT64_C(1) << 32) | (uint32_t)status, __ATOMIC_RELEASE);
 }
+int wine_launched_exit_code(uint32_t *status) {
+    uint64_t value = __atomic_load_n(&g_launch_exit_any, __ATOMIC_ACQUIRE);
+    if (!(value >> 32)) return 0;
+    if (status) *status = (uint32_t)value;
+    return 1;
+}
 void wine_exit_status_reset(void) {
+    __atomic_store_n(&g_launch_exit_any, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_launch_exit, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_steam_run_app, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_handed_to_steam, 0, __ATOMIC_RELEASE);
 }
 int wine_crash_exit_status(uint32_t *status) {
     uint64_t value = __atomic_load_n(&g_launch_exit, __ATOMIC_ACQUIRE);
@@ -389,6 +506,51 @@ int wine_crash_exit_status(uint32_t *status) {
     return 1;
 }
 static char *g_prefix_path = NULL;
+
+static void madeira_note_handed_to_steam(const char *names) {
+    /* names: the live children's file names, space-separated (madeira_live_game_children). */
+    for (const char *p = names; p && *p; ) {
+        while (*p == ' ') p++;
+        const char *end = strchr(p, ' ');
+        size_t len = end ? (size_t)(end - p) : strlen(p);
+        if (len == 9 && strncasecmp(p, "steam.exe", 9) == 0) {
+            __atomic_store_n(&g_handed_to_steam, 1, __ATOMIC_RELEASE);
+            dprintf(STDERR_FILENO, "[steam-needed] the game started steam.exe and ended: it runs only when Steam starts it\n");
+            return;
+        }
+        p += len;
+    }
+}
+/* A game asked Windows to open a web page (winebrowser.exe <url>): ntdll hands the
+ * http/https address over and the app opens it in Safari. Rate-limited to at most
+ * 3 pages per app run and never within 15 s of the last one. */
+void wine_open_link_requested(const char *url) {
+    @autoreleasepool {
+        if (!url) return;
+        NSString *text = [NSString stringWithUTF8String:url];
+        NSURL *target = text.length ? [NSURL URLWithString:text] : nil;
+        NSString *scheme = target.scheme.lowercaseString;
+        if (!target || target.host.length == 0 ||
+            !([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"])) return;
+        static int opened;
+        static CFAbsoluteTime lastAt;
+        BOOL allow;
+        @synchronized ([NSProcessInfo processInfo]) {
+            CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+            allow = opened < 3 && (opened == 0 || now - lastAt >= 15.0);
+            if (allow) { opened++; lastAt = now; }
+        }
+        if (!allow) {
+            dprintf(2, "[open-link] not opened again (3 per run, 15 s apart): %s\n", target.host.UTF8String);
+            return;
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[UIApplication sharedApplication] openURL:target options:@{} completionHandler:^(BOOL ok) {
+                dprintf(2, "[open-link] Safari %s for %s\n", ok ? "opened" : "refused", target.host.UTF8String);
+            }];
+        });
+    }
+}
 
 /* Export MADEIRA_DOCS_DIR before main(), while HOME is still the app container.
  * The in-app wineserver thread sets HOME to the Wine prefix before it creates its
@@ -407,8 +569,52 @@ static const char *g_madeira_docs_early = "not-run";
  * screen to say so. The match is on the whole name between commas, so a lock
  * on MADEIRA_EXE does not also catch MADEIRA_EXEC_FOO. Nothing is locked
  * unless a host asks for it. */
+/* Clean up legacy FEX persistent block cache directory from older builds so
+ * upgrading users reclaim disk space automatically. */
+static void cleanup_legacy_fex_block_cache_dir(NSString *prefix)
+{
+    if (!prefix.length) return;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *cacheDir = [prefix stringByAppendingPathComponent:@"drive_c/users/madeira/AppData/Local/Madeira/FEXBlockCache"];
+    if ([fm fileExistsAtPath:cacheDir]) {
+        [fm removeItemAtPath:cacheDir error:nil];
+    }
+}
+
+// One Wine session at a time. Save each variable before its first override,
+// including unknown env.* keys; restore after the game, not after each layer.
+static NSMutableDictionary<NSString *, id> *config_environment;
+static int export_config_variable(NSString *name, NSString *value)
+{
+    if (!config_environment) config_environment = [NSMutableDictionary new];
+    if (!config_environment[name]) {
+        const char *prior = getenv(name.UTF8String);
+        config_environment[name] = prior ? [NSString stringWithUTF8String:prior] : NSNull.null;
+    }
+    return setenv(name.UTF8String, value.UTF8String, 1);
+}
+
+void madeira_config_export(const char *name, const char *value)
+{
+    export_config_variable([NSString stringWithUTF8String:name], [NSString stringWithUTF8String:value]);
+}
+
+void madeira_config_end(void)
+{
+    for (NSString *name in config_environment) {
+        id prior = config_environment[name];
+        if (prior == NSNull.null) unsetenv(name.UTF8String);
+        else setenv(name.UTF8String, [prior UTF8String], 1);
+    }
+    config_environment = nil;
+    unsetenv("MADEIRA_CFG_GAME");
+}
+
 static int madeira_env_is_locked(const char *name)
 {
+    if (name && (!strcmp(name, "MADEIRA_CFG_GAME") || !strcmp(name, "MADEIRA_DOCS_DIR") ||
+                 !strcmp(name, "MADEIRA_BEPINEX_DIRS") ||
+                 !strcmp(name, "MADEIRA_ENV_LOCKED") || !strcmp(name, "CFFIXED_USER_HOME"))) return 1;
     const char *locked = getenv("MADEIRA_ENV_LOCKED");
     if (!locked || !*locked || !name || !*name) return 0;
     size_t n = strlen(name);
@@ -443,9 +649,12 @@ static const char *madeira_docs_dir_early(void)
     }
     return "set";
 }
-__attribute__((constructor)) static void madeira_docs_dir_ctor(void)
+extern void madeira_metal_validation_opt_in(void);
+void madeira_config_ready(void)
 {
+    unsetenv("MADEIRA_CFG_GAME");
     g_madeira_docs_early = madeira_docs_dir_early();
+    madeira_metal_validation_opt_in();
 }
 
 /* The profile's AppData\LocalLow folder.
@@ -635,6 +844,78 @@ static void madeira_japanese_prefix(NSString *prefix)
            family.UTF8String);
 }
 
+/* Exact family names for games such as RimWorld. The bundled faces are
+ * OFL derivatives. Only manage copies whose contents still match our marker,
+ * including when the player replaces a font with a same-size file. */
+static int madeira_font_option(const char *key)
+{
+    char value[16];
+    const char *v = madeira_cfg_get(key, value, sizeof value) ? value : getenv(key + 4);
+    if (!v) return 0;
+    return !strcmp(v, "2") ? 2 : !strcmp(v, "1") ? 1 : 0;
+}
+
+static NSData *madeira_font_hash(NSData *data)
+{
+    if (!data.length || data.length > UINT32_MAX) return nil;
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
+    return [NSData dataWithBytes:digest length:sizeof digest];
+}
+
+static void madeira_windows_fonts_prefix(NSString *prefix, NSString *resources)
+{
+    int level = madeira_font_option("env.MADEIRA_CORE_FONTS");
+    BOOL standalone = madeira_font_option("env.MADEIRA_ARIAL_FONT") == 1;
+    BOOL arial = level > 0 || standalone;
+    NSString *dir = [prefix stringByAppendingPathComponent:@"drive_c/windows/Fonts"];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (arial) [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSArray *existing = [[fm contentsOfDirectoryAtPath:dir error:nil] valueForKey:@"lowercaseString"];
+    if (!arial && ![existing containsObject:@".madeira-fonts"]) return;
+    NSString *markers = [dir stringByAppendingPathComponent:@".madeira-fonts"];
+    if (arial) [fm createDirectoryAtPath:markers withIntermediateDirectories:NO attributes:nil error:nil];
+    // 216 keeps a standalone Arial installation. A pack-only copy follows the pack level.
+    NSString *permanent = [markers stringByAppendingPathComponent:@"standalone"];
+    if (standalone && ![fm fileExistsAtPath:permanent])
+        [fm createFileAtPath:permanent contents:nil attributes:nil];
+    BOOL keepArial = [fm fileExistsAtPath:permanent];
+    NSArray *sets = @[
+        @[@"arial", @"arialbd"],
+        @[@"ariali", @"arialbi", @"times", @"timesbd", @"timesi", @"timesbi", @"cour", @"courbd", @"couri", @"courbi"],
+        @[@"segoeui", @"segoeuib", @"segoeuil", @"segoeuisl", @"seguisb", @"georgia", @"georgiab", @"georgiai", @"georgiaz"]
+    ];
+    for (int i = 0; i < 3; i++) {
+        BOOL wanted = i == 0 ? arial : level >= i;
+        if (i == 0 && !wanted && keepArial) continue;
+        NSString *srcDir = [resources stringByAppendingPathComponent:i == 0 ? @"fonts-arial" : @"fonts-core"];
+        for (NSString *base in sets[i]) {
+            NSString *name = [base stringByAppendingPathExtension:@"ttf"];
+            NSString *dst = [dir stringByAppendingPathComponent:name];
+            NSString *marker = [markers stringByAppendingPathComponent:base];
+            NSData *recorded = [NSData dataWithContentsOfFile:marker];
+            BOOL exists = [existing containsObject:name];
+            if (exists && (!recorded || ![[[fm attributesOfItemAtPath:dst error:nil] fileType] isEqualToString:NSFileTypeRegular]
+                           || ![recorded isEqualToData:madeira_font_hash([NSData dataWithContentsOfFile:dst])])) {
+                if (recorded) [fm removeItemAtPath:marker error:nil];
+                continue;
+            }
+            if (!wanted) {
+                if (exists && ![fm removeItemAtPath:dst error:nil]) continue;
+                if (recorded) [fm removeItemAtPath:marker error:nil];
+                continue;
+            }
+            NSData *file = [NSData dataWithContentsOfFile:[srcDir stringByAppendingPathComponent:name]];
+            NSData *hash = madeira_font_hash(file);
+            if (!hash || (exists && [hash isEqualToData:recorded])) continue;
+            if ([file writeToFile:dst options:exists ? NSDataWritingAtomic : NSDataWritingWithoutOverwriting error:nil]) {
+                [hash writeToFile:marker atomically:YES];
+                ws_log("[%s] installed %s", i ? "core-fonts" : "arial-font", name.UTF8String);
+            }
+        }
+    }
+}
+
 /***********************************************************************
  *           madeira_seed_prefix_if_needed
  *
@@ -690,7 +971,10 @@ void madeira_seed_prefix_if_needed(const char *prefix_path) {
         /* ml581: see madeira_undo_appdata_skeleton() above. */
         madeira_undo_appdata_skeleton( prefix );
         madeira_ensure_locallow( prefix );
+        madeira_chinese_fonts( prefix, NSBundle.mainBundle.resourcePath );
         madeira_japanese_prefix( prefix );
+        madeira_windows_fonts_prefix(prefix, NSBundle.mainBundle.resourcePath);
+        if (madeira_prepare_desktop_applications) madeira_prepare_desktop_applications(prefix_path);
     }
 }
 
@@ -745,9 +1029,25 @@ static uint16_t madeira_pe_machine(const char *unix_path)
 static uint16_t madeira_target_machine(const char *exe, const char *prefix, NSString *bundle)
 {
     static const char * const farms64[] = { "aarch64-windows", "arm64ec-windows" };
+    static const char sys32[] = "C:\\windows\\system32\\";
     char probe[PATH_MAX];
     size_t skip;
 
+    /* env.MADEIRA_SYS32_FARM_PROBE = 0 skips this and reads the prefix's link, as before. */
+    extern char *getenv(const char *);
+    const char *sys32_off = getenv("MADEIRA_SYS32_FARM_PROBE");
+    if (!(sys32_off && sys32_off[0] == '0' && !sys32_off[1]) &&
+        !strncasecmp(exe, sys32, sizeof(sys32) - 1) && exe[sizeof(sys32) - 1] &&
+        !strchr(exe + sizeof(sys32) - 1, '\\'))
+    {
+        for (size_t i = 0; i < sizeof(farms64) / sizeof(farms64[0]); i++)
+        {
+            if (snprintf(probe, sizeof(probe), "%s/%s/%s", bundle.fileSystemRepresentation, farms64[i],
+                         exe + sizeof(sys32) - 1) >= (int)sizeof(probe))
+                return 0;
+            if (access(probe, R_OK) == 0) return madeira_pe_machine(probe);
+        }
+    }
     if ((exe[0] == 'C' || exe[0] == 'c') && exe[1] == ':' && exe[2] == '\\')
     {
         skip = strlen(prefix) + strlen("/drive_c/");
@@ -792,6 +1092,143 @@ static BOOL madeira_bundle_has_i386(NSString *bundle)
 {
     NSString *ntdll = [bundle stringByAppendingPathComponent:@"i386-windows/ntdll.dll"];
     return access(ntdll.fileSystemRepresentation, R_OK) == 0;
+}
+
+/* mfc-sysx64: MFC (mfc140.dll, mfc140u.dll) for a 64-bit game in a session whose
+ * system32 is not the ARM64EC set (e.g. Steam Dock launch). In an ARM64EC session
+ * removes any link of ours left from an earlier native-target session. */
+static void madeira_overlay_mfc_sysx64(NSFileManager *fm, NSString *prefix, NSString *bundlePath, BOOL use_arm64ec)
+{
+    const char *e = getenv("MADEIRA_MFC");
+    BOOL off = use_arm64ec || (e && e[0] == '0');
+    NSString *farmDir = [prefix stringByAppendingPathComponent:@"drive_c/windows/sysx64"];
+    NSArray<NSString *> *sources = @[
+        [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject
+            stringByAppendingPathComponent:@"vcruntime"],
+        [bundlePath stringByAppendingPathComponent:@"x86_64-vcruntime"],
+    ];
+    int linked = 0, absent = 0;
+    for (NSString *want in @[@"mfc140.dll", @"mfc140u.dll"]) {
+        NSString *dst = [farmDir stringByAppendingPathComponent:want];
+        NSString *old = [fm destinationOfSymbolicLinkAtPath:dst error:nil];
+        if (old) [fm removeItemAtPath:dst error:nil];
+        if (off) continue;
+        NSString *src = nil;
+        for (NSString *dir in sources) {
+            for (NSString *f in [fm contentsOfDirectoryAtPath:dir error:nil]) {
+                if ([f.lowercaseString isEqualToString:want]) { src = [dir stringByAppendingPathComponent:f]; break; }
+            }
+            if (src) break;
+        }
+        if (!src) { absent++; continue; }
+        if ([fm createSymbolicLinkAtPath:dst withDestinationPath:src error:nil]) linked++;
+    }
+    if (use_arm64ec)
+        dprintf(STDERR_FILENO, "[WineProc] mfc-sysx64: ARM64EC session, no MFC link in sysx64 (any link of ours from an earlier session removed)\n");
+    else if (off)
+        dprintf(STDERR_FILENO, "[WineProc] mfc-sysx64: MFC left out of sysx64 (MADEIRA_MFC=0)\n");
+    else
+        dprintf(STDERR_FILENO, "[WineProc] mfc-sysx64: %d MFC DLL(s) linked into sysx64 for 64-bit games of this session, %d not on the device "
+                "(Documents/vcruntime, then the bundle; MADEIRA_MFC=0 leaves them out)\n", linked, absent);
+}
+
+/* C:\windows\<farm>: remove dangling bundle symlinks whose case-mismatched name
+ * could otherwise win Wine's case-insensitive lookup and fail with c0000135. */
+static void madeira_prune_dead_farm_links(NSString *dir)
+{
+    DIR *d = opendir(dir.fileSystemRepresentation);
+    struct dirent *e;
+    int pruned = 0;
+
+    if (!d) return;
+    while ((e = readdir(d)))
+    {
+        char path[PATH_MAX], target[PATH_MAX];
+        struct stat st;
+        ssize_t n;
+
+        if (e->d_name[0] == '.') continue;
+        if (snprintf(path, sizeof(path), "%s/%s", dir.fileSystemRepresentation, e->d_name) >= (int)sizeof(path))
+            continue;
+        if (lstat(path, &st) != 0 || !S_ISLNK(st.st_mode)) continue;
+        if (stat(path, &st) == 0) continue;   /* the link still resolves */
+        n = readlink(path, target, sizeof(target) - 1);
+        if (n <= 0) continue;
+        target[n] = 0;
+        if (!strstr(target, ".app/")) continue;
+        if (unlink(path) == 0) pruned++;
+    }
+    closedir(d);
+    if (pruned)
+        dprintf(STDERR_FILENO, "[farm-names] removed %d dead bundle links from %s\n", pruned, dir.UTF8String);
+}
+
+static BOOL madeira_openal_link_is_ours(NSString *target)
+{
+    return target && [target rangeOfString:@".app/openal/"].location != NSNotFound;
+}
+
+static void madeira_overlay_openal(NSFileManager *fm, NSString *prefix, NSString *bundle,
+                                   BOOL has_i386_set, BOOL use_arm64ec)
+{
+    const char *e = getenv("MADEIRA_OPENAL");   /* 0: no OpenAL Soft link, and our earlier links are removed */
+    const BOOL off = (e && e[0] == '0');
+    NSString *ec = [bundle stringByAppendingPathComponent:@"openal/arm64ec-windows/OpenAL32.dll"];
+    NSString *x86 = [bundle stringByAppendingPathComponent:@"openal/i386-windows/OpenAL32.dll"];
+    NSString *farms[] = { @"system32", @"sysx64", @"syswow64" };
+    NSString *srcs[] = { ec, ec, x86 };
+    const BOOL wanted[] = { use_arm64ec, YES, has_i386_set };
+
+    if (off)
+        dprintf(STDERR_FILENO, "[openal-soft] MADEIRA_OPENAL=0: off; nothing linked, earlier links of ours removed\n");
+    for (int i = 0; i < 3; i++) {
+        NSString *dir = [[prefix stringByAppendingPathComponent:@"drive_c/windows"] stringByAppendingPathComponent:farms[i]];
+        const BOOL want = !off && wanted[i] && access(srcs[i].fileSystemRepresentation, R_OK) == 0;
+        NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:dir error:nil];
+        NSMutableArray<NSString *> *ours = [NSMutableArray array];
+        NSString *own = nil;
+
+        if (!names) continue;
+        for (NSString *f in names) {
+            if ([f caseInsensitiveCompare:@"OpenAL32.dll"] != NSOrderedSame) continue;
+            NSString *path = [dir stringByAppendingPathComponent:f];
+            struct stat st;
+            if (lstat(path.fileSystemRepresentation, &st) != 0) continue;
+            if (S_ISLNK(st.st_mode) && madeira_openal_link_is_ours([fm destinationOfSymbolicLinkAtPath:path error:nil]))
+                [ours addObject:f];
+            else
+                own = f;
+        }
+
+        BOOL keep = NO;
+        for (NSString *f in ours) {
+            NSString *path = [dir stringByAppendingPathComponent:f];
+            if (want && !own && !keep && [f isEqualToString:@"OpenAL32.dll"] &&
+                [[fm destinationOfSymbolicLinkAtPath:path error:nil] isEqualToString:srcs[i]]) {
+                keep = YES;
+                continue;
+            }
+            if (unlink(path.fileSystemRepresentation) == 0 && !(want && !own))
+                dprintf(STDERR_FILENO, "[openal-soft] removed old link %s\\%s\n", farms[i].UTF8String, f.UTF8String);
+        }
+
+        if (own) {
+            if (want || ours.count)
+                dprintf(STDERR_FILENO, "[openal-soft] kept real file %s\\%s (the prefix's own); OpenAL Soft not linked there\n",
+                        farms[i].UTF8String, own.UTF8String);
+            continue;
+        }
+        if (!want) continue;
+        NSString *dst = [dir stringByAppendingPathComponent:@"OpenAL32.dll"];
+        if (!keep) {
+            if (![fm createSymbolicLinkAtPath:dst withDestinationPath:srcs[i] error:nil]) {
+                dprintf(STDERR_FILENO, "[openal-soft] FAILED to link %s\\OpenAL32.dll errno=%d\n", farms[i].UTF8String, errno);
+                continue;
+            }
+        }
+        dprintf(STDERR_FILENO, "[openal-soft] linked OpenAL Soft into %s (env.MADEIRA_OPENAL = 0 leaves it out)\n",
+                farms[i].UTF8String);
+    }
 }
 
 /* Microsoft's x86 Visual C++ runtime, taken out of Microsoft's installer by the app
@@ -1068,6 +1505,144 @@ static int madeira_link_vulkan_file(NSFileManager *fm, NSString *dir, NSString *
     return [fm createSymbolicLinkAtPath:dst withDestinationPath:src error:nil] ? 1 : 0;
 }
 
+static BOOL madeira_dbgcore_wanted(void)
+{
+    char v[32] = "";
+    const char *e;
+
+    if (madeira_cfg_get("dbgcore", v, sizeof v) && v[0]) return !strcasecmp(v, "stub");
+    e = getenv("MADEIRA_DBGCORE");
+    return e && !strcasecmp(e, "stub");
+}
+
+static void madeira_link_dbgcore(NSFileManager *fm, NSString *prefix, NSString *bundle, BOOL use_arm64ec)
+{
+    NSString *win = [prefix stringByAppendingPathComponent:@"drive_c/windows"];
+    NSString *src = [[bundle stringByAppendingPathComponent:@"arm64ec-windows"] stringByAppendingPathComponent:@"dbgcore-optin.dll"];
+    BOOL want = use_arm64ec && madeira_dbgcore_wanted();
+    NSString *dirs[2] = { @"system32", @"sysx64" };
+    int linked = 0, i;
+
+    for (i = 0; i < 2; i++) {
+        NSString *dst = [[win stringByAppendingPathComponent:dirs[i]] stringByAppendingPathComponent:@"dbgcore.dll"];
+        NSString *cur = [fm destinationOfSymbolicLinkAtPath:dst error:nil];
+        if (cur && [cur.lastPathComponent isEqualToString:@"dbgcore-optin.dll"]) [fm removeItemAtPath:dst error:nil];
+        else if (cur || [fm fileExistsAtPath:dst]) continue;
+        if (want && access(src.fileSystemRepresentation, R_OK) == 0 &&
+            [fm fileExistsAtPath:[win stringByAppendingPathComponent:dirs[i]]] &&
+            [fm createSymbolicLinkAtPath:dst withDestinationPath:src error:nil]) linked++;
+    }
+    if (want)
+        dprintf(STDERR_FILENO, "[WineProc] dbgcore = stub: %d link(s) to dbgcore-optin.dll%s\n", linked,
+                access(src.fileSystemRepresentation, R_OK) == 0 ? "" : " (the bundle has no dbgcore-optin.dll)");
+}
+
+#define MADEIRA_EXTRA_MODULES_SUBDIR @"arm64ec-windows/extra-modules"
+static BOOL madeira_extra_modules_on(void)
+{
+    char v[16];
+    const char *e = getenv("MADEIRA_EXTRA_MODULES");
+    if (e && *e) return !madeira_wpb_off_word(e);
+    if (madeira_cfg_get("env.MADEIRA_EXTRA_MODULES", v, sizeof v) && v[0]) return !madeira_wpb_off_word(v);
+    return NO;
+}
+
+static BOOL madeira_msiexec64_on(void)
+{
+    char v[16];
+    const char *e = getenv("MADEIRA_MSIEXEC64");
+    if (e && *e) return !madeira_wpb_off_word(e);
+    if (madeira_cfg_get("env.MADEIRA_MSIEXEC64", v, sizeof v) && v[0]) return !madeira_wpb_off_word(v);
+    return NO;
+}
+
+static NSString *madeira_extra_modules_root(NSString *bundle)
+{
+    NSString *root = [bundle stringByAppendingPathComponent:MADEIRA_EXTRA_MODULES_SUBDIR];
+    BOOL dir = NO;
+    if (![[NSFileManager defaultManager] fileExistsAtPath:[root stringByAppendingPathComponent:@"arm64ec-windows"]
+                                              isDirectory:&dir] || !dir) return nil;
+    return root;
+}
+
+static BOOL madeira_is_extra_module_link(NSFileManager *fm, NSString *path)
+{
+    NSString *dest = [fm destinationOfSymbolicLinkAtPath:path error:nil];
+    return dest && [dest rangeOfString:@"/extra-modules/arm64ec-windows/"].location != NSNotFound;
+}
+
+static void madeira_link_extra_modules(NSFileManager *fm, NSString *prefix, NSString *bundle, BOOL use_arm64ec, BOOL on)
+{
+    NSString *only = (!on && madeira_msiexec64_on()) ? @"msiexec.exe" : nil;
+    NSString *root = madeira_extra_modules_root(bundle);
+    if (!root) {
+        dprintf(STDERR_FILENO, "[extra-modules] this build has no extra DLLs or programs (the 184 set only)\n");
+        return;
+    }
+    NSString *src = [root stringByAppendingPathComponent:@"arm64ec-windows"];
+    NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:src error:nil];
+    NSString *win = [prefix stringByAppendingPathComponent:@"drive_c/windows"];
+    int linked[2] = { 0, 0 }, removed = 0, kept = 0;
+    NSString *dirs[2] = { @"system32", @"sysx64" };
+    for (int d = 0; d < 2; d++) {
+        NSString *dir = [win stringByAppendingPathComponent:dirs[d]];
+        [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+        for (NSString *name in names) {
+            NSString *dst = [dir stringByAppendingPathComponent:name];
+            if (madeira_is_extra_module_link(fm, dst)) {
+                [fm removeItemAtPath:dst error:nil];
+                if (!on && !only) removed++;
+            }
+            if (!on && !only) continue;
+            if (!on && only && ![name isEqualToString:only]) continue;
+            if ([fm fileExistsAtPath:dst]) { kept++; continue; }
+            [fm removeItemAtPath:dst error:nil];
+            if ([fm createSymbolicLinkAtPath:dst withDestinationPath:[src stringByAppendingPathComponent:name] error:nil])
+                linked[d]++;
+        }
+    }
+    if (!on && only)
+        dprintf(STDERR_FILENO, "[extra-modules] msiexec64 on: only %s linked (system32 %d, sysx64 %d, %d names already taken); "
+                "env.MADEIRA_MSIEXEC64 = 0 (the default) hides it%s\n", only.UTF8String, linked[0], linked[1], kept,
+                [names containsObject:only] ? "" : " [this build has no such file]");
+    else if (on)
+        dprintf(STDERR_FILENO, "[extra-modules] rev=1 on: %lu extra DLLs/programs, linked system32 %d, sysx64 %d, "
+                "%d names already taken (left alone); env.MADEIRA_EXTRA_MODULES = 0 (the default) hides them\n",
+                (unsigned long)names.count, linked[0], linked[1], kept);
+    else
+        dprintf(STDERR_FILENO, "[extra-modules] rev=1 off (default; MADEIRA_EXTRA_MODULES=1 shows them): %lu extra DLLs/programs hidden, "
+                "%d old links removed; Wine sees the 184 set\n", (unsigned long)names.count, removed);
+}
+
+/* wcp-import: a package a person imported for THIS game (WCPStore.swift) replaces the bundle's DLLs for one
+ * route. madeira.cfg / the game's own lines: d3d11-package = <name> (DXVK), d3d12-package = <name> (vkd3d-proton).
+ * Folder: <Application Support>/WCP/<name>/ with the DLLs named as in the bundle (dxvk-d3d11.dll, d3d12.dll...).
+ * Nothing in the prefix is written; the links are remade every session, so removing the folder is the undo.
+ * env.MADEIRA_WCP_IMPORT = 0 ignores the keys. Returns the bundle folder when unset, off, unsafe or incomplete. */
+static NSString *madeira_wcp_stack(NSString *key, NSArray<NSString *> *needed, NSString *fallback)
+{
+    char v[128] = "";
+    const char *off = getenv("MADEIRA_WCP_IMPORT");
+
+    if (off && !strcmp(off, "0")) return fallback;
+    if (!madeira_cfg_get(key.UTF8String, v, sizeof v) || !v[0]) return fallback;
+    if (strspn(v, "abcdefghijklmnopqrstuvwxyz0123456789._-") != strlen(v) || strstr(v, "..") || v[0] == '.') return fallback;
+    NSString *base = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *dir = [[base stringByAppendingPathComponent:@"WCP"] stringByAppendingPathComponent:[NSString stringWithUTF8String:v]];
+    struct stat info;
+    if (!dir || lstat(dir.fileSystemRepresentation, &info) || !S_ISDIR(info.st_mode)) return fallback;
+    for (NSString *f in needed) {
+        const char *path = [dir stringByAppendingPathComponent:f].fileSystemRepresentation;
+        if (lstat(path, &info) || !S_ISREG(info.st_mode) || wcp_pe_kind(path) != WCP_PE_ARM64EC) {
+            dprintf(STDERR_FILENO, "[wcp] %s: %s missing or incompatible, bundle DLLs stay\n", key.UTF8String, f.UTF8String);
+            return fallback;
+        }
+    }
+    dprintf(STDERR_FILENO, "[wcp] %s = %s: using the imported package for this session\n", key.UTF8String, v);
+    return dir;
+}
+
+
 static void madeira_setup_vulkan(NSFileManager *fm, NSString *prefix, NSString *bundle, BOOL use_arm64ec)
 {
     NSString *win = [prefix stringByAppendingPathComponent:@"drive_c/windows"];
@@ -1087,7 +1662,8 @@ static void madeira_setup_vulkan(NSFileManager *fm, NSString *prefix, NSString *
         for (NSString *dll in vulkan_dlls) {
             NSString *path = [[win stringByAppendingPathComponent:dir] stringByAppendingPathComponent:dll];
             NSString *dest = [fm destinationOfSymbolicLinkAtPath:path error:nil];
-            if (dest && [dest rangeOfString:@"/vulkan/arm64ec-windows/"].location != NSNotFound)
+            if (dest && ([dest rangeOfString:@"/vulkan/arm64ec-windows/"].location != NSNotFound ||
+                         [dest rangeOfString:@"/vulkan/aarch64-windows/"].location != NSNotFound))
                 [fm removeItemAtPath:path error:nil];
         }
 
@@ -1114,13 +1690,34 @@ static void madeira_setup_vulkan(NSFileManager *fm, NSString *prefix, NSString *
         for (NSString *dll in vulkan_dlls)
             linked += madeira_link_vulkan_file(fm, [win stringByAppendingPathComponent:dir], dll,
                                                [stack stringByAppendingPathComponent:dll]);
+    /* aarch64-vulkan: native ARM64 sessions link aarch64 winevulkan.dll + vulkan-1.dll in system32. */
+    if (!use_arm64ec) {
+        NSString *aa64 = [bundle stringByAppendingPathComponent:@"vulkan/aarch64-windows"];
+        const char *off = getenv("MADEIRA_VULKAN_AARCH64");
+        if (off && off[0] == '0' && !off[1])
+            dprintf(STDERR_FILENO, "[vulkan] aarch64 session: no aarch64 Vulkan DLLs (MADEIRA_VULKAN_AARCH64=0)\n");
+        else if (access([aa64 stringByAppendingPathComponent:@"winevulkan.dll"].fileSystemRepresentation, R_OK) != 0 ||
+                 access([aa64 stringByAppendingPathComponent:@"vulkan-1.dll"].fileSystemRepresentation, R_OK) != 0)
+            dprintf(STDERR_FILENO, "[vulkan] aarch64 session: the bundle has no vulkan/aarch64-windows/{winevulkan,vulkan-1}.dll "
+                    "(build/wine-pe/build-aarch64-vulkan.sh): a native ARM64 program gets no Vulkan\n");
+        else {
+            int aa64_linked = 0;
+            for (NSString *dll in vulkan_dlls)
+                aa64_linked += madeira_link_vulkan_file(fm, [win stringByAppendingPathComponent:@"system32"], dll,
+                                                        [aa64 stringByAppendingPathComponent:dll]);
+            linked += aa64_linked;
+            dprintf(STDERR_FILENO, "[vulkan] aarch64 session: %d aarch64 Vulkan DLL links in system32\n", aa64_linked);
+        }
+    }
     if (vkd3d) {
         if (access([stack stringByAppendingPathComponent:@"d3d12.dll"].fileSystemRepresentation, R_OK) == 0 &&
             access([stack stringByAppendingPathComponent:@"d3d12core.dll"].fileSystemRepresentation, R_OK) == 0) {
+            NSString *vkd3d_src = madeira_wcp_stack(@"d3d12-package", vkd3d_dlls, stack);
+
             for (NSString *dir in dirs)
                 for (NSString *dll in vkd3d_dlls)
                     vkd3d_linked += madeira_link_vulkan_file(fm, [win stringByAppendingPathComponent:dir], dll,
-                                                             [stack stringByAppendingPathComponent:dll]);
+                                                             [vkd3d_src stringByAppendingPathComponent:dll]);
         } else {
             dprintf(STDERR_FILENO, "[vulkan] d3d12 = vkd3d, but the bundle has no vulkan/arm64ec-windows/d3d12.dll and "
                     "d3d12core.dll (build/vkd3d-proton/build.sh): madeira-d3d12 stays\n");
@@ -1138,10 +1735,13 @@ static void madeira_setup_vulkan(NSFileManager *fm, NSString *prefix, NSString *
             char d3d12v[32] = "";
             BOOL d3d12_set = madeira_cfg_get("d3d12", d3d12v, sizeof d3d12v) && d3d12v[0];
 
+            NSString *dxvk_src = madeira_wcp_stack(@"d3d11-package",
+                                                   @[@"dxvk-d3d11.dll", @"dxvk-d3d10core.dll", @"dxvk-dxgi.dll"], stack);
+
             for (NSString *dir in dirs)
                 for (NSString *dll in dxvk_dlls)
                     dxvk_linked += madeira_link_vulkan_file(fm, [win stringByAppendingPathComponent:dir], dll,
-                                                            [stack stringByAppendingPathComponent:
+                                                            [dxvk_src stringByAppendingPathComponent:
                                                                 [@"dxvk-" stringByAppendingString:dll]]);
             /* Under Wine DXVK logs through __wine_dbg_output (the session log),
              * and writes no log file unless DXVK_LOG_PATH names a folder;
@@ -1167,6 +1767,107 @@ static void madeira_setup_vulkan(NSFileManager *fm, NSString *prefix, NSString *
             lib.UTF8String, linked, use_arm64ec ? "system32 + sysx64" : "sysx64",
             vkd3d_linked ? "vkd3d-proton" : "madeira-d3d12", vkd3d_linked,
             dxvk_linked ? "DXVK" : "DXMT", dxvk_linked);
+}
+
+/* bcd-optin-dlls: env.MADEIRA_OPTIN_DLLS = name,name,... links arm64ec-windows/<name>-optin.dll
+ * as <name>.dll for one session; cleans up links from earlier sessions when off. */
+static void madeira_link_optin_dlls(NSFileManager *fm, NSString *prefix, NSString *sys32Dir,
+                                    NSString *bundlePath, BOOL use_arm64ec)
+{
+    const char *optList = getenv("MADEIRA_OPTIN_DLLS");
+    const char *wty = getenv("MADEIRA_WINTYPES");
+    BOOL off = !optList || !*optList || madeira_wpb_off_word(optList);
+    NSString *ecDir = [bundlePath stringByAppendingPathComponent:@"arm64ec-windows"];
+    NSString *a64Dir = [bundlePath stringByAppendingPathComponent:@"aarch64-windows"];
+    NSString *sysx64 = [prefix stringByAppendingPathComponent:@"drive_c/windows/sysx64"];
+    NSArray<NSString *> *ecFiles = [fm contentsOfDirectoryAtPath:ecDir error:nil] ?: @[];
+    NSMutableSet<NSString *> *ecLower = [NSMutableSet setWithCapacity:ecFiles.count];
+    for (NSString *f in ecFiles) [ecLower addObject:f.lowercaseString];
+
+    if (wty && wty[0] == '1')
+        dprintf(STDERR_FILENO, "[optin-dlls] MADEIRA_WINTYPES=1: wintypes.dll %s (nothing to do)\n",
+                [ecLower containsObject:@"wintypes.dll"] ? "is already in every session's farm" : "is NOT in this build");
+
+    NSMutableSet<NSString *> *wanted = [NSMutableSet set];
+    if (!off) {
+        for (NSString *part in [[NSString stringWithUTF8String:optList]
+                                   componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@",; "]]) {
+            NSString *n = part.lowercaseString;
+            if ([n hasSuffix:@".dll"]) n = [n substringToIndex:n.length - 4];
+            if (n.length) [wanted addObject:n];
+        }
+        if ([wanted containsObject:@"evr"]) [wanted addObject:@"dxva2"];
+        if ([wanted containsObject:@"sfc"]) [wanted addObject:@"sfc_os"];
+        if ([wanted containsObject:@"icuin"]) [wanted addObject:@"icuuc"];
+    }
+
+    NSArray<NSString *> *optDirs = use_arm64ec ? @[ sysx64, sys32Dir ] : @[ sysx64 ];
+    for (NSString *file in ecFiles) {
+        NSString *lower = file.lowercaseString;
+        if (![lower hasSuffix:@"-optin.dll"]) continue;
+        NSString *name = [lower substringToIndex:lower.length - 10];
+        if ([name isEqualToString:@"dbgcore"]) continue;
+        NSString *src = [ecDir stringByAppendingPathComponent:file];
+        NSString *dll = [name stringByAppendingString:@".dll"];
+        if ([wanted containsObject:name]) {
+            BOOL shadowed = !use_arm64ec && [ecLower containsObject:dll]
+                && ![fm fileExistsAtPath:[a64Dir stringByAppendingPathComponent:dll]];
+            int made = 0;
+            for (NSString *dir in (shadowed ? [optDirs arrayByAddingObject:sys32Dir] : optDirs)) {
+                NSString *dst = [dir stringByAppendingPathComponent:dll];
+                [fm removeItemAtPath:dst error:nil];
+                if ([fm createSymbolicLinkAtPath:dst withDestinationPath:src error:nil]) made++;
+            }
+            [wanted removeObject:name];
+            dprintf(STDERR_FILENO, "[optin-dlls] %s -> %s (%d links%s)\n", dll.UTF8String, file.UTF8String, made,
+                    shadowed ? "; also in system32" : "");
+        } else {
+            for (NSString *dir in @[ sysx64, sys32Dir ]) {
+                NSString *dst = [dir stringByAppendingPathComponent:dll];
+                NSString *to = [fm destinationOfSymbolicLinkAtPath:dst error:nil];
+                if (to && [to.lastPathComponent.lowercaseString isEqualToString:lower]) {
+                    [fm removeItemAtPath:dst error:nil];
+                    dprintf(STDERR_FILENO, "[optin-dlls] removed %s link left by an earlier session\n", dll.UTF8String);
+                }
+            }
+        }
+    }
+
+    {
+        NSString *dbghelp = [ecDir stringByAppendingPathComponent:@"dbghelp.dll"];
+        BOOL want = [wanted containsObject:@"dbgcore"] && ![ecLower containsObject:@"dbgcore.dll"]
+                    && ![ecLower containsObject:@"dbgcore-optin.dll"] && [fm fileExistsAtPath:dbghelp];
+        for (NSString *dir in @[ sysx64, sys32Dir ]) {
+            NSString *dst = [dir stringByAppendingPathComponent:@"dbgcore.dll"];
+            NSString *to = [fm destinationOfSymbolicLinkAtPath:dst error:nil];
+            if (want && [optDirs containsObject:dir]) {
+                [fm removeItemAtPath:dst error:nil];
+                [fm createSymbolicLinkAtPath:dst withDestinationPath:dbghelp error:nil];
+            } else if (to && [to isEqualToString:dbghelp]) [fm removeItemAtPath:dst error:nil];
+        }
+        if (want) {
+            [wanted removeObject:@"dbgcore"];
+            dprintf(STDERR_FILENO, "[optin-dlls] dbgcore.dll -> dbghelp.dll (answers a game's own dbghelp forwards)\n");
+        }
+    }
+
+    NSSet<NSString *> *patched = [NSSet setWithArray:@[ @"combase", @"kernelbase", @"dxdiagn", @"dcomp",
+                                                        @"sechost", @"opengl32", @"mfasfsrcsnk" ]];
+    for (NSString *name in wanted) {
+        NSString *dll = [name stringByAppendingString:@".dll"];
+        if ([name isEqualToString:@"dbgcore"] && [ecLower containsObject:@"dbgcore-optin.dll"])
+            dprintf(STDERR_FILENO, "[optin-dlls] dbgcore: this build has Madeira's own dbgcore-optin.dll; turn it on with "
+                    "its own switch (fix dbgcore-optin), not this list\n");
+        else if ([patched containsObject:name])
+            dprintf(STDERR_FILENO, "[optin-dlls] %s: needs a patched copy (%s-optin.dll) that this build does not "
+                    "have; the stock %s stays\n", name.UTF8String, name.UTF8String,
+                    [ecLower containsObject:dll] ? dll.UTF8String : "none");
+        else if ([ecLower containsObject:dll])
+            dprintf(STDERR_FILENO, "[optin-dlls] %s is already in every session's farm; nothing to do\n", dll.UTF8String);
+        else
+            dprintf(STDERR_FILENO, "[optin-dlls] %s is listed but this build ships neither %s nor %s-optin.dll\n",
+                    name.UTF8String, dll.UTF8String, name.UTF8String);
+    }
 }
 
 /* ml1275: C:\windows\mono\mono-2.0 -> the bundle's Wine Mono, when the build
@@ -1276,11 +1977,8 @@ static void madeira_link_wine_gecko(NSFileManager *fm, NSString *prefix)
  * 64-bit processes in the same prefix see no difference. An assembly whose
  * first file is missing from the i386 farm is skipped: a manifest without its
  * DLL would redirect that DLL's loads into an empty directory. */
-static void madeira_seed_winsxs_x86(NSFileManager *fm, NSString *prefix, NSString *bundle)
-{
-    struct sxs_file { const char *in_assembly; const char *in_farm; };
-    struct sxs_assembly { const char *name, *lname, *key, *version; struct sxs_file files[4]; };
-    static const char *comctl32_body =
+/* The window classes comctl32 v6 registers (dlls/comctl32_v6/comctl32.manifest). */
+static const char *madeira_comctl32_v6_body =
         "    <windowClass>Button</windowClass>\n"
         "    <windowClass>ButtonListBox</windowClass>\n"
         "    <windowClass>ComboBoxEx32</windowClass>\n"
@@ -1309,6 +2007,11 @@ static void madeira_seed_winsxs_x86(NSFileManager *fm, NSString *prefix, NSStrin
         "    <windowClass>msctls_trackbar32</windowClass>\n"
         "    <windowClass>msctls_updown32</windowClass>\n"
         "    <windowClass>tooltips_class32</windowClass>\n";
+
+static void madeira_seed_winsxs_x86(NSFileManager *fm, NSString *prefix, NSString *bundle)
+{
+    struct sxs_file { const char *in_assembly; const char *in_farm; };
+    struct sxs_assembly { const char *name, *lname, *key, *version; struct sxs_file files[4]; };
     /* One entry per WINE_MANIFEST resource in the Wine tree (the file the
      * values come from is named on each entry). */
     static const struct sxs_assembly asms[] = {
@@ -1352,7 +2055,7 @@ static void madeira_seed_winsxs_x86(NSFileManager *fm, NSString *prefix, NSStrin
     for (size_t a = 0; a < count; a++)
     {
         const struct sxs_assembly *def = &asms[a];
-        const char *body = a == 0 ? comctl32_body : NULL;
+        const char *body = a == 0 ? madeira_comctl32_v6_body : NULL;
         NSString *first = [source stringByAppendingPathComponent:
                            [NSString stringWithUTF8String:def->files[0].in_farm]];
         if (![fm fileExistsAtPath:first])
@@ -1404,6 +2107,308 @@ static void madeira_seed_winsxs_x86(NSFileManager *fm, NSString *prefix, NSStrin
     }
     dprintf(STDERR_FILENO, "[WineProc] winsxs: %d/%zu x86 assemblies seeded, %d skipped\n",
             seeded, count, skipped);
+}
+
+/* (d3dcompiler-47) BEGIN-PURE-C: the file check, kept plain C so tests/host/check-d3dcompiler-47.py
+ * can compile it. A usable d3dcompiler_47.dll is a PE file of the wanted machine (0x8664 x64,
+ * 0x014c x86), at least 1 MB (Microsoft's are 3-5 MB; Wine's placeholder is tiny), and NOT a Wine
+ * builtin or placeholder (the "Wine builtin DLL" / "Wine placeholder DLL" tag at 0x40, as Proton's
+ * default_pfx.py checks). Returns 1 when usable, 0 otherwise. */
+static int madeira_d3dc47_usable(const char *path, unsigned short want_machine)
+{
+    unsigned char dos[0x60], pe[6];
+    long size;
+    unsigned int lfanew;
+    FILE *f;
+    if (!path || !*path || !(f = fopen(path, "rb"))) return 0;
+    if (fseek(f, 0, SEEK_END) != 0 || (size = ftell(f)) < (1L << 20) || fseek(f, 0, SEEK_SET) != 0 ||
+        fread(dos, 1, sizeof(dos), f) != sizeof(dos) || dos[0] != 'M' || dos[1] != 'Z' ||
+        !memcmp(dos + 0x40, "Wine builtin DLL", 16) || !memcmp(dos + 0x40, "Wine placeholder DLL", 20)) {
+        fclose(f);
+        return 0;
+    }
+    lfanew = (unsigned)dos[0x3c] | ((unsigned)dos[0x3d] << 8) | ((unsigned)dos[0x3e] << 16) | ((unsigned)dos[0x3f] << 24);
+    if (lfanew > (16u << 20) || fseek(f, (long)lfanew, SEEK_SET) != 0 || fread(pe, 1, sizeof(pe), f) != sizeof(pe) ||
+        pe[0] != 'P' || pe[1] != 'E' || pe[2] || pe[3] || (unsigned short)(pe[4] | (pe[5] << 8)) != want_machine) {
+        fclose(f);
+        return 0;
+    }
+    fclose(f);
+    return 1;
+}
+/* (d3dcompiler-47) END-PURE-C */
+
+/* [bepinex-auto] A game folder modded with BepInEx (Unity Doorstop): the Doorstop proxy
+ * (winhttp.dll; version.dll, winmm.dll or dinput8.dll in other builds) sits beside the
+ * program with a BepInEx folder or doorstop_config.ini. Wine takes its own builtin of
+ * those names before a copy in the program's folder, so without "name=n,b" the proxy
+ * is never loaded and BepInEx never starts. The scan is pure C (host-tested,
+ * tests/host/check-bepinex-auto.py). It adds "name=n,b" for each proxy found, to the end
+ * of WINEDLLOVERRIDES, only when the game's own list does not name that DLL already
+ * (the Mods page's winhttp=n,b, or a line the player wrote, wins). A folder with a
+ * MelonLoader folder is left alone (MelonLoader has its own list). Off:
+ * env.MADEIRA_BEPINEX_AUTO = 0 in madeira.cfg, or in one game's own config for that
+ * game only. NOT device-tested. */
+/* bepinex-auto begin */
+static int madeira_bi_names(const char *list, const char *dll)
+{
+    size_t n = strlen(dll);
+    const char *p = list;
+    while (p && *p) {
+        const char *end = strchr(p, ';');
+        size_t len = end ? (size_t)(end - p) : strlen(p);
+        const char *eq = memchr(p, '=', len);
+        size_t nl = eq ? (size_t)(eq - p) : len, i = 0;
+        while (i <= nl) {
+            size_t j = i, a = i, z;
+            while (j < nl && p[j] != ',') j++;
+            z = j;
+            while (a < z && p[a] == ' ') a++;           /* "video64= ; winhttp=d" */
+            while (z > a && p[z - 1] == ' ') z--;
+            if (a < z && p[a] == '*') a++;
+            if (z - a == n + 4 && !strncasecmp(p + a + n, ".dll", 4)) z -= 4;   /* "winhttp.dll=d" */
+            if (z - a == n && !strncasecmp(p + a, dll, n)) return 1;
+            i = j + 1;
+        }
+        p = end ? end + 1 : NULL;
+    }
+    return 0;
+}
+
+/* dir: the program's folder (host path). current: WINEDLLOVERRIDES now (may be NULL).
+ * Returns how many names were added (out = the new value); 0 = nothing to do (out = current).
+ * found: the proxy names in the folder ("winhttp version"), "" when it is not a BepInEx folder. */
+static int madeira_bepinex_scan(const char *dir, const char *current, char *out, size_t outsz, char *found, size_t foundsz)
+{
+    static const char *const proxies[] = { "winhttp", "version", "winmm", "dinput8" };
+    int has[4] = { 0, 0, 0, 0 }, bep = 0, ds = 0, melon = 0, added = 0;
+    DIR *d = opendir(dir);
+    struct dirent *e;
+    snprintf(out, outsz, "%s", current ? current : "");
+    if (foundsz) found[0] = 0;
+    if (!d) return 0;
+    while ((e = readdir(d))) {
+        if (!strcasecmp(e->d_name, "BepInEx")) bep = 1;
+        else if (!strcasecmp(e->d_name, "doorstop_config.ini")) ds = 1;
+        else if (!strcasecmp(e->d_name, "MelonLoader")) melon = 1;
+        else for (int i = 0; i < 4; i++) {
+            size_t n = strlen(proxies[i]);
+            if (strlen(e->d_name) == n + 4 && !strncasecmp(e->d_name, proxies[i], n) && !strcasecmp(e->d_name + n, ".dll")) has[i] = 1;
+        }
+    }
+    closedir(d);
+    if (!(bep || ds) || melon) return 0;
+    for (int i = 0; i < 4; i++) {
+        if (!has[i] || (i > 0 && has[0])) continue;   /* winhttp.dll present: the other names are some other mod's, left as they are */
+        size_t fl = strlen(found);
+        if (fl + strlen(proxies[i]) + 2 < foundsz) snprintf(found + fl, foundsz - fl, "%s%s", fl ? " " : "", proxies[i]);
+        if (madeira_bi_names(out, proxies[i])) continue;
+        size_t ol = strlen(out);
+        if (ol + strlen(proxies[i]) + 6 >= outsz) continue;
+        snprintf(out + ol, outsz - ol, "%s%s=n,b", ol ? ";" : "", proxies[i]);
+        added++;
+    }
+    return added;
+}
+/* bepinex-auto end */
+
+static void madeira_bepinex_auto(NSString *prefix, const char *exe)
+{
+    const char *given = getenv("MADEIRA_BEPINEX_DIRS");   /* selected program and install folders for this launch only */
+    NSString *paths = given ? [NSString stringWithUTF8String:given] : @"";
+    unsetenv("MADEIRA_BEPINEX_DIRS");
+    const char *sw = getenv("MADEIRA_BEPINEX_AUTO");   /* 0: disable automatic Doorstop proxy overrides for BepInEx */
+    if ((sw && !strcmp(sw, "0")) || madeira_env_is_locked("WINEDLLOVERRIDES")) return;
+    if (!paths.length && exe && !strncasecmp(exe, "C:\\", 3)) {
+        NSString *relative = [[NSString stringWithUTF8String:exe + 3] stringByReplacingOccurrencesOfString:@"\\" withString:@"/"];
+        if ([relative.pathComponents containsObject:@".."]) return;
+        paths = [[prefix stringByAppendingPathComponent:@"drive_c"] stringByAppendingPathComponent:relative.stringByDeletingLastPathComponent];
+    }
+    const char *cur = getenv("WINEDLLOVERRIDES");
+    char out[8192], found[128];
+    if (cur && strlen(cur) >= sizeof out) return;
+    for (NSString *dir in [paths componentsSeparatedByString:@"\n"]) {
+        if (![dir isAbsolutePath]) continue;
+        int added = madeira_bepinex_scan(dir.fileSystemRepresentation, cur, out, sizeof out, found, sizeof found);
+        if (!found[0]) continue;
+        if (added) madeira_config_export("WINEDLLOVERRIDES", out);
+        dprintf(STDERR_FILENO, "[bepinex-auto] found %s (%d overrides added)\n", found, added);
+        break;
+    }
+}
+
+// Local copies only. Prefer an explicitly named game folder to Documents and Steam.
+static NSString *madeira_d3dc47_source(NSFileManager *fm, NSString *driveC, NSString *docs, BOOL x86)
+{
+    const char *enabled = getenv("MADEIRA_D3DCOMPILER_47");
+    if (!enabled || strcmp(enabled, "1")) return nil;
+    NSMutableArray<NSString *> *dirs = [NSMutableArray array];
+    const char *from = getenv("MADEIRA_D3DCOMPILER_47_FROM");
+    if (from && !strncasecmp(from, "C:\\", 3)) {
+        NSString *path = [[NSString stringWithUTF8String:from + 3] stringByReplacingOccurrencesOfString:@"\\" withString:@"/"];
+        if (path && ![path.pathComponents containsObject:@".."])
+            [dirs addObject:[driveC stringByAppendingPathComponent:path]];
+    }
+    [dirs addObject:[docs stringByAppendingPathComponent:x86 ? @"d3dcompiler47/x86" : @"d3dcompiler47/x64"]];
+    NSString *steam = [driveC stringByAppendingPathComponent:@"Program Files (x86)/Steam"];
+    [dirs addObject:steam];
+    NSString *cef = [steam stringByAppendingPathComponent:@"bin/cef"];
+    for (NSString *sub in [[fm contentsOfDirectoryAtPath:cef error:nil] sortedArrayUsingSelector:@selector(compare:)])
+        [dirs addObject:[cef stringByAppendingPathComponent:sub]];
+    unsigned short machine = x86 ? MADEIRA_IMAGE_FILE_MACHINE_I386 : MADEIRA_IMAGE_FILE_MACHINE_AMD64;
+    for (NSString *dir in dirs) {
+        for (NSString *file in [fm contentsOfDirectoryAtPath:dir error:nil]) {
+            if (![file.lowercaseString isEqualToString:@"d3dcompiler_47.dll"]) continue;
+            NSString *path = [dir stringByAppendingPathComponent:file];
+            if ([fm destinationOfSymbolicLinkAtPath:path error:nil]) continue;
+            if (madeira_d3dc47_usable(path.fileSystemRepresentation, machine)) return path;
+        }
+    }
+    dprintf(STDERR_FILENO, "[d3dc47] no usable local %s copy, keeping Wine\n", x86 ? "x86" : "x64");
+    return nil;
+}
+
+static BOOL madeira_runtime_name(NSString *file)
+{
+    return [file isEqualToString:@"xaudio2_7.dll"] || [file isEqualToString:@"xapofx1_5.dll"] ||
+        [file rangeOfString:@"^(d3dx9|d3dx10|d3dx11|d3dcompiler)_[0-9]{1,2}\\.dll$"
+                    options:NSRegularExpressionSearch].location != NSNotFound;
+}
+
+// Keep an ownership record for each symlink. On a cache hit, restore the bundle's
+// link when an option changes, even if the entire download directory disappeared.
+static void madeira_optional_runtimes(NSFileManager *fm, NSString *prefix, NSString *bundle, BOOL ec, BOOL wow)
+{
+    NSString *drive = [prefix stringByAppendingPathComponent:@"drive_c"];
+    NSString *windows = [drive stringByAppendingPathComponent:@"windows"];
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *note = [prefix stringByAppendingPathComponent:@".madeira-runtime-links.plist"];
+    NSDictionary *prior = [NSDictionary dictionaryWithContentsOfFile:note];
+    // x64 apphosts in an ARM64 prefix may look outside Program Files\dotnet\x64.
+    NSString *dotnet = [drive stringByAppendingPathComponent:@"Program Files/dotnet/x64"];
+    if (!getenv("DOTNET_ROOT_X64") && !getenv("DOTNET_ROOT") && !madeira_env_is_locked("DOTNET_ROOT_X64") &&
+        [fm fileExistsAtPath:[dotnet stringByAppendingPathComponent:@".madeira-dotnet10"]] &&
+        [fm fileExistsAtPath:[dotnet stringByAppendingPathComponent:@"dotnet.exe"]])
+        madeira_config_export("DOTNET_ROOT_X64", "C:\\Program Files\\dotnet\\x64");
+    NSMutableDictionary *next = [NSMutableDictionary dictionary];
+    const char *dx = getenv("MADEIRA_DX_NATIVES");   /* 1: use the downloaded Microsoft D3DX and compiler libraries for this game */
+    const char *overrides = getenv("WINEDLLOVERRIDES");
+    NSMutableString *list = [NSMutableString stringWithString:overrides ? [NSString stringWithUTF8String:overrides] : @""];
+    NSMutableSet<NSString *> *added = [NSMutableSet set];
+
+    for (int i = 0; i < 2; i++) {
+        BOOL x86 = i == 1;
+        NSMutableDictionary<NSString *, NSString *> *sources = [NSMutableDictionary dictionary];
+        if (!x86 || wow) {
+            NSString *audio = [docs stringByAppendingPathComponent:x86 ? @"xaudio2-32" : @"xaudio2"];
+            for (NSString *file in @[@"xaudio2_7.dll", @"xapofx1_5.dll"]) {
+                NSString *path = [audio stringByAppendingPathComponent:file];
+                if ([fm fileExistsAtPath:path]) sources[file] = path;
+            }
+            if (dx && !strcmp(dx, "1")) {
+                NSString *dir = [docs stringByAppendingPathComponent:x86 ? @"dxnative-32" : @"dxnative"];
+                for (NSString *file in [fm contentsOfDirectoryAtPath:dir error:nil]) {
+                    NSString *name = file.lowercaseString;
+                    if (![name hasPrefix:@"d3d"] || !madeira_runtime_name(name) || [name isEqualToString:@"d3dcompiler_47.dll"]) continue;
+                    sources[name] = [dir stringByAppendingPathComponent:file];
+                }
+            }
+            NSString *compiler = madeira_d3dc47_source(fm, drive, docs, x86);
+            if (compiler) sources[@"d3dcompiler_47.dll"] = compiler;
+        }
+
+        NSArray *farms = x86 ? @[@"syswow64"] : @[@"system32", @"sysx64"];
+        for (NSString *farm in farms) {
+            NSString *dir = [windows stringByAppendingPathComponent:farm];
+            BOOL supported = x86 ? wow : ec || [farm isEqualToString:@"sysx64"];
+            NSDictionary *owned = prior[farm];
+            if (![owned isKindOfClass:NSDictionary.class]) owned = nil;
+            NSMutableDictionary *installed = [NSMutableDictionary dictionary];
+            NSMutableSet *names = [NSMutableSet setWithArray:sources.allKeys];
+            if (owned) [names addObjectsFromArray:owned.allKeys];
+            for (NSString *file in names) {
+                if (!madeira_runtime_name(file)) continue;
+                NSString *dest = [dir stringByAppendingPathComponent:file];
+                NSString *link = [fm destinationOfSymbolicLinkAtPath:dest error:nil];
+                BOOL ours = link && [link isEqual:owned[file]];
+                NSString *source = supported ? sources[file] : nil;
+                NSString *subdir = x86 ? @"i386-windows" : @"arm64ec-windows";
+                NSString *builtin = [[bundle stringByAppendingPathComponent:subdir] stringByAppendingPathComponent:file];
+                if (!source) {
+                    if (!ours) continue;
+                    if (unlink(dest.fileSystemRepresentation) != 0) { installed[file] = link; continue; }
+                    if (supported && [fm fileExistsAtPath:builtin])
+                        [fm createSymbolicLinkAtPath:dest withDestinationPath:builtin error:nil];
+                    continue;
+                }
+                if (link && !ours && ![link hasPrefix:[bundle stringByAppendingString:@"/"]]) continue;
+                if (!link && [fm fileExistsAtPath:dest]) continue;
+                if (![source isEqualToString:link]) {
+                    if (link && unlink(dest.fileSystemRepresentation) != 0) continue;
+                    if (![fm createSymbolicLinkAtPath:dest withDestinationPath:source error:nil]) {
+                        if (link) [fm createSymbolicLinkAtPath:dest withDestinationPath:link error:nil];
+                        continue;
+                    }
+                }
+                installed[file] = source;
+                [added addObject:file.stringByDeletingPathExtension];
+            }
+            if (installed.count) next[farm] = installed;
+        }
+    }
+    if (next.count) [next writeToFile:note atomically:YES];
+    else if (prior) [fm removeItemAtPath:note error:nil];
+    if (!added.count || madeira_env_is_locked("WINEDLLOVERRIDES")) return;
+    for (NSString *name in [added.allObjects sortedArrayUsingSelector:@selector(compare:)]) {
+        if (!madeira_bi_names(list.UTF8String, name.UTF8String))
+            [list appendFormat:@"%@%@=n,b", list.length ? @";" : @"", name];
+    }
+    export_config_variable(@"WINEDLLOVERRIDES", list);
+    dprintf(STDERR_FILENO, "[runtimes] selected %lu native libraries\n", (unsigned long)added.count);
+}
+
+/* hoi4-comctl-v6-x64: Common-Controls 6.0 for 64-bit (x64 / ARM64) processes. */
+static void madeira_seed_winsxs_arm64_comctl(NSFileManager *fm, NSString *prefix, NSString *bundle, BOOL use_arm64ec)
+{
+    NSString *winsxs = [prefix stringByAppendingPathComponent:@"drive_c/windows/winsxs"];
+    NSString *manifests = [winsxs stringByAppendingPathComponent:@"manifests"];
+    NSString *dirName = @"arm64_microsoft.windows.common-controls_6595b64144ccf1df_6.0.2600.2982_none_deadbeef";
+    NSString *asmDir = [winsxs stringByAppendingPathComponent:dirName];
+    NSString *manifest = [manifests stringByAppendingPathComponent:[dirName stringByAppendingString:@".manifest"]];
+    NSString *src = [[bundle stringByAppendingPathComponent:@"arm64ec-windows"] stringByAppendingPathComponent:@"comctl32_v6.dll"];
+    NSString *link = [asmDir stringByAppendingPathComponent:@"comctl32.dll"];
+    const char *e = getenv("MADEIRA_WINSXS_X64_COMCTL");
+
+    [fm removeItemAtPath:manifest error:nil];
+    [fm removeItemAtPath:link error:nil];
+    const char *native = getenv("MADEIRA_WINSXS_COMCTL_NATIVE");
+    if (!use_arm64ec && (!e || strcmp(e, "1") || (native && !strcmp(native, "0")))) return;
+    if (e && e[0] == '0' && !e[1])
+    {
+        dprintf(STDERR_FILENO, "[WineProc] winsxs: 64-bit Common-Controls 6.0 off (MADEIRA_WINSXS_X64_COMCTL=0)\n");
+        return;
+    }
+    if (![fm fileExistsAtPath:src])
+    {
+        dprintf(STDERR_FILENO, "[WineProc] winsxs: 64-bit Common-Controls 6.0 skipped, arm64ec-windows has no comctl32_v6.dll\n");
+        return;
+    }
+    [fm createDirectoryAtPath:manifests withIntermediateDirectories:YES attributes:nil error:nil];
+    [fm createDirectoryAtPath:asmDir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *text = [NSString stringWithFormat:
+        @"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+        @"<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\n"
+        @"  <assemblyIdentity type=\"win32\" name=\"Microsoft.Windows.Common-Controls\" version=\"6.0.2600.2982\" "
+        @"processorArchitecture=\"arm64\" publicKeyToken=\"6595b64144ccf1df\"/>\n"
+        @"  <file name=\"comctl32.dll\">\n%s  </file>\n</assembly>\n", madeira_comctl32_v6_body];
+    if (![fm createSymbolicLinkAtPath:link withDestinationPath:src error:nil] ||
+        ![[text dataUsingEncoding:NSUTF8StringEncoding] writeToFile:manifest atomically:YES])
+    {
+        [fm removeItemAtPath:manifest error:nil];
+        dprintf(STDERR_FILENO, "[WineProc] winsxs: 64-bit Common-Controls 6.0 FAILED\n");
+        return;
+    }
+    dprintf(STDERR_FILENO, "[WineProc] winsxs: 64-bit Common-Controls 6.0 seeded (arm64_, ARM64EC comctl32_v6, %s session)\n", use_arm64ec ? "ARM64EC" : "native ARM64");
 }
 
 /* FEX's WOW64 module cannot call sysctl, and without an answer it assumes the
@@ -1504,8 +2509,50 @@ static int madeira_split_launch_args(const char *input, char *storage, size_t st
     return (int)argc;
 }
 
+static const char *madeira_probe_env_raw(const char *name) {
+    return getenv(name);
+}
+
+static NSString *madeira_dir_fingerprint(NSString *dir, BOOL checkEntryMtimes) {
+    if (!dir.length) return @"none";
+    const char *cpath = dir.fileSystemRepresentation;
+    struct stat dst;
+    if (stat(cpath, &dst) != 0 || !S_ISDIR(dst.st_mode)) return @"missing";
+    DIR *dp = opendir(cpath);
+    if (!dp) return @"unreadable";
+    int count = 0;
+    long long max_ns = (long long)dst.st_mtimespec.tv_sec * 1000000000LL + (long long)dst.st_mtimespec.tv_nsec;
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        if (de->d_name[0] == '.' && (de->d_name[1] == '\0' || (de->d_name[1] == '.' && de->d_name[2] == '\0')))
+            continue;
+        count++;
+        if (checkEntryMtimes) {
+            char full[PATH_MAX];
+            if (snprintf(full, sizeof(full), "%s/%s", cpath, de->d_name) < (int)sizeof(full)) {
+                struct stat est;
+                if (lstat(full, &est) == 0) {
+                    long long ns = (long long)est.st_mtimespec.tv_sec * 1000000000LL + (long long)est.st_mtimespec.tv_nsec;
+                    if (ns > max_ns) max_ns = ns;
+                }
+            }
+        }
+    }
+    closedir(dp);
+    return [NSString stringWithFormat:@"%d:%lld", count, max_ns];
+}
+
+static BOOL madeira_link_matches_prefix(NSFileManager *fm, NSString *dst, NSString *expectedDir) {
+    if (![fm fileExistsAtPath:dst]) return NO;
+    NSString *target = [fm destinationOfSymbolicLinkAtPath:dst error:nil];
+    if (!target) return NO;
+    return [target hasPrefix:[expectedDir stringByAppendingString:@"/"]];
+}
+
 static void *wine_process_thread(void *arg) {
     @autoreleasepool {
+        char *inherited_vrr = NULL, *inherited_fg = NULL, *inherited_diag = NULL;
+        char *inherited_load_pass = NULL;
         /* Perf: the guest main thread runs ON this pthread. Promote to
          * USER_INTERACTIVE so it schedules on P-cores with minimal kernel
          * timer coalescing (same rationale as start_thread in
@@ -1533,42 +2580,7 @@ static void *wine_process_thread(void *arg) {
             LOG("WINEDLLPATH=%{public}s", bundlePath.UTF8String);
         }
 
-        /* Wine trace channels.
-         *
-         * 2026-05-19 perf pivot: the verbose default (err+all, fixme+all,
-         * warn+module, warn+file, trace+process, trace+module, trace+loaddll,
-         * trace+loadorder, trace+win, trace+user32, trace+syscall, trace+file)
-         * was generating ~220 KB/sec of log writes — the dominant source of
-         * the 1.35s-per-frame menu rendering. trace+syscall + trace+file alone
-         * are likely 90%+ of the volume (every Nt* call writes 3-5 log lines).
-         *
-         * Default is now PERF: only err+all (so we still see real failures).
-         * For debugging, set MADEIRA_DEBUG_VERBOSE=1 in the environment to
-         * restore the full trace channel set. */
-        {
-            const char *verbose = getenv("MADEIRA_DEBUG_VERBOSE");
-            if (verbose && *verbose && *verbose != '0') {
-                setenv("WINEDEBUG", "err+all,fixme+all,warn+module,warn+file,trace+process,trace+module,trace+loaddll,trace+loadorder,trace+win,trace+user32,trace+syscall,trace+file", 1);
-                LOG("WINEDEBUG = verbose (MADEIRA_DEBUG_VERBOSE set)");
-            } else {
-                /* err+all keeps real failure messages, but subtract err+virtual
-                 * because our iOS virtual_ios.c uses ERR() for informational
-                 * traces ("iOS vm_protect RW+COPY OK", "iOS JIT: pool size",
-                 * "iOS JIT: copied image"). Those produce thousands of lines
-                 * per boot. Real failures in virtual_ios.c use distinctive
-                 * FATAL/FAIL prefixes our app surfaces via other paths. */
-                /* ml740: warn+seh removed again now the tracing it existed for is
-                 * done. It routes every OutputDebugStringA through an exception
-                 * dispatch, which is real overhead in hot paths; re-add it only
-                 * alongside MADEIRA_TF_TRACE. */
-                /* fixme-d3dcompiler: Wine's shader reflection prints one
-                 * skip_u32_unknown line per unknown RDEF dword. Metro 2033
-                 * Redux reflects every shader at load: ~90,000 of a
-                 * 105,000-line log in six seconds, all of it parsed by LogStore. */
-                setenv("WINEDEBUG", "err+all,err-virtual,fixme-d3dcompiler", 1);
-                LOG("WINEDEBUG = err+all,err-virtual,fixme-d3dcompiler (perf default — set MADEIRA_DEBUG_VERBOSE=1 for full trace)");
-            }
-        }
+        madeira_configure_wine_debug();
 
         // Phase 3D investigation: re-enabled. Investigation C concluded
         // wineserver dispatch is fine; the `ws_log drops at high rate`
@@ -1668,7 +2680,10 @@ static void *wine_process_thread(void *arg) {
         {
             NSError *aerr = nil;
             AVAudioSession *session = [AVAudioSession sharedInstance];
-            [session setCategory:AVAudioSessionCategoryPlayback error:&aerr];
+            /* Mixes with other apps' audio by default; MADEIRA_AUDIO_MIX=0 reverts after config export. */
+            [session setCategory:AVAudioSessionCategoryPlayback
+                     withOptions:AVAudioSessionCategoryOptionMixWithOthers
+                           error:&aerr];
             if (aerr) LOG("AVAudioSession setCategory failed: %{public}s",
                           aerr.localizedDescription.UTF8String);
             aerr = nil;
@@ -1829,6 +2844,29 @@ static void *wine_process_thread(void *arg) {
             /* a game session starts with no game-mode overlay windows and
              * no known Metal windows (Winios.m) */
             { extern void winios_session_reset(void); winios_session_reset(); }
+            /* Build 152: start unified iPadOS memory pressure monitor once (independent
+             * of donor-pool enablement) and refresh per-session adaptive memory policy. */
+            {
+                extern void MadeiraMemoryPressureMonitorStart(void);
+                extern void madeira_mem_policy_session_reset(void);
+                extern void madeira_mem_policy_set_steam_launcher_session(int active, uint32_t app_id, const char *client_windows_dir);
+                extern void madeira_mem_policy_clear_steam_launcher_session(void);
+                int sl_active = 0;
+                uint32_t sl_app_id = 0;
+                char sl_dir[256] = {0};
+                MadeiraMemoryPressureMonitorStart();
+                madeira_mem_policy_session_reset();
+                pthread_mutex_lock(&g_steam_launcher_lock);
+                sl_active = g_steam_launcher_active;
+                sl_app_id = g_steam_launcher_app_id;
+                if (sl_active) snprintf(sl_dir, sizeof(sl_dir), "%s", g_steam_launcher_dir);
+                pthread_mutex_unlock(&g_steam_launcher_lock);
+                if (sl_active && sl_app_id > 0 && sl_dir[0]) {
+                    madeira_mem_policy_set_steam_launcher_session(1, sl_app_id, sl_dir);
+                } else {
+                    madeira_mem_policy_clear_steam_launcher_session();
+                }
+            }
             LOG("Wine log file: %{public}s", logPath.UTF8String);
             /* Expose the app Documents dir to Wine code (e.g. for fex-jit-dump.bin) */
             setenv("MADEIRA_DOCS_DIR", docs.UTF8String, 1);
@@ -1900,6 +2938,22 @@ static void *wine_process_thread(void *arg) {
                         }
                     }
                 }
+                {
+                    int sl_active = 0;
+                    uint32_t sl_app_id = 0;
+                    pthread_mutex_lock(&g_steam_launcher_lock);
+                    sl_active = g_steam_launcher_active;
+                    sl_app_id = g_steam_launcher_app_id;
+                    pthread_mutex_unlock(&g_steam_launcher_lock);
+                    if (sl_active) {
+                        const char *backing_mode = "no-file";
+                        long poolMB_cfg = (long)madeira_cfg_int("donor-pool-mb", 0);
+                        if (capMB >= 64 && getenv("MADEIRA_SWAP_FILE")) backing_mode = "file-ready";
+                        else if (getenv("MADEIRA_SWAP_DONOR_ONLY")) backing_mode = "donor-only";
+                        fprintf(stderr, "[steam-swap] backing route=library-client app_id=%u mode=%s swap_cap_mb=%ld donor_pool_mb=%ld\n",
+                                (unsigned)sl_app_id, backing_mode, capMB, poolMB_cfg);
+                    }
+                }
             }
 
             /* ml1062: Documents/madeira-env.txt -- one KEY=VALUE per line, exported
@@ -1910,14 +2964,46 @@ static void *wine_process_thread(void *arg) {
              * rebuild. Lines starting with # are comments. Logged, so a run's log
              * always says what it ran with. */
             {
-                /* ml1095: "env.NAME = value" lines of madeira.cfg; the legacy
-                 * madeira-env.txt (KEY=VALUE lines) only when madeira.cfg is absent. */
+                unsetenv("MADEIRA_STEAM_SURFACE_STATS"); /* absent in a new profile means off */
+                unsetenv("MADEIRA_STEAM_ALLOC_STATS");
+                unsetenv("MADEIRA_STEAM_HOTSPOT");
+                unsetenv("MADEIRA_STEAM_COMPILE_REASONS");
+                unsetenv("MADEIRA_FEX_L1_HASH"); /* each session reapplies its own profile */
+                unsetenv("MADEIRA_FEX_DFE_REUSE"); /* absent means enabled; do not retain a prior session override */
+                if (g_prefix_path && g_prefix_path[0]) {
+                    cleanup_legacy_fex_block_cache_dir([NSString stringWithUTF8String:g_prefix_path]);
+                }
+                unsetenv("MADEIRA_FEX_PREVIOUS_CODE"); /* opt-in must not leak across sessions */
+                unsetenv("MADEIRA_FEX_DUAL_CODE_SEGMENTS");
+                unsetenv("MADEIRA_FEX_DUAL_OWNER_MIGRATION");
+                const char *vrr_key = "MADEIRA_VRR", *fg_key = "MADEIRA_FRAMEGEN";
+                BOOL vrr_entry = g_graphics_launch.vrr_entry >= 0;
+                BOOL fg_entry = g_graphics_launch.fg_entry >= 0;
+                inherited_vrr = graphics_export_entry(vrr_key, g_graphics_launch.vrr_entry);
+                inherited_fg = graphics_export_entry(fg_key, g_graphics_launch.fg_entry);
+                inherited_diag = graphics_export_entry("MADEIRA_VRR_DIAG", -1);
+                inherited_load_pass = graphics_export_entry("MADEIRA_VRR_LOAD_PASS", -1);
+                const char *vrr_source = vrr_entry ? "entry" : (inherited_vrr ? "env" : "default");
+                const char *fg_source = fg_entry ? "entry" : (inherited_fg ? "env" : "default");
+                /* Only the flat global preamble is allowed to export variables. */
                 NSString *text = nil;
                 if (madeira_cfg_present()) {
                     NSMutableString *acc = [NSMutableString string];
-                    NSString *cfg = [NSString stringWithContentsOfFile:[docs stringByAppendingPathComponent:@MADEIRA_CFG_FILE] encoding:NSUTF8StringEncoding error:nil];
+                    /* [cfg-lossy-env]: fall back to Latin-1 if madeira.cfg has non-UTF-8 comments. */
+                    NSData *cfgData = [NSData dataWithContentsOfFile:[docs stringByAppendingPathComponent:@MADEIRA_CFG_FILE]];
+                    NSString *cfg = cfgData ? [[NSString alloc] initWithData:cfgData encoding:NSUTF8StringEncoding] : nil;
+                    if (!cfg && cfgData) {
+                        char lossyOff[16];
+                        if (madeira_cfg_get("env.MADEIRA_CFG_LOSSY_ENV", lossyOff, sizeof lossyOff) && madeira_wpb_off_word(lossyOff)) {
+                            fprintf(stderr, "[cfg-lossy-env] madeira.cfg is not UTF-8; off switch set, env lines not exported\n");
+                        } else {
+                            cfg = [[NSString alloc] initWithData:cfgData encoding:NSISOLatin1StringEncoding];
+                            fprintf(stderr, "[cfg-lossy-env] madeira.cfg is not UTF-8; read as Latin 1 so its env lines still apply\n");
+                        }
+                    }
                     for (NSString *raw in [cfg componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
                         NSString *line = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+                        if ([line hasPrefix:@"["]) break;
                         NSRange eq = [line rangeOfString:@"="];
                         if (![line hasPrefix:@"env."] || eq.location == NSNotFound) continue;
                         NSString *k = [[line substringWithRange:NSMakeRange(4, eq.location - 4)] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
@@ -1925,8 +3011,6 @@ static void *wine_process_thread(void *arg) {
                         if (k.length) [acc appendFormat:@"%@=%@\n", k, v];
                     }
                     text = acc;
-                } else {
-                    text = [NSString stringWithContentsOfFile:[docs stringByAppendingPathComponent:@"madeira-env.txt"] encoding:NSUTF8StringEncoding error:nil];
                 }
                 /* iOS-Madeira ml1184: a library game's own settings (LibraryEntry.applyEnvironment,
                  * which ran before this on the launch worker) win over the same key in
@@ -1941,15 +3025,25 @@ static void *wine_process_thread(void *arg) {
                     "MADEIRA_DESKTOP",          /* the game's Directly / In the Wine desktop choice */
                     "MADEIRA_FASTSYNC", "MADEIRA_FASTSYNC_SEM", "MADEIRA_CPU_COUNT", "DXMT_D9_ANISO_LIMIT",
                     "FEX_X87REDUCEDPRECISION",   /* ml1184: the game's "Reduced-precision x87" */
+                    "MADEIRA_VDCFG_PATH",        /* unity-vdcfg: set from the launch for a Unity player */
                     "MADEIRA_DINPUT_PAD",        /* ml1240: the game's "XInput and DirectInput" */
                     "MADEIRA_FEX_AVX",           /* ml1184: the game's "AVX and AVX2" */
                     "MADEIRA_FRAMEGEN",          /* ml1184: the game's "Frame generation" */
+                    "MADEIRA_VRR",               /* Build 130: the game's "Dynamic rendering rate (VRR)" */
+                    "MADEIRA_PROC_AUTO_ECO",     /* per-game "Background processes on efficiency cores" */
+                    "MADEIRA_PROCESS_QOS",       /* per-game per-process P/E-core QoS rules */
+                    "MADEIRA_UPSCALE_BACKEND",   /* per-game "Upscaling method" (MetalFX / FSR 1.0 / MetalFX + FSR Sharp) */
+                    "MADEIRA_FSR_SHARPNESS",     /* per-game "FSR sharpness" */
                     "DXMT_ENABLE_NVEXT", "DXMT_WSI_MONITOR_IDENTITY", "DXMT_WSI_MODE_TABLE",   /* the game's "Report an NVIDIA GPU" */
                     "MADEIRA_GPU_VENDOR", "MADEIRA_GPU_DEVICE", "MADEIRA_GPU_NAME",   /* the game's "Graphics card the game sees" */
                 };
                 enum { per_launch_count = sizeof(per_launch) / sizeof(per_launch[0]) };
                 BOOL game_set[per_launch_count];
                 for (size_t i = 0; i < per_launch_count; i++) game_set[i] = getenv(per_launch[i]) != NULL;
+                for (size_t i = 0; i < per_launch_count; i++) {
+                    if (!strcmp(per_launch[i], vrr_key)) game_set[i] = vrr_entry;
+                    if (!strcmp(per_launch[i], fg_key)) game_set[i] = fg_entry;
+                }
                 for (NSString *raw in [text componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
                     NSString *line = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
                     NSRange eq = [line rangeOfString:@"="];
@@ -1959,8 +3053,7 @@ static void *wine_process_thread(void *arg) {
                     for (size_t i = 0; i < per_launch_count; i++)
                         if (game_set[i] && !strcmp(k.UTF8String, per_launch[i])) kept = YES;
                     if (kept) {
-                        fprintf(stderr, "[madeira-env] ml1184 %s=%s kept (the game's own setting); madeira.cfg's %s ignored\n",
-                                k.UTF8String, getenv(k.UTF8String), v.UTF8String);
+                        fprintf(stderr, "[madeira-env] ml1184 %s kept (the game's own setting)\n", k.UTF8String);
                         continue;
                     }
                     if (madeira_env_is_locked(k.UTF8String)) {
@@ -1968,9 +3061,12 @@ static void *wine_process_thread(void *arg) {
                                 "the config value is ignored\n", k.UTF8String);
                         continue;
                     }
-                    setenv(k.UTF8String, v.UTF8String, 1);
-                    LOG("madeira.cfg env: %{public}s=%{public}s", k.UTF8String, v.UTF8String);
-                    fprintf(stderr, "[madeira-env] ml1062 %s=%s\n", k.UTF8String, v.UTF8String);
+                    if (export_config_variable(k, v) == 0) {
+                        if (!strcmp(k.UTF8String, vrr_key)) vrr_source = "global-cfg";
+                        if (!strcmp(k.UTF8String, fg_key)) fg_source = "global-cfg";
+                    }
+                    LOG("madeira.cfg env: %{public}s set", k.UTF8String);
+                    fprintf(stderr, "[madeira-env] ml1062 %s set\n", k.UTF8String);
                 }
                 /* The game's own lines ($MADEIRA_CFG_GAME): madeira-bcd's per-game file
                  * (GameProfiles.swift, Application Support/GameConfigs), or the
@@ -1983,20 +3079,37 @@ static void *wine_process_thread(void *arg) {
                     : nil;
                 for (NSString *raw in [gameText componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
                     NSString *line = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+                    if ([line hasPrefix:@"["]) break;
                     NSRange eq = [line rangeOfString:@"="];
                     if (![line hasPrefix:@"env."] || eq.location == NSNotFound) continue;
                     NSString *k = [[line substringWithRange:NSMakeRange(4, eq.location - 4)] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
                     NSString *v = [[line substringFromIndex:eq.location + 1] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
                     if (!k.length) continue;
+                    if ((!strcmp(k.UTF8String, vrr_key) && vrr_entry &&
+                         g_graphics_launch.vrr_profile_source == MADEIRA_GRAPHICS_PROFILE_STEAM_BASE) ||
+                        (!strcmp(k.UTF8String, fg_key) && fg_entry &&
+                         g_graphics_launch.fg_profile_source == MADEIRA_GRAPHICS_PROFILE_STEAM_BASE))
+                        continue;
                     if (madeira_env_is_locked(k.UTF8String)) {
                         fprintf(stderr, "[madeira-env] %s is set by the app; "
                                 "the config value is ignored\n", k.UTF8String);
                         continue;
                     }
-                    setenv(k.UTF8String, v.UTF8String, 1);
-                    LOG("game config env: %{public}s=%{public}s", k.UTF8String, v.UTF8String);
-                    fprintf(stderr, "[madeira-env] game %s=%s\n", k.UTF8String, v.UTF8String);
+                    if (export_config_variable(k, v) == 0) {
+                        if (!strcmp(k.UTF8String, vrr_key)) vrr_source = graphics_profile_source(g_graphics_launch.vrr_profile_source);
+                        if (!strcmp(k.UTF8String, fg_key)) fg_source = graphics_profile_source(g_graphics_launch.fg_profile_source);
+                    }
+                    LOG("game config env: %{public}s set", k.UTF8String);
+                    fprintf(stderr, "[madeira-env] game %s set\n", k.UTF8String);
                 }
+                int vrr = madeira_vrr_refresh_launch_mode();
+                int fg = madeira_fg_refresh_launch_mode();
+                fprintf(stderr, "[bcd] graphics resolved vrr=%d vrr_source=%s fg=%d fg_source=%s vrr_raw=%s fg_raw=%s\n",
+                        vrr, vrr_source, fg, fg_source, getenv(vrr_key) ?: "unset", getenv(fg_key) ?: "unset");
+                madeira_vrr_begin_diagnostics();
+                if (g_graphics_resolved) g_graphics_resolved(vrr, fg);
+                g_graphics_resolved = nil;
+                madeira_proc_qos_reload_rules();
                 /* Japanese locale (madeira_japanese_prefix above): Wine's system and user
                  * locale ja-JP (ANSI/OEM code page 932) and the extra code page tables. A
                  * Japanese LC_ALL the config already chose (ja_JP.SJIS, ...) is kept. */
@@ -2007,6 +3120,16 @@ static void *wine_process_thread(void *arg) {
                     setenv("MADEIRA_NLS_EXTRA", "1", 1);
                     fprintf(stderr, "[japanese] LC_ALL=%s MADEIRA_NLS_EXTRA=1: Japanese system locale, code page 932\n",
                             getenv("LC_ALL"));
+                }
+                {   /* Audio with other apps: default on; MADEIRA_AUDIO_MIX=0 stops other apps' audio. */
+                    const char *mix = getenv("MADEIRA_AUDIO_MIX");
+                    BOOL mixes = !(mix && !strcmp(mix, "0"));
+                    NSError *merr = nil;
+                    [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback
+                                                     withOptions:mixes ? AVAudioSessionCategoryOptionMixWithOthers : 0
+                                                           error:&merr];
+                    fprintf(stderr, "[audio-mix] mix with other apps=%d (MADEIRA_AUDIO_MIX)%s%s\n", mixes ? 1 : 0,
+                            merr ? ": refused, " : "", merr ? merr.localizedDescription.UTF8String : "");
                 }
                 {   /* madeira-bcd: the server's per-launch switches (fd_ios.c, request_ios.c) */
                     const char *ef = getenv("MADEIRA_SRV_ECO_FOLLOW");   /* 1: the server thread runs at utility QoS while ECO is on */
@@ -2048,6 +3171,32 @@ static void *wine_process_thread(void *arg) {
                     setenv("DXMT_IOS_CACHE_DIR", "1", 0);
                     fprintf(stderr, "[madeira-env] DXMT_IOS_CACHE_DIR=1 (default: shader caches under Library/Caches)\n");
                 }
+                /* (flight-recorder 2) OPT IN: env.MADEIRA_FLIGHT_GPU = 1 routes DXMT debug lines to flight ring. */
+                {
+                    const char *fl = getenv("MADEIRA_FLIGHT"), *gpu = getenv("MADEIRA_FLIGHT_GPU");
+                    const char *vb = getenv("MADEIRA_DEBUG_VERBOSE"), *home = getenv("HOME");
+                    const char *own = getenv("DXMT_LOG_LEVEL");
+                    int ring = !madeira_wpb_off_word(fl) && !(vb && vb[0] && vb[0] != '0') && home && home[0];
+                    if (ring) {
+                        struct statvfs sv;
+                        ring = statvfs(home, &sv) == 0 && (uint64_t)sv.f_bavail * sv.f_frsize >= (264ull << 20);
+                    }
+                    int want = gpu && (!strcmp(gpu, "1") || !strcasecmp(gpu, "on") || !strcasecmp(gpu, "true") || !strcasecmp(gpu, "yes"));
+                    if (ring && own && own[0]) {
+                        if (!want) {
+                            const char *wd = getenv("WINEDEBUG");
+                            char buf[1024];
+                            snprintf(buf, sizeof buf, "%s%strace+dxmt", wd && wd[0] ? wd : "", wd && wd[0] ? "," : "");
+                            setenv("WINEDEBUG", buf, 1);
+                            fprintf(stderr, "[madeira-env] flight recorder: DXMT_LOG_LEVEL=%s set by config, its lines stay in the log (trace+dxmt)\n", own);
+                        }
+                    } else if (ring && want) {
+                        setenv("DXMT_LOG_LEVEL", "debug", 0);
+                        fprintf(stderr, "[madeira-env] flight recorder: DXMT_LOG_LEVEL=debug (DXMT debug lines go to the ring)\n");
+                    } else if (want) {
+                        fprintf(stderr, "[madeira-env] flight recorder: MADEIRA_FLIGHT_GPU ignored (the ring is off or there is too little free space)\n");
+                    }
+                }
             }
         }
 
@@ -2071,10 +3220,22 @@ static void *wine_process_thread(void *arg) {
             NSString *logPath2 = [docs stringByAppendingPathComponent:@"madeira-log.txt"];
             int logfd = open(logPath2.UTF8String, O_WRONLY | O_CREAT | O_APPEND, 0644);
             if (logfd >= 0) {
-                dup2(logfd, STDERR_FILENO);
-                dup2(logfd, STDOUT_FILENO);
-                close(logfd);
+                if (dup2(logfd, STDERR_FILENO) >= 0) clearerr(stderr);
+                if (dup2(logfd, STDOUT_FILENO) >= 0) clearerr(stdout);
+                if (logfd != STDERR_FILENO && logfd != STDOUT_FILENO) close(logfd);
             }
+        }
+
+        /* Start after global/game env precedence and stderr redirection. */
+        {
+            const char *e = getenv("MADEIRA_STEAM_SURFACE_STATS");
+            winios_surface_stats_configure(e && *e && strcmp(e, "0"));
+            e = getenv("MADEIRA_STEAM_ALLOC_STATS");
+            winios_allocation_stats_configure(e && *e && strcmp(e, "0"));
+            e = getenv("MADEIRA_STEAM_HOTSPOT");
+            ios_steam_hotspot_configure(e && *e && strcmp(e, "0"));
+            e = getenv("MADEIRA_STEAM_COMPILE_REASONS");
+            ios_steam_compile_log_configure(e && !strcmp(e, "1"));
         }
 
         /* madeira-stdout-pipe: hand the guest's stdout to a pipe, and leave
@@ -2101,15 +3262,13 @@ static void *wine_process_thread(void *arg) {
              * an unread pipe fills at 64 KB and blocks the guest -- so only a
              * front end that drains it should ask. Documents/madeira-stdout.txt
              * still works. */
-            NSString *flag = [docs3 stringByAppendingPathComponent:@"madeira-stdout.txt"];
             const char *stdout_opt = getenv( "MADEIRA_STDOUT_PIPE" );
-            if ([[NSFileManager defaultManager] fileExistsAtPath:flag] ||
-                (stdout_opt && stdout_opt[0] == '1')) {
+            if (stdout_opt && stdout_opt[0] == '1') {
                 int fds[2];
                 if (pipe(fds) != 0) {
                     dprintf(STDERR_FILENO, "[stdout-pipe] pipe() failed errno=%d\n", errno);
                 } else {
-                    dup2(fds[1], STDOUT_FILENO);
+                    if (dup2(fds[1], STDOUT_FILENO) >= 0) clearerr(stdout);
                     if (fds[1] != STDOUT_FILENO) close(fds[1]);
                     /* Non-blocking: the reader polls and must not stall while
                      * the guest is quiet. */
@@ -2142,7 +3301,7 @@ static void *wine_process_thread(void *arg) {
             NSData *seed = [NSData dataWithContentsOfFile:
                             [docs2 stringByAppendingPathComponent:@"madeira-stdin.txt"]];
             const char *stdin_opt = getenv( "MADEIRA_STDIN_PIPE" );
-            if (seed || (stdin_opt && stdin_opt[0] == '1')) {
+            if (stdin_opt && stdin_opt[0] == '1') {
                 int fds[2];
                 if (pipe(fds) != 0) {
                     dprintf(STDERR_FILENO, "[stdin-pipe] pipe() failed errno=%d\n", errno);
@@ -2179,12 +3338,6 @@ static void *wine_process_thread(void *arg) {
             // Separate knob: ask the guest to build a console anyway. Read here
             // rather than in ContentView because this runs in the same process
             // before __wine_main, so setenv is visible to env_ios.c.
-            if ([[NSFileManager defaultManager] fileExistsAtPath:
-                 [docs2 stringByAppendingPathComponent:@"madeira-console.txt"]]) {
-                setenv("MADEIRA_FORCE_CONSOLE", "1", 1);
-                dprintf(STDERR_FILENO,
-                        "[force-console] MADEIRA_FORCE_CONSOLE=1 via madeira-console.txt\n");
-            }
         }
 
         // Pick which exe to run (env var override, default = cube.exe).
@@ -2222,18 +3375,98 @@ static void *wine_process_thread(void *arg) {
         dprintf(STDERR_FILENO, "[WineProc] Target exe: %s (bundle=%s)\n", madeira_exe, bundle_subdir);
 
         // Ensure Wine prefix has system32 directory with DLLs from bundle
-        {
-            NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
-            NSString *dllSource = [bundlePath stringByAppendingPathComponent:[NSString stringWithUTF8String:bundle_subdir]];
-            NSString *prefix = [NSString stringWithUTF8String:g_prefix_path];
-            NSString *sys32Dir = [prefix stringByAppendingPathComponent:@"drive_c/windows/system32"];
-            NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
+        NSString *dllSource = [bundlePath stringByAppendingPathComponent:[NSString stringWithUTF8String:bundle_subdir]];
+        NSString *prefix = [NSString stringWithUTF8String:g_prefix_path];
+        NSString *sys32Dir = [prefix stringByAppendingPathComponent:@"drive_c/windows/system32"];
+        NSFileManager *fm = [NSFileManager defaultManager];
 
+        NSString *docsDir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+        NSString *vcrtDocsDir = [docsDir stringByAppendingPathComponent:@"vcruntime"];
+        NSString *vcrt32DocsDir = [docsDir stringByAppendingPathComponent:@"vcruntime32"];
+        const char *stampWineVcrt = madeira_probe_env_raw("MADEIRA_WINE_VCRT");
+        const char *stampMfcEnv = madeira_probe_env_raw("MADEIRA_MFC");
+        const char *stampGlSwitch = madeira_probe_env_raw("MADEIRA_OPENGL");
+        const char *stampVcrt32Off = madeira_probe_env_raw("MADEIRA_VCREDIST_X86");
+        const BOOL skip_aa64_d3dc = !use_arm64ec &&
+            (is_i386_target || madeira_wpb_off_word(getenv("MADEIRA_AARCH64_D3DCOMPILER")));
+        NSString *dllFarmStamp = [NSString stringWithFormat:
+            @"stamp_v=2\n"
+            @"bundle=%@\n"
+            @"arm64ec=%d\n"
+            @"i386=%d\n"
+            @"skip_aa64_d3dc=%d\n"
+            @"d3d9_wined3d=%d\n"
+            @"vulkan_lib=%@\n"
+            @"vkd3d=%d\n"
+            @"dxvk=%d\n"
+            @"wine_vcrt=%d\n"
+            @"mfc_off=%d\n"
+            @"gl_on=%d\n"
+            @"vcrt32_off=%d\n"
+            @"fp_ec=%@\n"
+            @"fp_aa64=%@\n"
+            @"fp_i386=%@\n"
+            @"fp_vcrt_b=%@\n"
+            @"fp_vcrt_d=%@\n"
+            @"fp_vcrt32_d=%@\n"
+            @"fp_gl=%@\n",
+            bundlePath,
+            use_arm64ec ? 1 : 0,
+            has_i386_set ? 1 : 0,
+            skip_aa64_d3dc ? 1 : 0,
+            madeira_d3d9_wined3d_wanted() ? 1 : 0,
+            madeira_vulkan_library(bundlePath) ?: @"",
+            madeira_d3d12_vkd3d_wanted() ? 1 : 0,
+            madeira_d3d11_dxvk_wanted() ? 1 : 0,
+            (stampWineVcrt && stampWineVcrt[0] == '1') ? 1 : 0,
+            (stampMfcEnv && stampMfcEnv[0] == '0') ? 1 : 0,
+            (stampGlSwitch && stampGlSwitch[0] == '1') ? 1 : 0,
+            (stampVcrt32Off && stampVcrt32Off[0] == '0') ? 1 : 0,
+            madeira_dir_fingerprint([bundlePath stringByAppendingPathComponent:@"arm64ec-windows"], NO),
+            madeira_dir_fingerprint([bundlePath stringByAppendingPathComponent:@"aarch64-windows"], NO),
+            madeira_dir_fingerprint([bundlePath stringByAppendingPathComponent:@"i386-windows"], NO),
+            madeira_dir_fingerprint([bundlePath stringByAppendingPathComponent:@"x86_64-vcruntime"], NO),
+            madeira_dir_fingerprint(vcrtDocsDir, YES),
+            madeira_dir_fingerprint(vcrt32DocsDir, YES),
+            madeira_dir_fingerprint([bundlePath stringByAppendingPathComponent:@"x86_64-opengl"], NO)];
+        NSString *dllFarmStampPath = [prefix stringByAppendingPathComponent:@".madeira-dll-farm-stamp"];
+        NSString *existingFarmStamp = [NSString stringWithContentsOfFile:dllFarmStampPath
+                                                                encoding:NSUTF8StringEncoding error:nil];
+        BOOL dllFarmUpToDate = (existingFarmStamp && [existingFarmStamp isEqualToString:dllFarmStamp]);
+        if (dllFarmUpToDate) {
+            NSString *winDir = [prefix stringByAppendingPathComponent:@"drive_c/windows"];
+            BOOL wbemIsDir = NO;
+            dllFarmUpToDate =
+                madeira_link_matches_prefix(fm, [sys32Dir stringByAppendingPathComponent:@"ntdll.dll"], dllSource) &&
+                madeira_link_matches_prefix(fm, [winDir stringByAppendingPathComponent:@"sysx64/ntdll.dll"],
+                                            [bundlePath stringByAppendingPathComponent:@"arm64ec-windows"]) &&
+                madeira_link_matches_prefix(fm, [winDir stringByAppendingPathComponent:@"sysaa64/ntdll.dll"],
+                                            [bundlePath stringByAppendingPathComponent:@"aarch64-windows"]) &&
+                [fm fileExistsAtPath:[sys32Dir stringByAppendingPathComponent:@"wbem"] isDirectory:&wbemIsDir] && wbemIsDir;
+            if (dllFarmUpToDate && has_i386_set) {
+                dllFarmUpToDate = madeira_link_matches_prefix(
+                    fm, [winDir stringByAppendingPathComponent:@"syswow64/ntdll.dll"],
+                    [bundlePath stringByAppendingPathComponent:@"i386-windows"]);
+            }
+        }
+
+        if (!dllFarmUpToDate) {
             [fm createDirectoryAtPath:sys32Dir withIntermediateDirectories:YES attributes:nil error:nil];
+            for (NSString *farm in @[ @"system32", @"sysx64", @"sysaa64", @"syswow64" ])
+                madeira_prune_dead_farm_links([prefix stringByAppendingPathComponent:
+                    [@"drive_c/windows" stringByAppendingPathComponent:farm]]);
 
             NSArray *dlls = [fm contentsOfDirectoryAtPath:dllSource error:nil];
             int linked = 0;
             for (NSString *dll in dlls) {
+                if ([dll isEqualToString:@"extra-modules"]) continue;   /* extra-modules: own pass below */
+                if (skip_aa64_d3dc && [dll caseInsensitiveCompare:@"d3dcompiler_47.dll"] == NSOrderedSame) {
+                    NSString *oldLink = [sys32Dir stringByAppendingPathComponent:dll];
+                    if ([[[fm attributesOfItemAtPath:oldLink error:nil] fileType] isEqualToString:NSFileTypeSymbolicLink])
+                        [fm removeItemAtPath:oldLink error:nil];
+                    continue;
+                }
                 NSString *src = [dllSource stringByAppendingPathComponent:dll];
                 NSString *dst = [sys32Dir stringByAppendingPathComponent:dll];
                 // Remove stale symlinks and re-create (bundle path changes on reinstall)
@@ -2257,6 +3490,7 @@ static void *wine_process_thread(void *arg) {
                 NSArray *others = [fm contentsOfDirectoryAtPath:otherSource error:nil];
                 int crossLinked = 0;
                 for (NSString *f in others) {
+                    if ([f isEqualToString:@"extra-modules"]) continue;   /* extra-modules: own pass below */
                     NSString *dst = [sys32Dir stringByAppendingPathComponent:f];
                     // fileExistsAtPath FOLLOWS symlinks: YES means the session
                     // (main) pass already linked this name to a resolvable
@@ -2298,6 +3532,7 @@ static void *wine_process_thread(void *arg) {
                     NSArray *files = [fm contentsOfDirectoryAtPath:archSource error:nil];
                     int farmLinked = 0;
                     for (NSString *f in files) {
+                        if ([f isEqualToString:@"extra-modules"]) continue;   /* extra-modules: own pass below */
                         NSString *dst = [farmDir stringByAppendingPathComponent:f];
                         [fm removeItemAtPath:dst error:nil];  // self-heal stale links on reinstall
                         NSString *src = [archSource stringByAppendingPathComponent:f];
@@ -2324,11 +3559,30 @@ static void *wine_process_thread(void *arg) {
                 madeira_seed_winsxs_x86(fm, prefix, bundlePath);
                 madeira_overlay_vcruntime32(fm, prefix);   /* VCRedist.swift's Microsoft x86 runtime */
             }
-            madeira_ensure_wine_inf_dirs(fm, prefix, has_i386_set);
-            madeira_link_wine_mono(fm, prefix, bundlePath);
-            madeira_link_wine_gecko(fm, prefix);
             if (madeira_d3d9_wined3d_wanted())
                 madeira_link_d3d9_wined3d(fm, prefix, bundlePath, has_i386_set);
+        } else {
+            if (madeira_d3d9_wined3d_wanted()) {
+                setenv("MADEIRA_D3D9", "wined3d", 1);
+                setenv("MADEIRA_GL_EXTENSIONS_MAX", "0", 0);
+            }
+            dprintf(STDERR_FILENO, "[WineProc] DLL farm up-to-date (stamp hit; skipped bulk symlink rebuild for %s)\n", bundle_subdir);
+        }
+            madeira_link_optin_dlls(fm, prefix, sys32Dir, bundlePath, use_arm64ec);
+            {
+                const BOOL extra_on = madeira_extra_modules_on();
+                NSString *extraRoot = madeira_extra_modules_root(bundlePath);
+                if (extra_on && extraRoot)
+                    setenv("WINEDLLPATH", [NSString stringWithFormat:@"%@:%@", bundlePath, extraRoot].UTF8String, 1);
+                else
+                    setenv("WINEDLLPATH", bundlePath.UTF8String, 1);
+                madeira_link_extra_modules(fm, prefix, bundlePath, use_arm64ec, extra_on);
+            }
+            madeira_overlay_mfc_sysx64(fm, prefix, bundlePath, use_arm64ec);
+            madeira_overlay_openal(fm, prefix, bundlePath, has_i386_set, use_arm64ec);
+            madeira_ensure_wine_inf_dirs(fm, prefix, has_i386_set);
+            madeira_link_wine_gecko(fm, prefix);
+            madeira_link_dbgcore(fm, prefix, bundlePath, use_arm64ec);
             madeira_setup_vulkan(fm, prefix, bundlePath, use_arm64ec);
 
             /* ml719: REPAIR THE SHELL FOLDERS. They ship as symlinks to the BUILD
@@ -2423,6 +3677,7 @@ static void *wine_process_thread(void *arg) {
                         [[names.array componentsJoinedByString:@", "] UTF8String], made);
             }
 
+            if (!dllFarmUpToDate) {
             // Layer Microsoft's real VC++ Runtime DLLs ON TOP of the ARM64EC
             // bundle (only for x86_64 guests). These overwrite Wine's stub
             // builtins — Wine then loads the real MS x86_64 implementation
@@ -2570,7 +3825,8 @@ static void *wine_process_thread(void *arg) {
                 dprintf(STDERR_FILENO, "[WineProc] OpenGL: %s (%d Mesa DLLs linked over the builtin)\n",
                         glOn ? "Mesa on D3D12" : "Wine builtin (MADEIRA_OPENGL=0)", glLinked);
             }
-        }
+            [dllFarmStamp writeToFile:dllFarmStampPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            }
 
         // Build the launch path for Wine's PE loader.
         // If MADEIRA_EXE contains a backslash or starts with a drive letter
@@ -2598,10 +3854,24 @@ static void *wine_process_thread(void *arg) {
         if (extra_argc < 0) {
             dprintf(STDERR_FILENO, "[WineProc] launch rejected: invalid or oversized arguments (parser=%d)\n", extra_argc);
             wine_launched_process_did_exit((int)0xc000000d); /* STATUS_INVALID_PARAMETER */
+            ios_steam_hotspot_configure(0);
+            ios_steam_compile_log_configure(0);
+            winios_allocation_stats_configure(0);
+            winios_surface_stats_configure(0);
+            wine_steam_launcher_session_clear();
+            graphics_restore_environment(inherited_vrr, inherited_fg, inherited_diag, inherited_load_pass);
+            madeira_config_end();
             g_wine_running = 0;
             wineserver_stop();
             return NULL;
         }
+
+        // The DLL farm cache describes builtins only. Per-game components and overrides
+        // must be reconciled on cache hits too, after all environment layers were read.
+        madeira_link_wine_mono(fm, prefix, bundlePath);
+        madeira_seed_winsxs_arm64_comctl(fm, prefix, bundlePath, use_arm64ec);
+        madeira_optional_runtimes(fm, prefix, bundlePath, use_arm64ec, has_i386_set);
+        madeira_bepinex_auto(prefix, madeira_exe);
 
         char *argv[67]; /* wine + executable + 64 arguments + NULL */
         int argc = 0;
@@ -2732,6 +4002,7 @@ static void *wine_process_thread(void *arg) {
             const char *wc = getenv("MADEIRA_WAIT_CHILDREN");
             char names[256];
             int n = madeira_live_game_children(names, sizeof names, 60.0);
+            if (n > 0) madeira_note_handed_to_steam(names);
             if (n > 0 && !(wc && wc[0] == '1')) {
                 dprintf(STDERR_FILENO, "[WineProc] the main process exited while %d child process(es) it started "
                         "still run (%s); the session ends with it (MADEIRA_WAIT_CHILDREN=1 keeps it while they run)\n",
@@ -2740,9 +4011,14 @@ static void *wine_process_thread(void *arg) {
                 dprintf(STDERR_FILENO, "[WineProc] the main process exited but %d child process(es) "
                         "it started still run (%s) -- a launcher started the game; the session goes on until "
                         "they exit (MADEIRA_WAIT_CHILDREN=1)\n", n, names);
-                unsigned ticks = 0;
+                unsigned ticks = 0, quitTicks = 0;
                 while ((n = madeira_live_game_children(names, sizeof names, -1.0)) > 0) {
                     usleep(200 * 1000);
+                    if (__atomic_load_n(&g_madeira_quit_asked, __ATOMIC_ACQUIRE) && ++quitTicks >= 50) {
+                        dprintf(STDERR_FILENO, "[WineProc] quit-ends-children: Quit was asked; %d child process(es) (%s) "
+                                "still run 10 s later, ending the session\n", n, names);
+                        break;
+                    }
                     if ((++ticks % 300) == 0)
                         dprintf(STDERR_FILENO, "[WineProc] still running: %d child process(es) (%s), %u s\n",
                                 n, names, ticks / 5);
@@ -2751,20 +4027,33 @@ static void *wine_process_thread(void *arg) {
             }
         }
 
-        g_wine_running = 0;
+        ios_steam_hotspot_configure(0);
+        madeira_config_end();
+        ios_steam_compile_log_configure(0);
+        winios_allocation_stats_configure(0);
+        winios_surface_stats_configure(0);
         /* ml1184: these belong to the launch that just ended; a later session in this app
          * run gets its own from its game, or madeira.cfg's. */
         unsetenv("MADEIRA_FASTSYNC"); unsetenv("MADEIRA_FASTSYNC_SEM");
         unsetenv("MADEIRA_CPU_COUNT"); unsetenv("DXMT_D9_ANISO_LIMIT");
         unsetenv("FEX_X87REDUCEDPRECISION");   /* ml1184 */
+        unsetenv("MADEIRA_VDCFG_PATH");        /* unity-vdcfg */
         unsetenv("MADEIRA_DINPUT_PAD");        /* ml1240 */
         unsetenv("MADEIRA_DESKTOP");           /* each launch chooses its own presentation mode */
         unsetenv("MADEIRA_DIRECT_WINDOW_SIZE"); /* a game's opt-in must not resize the next game */
+        unsetenv("MADEIRA_CHILD_ARGS_FIRST"); /* desktop shortcut argument order is session-local */
+        unsetenv("MADEIRA_OPTIN_DLLS"); unsetenv("MADEIRA_WINTYPES");   /* bcd-optin-dlls: a game's list is its own */
         /* madeira-bcd: Horizon Zero Dawn's per-game switches must not reach a later game
          * of this app run (GTA V Enhanced runs without them). */
         unsetenv("MADEIRA_SRV_FGETPATH");
         g_madeira_srv_fgetpath = 0;
-        unsetenv("MADEIRA_FEX_AVX"); unsetenv("MADEIRA_FRAMEGEN");   /* ml1184 */
+        unsetenv("MADEIRA_FEX_AVX");
+        graphics_restore_environment(inherited_vrr, inherited_fg, inherited_diag, inherited_load_pass);
+        unsetenv("MADEIRA_PROC_AUTO_ECO"); unsetenv("MADEIRA_PROCESS_QOS");
+        unsetenv("MADEIRA_UPSCALE_BACKEND"); unsetenv("MADEIRA_FSR_SHARPNESS");
+        unsetenv("MADEIRA_UPSCALE_FACTOR");
+        madeira_fsr_reset_session();
+        madeira_proc_qos_reset_session();
         unsetenv("DXMT_ENABLE_NVEXT"); unsetenv("DXMT_WSI_MONITOR_IDENTITY"); unsetenv("DXMT_WSI_MODE_TABLE");
         unsetenv("MADEIRA_GPU_VENDOR"); unsetenv("MADEIRA_GPU_DEVICE"); unsetenv("MADEIRA_GPU_NAME");
         /* madeira-bcd: the server's per-launch switches end with the session */
@@ -2772,6 +4061,12 @@ static void *wine_process_thread(void *arg) {
         unsetenv("MADEIRA_SRV_IDLE_US"); unsetenv("MADEIRA_SRV_LOG_ALL");
         g_madeira_srv_eco_follow = 0; g_madeira_srv_direct = 0;
         g_madeira_srv_idle_us = 0; g_madeira_srv_log_all = 0;
+        /* Build 128: per-game / benchmark A/B overrides must not leak into a later session;
+         * the next launch re-applies madeira.cfg's values (or leaves engine defaults). */
+        unsetenv("MADEIRA_DXMT_FASTMATH"); unsetenv("FEX_TSOENABLED");
+        unsetenv("MADEIRA_D3D11_MAX_LATENCY");
+        unsetenv("MADEIRA_PROBES"); unsetenv("MADEIRA_FRAME_STATS");
+        wine_steam_launcher_session_clear();
 
         // Stop wineserver to prevent CPU spin (iOS kills for excessive CPU)
         dprintf(STDERR_FILENO, "[WineProc] stopping wineserver...\n");
@@ -2791,15 +4086,18 @@ static void *wine_process_thread(void *arg) {
             tsd_base &= ~7ULL;
             *(void **)(tsd_base + 275 * 8) = NULL;
         }
+        g_wine_running = 0;
     }
     return NULL;
 }
 
-int wine_process_start(const char *prefix_path) {
+int wine_process_start(const char *prefix_path, MadeiraGraphicsLaunch graphics,
+                       MadeiraGraphicsResolved resolved) {
     if (g_wine_running) {
         LOG("Wine process already running");
         return 0;
     }
+    __atomic_store_n(&g_madeira_quit_asked, 0, __ATOMIC_RELEASE);   /* quit-ends-children */
 
     if (g_prefix_path) free(g_prefix_path);
     g_prefix_path = strdup(prefix_path);
@@ -2814,6 +4112,7 @@ int wine_process_start(const char *prefix_path) {
     int pair[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == -1) {
         LOG("socketpair failed: %{public}s", strerror(errno));
+        wine_steam_launcher_session_clear();
         g_wine_running = 0;
         return -1;
     }
@@ -2838,12 +4137,16 @@ int wine_process_start(const char *prefix_path) {
     pthread_attr_init(&attr);
     pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0);
 
+    g_graphics_launch = graphics;
+    g_graphics_resolved = [resolved copy];
     int ret = pthread_create(&g_wine_thread, &attr, wine_process_thread, NULL);
     pthread_attr_destroy(&attr);
     if (ret != 0) {
+        g_graphics_resolved = nil;
         LOG("Failed to create Wine process thread: %d", ret);
         close(pair[0]);
         close(pair[1]);
+        wine_steam_launcher_session_clear();
         g_wine_running = 0;
         return -1;
     }

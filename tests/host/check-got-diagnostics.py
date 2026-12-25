@@ -20,7 +20,7 @@ The one-frame shapes added five more, also OFF
 by default: fence-strict, upload-guard (+ upload-guard-bytes), desc-guard and
 cbv-snapshot. The test checks that every hook sits behind g_sd_state, that
 the verifications run before a fence advances or Present returns, that
-Queue::Wait's fast path is untouched unless fence-strict is set; then it cuts
+Queue::Wait requires a commit or completion in every mode. It then cuts
 the whole SYNC DIAGNOSTICS block out of the source and runs it on the host:
 option clamps, batch tickets, a rewritten UPLOAD range is reported (and an
 unchanged, GPU-only or READBACK one is not), descriptor writes into slots of
@@ -57,9 +57,11 @@ check("skip-ps-cycle defaults to 0", 'mad_cfg_int_pe("skip-ps-cycle", 0)' in SRC
 check("dxil-dump read as a string (unset = nothing dumped)", 'mad_cfg_str_pe("dxil-dump", g_dxil_dump, sizeof g_dxil_dump)' in SRC)
 check("draw hook behind the skip-ps fast path",
       "if (g_skip_ps_state && mad_skip_ps_match(e->pso)) { MAD_SKIP(e); return; }" in SRC)
+draw = SRC[SRC.index("static void exec_draw(struct mad_exec *e, const struct mad_cmd *c) {"):]
+draw = draw[:draw.index("\n}\n")]
 check("draw hook after the render pass began (clears still run)",
-      SRC.index("if (g_skip_ps_state && mad_skip_ps_match(e->pso))") >
-      SRC.index("if (!exec_begin_render(e)) { MAD_SKIP(e); return; }\n    if (g_skip_ps_state"))
+      draw.index("if (g_skip_ps_state && mad_skip_ps_match(e->pso))") >
+      draw.index("if (!exec_begin_render(e)) { MAD_SKIP(e); return; }"))
 check("dxil-dump hooks behind their fast path",
       SRC.count("if (g_dxil_dump_state && ") == 2)
 check("the geometry-shader path keeps the plain topology",
@@ -247,10 +249,18 @@ check("fence worker: upload-guard verifies BEFORE the fence advances",
 check("fence worker: a failed batch's serial is signalled on the CPU in strict mode",
       "if (g_fence_strict) MTLSharedEvent_signalValue(d->gpu_event, job.serial);" in fw)
 qw = cut("static HRESULT STDMETHODCALLTYPE queue_Wait(ID3D12CommandQueue *This, ID3D12Fence *fence, UINT64 value) {")
-check("Queue::Wait: unchanged fast path when fence-strict is off, commit wait when on",
-      "if ((UINT64)f->submitted >= value) {" in qw and
-      "if (g_fence_strict && (UINT64)f->committed < value && f->value < value) {" in qw and
-      qw.index("if (g_fence_strict && (UINT64)f->committed") < qw.index("        return S_OK;\n    }\n    while (waited < 5000)"))
+wait = cut("static HRESULT mad_wait_committed(struct mad_device *d, struct mad_fence *f, UINT64 value) {")
+sub = cut("static DWORD WINAPI mad_sub_worker(void *arg) {")
+check("Queue::Wait: strict mode counts early submissions, both paths require commit or completion",
+      "if (g_fence_strict && (UINT64)f->submitted >= value && (UINT64)f->committed < value)\n"
+      "        InterlockedIncrement(&g_sd_strict_waits);\n"
+      "    HRESULT hr = mad_wait_committed(q->device, f, value);" in qw and
+      "return S_OK;" not in qw[qw.index("EnterCriticalSection(&q->order_lock);"):] and
+      "return hr;" in qw and
+      "mad_wait_committed(q->device, (struct mad_fence *)j->fence, j->value);" in
+      sub[sub.index("case MAD_SUB_WAIT:"):sub.index("case MAD_SUB_PRESENT:")] and
+      "while ((UINT64)f->committed < value && f->value < value)" in wait and
+      "f->submitted" not in wait and "g_fence_strict" not in wait)
 sa = cut("static int mad_signal_async(struct mad_queue *q, ID3D12Fence *fence, UINT64 value) {")
 check("fence-strict 2 takes the synchronous Signal", "if (g_fence_strict >= 2) return 0;" in sa)
 sr = cut("static HRESULT mad_signal_run(struct mad_queue *q, ID3D12Fence *fence, UINT64 value) {")

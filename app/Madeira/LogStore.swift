@@ -8,6 +8,7 @@ final class LogStore: ObservableObject {
     @Published var entries: [LogEntry] = []
 
     private let logFileURL: URL
+    private let appendLock = NSLock()
     private let dateFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss.SSS"
@@ -18,13 +19,12 @@ final class LogStore: ObservableObject {
     private var tail: LogTail?
     // madeira-bcd: thermal transitions, logged whether or not the HUD is shown
     private var thermalObserver: NSObjectProtocol?
-    // Signature → index into `entries` so we can update in O(1)
-    private var sigToIndex: [String: Int] = [:]
-    // Lock for sigToIndex + pending mutations
+    private var lastThermalState: ProcessInfo.ThermalState = ProcessInfo.processInfo.thermalState
+    // Indices are local to one pending batch. Only the main thread accesses entries.
     private let stateLock = NSLock()
     // Pending batched diffs to apply on main thread
-    private var pendingNew: [LogEntry] = []
-    private var pendingUpdates: [(index: Int, count: Int, lastRaw: String, lastTimestamp: Date)] = []
+    private var pending: [LogEntry] = []
+    private var pendingIndex: [String: Int] = [:]
     private var flushTimer: Timer?
     private var displaySuppressed = false
 
@@ -88,11 +88,12 @@ final class LogStore: ObservableObject {
             try? FileManager.default.removeItem(at: prevLogURL)
             try? FileManager.default.moveItem(at: logFileURL, to: prevLogURL)
         }
-        try? "".write(to: logFileURL, atomically: true, encoding: .utf8)
+        let recovering = LogTrail.recover(previous: prevLogURL)
+        try? LogRuns.initialHeader().write(to: logFileURL, atomically: true, encoding: .utf8)   // madeira-log-summary: the block at the top
         // A session that never returned to the library (a crash, Force close) wrote
         // no madeira-summary.txt; summarize it now. A launch without a session
         // leaves the last summary in place (LogSummary.write).
-        if FileManager.default.fileExists(atPath: prevLogURL.path) {
+        if !recovering, FileManager.default.fileExists(atPath: prevLogURL.path) {
             LogSummary.writeLater(from: prevLogURL, source: "madeira-log.prev.txt (the previous run)")
         }
         // Madeira swiped away from the app switcher ends without returning to the
@@ -105,6 +106,7 @@ final class LogStore: ObservableObject {
                 let finished = task; task = .invalid
                 UIApplication.shared.endBackgroundTask(finished)
             }
+            LogStore.shared.flushRepeats()
             DispatchQueue.global(qos: .utility).async {
                 LogSummary.write(from: logFileURL, source: "madeira-log.txt (this session, up to when Madeira went to the background)")
                 DispatchQueue.main.async {
@@ -123,6 +125,8 @@ final class LogStore: ObservableObject {
         // Tail the log file. Reads everything Wine + DXMT + FEX write via
         // dprintf(STDERR_FILENO, ...), wine_log_write, etc.
         tail = LogTail(path: logFileURL.path) { [weak self] line in
+            LogTrail.see(line)   // a game's start steps, its errors and its end (LogTrail.swift)
+            self?.tick(after: line)
             self?.handleRawLine(line)
         }
         tail?.start()
@@ -148,13 +152,13 @@ final class LogStore: ObservableObject {
         // madeira-bcd: the HUD logged thermal transitions only while it was on
         // screen, so build 442's GTA V gameplay at ~34 fps with the P cores at
         // 1.5-1.7 GHz ([xp] GHz P=, 3.8-4.1 at the start) could not say whether
-        // the phone was throttling. Log every transition, with the time.
+        // the phone was throttling. Log every transition, with the time, via
+        // both notification and the periodic main-thread flush check.
+        lastThermalState = ProcessInfo.processInfo.thermalState
         thermalObserver = NotificationCenter.default.addObserver(
             forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main
-        ) { _ in
-            let process = ProcessInfo.processInfo
-            LogStore.shared.log("[thermal] now \(DeviceLoadDiagnostics.thermalName(process.thermalState)) "
-                                + "(low-power=\(process.isLowPowerModeEnabled ? 1 : 0))")
+        ) { [weak self] _ in
+            self?.recordThermalStateIfChanged(source: "notify")
         }
     }
 
@@ -186,6 +190,9 @@ final class LogStore: ObservableObject {
         } catch {
             log("Session log: could not link logs/\(url.lastPathComponent) (\(error.localizedDescription))", level: .error)
         }
+        let process = ProcessInfo.processInfo
+        log("[thermal] session start: \(DeviceLoadDiagnostics.thermalName(process.thermalState)) "
+            + "(low-power=\(process.isLowPowerModeEnabled ? 1 : 0))")
         let runs = ((try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [])
             .filter { $0.pathExtension == "txt" }
             .sorted {
@@ -209,10 +216,69 @@ final class LogStore: ObservableObject {
 
     /// Public entry point for Swift-side logging (kept for ContentView calls)
     func log(_ message: String, level: LogEntry.Level = .info) {
+        // madeira-log-trail: an error says what was going on (the game and its last start step).
+        let message = level == .error && LogTrail.enabled && !message.contains(" (during: ") ? message + LogTrail.during() : message
         handleRawLine(message)
         // Also append to the file so it shows up in pulled logs alongside Wine output
+        guard Self.collapseRepeats else { appendToFile(message, level: level); return }
+        // madeira-log-trail: the same line again within a minute is counted, not written; the
+        // count is written before the next different line (or when Madeira goes to the background).
+        repeatLock.lock()
+        let now = Date()
+        if message == lastWritten, now.timeIntervalSince(lastWrittenAt) < 60 {
+            repeats += 1; lastWrittenAt = now
+            repeatLock.unlock()
+            return
+        }
+        let skipped = repeats, previous = lastWritten
+        lastWritten = message; lastWrittenAt = now; repeats = 0
+        repeatLock.unlock()
+        if skipped > 0 { appendToFile(Self.repeatLine(skipped, previous), level: .info) }
         appendToFile(message, level: level)
     }
+
+    /// (log-fixes) Wine, FEX and DXMT write into this file without a time. In each second that
+    /// such lines arrive, one "[time]" line is written, so every one of them sits within about a
+    /// second of a time (Sentry check Nov 9: 87-99% of a game's log had none).
+    /// env.MADEIRA_LOG_TICK = 0 turns it off.
+    private static let tickLines = MadeiraConfig.flag("MADEIRA_LOG_TICK")
+    private var lastTick = 0
+    func tick(after line: String) {
+        guard Self.tickLines, !Self.hasTime(line) else { return }
+        let second = Int(Date().timeIntervalSince1970)
+        repeatLock.lock()
+        let due = second != lastTick
+        if due { lastTick = second }
+        repeatLock.unlock()
+        if due { appendToFile("[time]", level: .info) }
+    }
+    /// "[13:12:20.701] ..." (this file's own lines).
+    static func hasTime(_ line: String) -> Bool {
+        let u = line.utf8
+        guard u.count > 3, u.first == UInt8(ascii: "[") else { return false }
+        let second = u[u.index(after: u.startIndex)]
+        return second >= UInt8(ascii: "0") && second <= UInt8(ascii: "9")
+    }
+
+    /// env.MADEIRA_LOG_COLLAPSE = 0 writes every repeated line again.
+    private static let collapseRepeats = MadeiraConfig.flag("MADEIRA_LOG_COLLAPSE")
+    private let repeatLock = NSLock()
+    private var lastWritten = ""
+    private var lastWrittenAt = Date.distantPast
+    private var repeats = 0
+    static func repeatLine(_ count: Int, _ line: String) -> String {
+        "[log-repeat] repeated \(count) more time\(count == 1 ? "" : "s"): " + (line.count > 80 ? String(line.prefix(80)) + "…" : line)
+    }
+    /// Writes the count of lines held back as repeats.
+    func flushRepeats() {
+        repeatLock.lock()
+        let skipped = repeats, previous = lastWritten
+        repeats = 0; lastWritten = ""
+        repeatLock.unlock()
+        if skipped > 0 { appendToFile(Self.repeatLine(skipped, previous), level: .info) }
+    }
+
+    func drainSessionLog() { tail?.drain() }
 
     /// Called from tail-file callback (background queue) or C callback.
     private func handleRawLine(_ raw: String) {
@@ -225,29 +291,31 @@ final class LogStore: ObservableObject {
         let (sig, level) = LogPattern.canonicalize(raw)
         if sig.isEmpty { return }
 
-        let now = Date()
         stateLock.lock()
-        if let idx = sigToIndex[sig] {
-            pendingUpdates.append((idx, 1, raw, now))
+        let now = Date()
+        if let index = pendingIndex[sig] {
+            pending[index].count += 1
+            pending[index].lastRaw = raw
+            pending[index].lastTimestamp = now
         } else {
-            // Reserve an index slot — actual append happens on flush.
-            // We can't know the true index here without holding entries,
-            // so we'll resolve indices during flush.
-            let entry = LogEntry(
-                firstTimestamp: now,
-                lastTimestamp: now,
-                signature: sig,
-                lastRaw: raw,
-                count: 1,
-                level: level
-            )
-            pendingNew.append(entry)
-            // Map sig → -1 sentinel so subsequent same-sig lines from this
-            // batch get treated as new too (will be merged during flush).
-            sigToIndex[sig] = -1
+            pendingIndex[sig] = pending.count
+            pending.append(LogEntry(firstTimestamp: now, lastTimestamp: now, signature: sig,
+                                    lastRaw: raw, count: 1, level: level))
         }
         stateLock.unlock()
     }
+
+    /// (flight-recorder 2, must-fix 2) MADEIRA_FLIGHT_GPU on: the bridge expects DXMT debug lines in the flight ring.
+    static var gpuOn: Bool {   // read when a DXMT line shows up (a game line sets it after launch), not cached
+        guard let v = getenv("MADEIRA_FLIGHT_GPU") else { return false }
+        return ["1", "on", "true", "yes"].contains(String(cString: v).lowercased())
+    }
+    final class DropCounter {
+        private let lock = NSLock(); private var n = 0
+        func add() { lock.lock(); n += 1; lock.unlock() }
+        func exchange() -> Int { lock.lock(); defer { lock.unlock() }; let v = n; n = 0; return v }
+    }
+    static let dxmtDropped = DropCounter()
 
     /// Filter rules for raw lines. Anything that returns true is dropped
     /// before signature canonicalization.
@@ -256,6 +324,11 @@ final class LogStore: ObservableObject {
         // — these are amplified by our own logging path (every dprintf is
         // dup2'd to the log fd, which then goes through Wine's file trace).
         // The signal lives in the original log lines, not these wrappers.
+        if raw.contains("] [flight] ") { return true }   // (flight-recorder) the copied block: read it in the file (literal = FlightRecorder.tag, so host tests need no LogTrail.swift)
+        // (flight-recorder 2, must-fix 2) With MADEIRA_FLIGHT_GPU on, DXMT debug lines belong in the ring. One that
+        // reaches the log means the ring is not recording: do not parse a line per draw (the 1.35 s/frame class).
+        // Counted here (no LogTrail.swift needed by host tests), reported by FlightRecorder.runEnded.
+        if raw.contains("trace:dxmt: ") && Self.gpuOn { Self.dxmtDropped.add(); return true }
         if raw.contains("trace:file:WriteFile") { return true }
         if raw.contains("trace:file:NtWriteFile") { return true }
         if raw.contains("SysCall  NtWriteFile") { return true }
@@ -281,95 +354,74 @@ final class LogStore: ObservableObject {
         }
     }
 
+    /// Main-thread thermal transition check, shared by notification and timer.
+    private func recordThermalStateIfChanged(source: String) {
+        let process = ProcessInfo.processInfo
+        let current = process.thermalState
+        guard current != lastThermalState else { return }
+        let previous = lastThermalState
+        lastThermalState = current
+        log("[thermal] \(DeviceLoadDiagnostics.thermalName(previous)) -> \(DeviceLoadDiagnostics.thermalName(current)) "
+            + "(low-power=\(process.isLowPowerModeEnabled ? 1 : 0), via=\(source))")
+    }
+
     /// Apply pending changes to @Published entries (main thread).
     /// Runs on main thread, interval determined by uiPaused.
     private func flushPending() {
+        recordThermalStateIfChanged(source: "poll")
 
         stateLock.lock()
-        let newBatch = pendingNew
-        let updateBatch = pendingUpdates
-        pendingNew.removeAll(keepingCapacity: true)
-        pendingUpdates.removeAll(keepingCapacity: true)
+        let batch = pending
+        pending = []
+        pendingIndex.removeAll(keepingCapacity: true)
         stateLock.unlock()
+        guard !batch.isEmpty else { return }
 
-        if newBatch.isEmpty && updateBatch.isEmpty { return }
-
-        // Apply updates (existing entries: bump count, update timestamp)
-        for u in updateBatch {
-            // Some indices may have been the -1 sentinel — match by signature
-            if u.index < 0 || u.index >= entries.count { continue }
-            entries[u.index].count += u.count
-            entries[u.index].lastTimestamp = u.lastTimestamp
-            entries[u.index].lastRaw = u.lastRaw
-        }
-
-        // Apply news: dedup against in-batch sigs (so if 5 same-sig lines
-        // arrived in one batch, we get one entry with count=5)
-        var batchSigToBatchIdx: [String: Int] = [:]
-        var collapsedNew: [LogEntry] = []
-        for var entry in newBatch {
-            if let i = batchSigToBatchIdx[entry.signature] {
-                collapsedNew[i].count += 1
-                collapsedNew[i].lastTimestamp = entry.lastTimestamp
-                collapsedNew[i].lastRaw = entry.lastRaw
+        var rows = entries
+        let indices = Dictionary(uniqueKeysWithValues: rows.enumerated().map { ($0.element.signature, $0.offset) })
+        for entry in batch {
+            if let index = indices[entry.signature] {
+                rows[index].count += entry.count
+                rows[index].lastTimestamp = entry.lastTimestamp
+                rows[index].lastRaw = entry.lastRaw
             } else {
-                // Or against the live entries list (race with this same flush)
-                if let existing = entries.firstIndex(where: { $0.signature == entry.signature }) {
-                    entries[existing].count += 1
-                    entries[existing].lastTimestamp = entry.lastTimestamp
-                    entries[existing].lastRaw = entry.lastRaw
-                    continue
-                }
-                batchSigToBatchIdx[entry.signature] = collapsedNew.count
-                collapsedNew.append(entry)
+                rows.append(entry)
             }
         }
-
-        // Append new entries. sigToIndex is read/written by handleRawLine on
-        // Wine threads, so every mutation of it here MUST hold stateLock —
-        // the unlocked writes corrupted the dictionary and threw an
-        // NSException on the wineserver thread (2026-07-03).
-        stateLock.lock()
-        for entry in collapsedNew {
-            entries.append(entry)
-            let newIndex = entries.count - 1
-            sigToIndex[entry.signature] = newIndex
+        if rows.count > maxEntries {
+            rows.sort { $0.lastTimestamp < $1.lastTimestamp }
+            rows.removeFirst(rows.count - maxEntries)
+            rows.sort { $0.firstTimestamp < $1.firstTimestamp }
         }
-
-        // Reindex if we evicted
-        if entries.count > maxEntries {
-            // Drop oldest by lastTimestamp
-            entries.sort { $0.lastTimestamp < $1.lastTimestamp }
-            let drop = entries.count - maxEntries
-            let removed = entries.prefix(drop).map { $0.signature }
-            entries.removeFirst(drop)
-            for sig in removed { sigToIndex.removeValue(forKey: sig) }
-            // Reindex remaining
-            sigToIndex.removeAll()
-            for (i, e) in entries.enumerated() { sigToIndex[e.signature] = i }
-            // Sort back to insertion order (by firstTimestamp)
-            entries.sort { $0.firstTimestamp < $1.firstTimestamp }
-            sigToIndex.removeAll()
-            for (i, e) in entries.enumerated() { sigToIndex[e.signature] = i }
-        }
-        stateLock.unlock()
+        entries = rows
     }
 
-    /// Manual clear (used by UI button)
+    /// Keep Wine's O_APPEND descriptors and session hard links on the same inode.
     func clear() {
-        stateLock.lock()
-        sigToIndex.removeAll()
-        pendingNew.removeAll()
-        pendingUpdates.removeAll()
-        stateLock.unlock()
-        entries.removeAll()
-        try? "".write(to: logFileURL, atomically: true, encoding: .utf8)
+        do {
+            try tail?.clear { [self] in
+                appendLock.lock(); defer { appendLock.unlock() }
+                let handle = try FileHandle(forWritingTo: logFileURL)
+                defer { try? handle.close() }
+                try handle.truncate(atOffset: 0)
+                LogTrail.logCleared()
+                stateLock.lock()
+                pending.removeAll()
+                pendingIndex.removeAll()
+                stateLock.unlock()
+            }
+            entries.removeAll()
+        } catch {
+            log("[log] clear failed: \(error.localizedDescription)", level: .error)
+        }
     }
 
     /// Write to file (called from `log()` for Swift-side messages so they
     /// land in the file alongside Wine/FEX output, picked up by the tail
     /// reader).
     private func appendToFile(_ message: String, level: LogEntry.Level = .info) {
+        // CDN workers, the sampling timer and main-thread messages can overlap.
+        appendLock.lock(); defer { appendLock.unlock() }
         let line = "[\(dateFormatter.string(from: Date()))] [\(level.rawValue)] \(message)\n"
         // Once Wine has pointed stderr at this same file (O_APPEND,
         // WineProcessBridge), write through it. Device logs kept not
@@ -387,6 +439,50 @@ final class LogStore: ObservableObject {
                 handle.seekToEndOfFile()
                 handle.write(data)
                 handle.closeFile()
+            }
+        }
+    }
+}
+
+/// Make a new, scrubbed file when sharing. Never offer the live log URL as a fallback.
+struct PrivateLogShare: View {
+    @State private var ready: URL?
+    @State private var busy = false
+    @State private var failed = false
+    var body: some View {
+        Group {
+            if let ready {
+                ShareLink(item: ready) { Label("Share log", systemImage: "square.and.arrow.up") }
+            } else {
+                Button {
+                    busy = true
+                    let source = LogStore.shared.logURL
+                    Task {
+                        let result = await Task.detached(priority: .utility) { () -> URL? in
+                            let dest = FileManager.default.temporaryDirectory.appendingPathComponent("madeira-\(UUID().uuidString).txt")
+                            do {
+                                var errors = CrashReportsCore.Scanner()
+                                try PrivacyScrub.copy(from: source, to: dest, slim: true) { errors.see($0) }
+                                if !errors.errors.isEmpty {
+                                    let handle = try FileHandle(forWritingTo: dest)
+                                    defer { try? handle.close() }
+                                    try handle.seekToEnd()
+                                    let lines = errors.errors.map { "\($0.count) × \($0.text)" }
+                                    try handle.write(contentsOf: Data(("\n[error-summary]\n" + lines.joined(separator: "\n") + "\n").utf8))
+                                }
+                                return dest
+                            } catch {
+                                try? FileManager.default.removeItem(at: dest)
+                                return nil
+                            }
+                        }.value
+                        busy = false
+                        failed = result == nil
+                        ready = result
+                    }
+                } label: { Label("Prepare private log", systemImage: "hand.raised") }
+                .disabled(busy)
+                if failed { Text("Could not prepare the log.") }
             }
         }
     }

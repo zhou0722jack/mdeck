@@ -4,16 +4,21 @@
 import Foundation
 import Security
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 enum JITMethod: String, CaseIterable, Identifiable {
+    case externalScript
     case automatic
     case stikDebug
     case builtIn
 
+    static let launcherChoices: [JITMethod] = [.externalScript, .builtIn]
+
     var id: String { rawValue }
     var title: String {
         switch self {
+        case .externalScript: return L("External StikDebug script")
         case .automatic: return L("Automatic")
         case .stikDebug: return L("StikDebug")
         case .builtIn: return L("Built-in StikJIT")
@@ -75,8 +80,9 @@ enum JITPairingFileStore {
 
     /// Validates an RPPairing plist and makes it the pairing file.
     static func store(_ data: Data, source: JITPairingSource) throws {
-        guard !data.isEmpty,
-              let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
+        let normalized: Data = data.starts(with: [0xEF, 0xBB, 0xBF]) ? Data(data.dropFirst(3)) : data
+        guard !normalized.isEmpty,
+              let plist = try? PropertyListSerialization.propertyList(from: normalized, options: [], format: nil),
               let dictionary = plist as? [String: Any],
               let publicKey = dictionary["public_key"] as? Data, publicKey.count == 32,
               let privateKey = dictionary["private_key"] as? Data, privateKey.count == 32,
@@ -92,7 +98,7 @@ enum JITPairingFileStore {
         ]
         SecItemDelete(item as CFDictionary)
         var add = item
-        add[kSecValueData as String] = data
+        add[kSecValueData as String] = normalized
         add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         let status = SecItemAdd(add as CFDictionary, nil)
         guard status == errSecSuccess else {
@@ -134,12 +140,15 @@ final class JITCoordinator: ObservableObject {
         case setupRequired(String)
         case pairingMissing
         case scriptMissing
+        case externalScriptTimedOut
 
         var errorDescription: String? {
             switch self {
             case .setupRequired(let message): return message
             case .pairingMissing: return L("Pair this device or import its pairing file first.")
             case .scriptMissing: return L("Madeira's JIT script is missing from this installation. Reinstall Madeira.")
+            case .externalScriptTimedOut:
+                return L("The external script did not attach within 90 seconds. In StikDebug, assign madeira-jit.js to this Madeira installation and run it, then return to Madeira. Keep the script running until the game starts.")
             }
         }
     }
@@ -176,7 +185,17 @@ final class JITCoordinator: ObservableObject {
     }
 
     @Published var method: JITMethod {
-        didSet { UserDefaults.standard.set(method.rawValue, forKey: "madeiraJITMethod") }
+        didSet {
+            if method != oldValue {
+                cancelExternalScriptWait()
+                status = nil
+                error = nil
+                connectionProblem = nil
+                loopbackAnswered = nil
+                txmPresent = nil
+            }
+            ConfigPreferences.standard.set(method.rawValue, forKey: "madeiraJITMethod")
+        }
     }
     @Published private(set) var connectionProblem: ConnectionProblem?
     /// What the last loopback check found (nil: none ran). A JIT failure after it found no
@@ -185,15 +204,19 @@ final class JITCoordinator: ObservableObject {
     private var loopbackAnswered: Bool?
     @Published var showSetup = false
     @Published private(set) var busy = false
+    @Published private(set) var waitingForExternalScript = false
     @Published private(set) var status: String?
     @Published private(set) var error: String?
     @Published private(set) var txmPresent: Bool?
     @Published private(set) var pairingImported = JITPairingFileStore.isImported
     @Published private(set) var pairingSource = JITPairingFileStore.source
+    private var externalScriptTimer: Timer?
+    private var externalScriptRequestID: UUID?
+    private var externalScriptCompletions: [(Result<Void, Error>) -> Void] = []
 
     private init() {
-        method = UserDefaults.standard.string(forKey: "madeiraJITMethod")
-            .flatMap(JITMethod.init(rawValue:)) ?? .automatic
+        method = ConfigPreferences.standard.string(forKey: "madeiraJITMethod")
+            .flatMap(JITMethod.init(rawValue:)) ?? .externalScript
     }
 
     var resolvedMethod: JITMethod {
@@ -214,18 +237,31 @@ final class JITCoordinator: ObservableObject {
 
     func enable(completion: @escaping (Result<Void, Error>) -> Void) {
         guard SigningStatus.current.debuggable else {
+            status = nil
+            error = SigningStatus.notDebuggableMessage
             completion(.failure(NSError(
                 domain: "MadeiraJIT", code: 11,
                 userInfo: [NSLocalizedDescriptionKey: SigningStatus.notDebuggableMessage])))
             return
         }
         if StikJITHelper.ready {
+            if resolvedMethod == .externalScript {
+                status = L("The external script is ready. You can start a game.")
+                error = nil
+                connectionProblem = nil
+            }
             completion(.success(()))
             return
         }
         error = nil
         status = nil
         connectionProblem = nil
+        // StikDebug owns pairing, networking and script selection in this mode.
+        // Madeira only observes its own process; it never opens another JIT route.
+        if resolvedMethod == .externalScript {
+            waitForExternalScript(completion)
+            return
+        }
         ensureLoopback(then: { [weak self] restoreOnFailure in
             self?.enableResolved { result in
                 // Nothing will hold the network open now: put back what the shortcut changed.
@@ -309,6 +345,8 @@ final class JITCoordinator: ObservableObject {
 
     private func enableResolved(_ completion: @escaping (Result<Void, Error>) -> Void) {
         switch resolvedMethod {
+        case .externalScript:
+            waitForExternalScript(completion)
         case .automatic:
             assertionFailure("Automatic must resolve to a concrete JIT method")
         case .stikDebug:
@@ -341,15 +379,70 @@ final class JITCoordinator: ObservableObject {
         }
     }
 
+    /// Several callers may wait for the same attachment (Settings and Play).
+    /// Complete each once, before a callback can start another request.
+    private func waitForExternalScript(_ completion: @escaping (Result<Void, Error>) -> Void) {
+        externalScriptCompletions.append(completion)
+        guard !waitingForExternalScript else { return }
+        waitingForExternalScript = true
+        busy = true
+        loopbackAnswered = nil
+        let requestID = UUID()
+        externalScriptRequestID = requestID
+        status = L("Waiting for the external StikDebug script…")
+        LogStore.shared.log("[jit-external] waiting for the selected StikDebug script")
+        externalScriptTimer = StikJITHelper.waitForDebugger { [weak self] result in
+            Task { @MainActor in
+                guard let self, self.externalScriptRequestID == requestID else { return }
+                let answer = result.mapError { _ -> Error in CoordinatorError.externalScriptTimedOut }
+                self.finishExternalScriptWait(answer)
+            }
+        }
+    }
+
+    private func finishExternalScriptWait(_ result: Result<Void, Error>) {
+        guard waitingForExternalScript else { return }
+        externalScriptTimer?.invalidate()
+        externalScriptTimer = nil
+        externalScriptRequestID = nil
+        waitingForExternalScript = false
+        busy = false
+        let completions = externalScriptCompletions
+        externalScriptCompletions.removeAll()
+        switch result {
+        case .success:
+            status = L("The external script is ready. You can start a game.")
+            error = nil
+            LogStore.shared.log("[jit-external] debugger attached")
+        case .failure(let failure) where failure is CancellationError:
+            status = L("Stopped waiting for the external script.")
+            error = nil
+            LogStore.shared.log("[jit-external] wait cancelled")
+        case .failure(let failure):
+            status = nil
+            error = failure.localizedDescription
+            LogStore.shared.log("[jit-external] attachment timed out", level: .error)
+        }
+        completions.forEach { $0(result) }
+    }
+
+    func cancelExternalScriptWait() {
+        finishExternalScriptWait(.failure(CancellationError()))
+    }
+
     func importPairingFile(_ source: URL) {
         do {
             try JITPairingFileStore.importFile(from: source)
             OnDevicePairing.shared.cancel()
             refreshPairingStatus()
+            connectionProblem = nil
             status = L("Pairing file imported.")
             error = nil
+            LogStore.shared.log("[jit-built-in] pairing file imported")
         } catch {
+            self.status = nil
             self.error = error.localizedDescription
+            LogStore.shared.log("[jit-built-in] pairing import failed: \(error.localizedDescription)", level: .error)
         }
     }
 
@@ -534,34 +627,36 @@ enum LocalDevVPN {
 }
 
 struct JITSettingsSection: View {
+    var inlineNavigation = false
     @ObservedObject private var coordinator = JITCoordinator.shared
-    @ObservedObject private var onboarding = OnboardingModel.shared
     @ObservedObject private var shortcut = JITNetworkShortcut.shared
 
     var body: some View {
         Section {
             Picker("JIT method", selection: $coordinator.method) {
-                ForEach(JITMethod.allCases) { method in
+                ForEach(JITMethod.launcherChoices) { method in
                     Text(method.title).tag(method)
                 }
             }
-            Button {
-                coordinator.showSetup = true
-            } label: {
-                Label("JIT setup", systemImage: "bolt.badge.clock")
-            }
-            if onboarding.available {
-                Button {
-                    onboarding.rerun()
+            .disabled(coordinator.busy)
+            if inlineNavigation {
+                NavigationLink {
+                    JITSetupView(embedded: true)
                 } label: {
-                    Label("Run setup again", systemImage: "wand.and.stars")
+                    Label("JIT setup", systemImage: "bolt.badge.clock")
+                }
+            } else {
+                Button {
+                    coordinator.showSetup = true
+                } label: {
+                    Label("JIT setup", systemImage: "bolt.badge.clock")
                 }
             }
             if coordinator.method == .automatic {
                 Text(coordinator.automaticDescription)
                     .font(.caption).foregroundStyle(.secondary)
             }
-            if JITShortcutFile.supported, let url = JITShortcutFile.url {
+            if coordinator.method != .externalScript, JITShortcutFile.supported, let url = JITShortcutFile.url {
                 Button {
                     LogStore.shared.log("[jit-shortcut] add: iCloud link")
                     UIApplication.shared.open(JITShortcutFile.iCloudLink)
@@ -572,16 +667,109 @@ struct JITSettingsSection: View {
                     Label("No internet connection? Add local copy", systemImage: "square.and.arrow.up")
                 }
             }
-            Toggle("\(JITNetworkShortcut.name) shortcut", isOn: $shortcut.enabled)
+            if coordinator.method != .externalScript {
+                Toggle("\(JITNetworkShortcut.name) shortcut", isOn: $shortcut.enabled)
+            }
         } header: {
             Text("JIT")
         } footer: {
-            Text("When LocalDevVPN can't reach this device, Enable JIT runs your \(JITNetworkShortcut.name) shortcut: it turns Cellular Data off when there's no Wi-Fi and connects LocalDevVPN, then puts both back once the game has started. Each run opens Shortcuts for a moment.")
+            if coordinator.method == .externalScript {
+                Text("StikDebug runs the script you select. Madeira waits for its attachment and then prepares the game's JIT memory.")
+            } else {
+                Text("When LocalDevVPN can't reach this device, Enable JIT runs your \(JITNetworkShortcut.name) shortcut: it turns Cellular Data off when there's no Wi-Fi and connects LocalDevVPN, then puts both back once the game has started. Each run opens Shortcuts for a moment.")
+            }
+        }
+        if coordinator.method == .externalScript {
+            ExternalJITScriptSection()
+        }
+    }
+}
+
+/// The exported file is also the exact script used by the in-app JIT methods.
+struct ExternalJITScriptInstructions: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("1. Export madeira-jit.js and import it into StikDebug's Scripts page.")
+            Text("2. Assign madeira-jit.js to this Madeira app in StikDebug. Set up this device's pairing and LocalDevVPN there.")
+            Text("3. Run Madeira from StikDebug with that script, return here, then start your game. Madeira detaches automatically after preparing its JIT memory.")
+            if let url = StikJITHelper.scriptURL {
+                ShareLink(item: url) {
+                    Label("Export Madeira JIT script", systemImage: "square.and.arrow.up")
+                }
+            } else {
+                Text("Madeira's JIT script is missing from this installation. Reinstall Madeira.")
+                    .foregroundStyle(.red)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+struct ExternalJITScriptSection: View {
+    @ObservedObject private var coordinator = JITCoordinator.shared
+
+    var body: some View {
+        Section {
+            ExternalJITScriptInstructions()
+            if coordinator.waitingForExternalScript {
+                HStack {
+                    ProgressView()
+                    Text("Waiting for the external StikDebug script…")
+                }
+                Button("Stop waiting", role: .cancel) { coordinator.cancelExternalScriptWait() }
+            } else {
+                Button("Check external script attachment") { AppEntryJIT.shared.enable() }
+                    .disabled(coordinator.busy)
+            }
+            if let error = coordinator.error {
+                Text(error).foregroundStyle(.red)
+            } else if let status = coordinator.status {
+                Text(status).foregroundStyle(.secondary)
+            }
+        } header: {
+            Text("External StikDebug script")
+        }
+    }
+}
+
+private struct PairingFilePicker: UIViewControllerRepresentable {
+    var onPick: (URL) -> Void
+
+    private static var contentTypes: [UTType] {
+        [UTType(filenameExtension: "mobiledevicepairing"), .item, .propertyList, .data, .xml].compactMap { $0 }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(onPick: onPick) }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: Self.contentTypes, asCopy: true)
+        picker.allowsMultipleSelection = false
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onPick: (URL) -> Void
+        init(onPick: @escaping (URL) -> Void) { self.onPick = onPick }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            guard let url = urls.first else { return }
+            let tempRoot = FileManager.default.temporaryDirectory.standardizedFileURL.resolvingSymlinksInPath().path
+            let pickedPath = url.standardizedFileURL.resolvingSymlinksInPath().path
+            defer {
+                if pickedPath.hasPrefix(tempRoot + "/") {
+                    try? FileManager.default.removeItem(at: url)
+                }
+            }
+            onPick(url)
         }
     }
 }
 
 struct JITSetupView: View {
+    var embedded = false
     @ObservedObject private var coordinator = JITCoordinator.shared
     @ObservedObject private var pairing = OnDevicePairing.shared
     @State private var importing = false
@@ -595,30 +783,55 @@ struct JITSetupView: View {
         }
     }
 
-    var body: some View {
-        NavigationStack {
-            Form {
+    @ViewBuilder private var statusFeedbackSections: some View {
+        if coordinator.method != .externalScript, coordinator.busy {
+            Section { HStack { ProgressView(); Text(coordinator.status ?? L("Working…")) } }
+        } else if coordinator.method != .externalScript, let error = coordinator.error {
+            Section {
+                Label(error, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red)
+                if let problem = coordinator.connectionProblem { jitConnectionActions(problem) }
+            }
+        } else if coordinator.method != .externalScript, let status = coordinator.status {
+            Section { Label(status, systemImage: "checkmark.circle.fill").foregroundStyle(.green) }
+        }
+        if coordinator.method != .externalScript, let txm = coordinator.txmPresent {
+            Section { LabeledContent("TXM/SPTM", value: txm ? L("Present") : L("Not present")) }
+        }
+    }
+
+    private var setupForm: some View {
+        Form {
+            Group {
                 Section {
                     Picker("Method", selection: $coordinator.method) {
-                        ForEach(JITMethod.allCases) { method in
+                        ForEach(JITMethod.launcherChoices) { method in
                             Text(method.title).tag(method)
                         }
                     }
+                    .disabled(coordinator.busy)
                     if coordinator.method == .automatic {
                         Text(coordinator.automaticDescription)
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     LabeledContent("StikDebug",
                                    value: StikJITHelper.isAvailable ? L("Installed") : L("Not detected"))
-                    LabeledContent("Built-in helper",
-                                   value: MadeiraBuiltInJIT.isAvailable ? "Available" : "Unavailable")
+                    if coordinator.method != .externalScript {
+                        LabeledContent("Built-in helper",
+                                       value: MadeiraBuiltInJIT.isAvailable ? "Available" : "Unavailable")
+                    }
                 } header: {
                     Text("JIT method")
                 } footer: {
-                    Text("Automatic uses StikDebug when it is installed. Madeira does not silently change methods after a failure.")
+                    if coordinator.method == .externalScript {
+                        Text("StikDebug runs the script you select. Madeira waits for its attachment and then prepares the game's JIT memory.")
+                    } else {
+                        Text("Automatic uses StikDebug when it is installed. Madeira does not silently change methods after a failure.")
+                    }
                 }
 
-                if coordinator.method != .stikDebug {
+                if coordinator.method == .externalScript {
+                    ExternalJITScriptSection()
+                } else if coordinator.method != .stikDebug {
                     Section {
                         LabeledContent("Pairing", value: pairingLabel)
                         if OnDevicePairing.isSupported {
@@ -640,10 +853,12 @@ struct JITSetupView: View {
                              : L("Import this device's pairing file, connect LocalDevVPN, then check setup. The pairing file is kept in this device's Keychain. Pairing in Madeira needs iOS 27 or later."))
                     }
 
+                    statusFeedbackSections
+
                     Section {
                         Button("Check setup") { coordinator.prepareBuiltIn() }
                             .disabled(coordinator.busy || !coordinator.pairingImported)
-                        Button("Enable JIT") { coordinator.enableBuiltIn() }
+                        Button("Enable JIT") { AppEntryJIT.shared.enable() }
                             .disabled(coordinator.busy || !coordinator.pairingImported)
                         Button("Reset Developer Disk Image", role: .destructive) {
                             coordinator.resetDDI()
@@ -652,7 +867,7 @@ struct JITSetupView: View {
                 } else {
                     Section {
                         if StikJITHelper.isAvailable {
-                            Button("Enable JIT with StikDebug") { coordinator.enable() { _ in } }
+                            Button("Enable JIT with StikDebug") { AppEntryJIT.shared.enable() }
                         } else {
                             Link("Install StikDebug",
                                  destination: URL(string: "https://github.com/StikDebug/StikDebug/releases/latest")!)
@@ -660,38 +875,34 @@ struct JITSetupView: View {
                     } footer: {
                         Text("StikDebug needs a pairing file and an active LocalDevVPN connection. Madeira sends its own script automatically.")
                     }
-                }
 
-                if coordinator.busy {
-                    Section { HStack { ProgressView(); Text(coordinator.status ?? L("Working…")) } }
-                } else if let error = coordinator.error {
-                    Section {
-                        Label(error, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red)
-                        if let problem = coordinator.connectionProblem { jitConnectionActions(problem) }
-                    }
-                } else if let status = coordinator.status {
-                    Section { Label(status, systemImage: "checkmark.circle.fill").foregroundStyle(.green) }
+                    statusFeedbackSections
                 }
-                if let txm = coordinator.txmPresent {
-                    Section { LabeledContent("TXM/SPTM", value: txm ? L("Present") : L("Not present")) }
-                }
-            }
-            .navigationTitle("JIT setup")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { coordinator.showSetup = false; dismiss() }
+            }.listRowBackground(DeckAppearance.shared.palette().surface)
+        }
+        .modifier(DeckFormSkin())
+        .navigationTitle("JIT setup")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    var body: some View {
+        Group {
+            if embedded {
+                setupForm
+            } else {
+                NavigationStack {
+                    setupForm
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("Done") { coordinator.showSetup = false; dismiss() }
+                            }
+                        }
                 }
             }
         }
-        .fileImporter(isPresented: $importing,
-                      allowedContentTypes: [.propertyList, .data]) { result in
-            if case .success(let url) = result {
-                coordinator.importPairingFile(url)
-            } else if case .failure(let failure) = result {
-                LogStore.shared.log("[jit-built-in] pairing import failed: \(failure.localizedDescription)",
-                                    level: .error)
-            }
+        .sheet(isPresented: $importing) {
+            PairingFilePicker { url in coordinator.importPairingFile(url) }
+                .ignoresSafeArea()
         }
         .onAppear { coordinator.refreshPairingStatus() }
     }

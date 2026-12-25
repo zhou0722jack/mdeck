@@ -27,15 +27,21 @@ def function(source, signature, closing='\n}'):
     return source[start:source.index(closing, start) + len(closing)] + '\n'
 
 
-ec = native[native.index('size_t alloc_size = (*size_ptr + 0x3FFF) & ~0x3FFFUL;'):]
+ec_prefix = native[native.index('if (process == NtCurrentProcess() &&'):]
+ec_guard = ec_prefix[:ec_prefix.index('size_t alloc_size = (*size_ptr + 0x3FFF) & ~0x3FFFUL;')]
+assert 'ios_pool_small_process_code_cap()' in ec_guard
+ec = ec_prefix[ec_prefix.index('size_t alloc_size = (*size_ptr + 0x3FFF) & ~0x3FFFUL;'):]
 ec = ec[:ec.index('size_t reserve_offset, tail_added, tail_skipped = 0;')]
-assert 'int low_ok = ios_jit_low_size_global && !ios_wow_base();' in ec
+proc_cap_fn = function(native, 'static size_t ios_pool_small_process_code_cap(')
+assert 'int low_ok = ios_jit_low_size_global != 0;' in ec
 assert ec.count('goto retry_code_carve_reuse;') == 2
 assert ec.count('ios_tail_carve_ready( &ios_tail_carves[') == 2, 'cap lift and reuse share one readiness rule'
 assert 'if (kept_large_carve && !reuse_all_carves)' in ec
 assert 'reuse_all_carves = 1;\n                low_fits = 0;' in ec
 assert ec.count('(low_ok || !ios_tail_carve_in_low( ios_tail_carves[') == 2
 helpers = ''.join(function(native, signature) for signature in (
+    'static size_t ios_code_buffer_big(',
+    'static size_t ios_pool_low_carve_max(',
     'static size_t ios_pool_hole_between(',
     'static size_t ios_pool_code_cap(',
     'int ios_jit_low_contains(',
@@ -61,7 +67,7 @@ c_fixture = r'''
 #define STATUS_SUCCESS 0
 #define STATUS_NO_MEMORY -1
 #define FALLBACK_TAIL 2
-#define IOS_POOL_LOW_CARVE_MAX 0x8000000u
+#define IOS_POOL_LOW_CARVE_MAX 0x10000000u
 #define IOS_POOL_REUSE_GRACE_SEC 3
 static void *ios_jit_rx_base_global, *ios_jit_rw_base_global;
 static uintptr_t ios_jit_low_rx_global, ios_jit_low_rw_global;
@@ -70,11 +76,10 @@ static volatile size_t ios_jit_low_reserved;
 static size_t jit_pool_offset, ios_jit_tail_reserved, ios_pool_head_reserve;
 static size_t ios_jit_hole_off_eff, ios_jit_hole_end_eff;
 static size_t ios_jit_hole2_off, ios_jit_hole2_end;
-static int ios_jit_low_full_logged, wow, lose_race;
+static int ios_jit_low_full_logged, lose_race;
 static unsigned ios_tail_carve_n;
 static pthread_mutex_t ios_tail_carve_lock = PTHREAD_MUTEX_INITIALIZER;
 ''' + carve_table + r'''
-static uintptr_t ios_wow_base(void) { return wow; }
 static void *ios_jit_current_peb(void) { return (void *)(uintptr_t)1; }
 static int ios_tail_carve_scan(const void *base, size_t size, int strict)
 { (void)base; (void)size; (void)strict; return 0; }
@@ -106,7 +111,7 @@ static void reset(void *memory)
     ios_jit_tail_reserved = ios_jit_hole_off_eff = ios_jit_hole_end_eff = 0;
     ios_jit_hole2_off = ios_jit_hole2_end = 0;
     ios_pool_head_reserve = 128 * MB;
-    ios_jit_low_full_logged = wow = lose_race = 0;
+    ios_jit_low_full_logged = lose_race = 0;
     ios_tail_carve_n = 1;
     ios_tail_carves[0].off = (size_t)(ios_jit_low_rx_global + 2 * MB - (uintptr_t)ios_jit_rx_base_global);
     ios_tail_carves[0].size = 16 * MB;
@@ -209,18 +214,13 @@ int main(void)
     puts("PASS: fitting C to 312MB keeps the helper's 32MB buffer and game startup allocations outside the main pool; 304MB reproduces the fallback");
 
     reset(memory);
-    wow = 1;
-    request = 0x4000;
-    CHECK(allocate(&request, &ret) == FALLBACK_TAIL);
-    CHECK(ios_tail_carves[0].free && ios_jit_low_reserved == used);
-    reset(memory);
     ios_jit_low_size_global = 0;
     ios_tail_carve_n = 0;
     request = 0x4000;
     CHECK(allocate(&request, &ret) == FALLBACK_TAIL);
     CHECK(!ios_jit_tail_reserved && ios_jit_low_reserved == used);
     free(memory);
-    puts("PASS: WoW64 never receives region-C memory; disabling region C retains the normal tail path");
+    puts("PASS: disabling region C retains the normal tail path");
     return 0;
 }
 '''
@@ -228,8 +228,8 @@ int main(void)
 # These contracts cover the callers, placement bounds and byte-length protocol.
 page_option = swift[swift.index('let pageFit = '):swift.index('var pairA:')]
 assert '.contains(splitValue)' in page_option
-assert 'MadeiraConfig.gameValue("pool-page-fit")' in page_option
-assert 'MadeiraConfig.get("pool-page-fit")' in page_option
+assert 'configurationValue("pool-page-fit")' in page_option
+assert 'return MadeiraConfig.gameValue(key) ?? MadeiraConfig.get(key)' in swift
 assert swift.count('private static func takeSecondRegion(') == 1
 assert swift.count('want: requestedPoolSize - poolSize, pageFit: pageFit,') == 2
 take = function(swift, 'private static func takeSecondRegion(', '\n    }')
@@ -304,6 +304,77 @@ swift_fixture = 'typealias vm_address_t = UInt\n' + 'enum Production {\n' + size
 Production.run()
 '''
 
+proc_cap_c_fixture = r'''
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define MB ((size_t)1 << 20)
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "failed line %d: %s\n", __LINE__, #c); exit(1); } } while (0)
+typedef uint16_t WCHAR;
+typedef struct { unsigned short Length, MaximumLength; WCHAR *Buffer; } UNICODE_STRING;
+typedef struct { UNICODE_STRING ImagePathName; } RTL_USER_PROCESS_PARAMETERS;
+typedef struct { RTL_USER_PROCESS_PARAMETERS *ProcessParameters; } PEB;
+static PEB cur_peb, *cur;
+static RTL_USER_PROCESS_PARAMETERS cur_pp;
+static WCHAR cur_path[260];
+static PEB *ios_jit_current_peb(void) { return cur; }
+static void set_image(const char *path)
+{
+    size_t n = 0;
+    if (!path) { cur = NULL; return; }
+    for (; path[n]; n++) cur_path[n] = (unsigned char)path[n];
+    cur_pp.ImagePathName.Buffer = n ? cur_path : NULL;
+    cur_pp.ImagePathName.Length = cur_pp.ImagePathName.MaximumLength = (unsigned short)(n * 2);
+    cur_peb.ProcessParameters = &cur_pp;
+    cur = &cur_peb;
+}
+''' + proc_cap_fn + r'''
+int main(void)
+{
+    unsetenv("MADEIRA_STEAM_CODE_CAP_MB");
+    set_image("steam.exe");
+    CHECK(ios_pool_small_process_code_cap() == 32 * MB);
+    set_image("C:\\Program Files\\Steam Client\\STEAM.EXE");
+    CHECK(ios_pool_small_process_code_cap() == 32 * MB);
+    set_image("C:/steam/steamservice.exe");
+    CHECK(ios_pool_small_process_code_cap() == 32 * MB);
+    set_image("steamerrorreporter.exe");
+    CHECK(ios_pool_small_process_code_cap() == 32 * MB);
+
+    set_image("steamwebhelper.exe");
+    CHECK(ios_pool_small_process_code_cap() == 0);
+    set_image("C:\\Program Files\\Steam Client\\bin\\cef\\cef.win64\\steamwebhelper.exe");
+    CHECK(ios_pool_small_process_code_cap() == 0);
+    set_image("RDR2.exe");
+    CHECK(ios_pool_small_process_code_cap() == 0);
+    set_image("steam.exe.bak");
+    CHECK(ios_pool_small_process_code_cap() == 0);
+    set_image("");
+    CHECK(ios_pool_small_process_code_cap() == 0);
+    cur_peb.ProcessParameters = NULL;
+    cur = &cur_peb;
+    CHECK(ios_pool_small_process_code_cap() == 0);
+    set_image(NULL);
+    CHECK(ios_pool_small_process_code_cap() == 0);
+
+    set_image("steam.exe");
+    setenv("MADEIRA_STEAM_CODE_CAP_MB", "0", 1);
+    CHECK(ios_pool_small_process_code_cap() == 0);
+    setenv("MADEIRA_STEAM_CODE_CAP_MB", "64", 1);
+    CHECK(ios_pool_small_process_code_cap() == 64 * MB);
+    setenv("MADEIRA_STEAM_CODE_CAP_MB", "8", 1);
+    CHECK(ios_pool_small_process_code_cap() == 16 * MB);
+    setenv("MADEIRA_STEAM_CODE_CAP_MB", "512", 1);
+    CHECK(ios_pool_small_process_code_cap() == 256 * MB);
+    setenv("MADEIRA_STEAM_CODE_CAP_MB", "bad", 1);
+    CHECK(ios_pool_small_process_code_cap() == 32 * MB);
+    unsetenv("MADEIRA_STEAM_CODE_CAP_MB");
+    puts("PASS: Steam helper process code cap targets steam/service/errorreporter at 32MB, exempts CEF/games, honors env overrides");
+    return 0;
+}
+'''
+
 with tempfile.TemporaryDirectory(prefix='madeira-pool-startup-') as directory:
     temporary = Path(directory)
     cfile, binary = temporary / 'startup.c', temporary / 'startup'
@@ -316,6 +387,16 @@ with tempfile.TemporaryDirectory(prefix='madeira-pool-startup-') as directory:
     if result.returncode:
         print(result.stderr, end='')
         result.check_returncode()
+    proccfile, procbinary = temporary / 'proc-cap.c', temporary / 'proc-cap'
+    proccfile.write_text(proc_cap_c_fixture)
+    subprocess.run([os.environ.get('CC', 'cc'), '-std=c11', '-D_POSIX_C_SOURCE=200809L',
+                    '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
+                    '-fno-omit-frame-pointer', str(proccfile), '-o', str(procbinary)], check=True)
+    proc_result = subprocess.run([str(procbinary)], capture_output=True, text=True)
+    print(proc_result.stdout, end='')
+    if proc_result.returncode:
+        print(proc_result.stderr, end='')
+        proc_result.check_returncode()
     compiler = shutil.which('swiftc')
     if compiler:
         swiftfile, swift_binary = temporary / 'startup.swift', temporary / 'swift-startup'

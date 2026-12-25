@@ -50,6 +50,7 @@ def between(source, first, last):
 # The callback drop runs before the pool is reclaimed.
 reclaim = function(native, 'void ios_jit_reclaim_process( void *peb )')
 drop = re.search(r'    ios_alias_cb_drop\( peb \);[^\n]*\n'
+                 r'    ios_hold_release_drop\( peb \);[^\n]*\n'
                  r'    if \(peb == ios_jit_alias_pushback_peb && ios_jit_alias_pushback_cb\)\n    \{\n.*?\n    \}\n',
                  reclaim, re.S)
 assert drop and drop.start() < reclaim.index('pthread_mutex_lock( &ios_pool_lock )'), \
@@ -83,11 +84,15 @@ code += 'static int ios_jit_mapping_count = 0;\n'
 start = native.index('static void (*ios_jit_alias_pushback_cb)')
 end = native.index('\n}', native.index('static void ios_alias_cb_drop( void *peb )', start)) + 2
 code += native[start:end] + '\n'   # the callback, its owner, the per-process callbacks and their lookups
+code += 'static const char *ios_pe_module_name(void *p, size_t n) { (void)p; (void)n; return NULL; }\n'
+code += function(native, 'static void ios_alias_push_probe(')
 code += function(native, 'void ios_jit_add_mapping(void *pe_base, void *jit_base, size_t size)')
 code += between(native, 'struct ios_push_jit_aliases_args {', '\n};')
 code += function(native, 'static int ios_jit_owned_copy( void *pe_base, void *peb )')
 code += function(native, 'static int ios_jit_alias_drain_wants( int i, void *own )')
 code += function(native, 'NTSTATUS unixcall_ios_push_jit_aliases(void *args)')
+code += '#include <pthread.h>\nint ios_slot_reuse_on(void) { return 1; }\n'
+code += native[native.index('#define IOS_HOLD_RELEASE_MAX'):native.index('struct ios_register_hold_release_args\n{')]
 code += 'static void reclaim_drop( void *peb )\n{\n' + drop.group(0) + '}\n'
 code += r'''
 /* ---- model of one emulator's alias table (IosJitAlias.cpp) ---- */
@@ -205,10 +210,14 @@ int main( int argc, char **argv )
      * nothing, the main's goes to the main's own emulator (per-process) or
      * nowhere (old rule). */
     int child_adds = fex_child.adds;
-    reclaim_drop( MAIN_PEB );                                   /* not the registrant: kept */
+    ios_hold_release[0].peb = CHILD_PEB;
+    ios_hold_release_n = 1;
+    reclaim_drop( MAIN_PEB );
+    assert(ios_hold_release_n == 1);                                   /* not the registrant: kept */
     assert( ios_jit_alias_pushback_cb == cb_child );
     if (pp) ios_alias_cb_set( MAIN_PEB, cb_main );              /* the main lives on: its own callback stays */
     reclaim_drop( CHILD_PEB );
+    assert(!ios_hold_release_n && !ios_hold_release[0].peb);
     assert( !ios_jit_alias_pushback_cb && !ios_jit_alias_pushback_peb );
     assert( !ios_alias_cb_for( CHILD_PEB ) );
     cur_peb = CHILD_PEB;                                        /* a late thread of the child maps: nowhere */

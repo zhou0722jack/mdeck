@@ -32,7 +32,13 @@ def between(text, start, end):
 initial_size = between(initial, 'debugstr_w(curdir) );', '    status = NtAllocateVirtualMemory(')
 child_size = between(child, '    env[env_pos++] = 0;', '    status = NtAllocateVirtualMemory(')
 initial_copy = initial[initial.index('    params->CurrentDirectory.DosPath.Buffer ='):initial.index('    free( nt_name.Buffer );', initial.index('    params->CurrentDirectory.DosPath.Buffer ='))]
-child_copy = between(child, '    /* curdir is special */\n', '    if (info->runtime_len)')
+# Wine 11.22 serializes the image first and keeps the NT name separately.
+# Copy the production image and CWD code, excluding registry reads only.
+child_size = child_size[:child_size.index('    open_option_keys(')] + child_size[child_size.index('    size = (sizeof(*params)'):]
+child_copy = child[child.index('    src = (WCHAR *)(info + 1);'):child.index('    if (info->runtime_len)')]
+writer = source[source.index('    ptr = info + 1;'):]
+assert writer.index('info->imagepath_len = append_string') < writer.index('info->curdir_len = append_string') < writer.index('info->dllpath_len = append_string')
+
 
 program = r'''
 #include <stdint.h>
@@ -70,7 +76,10 @@ static int verify(RTL_USER_PROCESS_PARAMETERS *params, const WCHAR *expected, co
     size_t bytes = (units + 1) * sizeof(WCHAR);
     if (cwd->Length != units * sizeof(WCHAR) || cwd->MaximumLength < bytes ||
         memcmp(cwd->Buffer, expected, bytes) ||
-        (char *)params->ImagePathName.Buffer < (char *)cwd->Buffer + cwd->MaximumLength ||
+        (!strcmp(route, "child")
+            ? ((char *)params->ImagePathName.Buffer + sizeof(image) > (char *)cwd->Buffer ||
+               (char *)params->CommandLine.Buffer < (char *)cwd->Buffer + cwd->MaximumLength)
+            : (char *)params->ImagePathName.Buffer < (char *)cwd->Buffer + cwd->MaximumLength) ||
         memcmp(params->ImagePathName.Buffer, image, sizeof(image)) ||
         memcmp(params->CommandLine.Buffer, command, sizeof(command)) ||
         memcmp(params->WindowTitle.Buffer, image, sizeof(image))) {
@@ -114,9 +123,11 @@ static int child_case(size_t units) {
     info->cmdline_len = sizeof(command) - sizeof(WCHAR);
     info->title_len = sizeof(image) - sizeof(WCHAR);
     size_t input_size = info->curdir_len + info->imagepath_len + info->cmdline_len + info->title_len;
-    WCHAR *input = calloc(1, input_size + sizeof(WCHAR));
-    memcpy(input, expected, info->curdir_len);
-    memcpy((char *)input + info->curdir_len, nt_image, info->imagepath_len);
+    info = calloc(1, sizeof(*info) + input_size + sizeof(WCHAR));
+    *info = storage;
+    WCHAR *input = (WCHAR *)(info + 1);
+    memcpy(input, nt_image, info->imagepath_len);
+    memcpy((char *)input + info->imagepath_len, expected, info->curdir_len);
     memcpy((char *)input + info->curdir_len + info->imagepath_len, command, info->cmdline_len);
     memcpy((char *)input + info->curdir_len + info->imagepath_len + info->cmdline_len, image, info->title_len);
 ''' + child_size + r'''
@@ -125,7 +136,9 @@ static int child_case(size_t units) {
 ''' + child_copy + r'''
     int failed = verify(params, expected, "child", units);
     if ((char *)src != (char *)input + input_size) failed = 1;
-    free(nt_name.Buffer); free(params); free(input); free(expected);
+    if (nt_name.Length != info->imagepath_len || nt_name.MaximumLength != sizeof(nt_image) ||
+        memcmp(nt_name.Buffer, nt_image, sizeof(nt_image))) failed = 1;
+    free(nt_name.Buffer); free(params); free(info); free(expected);
     return failed;
 }
 int main(int argc, char **argv) {

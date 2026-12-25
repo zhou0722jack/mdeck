@@ -1,0 +1,32 @@
+diff --git a/dlls/ntdll/unix/system.c b/dlls/ntdll/unix/system.c
+index 786c5d7..ee9e55b 100644
+--- a/dlls/ntdll/unix/system.c
++++ b/dlls/ntdll/unix/system.c
+@@ -3853,6 +3853,27 @@ NTSTATUS WINAPI NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class,
+     case SystemInterruptInformation: /* 23 */
+     {
+         len = cpu_count * sizeof(SYSTEM_INTERRUPT_INFORMATION);
++#ifdef __APPLE__
++        /* madeira [cpu-count-random] rev=cpu-count-random-1 (env MADEIRA_CPU_COUNT_RANDOM = 1 turns it on).
++         * RtlGenRandom (cryptbase SystemFunction036) asks for exactly PEB->NumberOfProcessors
++         * entries. With a cpu-count override (ml1122) the PEB reports fewer CPUs than cpu_count
++         * (Forza Horizon 5: "reporting 6 processors (host 8)"), so the size check above failed
++         * with STATUS_INFO_LENGTH_MISMATCH, RtlGenRandom returned FALSE and Steam's tier0 stopped
++         * with "platform.cpp (1026) : bRtlGenRandomOK". Size the answer by the reported count. */
++        if (madeira_peb_cpu_count && madeira_peb_cpu_count < cpu_count)
++        {
++            static int on = -1;
++            if (on < 0)
++            {
++                const char *e = getenv( "MADEIRA_CPU_COUNT_RANDOM" );
++                on = (e && e[0] == '1' && !e[1]);
++                fprintf( stderr, "[cpu-count-random] rev=cpu-count-random-1 %s (reported %u, host %u)\n",
++                         on ? "on: interrupt info sized by the reported CPU count" : "off (MADEIRA_CPU_COUNT_RANDOM=1 turns it on)",
++                         (unsigned)madeira_peb_cpu_count, (unsigned)cpu_count );
++            }
++            if (on) len = madeira_peb_cpu_count * sizeof(SYSTEM_INTERRUPT_INFORMATION);
++        }
++#endif
+         if (size >= len)
+         {
+             if (!info) ret = STATUS_ACCESS_VIOLATION;

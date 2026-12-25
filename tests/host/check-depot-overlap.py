@@ -36,7 +36,7 @@ def block(text, signature):
 
 
 parts = '\n'.join(block(source, s) for s in (
-    'struct DepotPlan:', 'struct WorkItem:', 'struct Prepared:',
+    'struct DepotPlan:', 'struct WorkItem:', 'struct Prepared:', 'struct Publication:', 'struct Verification',
     'private nonisolated static func prepare(', 'private nonisolated static func overlapKey(',
     'private nonisolated static func sizeFile('))
 journal = block(source, 'final class JournalWriter')
@@ -47,13 +47,16 @@ import Foundation
 #if canImport(Glibc)
 import Glibc
 #endif
-enum SteamError: Error { case chunkDownloadFailed(String) }
+enum SteamError: Error { case chunkDownloadFailed(String), checksumMismatch }
+struct MainlandPool: Sendable {}
+struct MainlandGrants: Sendable {}
 enum SteamLog { static func trace(_ t: String) {}; static func event(_ t: String) { print(t) } }
 final class ContentHostHealth: @unchecked Sendable {}
 struct DepotManifest: Sendable {
     struct ChunkEntry: Sendable { let sha: Data; let crc: UInt32; let offset: UInt64; let compressedSize: UInt32; let uncompressedSize: UInt32 }
     struct FileEntry: Sendable {
         let filename: String; let size: UInt64; let flags: UInt32; var chunks: [ChunkEntry]
+        var contentSHA: Data? = nil
         var isDirectory: Bool { flags & 0x40 != 0 }
     }
     var files: [FileEntry]
@@ -64,11 +67,15 @@ enum SteamInstallFiles {
 ''' + journal + r'''
 final class DepotDownloader {
 ''' + parts + r'''
-    static func run() -> Int32 {
+    static func checkFile(_ path: String, chunks: [DepotManifest.ChunkEntry], whole: Data?, verification: Verification) throws -> [Bool] {
+        fatalError("unexpected installed candidate in a fresh install")
+    }
+    static func run() async throws -> Int32 {
         let dir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("overlap-\(getpid())")
         try? FileManager.default.removeItem(at: dir)
         try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let game = dir.appendingPathComponent("game"), jdir = dir.appendingPathComponent("j")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let game = dir.appendingPathComponent("common/game"), jdir = dir.appendingPathComponent("downloading/1")
         try! FileManager.default.createDirectory(at: jdir, withIntermediateDirectories: true)
         func chunk() -> DepotManifest.ChunkEntry { .init(sha: Data(count: 20), crc: 0, offset: 0, compressedSize: 8, uncompressedSize: 16) }
         func file(_ n: String, dir: Bool = false) -> DepotManifest.FileEntry { .init(filename: n, size: dir ? 0 : 16, flags: dir ? 0x40 : 0, chunks: dir ? [] : [chunk()]) }
@@ -83,28 +90,38 @@ final class DepotDownloader {
         func check(_ ok: Bool, _ what: String) { if !ok { print("FAIL: \(what)"); fails += 1 } }
         check(p.paths[0][1] == "" && p.paths[0][2] == "", "depot A still writes the shared files: \(p.paths[0])")
         check(!p.paths[0][3].isEmpty, "depot A lost its own file: \(p.paths[0])")
-        var isDir: ObjCBool = false
-        check(FileManager.default.fileExists(atPath: game.appendingPathComponent("Binaries").path, isDirectory: &isDir) && isDir.boolValue, "depot A's folder was not made")
+        check(p.publication.directories.contains(game.appendingPathComponent("Binaries")), "depot A's folder was not scheduled")
         check(p.paths[1].allSatisfy { !$0.isEmpty }, "depot B lost a file: \(p.paths[1])")
         check(Set(p.pending[0].map(\.file)) == [3], "depot A pending chunks: \(p.pending[0].map(\.file))")
         check(Set(p.pending[1].map(\.file)) == [0, 1, 2], "depot B pending chunks: \(p.pending[1].map(\.file))")
         let solo = try! prepare(plans: [a], journalDir: jdir)
         check(solo.paths[0].dropFirst().allSatisfy { !$0.isEmpty }, "a lone depot skipped files: \(solo.paths[0])")
         // A redistributable goes to its owner's folder (Steamworks Shared), planned after the game's depots.
-        let shared = dir.appendingPathComponent("Steamworks Shared")
+        let shared = dir.appendingPathComponent("common/Steamworks Shared")
         let own = plan(5, [file("_CommonRedist/vcredist/2019/VC_redist.x64.exe"), file("Game.exe")])
         let redist = plan(6, [file("_CommonRedist\\vcredist\\2019\\VC_redist.x64.exe")], into: shared)
         let two = try! prepare(plans: [own, redist], journalDir: jdir)
-        check(two.paths[0][0] == game.appendingPathComponent("_CommonRedist/vcredist/2019/VC_redist.x64.exe").path,
+        func target(_ index: Int) -> String? {
+            two.publication.files.first { $0.0.path == two.paths[index][0] }?.1.path
+        }
+        check(target(0) == game.appendingPathComponent("_CommonRedist/vcredist/2019/VC_redist.x64.exe").path,
               "the game's own copy is not written to its folder: \(two.paths[0])")
-        check(two.paths[1][0] == shared.appendingPathComponent("_CommonRedist/vcredist/2019/VC_redist.x64.exe").path,
+        check(target(1) == shared.appendingPathComponent("_CommonRedist/vcredist/2019/VC_redist.x64.exe").path,
               "the redistributable's copy is not written to its owner's folder: \(two.paths[1])")
         check(Set(two.pending[0].map(\.file)) == [0, 1] && Set(two.pending[1].map(\.file)) == [0],
               "pending chunks across two folders: \(two.pending.map { $0.map(\.file) })")
+        try await p.publication.commit(in: jdir) {}
+        var isDir: ObjCBool = false
+        check(FileManager.default.fileExists(atPath: game.appendingPathComponent("Binaries").path, isDirectory: &isDir) && isDir.boolValue,
+              "depot A's folder was not made")
+        try await two.publication.commit(in: jdir) {}
+        for index in [0, 1] {
+            check(FileManager.default.fileExists(atPath: target(index) ?? ""), "copy missing after publication")
+        }
         return fails == 0 ? 0 : 1
     }
 }
-exit(DepotDownloader.run())
+exit(try await DepotDownloader.run())
 '''
 
 with tempfile.TemporaryDirectory(prefix='madeira-depot-overlap-', dir='/tmp') as directory:

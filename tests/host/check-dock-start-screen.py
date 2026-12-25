@@ -92,7 +92,7 @@ require('winios_window_census_enable(1)' in screen and screen.count('winios_wind
         'born-minimized restore runs, until the session ends or the next one begins')
 require('int winios_drv_foreground_if_owner( HWND hwnd )' in driver and 'GetCurrentThreadId()' in driver and
         'NtUserPostMessage( hwnd, WM_SYSCOMMAND, SC_RESTORE, 0 )' in driver, 'driver helpers: restore posted, front by the own thread')
-events = winios[winios.index('BOOL winios_pProcessEvents(DWORD mask) {'):]
+events = winios[winios.index('BOOL winios_pProcessEvents(__unused DWORD mask) {'):]
 events = events[:events.index('static unsigned int cnt;')]
 require('winios_drv_foreground_if_owner((HWND)fg)' in events and 'atomic_compare_exchange_strong(&g_restore_foreground, &fg, 0)' in events,
         "a restored born-minimized window is brought to the front by its own thread's event pump")
@@ -338,7 +338,8 @@ with tempfile.TemporaryDirectory(prefix='madeira-dock-start-') as tmp:
         require(r.returncode == 0, 'Swift rule checks')
 
 # ------------------------------------------------------------------ 2. C census
-census = winios[winios.index('#define WINIOS_WS_VISIBLE'):winios.index('void winios_pDestroyWindow(HWND hwnd)')]
+census = (winios[winios.index('#define WINIOS_WS_VISIBLE'):winios.index('/* Steam surface diagnostics have')]
+          + winios[winios.index('static _Atomic(uintptr_t) g_restore_foreground'):winios.index('void winios_pDestroyWindow(HWND hwnd)')])
 
 c_prelude = r'''
 #include <pthread.h>
@@ -357,6 +358,7 @@ static int nfakes;
 static _Atomic int image_queries, restores;
 static HWND last_restore;
 static struct fake *lookup(HWND h) { for (int i = 0; i < nfakes; i++) if (fakes[i].hwnd == h) return &fakes[i]; return NULL; }
+void winios_drv_census_title(HWND hwnd, unsigned short *out, unsigned int n) { (void)hwnd; (void)n; *out = 0; }
 int winios_drv_census_owner(HWND hwnd, unsigned int *pid, unsigned int *style) {
     struct fake *f = lookup(hwnd);
     *pid = 0; *style = 0;

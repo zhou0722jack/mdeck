@@ -22,6 +22,10 @@
 
 import Foundation
 import SwiftUI
+import CryptoKit
+import Network
+import UIKit
+import UniformTypeIdentifiers
 
 // MARK: - Pin
 
@@ -342,6 +346,7 @@ enum VCRedistInstaller {
                             Task { @MainActor in self.phase = .installing(part + fraction / count) }
                         }
                     }.value
+                    guard RuntimeInstall.idle else { throw VCRedistError.message(RuntimeInstall.sessionError) }
                     try VCRedistInstaller.install(files, into: VCRedistInstaller.folder(package.arch))
                     placed[package.arch] = files.count
                     self.log("\(package.title): \(files.count) DLLs placed in \(VCRedistInstaller.folder(package.arch).lastPathComponent)")
@@ -411,6 +416,7 @@ enum VCRedistInstaller {
         for package in Self.packages { try? FileManager.default.removeItem(at: VCRedistInstaller.folder(package.arch)) }
         refresh()
         error = nil
+        RuntimesAuto.noteRemoved(.visualCpp)
         log("removed")
     }
 
@@ -455,5 +461,774 @@ struct VCRedistSettingsSection: View {
             Text("Games go back to Wine's own C++ runtime (and the copy bundled with this build, if any) at their next start.")
         }
         .onAppear { redist.refresh() }
+    }
+}
+
+// MARK: - Optional runtimes (Madeira 0.2.216)
+
+@MainActor enum RuntimeInstall {
+    static var idle: Bool {
+        wine_process_is_running() == 0 && wineserver_is_running() == 0 && LibraryModel.shared.current == nil
+    }
+    static var sessionError: String { L("A session is running. Try again when it has ended.") }
+
+    // Commit a checked tree only while idle. Keep the previous runtime if the final move fails.
+    static func replace(_ staging: URL, at runtime: URL) throws {
+        guard idle else { throw VCRedistError.message(sessionError) }
+        let fm = FileManager.default
+        let parent = runtime.deletingLastPathComponent()
+        try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+        let retired = parent.appendingPathComponent(UUID().uuidString)
+        let had = fm.fileExists(atPath: runtime.path)
+        if had { try fm.moveItem(at: runtime, to: retired) }
+        do { try fm.moveItem(at: staging, to: runtime) }
+        catch {
+            if had { try? fm.moveItem(at: retired, to: runtime) }
+            throw error
+        }
+        if had { try? fm.removeItem(at: retired) }
+    }
+}
+
+// Each request has its own temporary file. XAudio2 and DirectX can be fetched concurrently.
+private enum RuntimeDownload {
+    static func checked(_ url: URL, bytes: Int64, sha256: String) async throws -> URL {
+        let (file, response) = try await URLSession.shared.download(from: url)
+        do {
+            guard response.url?.scheme == "https", (response as? HTTPURLResponse)?.statusCode == 200,
+                  try FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int64 == bytes,
+                  try WineMonoInstaller.sha256(of: file) == sha256 else {
+                throw VCRedistError.message(LF("%@ does not match its pinned SHA-256. Nothing was installed.", url.lastPathComponent))
+            }
+            return file
+        } catch {
+            try? FileManager.default.removeItem(at: file)
+            throw error
+        }
+    }
+}
+
+enum XAudio2Pin {
+    static let url = URL(string: "https://download.microsoft.com/download/8/4/A/84A35BF1-DAFE-4AE8-82AF-AD2AE20B6B14/directx_Jun2010_redist.exe")!
+    static let fileName = "directx_Jun2010_redist.exe"
+    static let sha256 = "053f76dcbb28802e23341b6a787e3b0791c0fa5c8d4d011b1044172dbf89c73b"
+    static let bytes: Int64 = 100_275_120
+    static var megabytes: Int { Int((Double(bytes) / 1_048_576).rounded()) }
+    static let required = "xaudio2_7.dll"
+    static let companions = ["xapofx1_5.dll"]
+    /// The package carries every DirectX release back to 2007; this is the newest XAudio cabinet pair (2.7, 9.29.1962.0).
+    static let cabinets = ["x64": "jun2010_xaudio_x64.cab", "x86": "jun2010_xaudio_x86.cab"]
+    static var names: [String] { [required] + companions }
+}
+
+enum XAudio2Installer {
+    static func folder(_ arch: String) -> URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent(arch == "x86" ? "xaudio2-32" : "xaudio2", isDirectory: true)
+    }
+
+    /// Which architecture a cabinet of the package belongs to ("Jun2010_XAudio_x64.cab" -> "x64");
+    /// nil for every other cabinet (the package holds the XAudio cabinets of every release).
+    static func arch(ofCabinet name: String) -> String? {
+        let lower = name.lowercased()
+        return XAudio2Pin.cabinets.first { $0.value == lower }?.key
+    }
+
+    /// Checks one DLL against its name and architecture (PE machine, a signature directory).
+    static func check(_ data: Data, name: String, arch: String) throws {
+        guard let facts = VCRedistInstaller.peFacts(data) else { throw VCRedistError.message(LF("%@ in the installer is not a Windows DLL.", name)) }
+        guard facts.machine == (arch == "x86" ? 0x14c : 0x8664) else { throw VCRedistError.message(LF("%@ in the installer is for another architecture.", name)) }
+        guard facts.signed else { throw VCRedistError.message(LF("%@ in the installer carries no signature.", name)) }
+    }
+
+    /// Whether a folder holds xaudio2_7.dll as a PE file of the architecture.
+    static func installed(_ arch: String) -> Bool {
+        guard let data = try? Data(contentsOf: folder(arch).appendingPathComponent(XAudio2Pin.required), options: .alwaysMapped),
+              let facts = VCRedistInstaller.peFacts(data) else { return false }
+        return facts.machine == (arch == "x86" ? 0x14c : 0x8664)
+    }
+}
+
+enum DXNativesPin {
+    /// The newest DLL of each family (June 2010), about 10 MB for both architectures.
+    static let defaults = ["d3dx9_43", "d3dx10_43", "d3dx11_43", "d3dcompiler_43"]
+    static let required = "d3dx9_43.dll"
+    static let families = ["d3dx9_", "d3dx10_", "d3dx11_", "d3dcompiler_"]
+
+    /// `defaults` plus the names in env.MADEIRA_DX_NATIVES_SET (madeira.cfg), e.g. "d3dx9_36,d3dx9_42": the
+    /// package also holds every older release. A name outside the four families is dropped.
+    static func bases(extra: String?) -> [String] {
+        var out = defaults
+        for raw in (extra ?? "").split(whereSeparator: { ",; ".contains($0) }) {
+            var name = raw.lowercased()
+            if name.hasSuffix(".dll") { name.removeLast(4) }
+            guard families.contains(where: { name.hasPrefix($0) && Int(name.dropFirst($0.count)) != nil }),
+                  !out.contains(name) else { continue }
+            out.append(name)
+        }
+        return out
+    }
+}
+
+enum DXNativesInstaller {
+    static func folder(_ arch: String) -> URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent(arch == "x86" ? "dxnative-32" : "dxnative", isDirectory: true)
+    }
+
+    /// The architecture and DLL base name a cabinet of the package holds ("Jun2010_d3dx9_43_x64.cab" ->
+    /// ("x64", "d3dx9_43")); nil for a cabinet that is not one of the wanted ones.
+    static func wanted(cabinet name: String, bases: [String]) -> (arch: String, base: String)? {
+        let lower = name.lowercased()
+        guard lower.hasSuffix(".cab") else { return nil }
+        let stem = lower.dropLast(4)
+        for arch in ["x64", "x86"] where stem.hasSuffix("_" + arch) {
+            let body = stem.dropLast(arch.count + 1)
+            if let base = bases.first(where: { body.hasSuffix("_" + $0) }) { return (arch, base) }
+        }
+        return nil
+    }
+
+    /// Require both architectures and the full default set before writing either folder.
+    static func extract(installer: URL, bases: [String], audio: Bool) throws -> [String: [String: Data]] {
+        let exe = try Data(contentsOf: installer, options: .alwaysMapped)
+        guard exe.count > 0x40, exe[exe.startIndex] == 0x4D, exe[exe.startIndex + 1] == 0x5A else {
+            throw VCRedistError.message(LF("%@ is not a Windows program.", XAudio2Pin.fileName))
+        }
+        var found: [String: [String: Data]] = ["x64": [:], "x86": [:]]
+        let required = audio ? XAudio2Pin.names : DXNativesPin.defaults.map { $0 + ".dll" }
+        func complete() -> Bool { found.values.allSatisfy { $0.count >= (audio ? required.count : bases.count) } }
+        try exe.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            guard let base = raw.baseAddress else { return }
+            let marker = Data("MSCF".utf8)
+            var from = 0
+            while !complete(), from < raw.count {
+                guard let hit = exe.range(of: marker, in: exe.startIndex.advanced(by: from)..<exe.endIndex) else { break }
+                let at = exe.distance(from: exe.startIndex, to: hit.lowerBound)
+                var handle: OpaquePointer?
+                guard madeira_cab_open(base + at, raw.count - at, &handle) == Int32(MADEIRA_CAB_OK), let outer = handle else {
+                    from = at + 1
+                    continue
+                }
+                defer { madeira_cab_close(outer) }
+                let length = Int(madeira_cab_length(outer))
+                for index in 0..<madeira_cab_file_count(outer) where !complete() {
+                    guard let outerName = madeira_cab_file_name(outer, index) else { continue }
+                    let cabinet = String(cString: outerName)
+                    let arch: String, names: [String]
+                    if audio, let match = XAudio2Installer.arch(ofCabinet: cabinet) {
+                        arch = match
+                        names = XAudio2Pin.names
+                    } else if !audio, let match = wanted(cabinet: cabinet, bases: bases) {
+                        arch = match.arch
+                        names = [match.base + ".dll"]
+                    } else { continue }
+                    let size = Int(madeira_cab_file_size(outer, index))
+                    guard size >= 36, size <= 64 << 20 else { continue }
+                    var payload = Data(count: size)
+                    let rc = payload.withUnsafeMutableBytes { madeira_cab_extract(outer, index, $0.baseAddress, $0.count) }
+                    guard rc == Int32(MADEIRA_CAB_OK) else {
+                        throw VCRedistError.message(LF("%@ is damaged (%@).", XAudio2Pin.fileName, String(cString: madeira_cab_strerror(rc))))
+                    }
+                    guard payload.starts(with: marker) else { continue }
+                    try payload.withUnsafeBytes { (inner: UnsafeRawBufferPointer) in
+                        var innerHandle: OpaquePointer?
+                        guard madeira_cab_open(inner.baseAddress, inner.count, &innerHandle) == Int32(MADEIRA_CAB_OK), let cab = innerHandle else { return }
+                        defer { madeira_cab_close(cab) }
+                        for entry in 0..<madeira_cab_file_count(cab) {
+                            guard let stored = madeira_cab_file_name(cab, entry) else { continue }
+                            let dllName = String(cString: stored).lowercased()
+                            guard names.contains(dllName), found[arch]?[dllName] == nil else { continue }
+                            let bytes = Int(madeira_cab_file_size(cab, entry))
+                            guard bytes > 0, bytes <= 16 << 20 else { throw VCRedistError.message(LF("%@ in the installer has an impossible size.", dllName)) }
+                            var dll = Data(count: bytes)
+                            let rc = dll.withUnsafeMutableBytes { madeira_cab_extract(cab, entry, $0.baseAddress, $0.count) }
+                            guard rc == Int32(MADEIRA_CAB_OK) else {
+                                throw VCRedistError.message(LF("%@ could not be unpacked (%@).", dllName, String(cString: madeira_cab_strerror(rc))))
+                            }
+                            try XAudio2Installer.check(dll, name: dllName, arch: arch)   // PE machine + a signature directory
+                            found[arch]?[dllName] = dll
+                        }
+                    }
+                }
+                from = at + max(length, 1)
+            }
+        }
+        for arch in ["x64", "x86"] {
+            for name in required where found[arch]?[name] == nil {
+                throw VCRedistError.message(LF("Missing %@ (%@).", name, arch))
+            }
+        }
+        return found
+    }
+
+    /// The DLL names a folder holds as PE files of its architecture.
+    static func installedNames(_ arch: String) -> [String] {
+        let dir = folder(arch)
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+        return names.filter { $0.lowercased().hasSuffix(".dll") }.filter {
+            guard let data = try? Data(contentsOf: dir.appendingPathComponent($0), options: .alwaysMapped),
+                  let facts = VCRedistInstaller.peFacts(data) else { return false }
+            return facts.machine == (arch == "x86" ? 0x14c : 0x8664)
+        }.sorted()
+    }
+}
+
+enum DotNet10Pin {
+    static let version = "10.0.9"
+    static let host = "builds.dotnet.microsoft.com"
+    struct Package: Sendable {
+        let title: String, url: URL, sha512: String, bytes: Int64
+        var fileName: String { url.lastPathComponent }
+    }
+    static let runtime = Package(
+        title: ".NET Runtime 10.0.9 x64",
+        url: URL(string: "https://builds.dotnet.microsoft.com/dotnet/Runtime/10.0.9/dotnet-runtime-10.0.9-win-x64.zip")!,
+        sha512: "f690e9d14a93f38482cc5d3fd825efa9b422385f907587cbe3b53f5265f8a116e97a5ef0d906b8a905b5e164b20874468f461a437a9fcd9554073d36174be70f",
+        bytes: 36_831_955)
+    static let desktop = Package(
+        title: ".NET Windows Desktop Runtime 10.0.9 x64",
+        url: URL(string: "https://builds.dotnet.microsoft.com/dotnet/WindowsDesktop/10.0.9/windowsdesktop-runtime-10.0.9-win-x64.zip")!,
+        sha512: "d87a22592f9bd231721dfff5ea01d45d9da67ace9caf690c5b3c6be0d66bdb86034bada364b36ec74f0abcd6b308856bff3736e6ba6c770fdfa2fde46bf042bb",
+        bytes: 39_132_437)
+    static let packages = [runtime, desktop]
+    static var totalMegabytes: Int { Int((Double(packages.reduce(0) { $0 + $1.bytes }) / 1_048_576).rounded()) }
+}
+
+enum PhysXPin {
+    struct Package: Sendable {
+        let id: String          // the result file's name (GOGSetup.resultPath)
+        let name: String
+        let fileName: String
+        let url: URL
+        let sha256: String
+        let bytes: Int64
+        let arguments: String   // silent install
+        let switchName: String  // the game's config line that asks for it
+        var isPackage: Bool { fileName.lowercased().hasSuffix(".msi") }
+    }
+    /// NVIDIA PhysX System Software 9.21.0713 (2021): a 7-Zip self-extractor that runs NVIDIA's setup.exe.
+    static let system = Package(
+        id: "madeira-physx-system", name: "NVIDIA PhysX System Software 9.21.0713",
+        fileName: "PhysX_9.21.0713_SystemSoftware.exe",
+        url: URL(string: "https://us.download.nvidia.com/Windows/9.21.0713/PhysX_9.21.0713_SystemSoftware.exe")!,
+        sha256: "26d62c5c347c15cb27c3be92bf10706113511b48b28aecc09f61ee58b3b62778", bytes: 27_152_680,
+        arguments: "/s", switchName: "env.MADEIRA_PHYSX")
+    /// NVIDIA PhysX Legacy System Software 9.13.0604 (2013): a Windows Installer package.
+    static let legacy = Package(
+        id: "madeira-physx-legacy", name: "NVIDIA PhysX Legacy System Software 9.13.0604",
+        fileName: "PhysX-9.13.0604-SystemSoftware-Legacy.msi",
+        url: URL(string: "https://us.download.nvidia.com/Windows/9.13.0604/PhysX-9.13.0604-SystemSoftware-Legacy.msi")!,
+        sha256: "2b78df4a9004f5c4220d62c363709e5ac5e2e58df9f2284df0254cbfa4970d91", bytes: 20_154_368,
+        arguments: "/qn", switchName: "env.MADEIRA_PHYSX_LEGACY")
+    static let all = [system, legacy]
+
+    /// A Files import can be renamed. Only the two known size and digest pairs
+    /// identify a package. Never let a document choose the destination name.
+    static func identify(bytes: Int64, sha256: String) -> Package? {
+        all.first { $0.bytes == bytes && $0.sha256 == sha256 }
+    }
+    static var megabytes: Int { Int((all.reduce(Int64(0)) { $0 + $1.bytes } + 500_000) / 1_000_000) }
+}
+
+enum PhysXInstaller {
+    /// Where the two installers are kept on the device.
+    static var folder: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("physx", isDirectory: true)
+    }
+    /// Where a session sees them: C:\madeira-games\physx.
+    static let windowsFolder = "C:\\madeira-games\\physx"
+
+    static func keptURL(_ package: PhysXPin.Package) -> URL { folder.appendingPathComponent(package.fileName) }
+
+    /// The kept file has the pinned size (its SHA-256 was checked when it was downloaded).
+    static func kept(_ package: PhysXPin.Package) -> Bool {
+        let attrs = try? FileManager.default.attributesOfItem(atPath: keptURL(package).path)
+        return attrs?[.type] as? FileAttributeType == .typeRegular && (attrs?[.size] as? Int64) == package.bytes
+    }
+
+    /// "1" and nothing else asks for a package (the game's own config text, GameProfile.text).
+    static func wanted(gameConfig: String) -> [PhysXPin.Package] {
+        let own = GameProfile.parse(gameConfig)
+        return PhysXPin.all.filter { own[$0.switchName]?.trimmingCharacters(in: .whitespaces) == "1" }
+    }
+
+    /// The batch lines that install what the game's config asks for and this prefix does not have yet, or nil.
+    /// The lines are GOGSetup's, with their labels renamed so a GOG game's own lines can stand beside them.
+    /// `log` gets one line for each thing left out, so a missing download is said, not silent.
+    static func setupBatch(gameConfig: String, drive: URL, hasMsiexec: Bool, log: (String) -> Void) -> String? {
+        let asked = wanted(gameConfig: gameConfig)
+        guard !asked.isEmpty else { return nil }
+        var programs: [GOGSetupProgram] = []
+        for package in asked {
+            guard GOGSetup.state(package.id, drive: drive) == .pending else { continue }   // done, or failed once: not again
+            guard kept(package), (try? WineMonoInstaller.sha256(of: keptURL(package))) == package.sha256 else {
+                log("\(package.switchName) requested but \(package.fileName) is missing or invalid (Settings > Runtimes > PhysX)")
+                continue
+            }
+            if package.isPackage && !hasMsiexec { log("\(package.fileName) needs Windows Installer (msiexec.exe), which this build does not carry"); continue }
+            guard place(package, drive: drive) else { log("could not place \(package.fileName) in \(windowsFolder)"); continue }
+            programs.append(GOGSetupProgram(id: package.id, name: package.name, executable: package.fileName, arguments: package.arguments))
+        }
+        let lines = GOGSetup.batchLines(programs, folder: windowsFolder, drive: drive)
+        guard !lines.isEmpty else { return nil }
+        log("this start runs \(programs.map(\.executable).joined(separator: ", "))")
+        return lines.map { $0.replacingOccurrences(of: "gogsetup", with: "physxsetup") }.joined(separator: "\r\n")
+    }
+
+    /// Verify the staged bytes, never the picker URL after it has been released.
+    /// Bound the read even for a document provider reporting an incorrect size.
+    static func stageImport(from source: URL, to file: URL) throws -> PhysXPin.Package {
+        let access = source.startAccessingSecurityScopedResource()
+        defer { if access { source.stopAccessingSecurityScopedResource() } }
+        let failure = VCRedistError.message(L("Choose the unmodified NVIDIA PhysX 9.21.0713 EXE or Legacy 9.13.0604 MSI."))
+        let info = try source.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
+        guard info.isRegularFile == true, info.isSymbolicLink != true, let count = info.fileSize,
+              PhysXPin.all.contains(where: { $0.bytes == Int64(count) }) else { throw failure }
+        let input = try FileHandle(forReadingFrom: source)
+        defer { try? input.close() }
+        try Data().write(to: file, options: .withoutOverwriting)
+        let output = try FileHandle(forWritingTo: file)
+        defer { try? output.close() }
+        var copied = 0
+        while let chunk = try input.read(upToCount: 1 << 20), !chunk.isEmpty {
+            copied += chunk.count
+            guard copied <= count else { throw failure }
+            try output.write(contentsOf: chunk)
+        }
+        try output.synchronize()
+        guard copied == count, let package = PhysXPin.identify(bytes: Int64(count), sha256: try WineMonoInstaller.sha256(of: file))
+        else { throw failure }
+        return package
+    }
+
+    /// The installer inside drive_c: a hard link to the kept file where the volume allows it, else a copy.
+    static func place(_ package: PhysXPin.Package, drive: URL) -> Bool {
+        let fm = FileManager.default
+        let dir = drive.appendingPathComponent("madeira-games/physx", isDirectory: true)
+        let target = dir.appendingPathComponent(package.fileName)
+        if (try? fm.attributesOfItem(atPath: target.path)[.type] as? FileAttributeType) == .typeRegular,
+           (try? WineMonoInstaller.sha256(of: target)) == package.sha256 { return true }
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            if fm.fileExists(atPath: target.path) {
+                guard try fm.attributesOfItem(atPath: target.path)[.type] as? FileAttributeType == .typeRegular else { return false }
+                try fm.removeItem(at: target)
+            }
+            do { try fm.linkItem(at: keptURL(package), to: target) } catch { try fm.copyItem(at: keptURL(package), to: target) }
+            return true
+        } catch { return false }
+    }
+}
+
+enum DotNet10Installer {
+    static let marker = ".madeira-dotnet10"
+    static func installed(at base: URL) -> Bool {
+        let version = DotNet10Pin.version
+        return ["dotnet.exe", "host/fxr/\(version)/hostfxr.dll",
+                "shared/Microsoft.NETCore.App/\(version)/coreclr.dll",
+                "shared/Microsoft.WindowsDesktop.App/\(version)/System.Windows.Forms.dll"].allSatisfy {
+            FileManager.default.fileExists(atPath: base.appendingPathComponent($0).path)
+        }
+    }
+
+    static func prepare(in scratch: URL) async throws -> URL {
+        let fm = FileManager.default
+        let base = scratch.appendingPathComponent("runtime")
+        let desktop = scratch.appendingPathComponent("desktop")
+        try fm.createDirectory(at: scratch, withIntermediateDirectories: true)
+        for package in DotNet10Pin.packages {
+            let (temp, response) = try await URLSession.shared.download(from: package.url)
+            defer { try? fm.removeItem(at: temp) }
+            guard (response as? HTTPURLResponse)?.statusCode == 200,
+                  response.url?.scheme == "https", response.url?.host == DotNet10Pin.host,
+                  try fm.attributesOfItem(atPath: temp.path)[.size] as? Int64 == package.bytes,
+                  try sha512(temp) == package.sha512 else {
+                throw VCRedistError.message(LF("%@ does not match its pinned SHA-512. Nothing was installed.", package.fileName))
+            }
+            let target = package.url == DotNet10Pin.runtime.url ? base : desktop
+            guard try ItchArchive.unpackAny(temp, to: target) != nil else {
+                throw VCRedistError.message(L("A .NET download was not a zip file."))
+            }
+        }
+        let path = "shared/Microsoft.WindowsDesktop.App"
+        try fm.moveItem(at: desktop.appendingPathComponent(path), to: base.appendingPathComponent(path))
+        guard installed(at: base) else { throw VCRedistError.message(L("Incomplete .NET Desktop runtime.")) }
+        try Data(DotNet10Pin.version.utf8).write(to: base.appendingPathComponent(marker))
+        return base
+    }
+
+    private static func sha512(_ file: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        var hasher = SHA512()
+        while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty { hasher.update(data: chunk) }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+@MainActor final class OptionalRuntime: ObservableObject {
+    enum Kind { case audio, directX, dotnet, physx }
+    static let audio = OptionalRuntime(.audio)
+    static let directX = OptionalRuntime(.directX)
+    static let dotnet = OptionalRuntime(.dotnet)
+    static let physx = OptionalRuntime(.physx)
+    static var dotnetFolder: URL { LibraryModel.drive.appendingPathComponent("Program Files/dotnet/x64") }
+
+    let kind: Kind
+    @Published private(set) var complete = false
+    @Published private(set) var removable = false
+    @Published private(set) var busy = false
+    @Published var error: String?
+    private let fm = FileManager.default
+    private let arches = ["x64", "x86"]
+
+    private init(_ kind: Kind) { self.kind = kind }
+    private func dllFolder(_ arch: String) -> URL {
+        kind == .audio ? XAudio2Installer.folder(arch) : DXNativesInstaller.folder(arch)
+    }
+
+    var title: String {
+        switch kind {
+        case .audio: return "XAudio2 2.7"
+        case .directX: return L("DirectX extras (per game)")
+        case .dotnet: return ".NET 10 Desktop x64 (\(DotNet10Pin.version))"
+        case .physx: return "NVIDIA PhysX + Legacy"
+        }
+    }
+
+    var detail: String {
+        switch kind {
+        case .audio: return LF("Extract XAudio2 2.7 from Microsoft DirectX June 2010 (%@ MB). All games use it from the next launch. Microsoft’s terms apply.", String(XAudio2Pin.megabytes))
+        case .directX: return LF("Extract D3DX 9–11 and D3DCompiler 43 from Microsoft DirectX June 2010 (%@ MB). Enable env.MADEIRA_DX_NATIVES = 1 in a game’s config. Microsoft’s terms apply.", String(XAudio2Pin.megabytes))
+        case .dotnet: return LF("Download and verify Microsoft’s .NET and Windows Desktop runtimes (%@ MB) for x64 apps. Microsoft’s terms apply.", String(DotNet10Pin.totalMegabytes))
+        case .physx: return LF("Download both NVIDIA installers (%@ MB). In the game’s config, set env.MADEIRA_PHYSX = 1 or env.MADEIRA_PHYSX_LEGACY = 1 for older games. Each runs once per prefix. Removing downloads keeps installed files. NVIDIA’s terms apply.", String(PhysXPin.megabytes))
+        }
+    }
+
+    func refresh() {
+        switch kind {
+        case .audio, .directX:
+            complete = arches.allSatisfy { arch in
+                if kind == .audio { return XAudio2Installer.installed(arch) }
+                let names = DXNativesInstaller.installedNames(arch)
+                return DXNativesPin.defaults.allSatisfy { names.contains($0 + ".dll") }
+            }
+            removable = arches.contains { fm.fileExists(atPath: dllFolder($0).path) }
+        case .dotnet:
+            complete = DotNet10Installer.installed(at: Self.dotnetFolder)
+            removable = fm.fileExists(atPath: Self.dotnetFolder.appendingPathComponent(DotNet10Installer.marker).path)
+        case .physx:
+            complete = PhysXPin.all.allSatisfy { PhysXInstaller.kept($0) }
+            removable = PhysXPin.all.contains { fm.fileExists(atPath: PhysXInstaller.keptURL($0).path) }
+        }
+    }
+
+    func install() {
+        guard !busy else { return }
+        guard RuntimeInstall.idle else { error = RuntimeInstall.sessionError; return }
+        error = nil
+        busy = true
+        Task {
+            defer { busy = false; refresh() }
+            do {
+                switch kind {
+                case .audio, .directX:
+                    let audio = kind == .audio
+                    let bases = DXNativesPin.bases(extra: MadeiraConfig.get("env.MADEIRA_DX_NATIVES_SET"))
+                    let files = try await Task.detached(priority: .userInitiated) {
+                        let file = try await RuntimeDownload.checked(XAudio2Pin.url, bytes: XAudio2Pin.bytes, sha256: XAudio2Pin.sha256)
+                        defer { try? FileManager.default.removeItem(at: file) }
+                        return try DXNativesInstaller.extract(installer: file, bases: bases, audio: audio)
+                    }.value
+                    guard RuntimeInstall.idle else { throw VCRedistError.message(RuntimeInstall.sessionError) }
+                    for (arch, dlls) in files { try VCRedistInstaller.install(dlls, into: dllFolder(arch)) }
+                case .dotnet:
+                    let target = Self.dotnetFolder
+                    try checkDotNetTarget(target)
+                    let scratch = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                    defer { try? fm.removeItem(at: scratch) }
+                    let base = try await DotNet10Installer.prepare(in: scratch)
+                    try checkDotNetTarget(target)
+                    try RuntimeInstall.replace(base, at: target)
+                case .physx:
+                    for package in PhysXPin.all {
+                        guard RuntimeInstall.idle else { throw VCRedistError.message(RuntimeInstall.sessionError) }
+                        if PhysXInstaller.kept(package),
+                           (try? WineMonoInstaller.sha256(of: PhysXInstaller.keptURL(package))) == package.sha256 { continue }
+                        let file = try await RuntimeDownload.checked(package.url, bytes: package.bytes, sha256: package.sha256)
+                        defer { try? fm.removeItem(at: file) }
+                        try keepPhysX(package, file: file)
+                    }
+                }
+                refresh()
+                if !complete { throw VCRedistError.message(L("The DLLs were placed, but reading them back failed. Export the log.")) }
+                LogStore.shared.log("[runtimes] \(title) ready")
+            } catch {
+                self.error = error.localizedDescription
+                LogStore.shared.log("[runtimes] \(title) failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func keepPhysX(_ package: PhysXPin.Package, file: URL) throws {
+        guard RuntimeInstall.idle else { throw VCRedistError.message(RuntimeInstall.sessionError) }
+        let folder = PhysXInstaller.folder
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        guard try fm.attributesOfItem(atPath: folder.path)[.type] as? FileAttributeType == .typeDirectory else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        let target = PhysXInstaller.keptURL(package)
+        if fm.fileExists(atPath: target.path) {
+            guard try fm.attributesOfItem(atPath: target.path)[.type] as? FileAttributeType == .typeRegular else {
+                throw CocoaError(.fileWriteNoPermission)
+            }
+            _ = try fm.replaceItemAt(target, withItemAt: file)
+        } else { try fm.moveItem(at: file, to: target) }
+    }
+
+    func importPhysX(_ url: URL) {
+        guard kind == .physx, !busy else { return }
+        guard RuntimeInstall.idle else { error = RuntimeInstall.sessionError; return }
+        error = nil
+        busy = true
+        let staged = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        Task {
+            defer { try? fm.removeItem(at: staged); busy = false; refresh() }
+            do {
+                let package = try await Task.detached(priority: .userInitiated) {
+                    try PhysXInstaller.stageImport(from: url, to: staged)
+                }.value
+                try keepPhysX(package, file: staged)
+                LogStore.shared.log("[runtimes] imported " + package.fileName)
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+
+    private func checkDotNetTarget(_ folder: URL) throws {
+        if fm.fileExists(atPath: folder.path), !fm.fileExists(atPath: folder.appendingPathComponent(DotNet10Installer.marker).path) {
+            throw VCRedistError.message(L("An existing .NET folder is managed outside DroidDeck. It was left unchanged."))
+        }
+    }
+
+    func runAgain() {
+        guard RuntimeInstall.idle else { error = RuntimeInstall.sessionError; return }
+        GOGSetup.forget(PhysXPin.all.map(\.id), drive: LibraryModel.drive)
+        error = nil
+    }
+
+    func remove() {
+        guard !busy, RuntimeInstall.idle else { error = RuntimeInstall.sessionError; return }
+        error = nil
+        do {
+            let urls: [URL]
+            switch kind {
+            case .audio, .directX:
+                urls = arches.map { dllFolder($0) }
+                if kind == .audio { RuntimesAuto.noteRemoved(.xaudio2) }
+            case .dotnet:
+                try checkDotNetTarget(Self.dotnetFolder)
+                urls = [Self.dotnetFolder]
+            case .physx:
+                let dir = LibraryModel.drive.appendingPathComponent("madeira-games/physx")
+                urls = PhysXPin.all.flatMap { [PhysXInstaller.keptURL($0), dir.appendingPathComponent($0.fileName)] }
+            }
+            for url in urls where fm.fileExists(atPath: url.path) { try fm.removeItem(at: url) }
+        } catch { self.error = error.localizedDescription }
+        refresh()
+    }
+}
+
+struct OptionalRuntimeSection: View {
+    @ObservedObject var model: OptionalRuntime
+    @State private var confirmRemove = false
+    @State private var choosingInstaller = false
+    var body: some View {
+        Section {
+            LabeledContent(model.title, value: model.kind == .physx
+                ? (model.complete ? L("Downloaded") : L("Not downloaded"))
+                : (model.complete ? L("Installed") : L("Not installed")))
+            if model.kind == .physx {
+                ForEach(PhysXPin.all, id: \.id) { package in
+                    LabeledContent(package.isPackage ? "Legacy 9.13.0604" : "PhysX 9.21.0713",
+                                   value: PhysXInstaller.kept(package) ? L("Downloaded") : L("Not downloaded"))
+                }
+                Button(L("Import an NVIDIA installer from Files")) { choosingInstaller = true }
+                    .disabled(model.busy)
+                    .fileImporter(isPresented: $choosingInstaller, allowedContentTypes: [.data]) { result in
+                        switch result {
+                        case .success(let url): model.importPhysX(url)
+                        case .failure(let error): model.error = error.localizedDescription
+                        }
+                    }
+            }
+            if let error = model.error { Text(error).font(.caption).foregroundStyle(.red) }
+            if model.busy { ProgressView(L("Downloading and verifying components…")) }
+            else {
+                if model.kind != .dotnet || !model.complete || model.removable {
+                    Button { model.install() } label: {
+                        Label(model.kind == .physx ? L("Download") : model.complete ? L("Install again") : L("Download and install"),
+                              systemImage: "arrow.down.circle")
+                    }
+                }
+                if model.kind == .physx && model.removable {
+                    Button(L("Run again at the next start")) { model.runAgain() }
+                }
+                if model.removable {
+                    Button(L("Remove"), role: .destructive) { confirmRemove = true }
+                }
+            }
+        } footer: { Text(model.detail) }
+        .confirmationDialog(LF("Remove %@?", model.title), isPresented: $confirmRemove, titleVisibility: .visible) {
+            Button(L("Remove"), role: .destructive) { model.remove() }
+        }
+        .onAppear { model.refresh() }
+    }
+}
+
+@MainActor enum RuntimesAuto {
+    enum Part: String, CaseIterable { case visualCpp = "vcredist", wineMono = "wine-mono", xaudio2 = "xaudio2" }
+
+    /// env.MADEIRA_RUNTIMES_AUTO = 1 turns the automatic fetch on. Off by default.
+    static var enabled: Bool { MadeiraConfig.flag("MADEIRA_RUNTIMES_AUTO", fallback: false) }
+    /// env.MADEIRA_RUNTIMES_AUTO_XAUDIO2 = 1 adds XAudio2 2.7 to the automatic fetch. Off by default.
+    static var xaudio2Enabled: Bool { MadeiraConfig.flag("MADEIRA_RUNTIMES_AUTO_XAUDIO2", fallback: false) }
+
+    /// One try a day for each part (a failed download is tried again the next day).
+    static let retrySeconds: TimeInterval = 86_400
+
+    private static var started = false
+    private static var checking = false
+    private static func removedKey(_ part: Part) -> String { "runtimes-auto-removed-" + part.rawValue }
+    private static func triedKey(_ part: Part) -> String { "runtimes-auto-tried-" + part.rawValue }
+    private static func log(_ line: String) { LogStore.shared.log("[runtimes-auto] " + line) }
+
+    /// Settings › Runtimes › Remove: the player took the part out, so it is left out.
+    static func noteRemoved(_ part: Part) { UserDefaults.standard.set(true, forKey: removedKey(part)) }
+
+    /// Which parts to fetch now. Pure, so it can be reasoned about (and checked) apart from the app:
+    /// `missing` are the parts not installed, `removed` the ones the player removed, `tried` when each
+    /// was last tried.
+    static func wanted(missing: Set<Part>, removed: Set<Part>, tried: [Part: TimeInterval], now: TimeInterval,
+                       xaudio2: Bool, visualCpp: Bool) -> [Part] {
+        Part.allCases.filter { part in
+            guard missing.contains(part), !removed.contains(part) else { return false }
+            if part == .xaudio2 && !xaudio2 { return false }
+            if part == .visualCpp && !visualCpp { return false }
+            return tried[part].map { now - $0 >= retrySeconds } ?? true
+        }
+    }
+
+    /// Called once at app start (MadeiraApp). Does nothing but listen while the switch is off.
+    static func start() {
+        guard !started else { return }
+        started = true
+        NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
+            Task { @MainActor in check(reason: "active") }
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 20_000_000_000)   // after setup had its chance to open
+            check(reason: "start")
+        }
+    }
+
+    static func check(reason: String) {
+        guard enabled, !checking, UIApplication.shared.applicationState == .active else { return }
+        // Never under a session, and never behind setup's own Get Game Parts page.
+        guard wine_process_is_running() == 0, wineserver_is_running() == 0, LibraryModel.shared.current == nil,
+              !DeckStartupModel.shared.blocking, !DeckComponentPreparation.shared.running else { return }
+        let vc = VCRedistModel.shared, mono = WineMonoModel.shared, xaudio = OptionalRuntime.audio
+        guard !vc.busy, !mono.busy, !xaudio.busy else { return }
+        vc.refresh(); mono.refresh(); xaudio.refresh()
+
+        var missing = Set<Part>()
+        if !vc.complete { missing.insert(.visualCpp) }
+        if !WineMonoModel.available { missing.insert(.wineMono) }
+        if !xaudio.complete { missing.insert(.xaudio2) }
+        let defaults = UserDefaults.standard
+        // A part that is installed again (by hand) is no longer "removed".
+        for part in Part.allCases where !missing.contains(part) { defaults.removeObject(forKey: removedKey(part)) }
+        let removed = Set(Part.allCases.filter { defaults.bool(forKey: removedKey($0)) })
+        var tried: [Part: TimeInterval] = [:]
+        for part in Part.allCases { tried[part] = defaults.object(forKey: triedKey(part)) as? Double }
+        let now = Date().timeIntervalSince1970
+        let parts = wanted(missing: missing, removed: removed, tried: tried, now: now,
+                           xaudio2: xaudio2Enabled, visualCpp: VCRedistModel.enabled)
+        guard !parts.isEmpty else { return }
+
+        // One look at the network path: only on a connection that is neither expensive nor constrained.
+        checking = true
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { path in
+            monitor.cancel()
+            let usable = path.status == .satisfied && !path.isExpensive && !path.isConstrained
+            Task { @MainActor in
+                checking = false
+                guard enabled, UIApplication.shared.applicationState == .active, usable else { log("\(reason): waiting for Wi-Fi (missing \(parts.map(\.rawValue).joined(separator: ",")))"); return }
+                // The session and setup may have started while the path was read.
+                guard wine_process_is_running() == 0, wineserver_is_running() == 0, LibraryModel.shared.current == nil,
+                      !DeckStartupModel.shared.blocking, !DeckComponentPreparation.shared.running else { return }
+                log("\(reason): fetching \(parts.map(\.rawValue).joined(separator: ","))")
+                for part in parts where !UserDefaults.standard.bool(forKey: removedKey(part)) {
+                    UserDefaults.standard.set(now, forKey: triedKey(part))
+                    switch part {
+                    case .visualCpp: if VCRedistModel.enabled && !vc.complete { vc.install() }
+                    case .wineMono: if !WineMonoModel.available { mono.install() }
+                    case .xaudio2: if xaudio2Enabled && !xaudio.complete { xaudio.install() }
+                    }
+                }
+            }
+        }
+        monitor.start(queue: DispatchQueue.global(qos: .utility))
+    }
+}
+
+struct RuntimeOptionsSection: View {
+    @State private var auto = RuntimesAuto.enabled
+    @State private var audio = RuntimesAuto.xaudio2Enabled
+    @State private var directX = MadeiraConfig.flag("MADEIRA_DX_NATIVES_ROW", fallback: false)
+    @State private var physx = MadeiraConfig.flag("MADEIRA_PHYSX_ROW", fallback: false)
+    @State private var arial = MadeiraConfig.flag("MADEIRA_ARIAL_FONT", fallback: false)
+    @State private var fonts = MadeiraConfig.get("env.MADEIRA_CORE_FONTS") ?? "0"
+    @State private var failed = false
+
+    private func toggle(_ key: String, _ value: Binding<Bool>) -> Binding<Bool> {
+        Binding(get: { value.wrappedValue }, set: { selected in
+            failed = !MadeiraConfig.set("env." + key, selected ? "1" : "0")
+            if !failed { value.wrappedValue = selected }
+        })
+    }
+
+    var body: some View {
+        Section {
+            Toggle(L("Automatically fetch missing Wine Mono and Visual C++"), isOn: toggle("MADEIRA_RUNTIMES_AUTO", $auto))
+            Toggle(L("Also fetch XAudio2 2.7"), isOn: toggle("MADEIRA_RUNTIMES_AUTO_XAUDIO2", $audio)).disabled(!auto)
+            Toggle(L("Show Microsoft DirectX extras"), isOn: toggle("MADEIRA_DX_NATIVES_ROW", $directX))
+            Toggle(L("Show NVIDIA PhysX installers"), isOn: toggle("MADEIRA_PHYSX_ROW", $physx))
+            if failed { Text(L("Could not save settings.")).foregroundStyle(.red) }
+        } footer: {
+            Text(L("Automatic downloads skip metered connections, Low Data Mode and manually removed components."))
+        }
+        if MadeiraConfig.flag("MADEIRA_DOTNET10") { OptionalRuntimeSection(model: .dotnet) }
+        OptionalRuntimeSection(model: .audio)
+        if directX { OptionalRuntimeSection(model: .directX) }
+        if physx { OptionalRuntimeSection(model: .physx) }
+        Section {
+            Toggle(L("Arial-compatible font"), isOn: toggle("MADEIRA_ARIAL_FONT", $arial))
+            Picker(L("Windows font substitutes"), selection: Binding(get: { fonts }, set: { selected in
+                failed = !MadeiraConfig.set("env.MADEIRA_CORE_FONTS", selected)
+                if !failed { fonts = selected }
+            })) {
+                Text(L("Off")).tag("0")
+                Text("Arial, Courier New, Times New Roman").tag("1")
+                Text(L("Also Segoe UI and Georgia")).tag("2")
+            }
+        } footer: {
+            Text(L("Open fonts use Windows family names for compatibility. Existing fonts are preserved. Both packs include Arial. Standalone Arial remains installed when disabled."))
+        }
+        Section {
+            Text(L("For a game that needs Microsoft D3DCompiler 47, set env.MADEIRA_D3DCOMPILER_47 = 1. Use a licensed d3dcompiler_47.dll in Documents/d3dcompiler47/x64 or x86, set env.MADEIRA_D3DCOMPILER_47_FROM to a game folder on C, or use Steam’s copy."))
+            Text(L("Doorstop proxies are detected automatically. Set env.MADEIRA_BEPINEX_AUTO = 0 in a game’s config to disable this."))
+        } header: { Text(L("Per-game libraries")) }
     }
 }

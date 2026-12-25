@@ -18,12 +18,30 @@ struct ConfigOption: Identifiable {
     let note: String
     let choices: [Choice]
     let sources: [String]
+    /// (test-defaults) the value this switch starts at in an internal test build (MadeiraTestBuild = 1); "" = none.
+    /// TestDefaults.swift. A config line always wins.
+    let testDefault: String
+    /// (test-defaults, job L change) for a trace: the games it starts ON for in a test build ("exe:re9.exe steam:311210");
+    /// "" = global.
+    let testGames: String
     var id: String { key }
     var displayTitle: String { title.isEmpty ? key : title }
 
+    // Preserve imported keys even for 215 screens, tester controls and upload services
+    // which are absent from DroidDeck. Do not suggest that editing them activates a service.
+    var compatibilityOnly: Bool {
+        if ["env.MADEIRA_AUTO_FIX_LOG_RULES", "env.MADEIRA_AUTO_FIX_TWICE", "env.MADEIRA_AUTO_FIX_SELF"].contains(key) { return false }
+        if key.hasPrefix("env.MADEIRA_GET_HELP") || key.hasPrefix("env.MADEIRA_AUTO_FIX_") { return true }
+        if ["env.MADEIRA_ONBOARDING", "env.MADEIRA_ONBOARDING_TRANSLATE", "env.MADEIRA_FLUX_LOOK",
+            "env.MADEIRA_GRID_LIBRARY", "env.MADEIRA_PRESS_TO_PLAY",
+            "env.MADEIRA_LOG_OUTBOX", "env.MADEIRA_GAME_PAGE_FIX", "env.MADEIRA_AUTO_TEST"].contains(key) { return true }
+        let absent = ["GetHelpView", "PadHighlight", "NewLook", "FluxLook", "AutoTest", "LogsView", "VersionLine", "AutoTune"]
+        return !sources.isEmpty && sources.allSatisfy { path in absent.contains { path == "app/Madeira/" + $0 + ".swift" } }
+    }
+
     init(key: String, title: String, kind: Kind, defaultValue: String, category: String, note: String,
-         choices: [(String, String)], sources: [String]) {
-        self.key = key; self.title = title; self.kind = kind; self.defaultValue = defaultValue
+         choices: [(String, String)], sources: [String], testDefault: String = "", testGames: String = "") {
+        self.key = key; self.title = title; self.kind = kind; self.defaultValue = defaultValue; self.testDefault = testDefault; self.testGames = testGames
         self.category = category; self.note = note; self.sources = sources
         self.choices = choices.map { Choice(value: $0.0, label: $0.1) }
     }
@@ -65,62 +83,74 @@ struct AllSettingsView: View {
             MadeiraConfig.set(key, stored)
             values = MadeiraConfig.all()
             changed = true
-            LogStore.shared.log("[all-settings] \(key) = \(stored ?? "(default)")")
+            LogStore.shared.log("[all-settings] \(key) \(stored == nil ? "reset" : "updated")")
         })
     }
 
     var body: some View {
         NavigationStack {
             List {
-                Section {
-                    Text("Every other option Madeira reads from madeira.cfg. JIT pool, video memory, the swap tier, the sync engine and eco mode are in Settings › Memory & sync; the Direct3D 9/12 routes, the Vulkan driver and windowed mode in Settings › Graphics. Most options are read when Madeira starts, so close it from the app switcher after a change. Default leaves the option out of the file. Swipe left on a row to reset it.")
-                        .font(.footnote).foregroundStyle(.secondary)
-                    if changed {
-                        Text("Restart Madeira (close it from the app switcher) for changes to apply.").font(.footnote).foregroundStyle(.orange)
-                    }
-                }
-                ForEach(ConfigCatalog.categories, id: \.self) { category in
-                    let options = ConfigCatalog.generated.filter {
-                        $0.category == category && !RuntimeMemorySyncSettings.featuredKeys.contains($0.key) && matches($0)
-                    }
-                    if !options.isEmpty {
-                        Section(L(category)) {
-                            ForEach(options) { ConfigOptionRow(option: $0, value: binding($0.key)) }
-                        }
-                    }
-                }
-                if !otherKeys.isEmpty {
+                Group {
                     Section {
-                        ForEach(otherKeys, id: \.self) { key in
-                            ConfigOptionRow(option: ConfigOption(key: key, title: "", kind: .text, defaultValue: "",
-                                                                 category: "", note: "", choices: [], sources: []),
-                                            value: binding(key))
+                        Text("Every other option Madeira reads from madeira.cfg. JIT pool, video memory, the swap tier, the sync engine and eco mode are in Settings › Memory & sync; the Direct3D 9/12 routes, the Vulkan driver and windowed mode in Settings › Graphics. Most options are read when Madeira starts, so close it from the app switcher after a change. Default leaves the option out of the file. Swipe left on a row to reset it.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                        if changed {
+                            Text("Restart Madeira (close it from the app switcher) for changes to apply.").font(.footnote).foregroundStyle(.orange)
                         }
-                    } header: { Text("Other entries in madeira.cfg") } footer: {
-                        Text("Set in your madeira.cfg but not read by name in Madeira's code, for example FEX options passed as env.FEX_*.")
                     }
-                }
-                Section {
-                    TextField("key, or env.NAME", text: $newKey)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled().font(.body.monospaced())
-                    TextField("value", text: $newValue)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled().font(.body.monospaced())
-                    Button("Add to madeira.cfg") {
-                        let k = newKey.trimmingCharacters(in: .whitespaces)
-                        guard !k.isEmpty, !k.contains("="), !k.hasPrefix("#") else { return }
-                        binding(k).wrappedValue = newValue
-                        newKey = ""; newValue = ""
+                    if values["env.MADEIRA_CONTROLLERS_TAB"] == "1" && search.isEmpty {
+                        NavigationLink {
+                            Form { ControllersSettingsPage() }
+                                .navigationTitle("Controllers")
+                        } label: {
+                            Label("Controllers", systemImage: "gamecontroller")
+                        }
                     }
-                    .disabled(newKey.trimmingCharacters(in: .whitespaces).isEmpty)
-                } header: { Text("Add an entry") } footer: {
-                    Text("For anything not listed, such as env.FEX_TSOENABLED = 1.")
-                }
+                    ForEach(ConfigCatalog.categories, id: \.self) { category in
+                        let options = ConfigCatalog.generated.filter {
+                            $0.category == category && !RuntimeMemorySyncSettings.featuredKeys.contains($0.key) && matches($0)
+                        }
+                        if !options.isEmpty {
+                            Section(L(category)) {
+                                ForEach(options) { ConfigOptionRow(option: $0, value: binding($0.key)) }
+                            }
+                        }
+                    }
+                    if !otherKeys.isEmpty {
+                        Section {
+                            ForEach(otherKeys, id: \.self) { key in
+                                ConfigOptionRow(option: ConfigOption(key: key, title: "", kind: .text, defaultValue: "",
+                                                                     category: "", note: "", choices: [], sources: []),
+                                                value: binding(key))
+                            }
+                        } header: { Text("Other entries in madeira.cfg") } footer: {
+                            Text("Set in your madeira.cfg but not read by name in Madeira's code, for example FEX options passed as env.FEX_*.")
+                        }
+                    }
+                    Section {
+                        TextField("key, or env.NAME", text: $newKey)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled().font(.body.monospaced())
+                        TextField("value", text: $newValue)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled().font(.body.monospaced())
+                        Button("Add to madeira.cfg") {
+                            let k = newKey.trimmingCharacters(in: .whitespaces)
+                            guard !k.isEmpty, !k.contains("="), !k.hasPrefix("#") else { return }
+                            binding(k).wrappedValue = newValue
+                            newKey = ""; newValue = ""
+                        }
+                        .disabled(newKey.trimmingCharacters(in: .whitespaces).isEmpty)
+                    } header: { Text("Add an entry") } footer: {
+                        Text("For anything not listed, such as env.FEX_TSOENABLED = 1.")
+                    }
+                }.listRowBackground(DeckAppearance.shared.palette().surface)
             }
+            .modifier(DeckFormSkin())
             .searchable(text: $search, prompt: L("Search options"))
             .navigationTitle("All settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
             .onAppear { values = MadeiraConfig.all() }
+            .onReceive(NotificationCenter.default.publisher(for: SettingsFile.changed)) { _ in values = MadeiraConfig.all() }
         }
     }
 }
@@ -134,8 +164,13 @@ struct ConfigOptionRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            control
-            if !option.note.isEmpty {
+            if option.compatibilityOnly {
+                Text(L(option.displayTitle))
+                Text("仅为兼容已有配置保留，当前 DroidDeck 界面未启用此功能。").font(.caption).foregroundStyle(.secondary)
+            } else {
+                control
+            }
+            if !option.compatibilityOnly, !option.note.isEmpty {
                 Text(L(option.note)).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             HStack(spacing: 8) {
@@ -146,7 +181,7 @@ struct ConfigOptionRow: View {
             .foregroundStyle(.secondary)
         }
         .swipeActions {
-            if value != nil { Button("Reset", role: .destructive) { value = nil; draft = "" } }
+            if !option.compatibilityOnly, value != nil { Button("Reset", role: .destructive) { value = nil; draft = "" } }
         }
     }
 
@@ -207,7 +242,7 @@ struct SettingsSearchResults: View {
             guard stored != values[key] else { return }
             MadeiraConfig.set(key, stored)
             values = MadeiraConfig.all()
-            LogStore.shared.log("[settings-search] \(key) = \(stored ?? "(default)")")
+            LogStore.shared.log("[settings-search] \(key) \(stored == nil ? "reset" : "updated")")
         })
     }
 

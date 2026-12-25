@@ -31,10 +31,22 @@ final class LicenseListBox {
         }
     }
 
+    /// Add packages Steam just granted (RequestFreeLicense) to the list the library
+    /// reads, so the new game shows without waiting for Steam's own new list. Does
+    /// nothing before the first list has come; Steam's next push replaces it all.
+    func add(_ ids: [UInt32]) {
+        guard var list = packageIDs else { return }
+        for id in ids where !list.contains(id) { list.append(id) }
+        packageIDs = list
+    }
+
     /// Forget the current list so the next `value(timeout:)` waits for a
     /// fresh push instead of returning a pre-reconnect list.
     func reset() {
         packageIDs = nil
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending.values { waiter.resume(throwing: SteamError.disconnected) }
     }
 
     /// Return the package IDs, waiting up to `timeout` seconds if none have
@@ -42,12 +54,18 @@ final class LicenseListBox {
     func value(timeout: TimeInterval) async throws -> [UInt32] {
         if let packageIDs { return packageIDs }
         let waiterID = UUID()
-        return try await withCheckedThrowingContinuation { continuation in
-            waiters[waiterID] = continuation
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                waiters[waiterID] = continuation
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                    self?.waiters.removeValue(forKey: waiterID)?.resume(throwing: SteamError.connectionTimeout)
+                }
+            }
+        } onCancel: {
             Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-                guard let self, let waiter = self.waiters.removeValue(forKey: waiterID) else { return }
-                waiter.resume(throwing: SteamError.connectionTimeout)
+                self?.waiters.removeValue(forKey: waiterID)?.resume(throwing: CancellationError())
             }
         }
     }

@@ -13,7 +13,7 @@ final class GridZoomHapticPlayer {
     /// host makes them ready when the page loads, not inside the first pinch.
     static let shared = GridZoomHapticPlayer()
     static let key = "madeiraLibraryZoomHaptics"
-    static var enabled: Bool { UserDefaults.standard.object(forKey: key) as? Bool ?? true }
+    static var enabled: Bool { ConfigPreferences.standard.object(forKey: key) as? Bool ?? true }
 
     private let step = UIImpactFeedbackGenerator(style: .light)
     private let heavy = UIImpactFeedbackGenerator(style: .heavy)

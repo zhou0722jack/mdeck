@@ -58,8 +58,11 @@ require(("jit_check_debugged()" in ready or "SigningStatus.current.debugged" in 
         and "isDebuggerAttached()" in ready,
         "readiness requires CS_DEBUGGED and a live debugger")
 
-# Automatic selection is deterministic: installed StikDebug first, otherwise
-# the built-in helper. A failure never silently falls through to another method.
+# New installs use an externally selected script. Existing choices remain valid;
+# Automatic still resolves deterministically and never falls through on failure.
+initializer = function(setup, "private init()")
+require(".flatMap(JITMethod.init(rawValue:)) ?? .externalScript" in initializer,
+        "new installs default to an external script; saved JIT methods are preserved")
 resolved = function(setup, "var resolvedMethod: JITMethod")
 require("StikJITHelper.isAvailable ? .stikDebug : .builtIn" in resolved,
         "Automatic prefers installed StikDebug, then Built-in StikJIT")
@@ -69,7 +72,34 @@ require("ensureLoopback" in coordinator_enable and "self?.enableResolved" in coo
         and "switch resolvedMethod" in coordinator_route
         and "enableBuiltIn(completion: completion)" in coordinator_route
         and setup.count("StikJITHelper.enableJIT") == 1,
-        "the coordinator routes each selected JIT method once, after the loopback check")
+        "app-initiated methods retain their loopback check and selected route")
+external = coordinator_enable[coordinator_enable.index("if resolvedMethod == .externalScript {", coordinator_enable.index("connectionProblem = nil")):
+                              coordinator_enable.index("ensureLoopback")]
+require("waitForExternalScript(completion)" in external and "return" in external,
+        "external mode waits before the network check, without opening a JIT app or shortcut")
+external_wait = function(setup, "private func waitForExternalScript(")
+for forbidden in ["UIApplication", "ensureLoopback", "prepareBuiltIn", "enableBuiltIn",
+                  "StikJITHelper.enableJIT", "JITNetworkShortcut", "JITPairingFileStore"]:
+    require(forbidden not in external_wait, f"external wait does not invoke {forbidden}")
+require("StikJITHelper.waitForDebugger" in external_wait
+        and "guard !waitingForExternalScript else { return }" in external_wait
+        and "externalScriptCompletions.append(completion)" in external_wait,
+        "Settings and Play share one live-debugger wait")
+require("self.externalScriptRequestID == requestID" in external_wait,
+        "a late callback from a cancelled wait cannot complete a newer request")
+external_finish = function(setup, "private func finishExternalScriptWait(")
+require("externalScriptTimer?.invalidate()" in external_finish
+        and "externalScriptRequestID = nil" in external_finish
+        and external_finish.index("externalScriptCompletions.removeAll()") < external_finish.index("completions.forEach"),
+        "completion invalidates the timer and consumes all waiters before calling them")
+require("CancellationError()" in function(setup, "func cancelExternalScriptWait()")
+        and "cancelExternalScriptWait()" in setup[setup.index("@Published var method:"):setup.index("@Published private(set) var connectionProblem")],
+        "cancelling or changing method abandons an external wait")
+require("failure is CancellationError" in function(content, "private func enableJIT()"),
+        "cancellation clears a queued game without showing a JIT failure")
+require("ShareLink(item: url)" in function(setup, "struct ExternalJITScriptInstructions: View")
+        and "StikJITHelper.scriptURL" in setup,
+        "the external guide exports the same bundled script used by app-initiated JIT")
 require("JITSetupView()" in content and "JITSettingsSection()" in library,
         "JIT setup is reachable from the main flow and Settings")
 require('dictionary["public_key"]' in setup
@@ -144,7 +174,7 @@ project = (root / "app/Madeira.xcodeproj/project.pbxproj").read_text()
 helper_source = (root / "app/MadeiraJITHelper/MadeiraJITHelper.swift").read_text()
 require(project.count('PRODUCT_BUNDLE_IDENTIFIER = "$(MADEIRA_BUNDLE_IDENTIFIER)";') == 2
         and project.count('PRODUCT_BUNDLE_IDENTIFIER = "$(MADEIRA_BUNDLE_IDENTIFIER).JITHelper";') == 2
-        and project.count("MADEIRA_BUNDLE_IDENTIFIER = com.willfaust.madeora;") == 2
+        and project.count("MADEIRA_BUNDLE_IDENTIFIER = com.mdeck.chuan;") == 2
         and "AppExtensionPoint" not in helper_source,
         "one setting, MADEIRA_BUNDLE_IDENTIFIER, names the app and the helper")
 
@@ -174,7 +204,8 @@ gate = function(content, "private func jitReadyForLaunch(")
 require(gate.index("if StikJITHelper.ready { return true }") < gate.index("if inLibrary, let launch {")
         < gate.index("if StikJITHelper.flaggedWithoutDebugger {")
         and "launchAfterJIT = launch" in gate and "library.startingJIT = entry" in gate
-        and "if jitStatus != .testing { enableJIT() }" in gate,
+        and "enableJIT()" in gate and "jitRequest = steamPreparation.requestID" in gate
+        and "guard jitAttempt == attempt" in content,
         "Play without JIT enables it (a second Play while it runs only replaces the game)")
 ended = function(content, "private func launchAfterJITEnded(")
 require("launchAfterJIT = nil" in ended
@@ -189,9 +220,20 @@ require('if model.startingJIT == entry.id {' in library and 'Text("Starting JIT"
 enable_jit = function(content, "private func enableJIT()")
 require(enable_jit.count("launchAfterJITEnded(started: false)") == 2 and enable_jit.count("launchAfterJITEnded(started: true)") == 1,
         "every way Enable JIT ends settles the waiting game")
-play = function(content, "private func launchLibraryEntry(")
-require("guard jitReadyForLaunch(inLibrary: true, entry: entry.id, then: { startLibraryEntry(entry) }) else { return }" in play
-        and play.index("cloudClear(") < play.index("jitReadyForLaunch(")
+wrapper = function(content, "private func launchLibraryEntry(_ entry: LibraryEntry)")
+require("launchLibraryEntry(entry, checkedSteam: nil)" in wrapper, "new Play requests start with Steam preflight enabled")
+component_gate = function(content, "private func launchLibraryEntry(_ entry: LibraryEntry, checkedSteam:")
+require('SteamClient.owns(entry)' in component_gate
+        and 'steamPreparation.request(target: SteamClient.windowsExecutable' in component_gate
+        and 'launchPreparedLibraryEntry(resolved, steamRequest: request)' in component_gate,
+        "Steam waits for component preparation before entering the existing JIT launch checks")
+play = function(content, "private func launchPreparedLibraryEntry(")
+require("guard jitReadyForLaunch(inLibrary: true, entry: entry.id, then: launch) else { return }" in play
+        and 'if let steamRequest, !steamPreparation.permitsLaunch(steamRequest)' in play
+        and play.index("cloudClear(") < play.index("jitReadyForLaunch(inLibrary: true, entry: entry.id, then: launch)")
+        and play.index("if entry.runsOnWineLinux {") < play.index("guard !EpicCloud.shared.isBusy, !LinuxRuntimeModel.shared.busy")
+        < play.index("guard ObeliskLinuxSession.installed else") < play.index("jitReadyForLaunch(")
+        and "then: { startWineLinuxEntry(target) }) else { return }" in play
         and "then: { startDock(game, compactPool: compactPool, profile: profile) }) else { return }" in content,
         "Play and Dock starts continue after JIT without repeating the checks already passed")
 

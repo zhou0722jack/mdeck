@@ -61,7 +61,7 @@ project = (app.parent / 'Madeira.xcodeproj/project.pbxproj').read_text(encoding=
 catalog = (app / 'ConfigCatalog.generated.swift').read_text(encoding='utf-8')
 
 # ------------------------------------------------------------------ source checks
-for switch in ('MADEIRA_DOCK_RESET_CLEAN', 'MADEIRA_DOCK_INSTALL_SEPARATE', 'MADEIRA_DOCK_VULKAN_STANDIN',
+for switch in ('MADEIRA_DOCK_RESET_CLEAN', 'MADEIRA_DOCK_VULKAN_STANDIN',
                'MADEIRA_DOCK_INSTALL_LAYOUT'):
     check(f'flag("{switch}")' in installers, f'{switch} is read (default on, env.{switch} = 0 turns it off)')
     check(f'key: "env.{switch}"' in catalog, f'{switch} is in the config catalog')
@@ -93,7 +93,8 @@ check('others: MadeiraDock.games(drive: MadeiraDock.drive)' in content, 'the Doc
 check('Button("Reset and sign out of Rockstar", role: .destructive) { dock.setInstallRequest(appID, .resetSignOut) }' in view,
       'the Reset dialog offers sign-out')
 check('madeira-reset-backup' in view and 'madeira-reset-backup' in reset, 'the dialog names the backup folder')
-check('installsOnly = flag("MADEIRA_DOCK_INSTALL_SEPARATE")' in installers, 'only a start that writes a batch runs installs only')
+check('let key = "env.MADEIRA_DOCK_INSTALL_SEPARATE"' in installers and 'key: "env.MADEIRA_DOCK_INSTALL_SEPARATE"' in catalog and
+      prep.index('script = "C:') < prep.index('installsOnly = separateSession('), 'only a start that writes a batch can use a dedicated session')
 check('host: !DockInstallers.installsOnly' in content, 'the session command line follows installsOnly')
 m = re.search(r'static func launchArguments\(width: Int, height: Int, installers: String\? = nil, host: Bool = true\) -> String \{(.*?)\n    \}', dock, re.S)
 check(m and 'guard host else { return "/desktop=madeira,\\(width)x\\(height) C:\\\\windows\\\\system32\\\\cmd.exe /c call \\(installers)" }' in m.group(1),
@@ -103,7 +104,7 @@ check(re.search(r'if DockInstallers\.installsOnly \{\s*// No host runs in this s
 check('LibraryModel.shared.restartNotice = DockInstallers.restartNotice(DockInstallers.poll(drive: MadeiraDock.drive))' in view and
       'LibraryModel.shared.restartNotice = DockInstallers.restartNotice(ended)' in view,
       'the end of an installs-only session asks for a restart')
-check('if allSucceeded { return "One-time installs completed successfully. Close Madeira and open it again to play the game." }' in installers and
+check('if allSucceeded { return L("One-time installs completed successfully. Close Madeira and open it again to play the game.") }' in installers and
       'allSucceeded = total > 0 && succeeded == total' in installers and 'allSucceeded = false' in installers,
       'the alert in the owner\'s words when every install succeeded; otherwise the count and the failed ones')
 check(re.search(r'if DockInstallers\.installsOnly, running, !offered, let finished = DockInstallers\.finishedAt,\s*'

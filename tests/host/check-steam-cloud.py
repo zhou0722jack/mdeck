@@ -74,10 +74,21 @@ require('$0.kind == .cloudOnly' in owned[owned.index('func resolveCloud'):owned.
         "keeping this device's side leaves a missing save missing instead of uploading nothing")
 
 # ------------------------------------------------------------------ Swift
+drives = (app / 'ExternalDrives.swift').read_text()
+validation = drives[drives.index('    static var statValidate:'):drives.index('    static func nativeURL(')]
 main = r'''
 import Foundation
+enum MadeiraConfig {
+    static var useStat = true
+    static func flag(_ name: String) -> Bool { name != "MADEIRA_EXTERNAL_STAT_VALIDATE" || useStat }
+}
+enum SteamCloudTransfer { static let maxFileBytes = 256 << 20 }
+final class ExternalDrives {
+''' + validation + r'''
+}
+struct SteamCloudDownloadInfo { var fileSize: UInt64 = 0; var rawSize: UInt64 = 0 }
 enum SteamAppInfo {
-    struct SaveFile: Equatable { var root: String; var path: String; var pattern: String; var recursive: Bool; var platforms: [String] }
+    struct SaveFile: Equatable { var root: String; var path: String; var pattern: String; var recursive: Bool; var platforms: [String]; var siblings: [String] = [] }
     struct RootOverride: Equatable { var root: String; var os: String; var useInstead: String; var addPath: String }
 }
 struct SteamCloudFile { var prefix: String; var name: String; var sha: Data; var timestamp: UInt64; var size: UInt64; var persistState: UInt32
@@ -243,6 +254,20 @@ do {
     check(false, "external cloud: a download must not create a file through a dangling link")
 } catch { check(true, "external cloud: destination validation rejects dangling links") }
 externalPaths.externalLibraryID = try! ExternalStorageIdentity.register(root: externalRoot)
+for enabled in [true, false] {
+    MadeiraConfig.useStat = enabled
+    check(ExternalDrives.statValidate == enabled, "drive validation follows the selected policy")
+    try! ExternalDrives.validateRoot(externalRoot, identity: externalPaths.externalLibraryID)
+    do {
+        try ExternalDrives.validateRoot(externalRoot, identity: "different")
+        check(false, "a different drive identity must be rejected")
+    } catch { check(true, "drive identity mismatch rejected") }
+    do {
+        try ExternalDrives.validateRoot(externalRoot.appendingPathComponent(ExternalStorageIdentity.marker), identity: nil)
+        check(false, "a regular file must not be accepted as a drive")
+    } catch { check(true, "regular files rejected as drive roots") }
+}
+MadeiraConfig.useStat = true
 try! FileManager.default.removeItem(at: externalRoot.appendingPathComponent(ExternalStorageIdentity.marker))
 do {
     _ = try externalPaths.resolve(base: paths.userFolder, parts: ["Documents", "save.dat"])
@@ -283,9 +308,29 @@ exit(failed == 0 ? 0 : 1)''')
 
 with tempfile.TemporaryDirectory() as tmp:
     src = Path(tmp) / 'main.swift'
-    src.write_text('import Foundation\nimport CryptoKit\n' + compare + '\n' + plan + '\n' + state + '\n' + fault_probe + '\n' + main.replace('import Foundation\n', '', 1))
+    imports, args = 'import CryptoKit\nimport Compression\n', []
+    if sys.platform == 'linux':
+        # Keep the production file reads and error handling. Use libcrypto as the digest provider.
+        from store_linux import provider
+        imports, args = '', provider()
+    import gzip, zlib
+    payload = b"fixture save"
+    compressed = [gzip.compress(payload), zlib.compress(payload), zlib.compress(payload)[2:-4], payload]
+    main = main.replace("exit(failed == 0 ? 0 : 1)", """
+let expected = Data("fixture save".utf8)
+let digest = Data(Insecure.SHA1.hash(data: expected))
+let variants: [[UInt8]] = %s
+for v in variants {
+    let body = Data(v)
+    check(SteamCloudRepair.unpack(body, rawSize: expected.count, expectedSHA: digest)?.file == expected, "cloud repair verified")
+    check(SteamCloudRepair.unpack(body, rawSize: expected.count, expectedSHA: Data()) == nil, "cloud repair rejects bad digest")
+    check(SteamCloudRepair.unpack(body, rawSize: expected.count + 1, expectedSHA: digest) == nil, "cloud repair rejects wrong length")
+}
+exit(failed == 0 ? 0 : 1)
+""" % [list(b) for b in compressed])
+    src.write_text('import Foundation\n' + imports + compare + '\n' + plan + '\n' + state + '\n' + fault_probe + '\n' + main.replace('import Foundation\n', '', 1))
     out = Path(tmp) / 'cloud'
-    build = subprocess.run([SWIFTC, '-O', str(src), str(app / 'ExternalStorage.swift'), str(app / 'SteamKeyValues.swift'), '-o', str(out)], capture_output=True, text=True)
+    build = subprocess.run([SWIFTC, '-O', '-j', '1', *args, str(src), str(app / 'ExternalStorage.swift'), str(app / 'Localization.swift'), str(app / 'SteamKeyValues.swift'), '-o', str(out)], capture_output=True, text=True)
     if build.returncode != 0:
         print(build.stderr[-3000:])
         require(False, 'the production comparison and SteamCloudPlan compile on the host')

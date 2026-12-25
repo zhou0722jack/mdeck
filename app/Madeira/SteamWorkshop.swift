@@ -28,6 +28,7 @@ final class SteamWorkshopModel: ObservableObject {
     enum Job: Equatable {
         case queued
         case active(SteamDownloadProgress)
+        case paused(String)
         case failed(String)
     }
     /// Downloads by item ID: waiting, running, or failed with a reason.
@@ -38,6 +39,15 @@ final class SteamWorkshopModel: ObservableObject {
     @Published private(set) var changing = Set<UInt64>()
 
     private var steam: SteamOwnedLibrary { SteamOwnedLibrary.shared }
+
+    private var revision = UUID()
+    func clearAccount() {
+        revision = UUID()
+        subscribed.removeAll()
+        unsubscribedInstalled.removeAll()
+        jobs.removeAll()
+        error = nil
+    }
 
     /// The Steam library folder the game is installed in: its items go beside it.
     func steamApps(_ appID: UInt32) -> URL? {
@@ -70,8 +80,9 @@ final class SteamWorkshopModel: ObservableObject {
     /// The subscribed items (every page, at most 1000) and the details of
     /// installed items that are no longer subscribed.
     func refresh(_ appID: UInt32) async {
+        let requested = revision
         await reloadRecord(appID)
-        guard steam.workshopReady, !loading.contains(appID) else { return }
+        guard revision == requested, steam.workshopReady, !loading.contains(appID) else { return }
         loading.insert(appID)
         defer { loading.remove(appID) }
         do {
@@ -81,6 +92,7 @@ final class SteamWorkshopModel: ObservableObject {
                 let response = try await steam.workshopCall(.workshopGetUserFiles) {
                     SteamWorkshopRequests.subscribed(steamID: $0, appID: appID, page: page)
                 }
+                guard revision == requested else { return }
                 try Self.check(response.eresult)
                 let result = try SteamWorkshopRequests.page(response.body, itemsField: 3)
                 let known = Set(items.map(\.id))
@@ -97,6 +109,7 @@ final class SteamWorkshopModel: ObservableObject {
                 let response = try await steam.workshopCall(.workshopGetDetails) { _ in
                     SteamWorkshopRequests.details(appID: appID, ids: Array(others))
                 }
+                guard revision == requested else { return }
                 let found = (try? SteamWorkshopRequests.page(response.body, itemsField: 1, totalField: nil).items) ?? []
                 unsubscribedInstalled[appID] = others.map { id in found.first { $0.id == id } ?? SteamWorkshopItem(id: id, appID: appID, title: "Item \(id)") }
             }
@@ -239,26 +252,12 @@ final class SteamWorkshopModel: ObservableObject {
         jobs[item.id] = .active(SteamDownloadProgress())
         let folder = SteamWorkshopRecord.itemFolder(appID: appID, itemID: item.id, steamApps: steamApps)
         let journal = SteamWorkshopRecord.journalFolder(appID: appID, itemID: item.id, steamApps: steamApps)
-        let previous = SteamWorkshopRecord.read(appID: appID, steamApps: steamApps).entries[item.id]
+        let initialAccount = steam.workshopAccountID
         do {
-            // A new version replaces the item's files, as Valve's client does.
-            if let previous, previous.installed, previous.manifest != item.content || item.content == 0 {
-                try? FileManager.default.removeItem(at: folder)
-            }
-            let size: UInt64
-            if item.content != 0 && item.fileURL.isEmpty {
-                size = try await steam.downloadWorkshopItem(appID: appID, itemID: item.id, manifestGID: item.content,
-                                                            into: folder, journalDir: journal) { [weak self] progress in
-                    Task { @MainActor in
-                        if case .active = self?.jobs[item.id] { self?.jobs[item.id] = .active(progress) }
-                    }
-                }
-            } else {
-                size = try await Self.downloadFile(item, into: folder)
-            }
-            try Task.checkCancellation()
-            let accountID = steam.workshopAccountID
-            try await Task.detached(priority: .userInitiated) {
+            func writeRecord(_ size: UInt64) throws {
+                try Task.checkCancellation()
+                let accountID = steam.workshopAccountID
+                guard initialAccount == 0 || initialAccount == accountID else { throw CancellationError() }
                 var record = SteamWorkshopRecord.read(appID: appID, steamApps: steamApps)
                 var entry = record.entries[item.id] ?? SteamWorkshopRecord.Entry()
                 entry.installed = true
@@ -269,9 +268,23 @@ final class SteamWorkshopModel: ObservableObject {
                 if entry.subscribedBy == 0 { entry.subscribedBy = accountID }
                 record.entries[item.id] = entry
                 try record.write(steamApps: steamApps)
-            }.value
+            }
+            let size: UInt64
+            if item.content != 0 && item.fileURL.isEmpty {
+                size = try await steam.downloadWorkshopItem(appID: appID, itemID: item.id, manifestGID: item.content,
+                                                            into: folder, journalDir: journal, record: writeRecord) { [weak self] progress in
+                    Task { @MainActor in
+                        if case .active = self?.jobs[item.id] { self?.jobs[item.id] = .active(progress) }
+                    }
+                }
+            } else {
+                size = try await Self.downloadFile(item, into: folder)
+                try writeRecord(size)
+            }
             jobs[item.id] = nil
             SteamLog.event("[steam-workshop] installed app=\(appID) item=\(item.id) bytes=\(size) legacy=\(item.content == 0 || !item.fileURL.isEmpty ? 1 : 0)")
+        } catch let pause as DepotDownloader.MainlandPause {
+            jobs[item.id] = .paused(pause.localizedDescription)
         } catch is CancellationError {
             jobs[item.id] = nil
         } catch {
@@ -284,6 +297,7 @@ final class SteamWorkshopModel: ObservableObject {
 
     /// An older item: one file at a Steam URL, saved in the item's folder.
     private nonisolated static func downloadFile(_ item: SteamWorkshopItem, into folder: URL) async throws -> UInt64 {
+        guard !SteamRegionSetting().restricted else { throw DepotDownloader.MainlandPause(nil, "direct-file") }
         var text = item.fileURL
         if text.hasPrefix("http://") { text = "https://" + text.dropFirst("http://".count) }
         guard let url = URL(string: text), url.scheme == "https", let host = url.host?.lowercased(),
@@ -344,10 +358,14 @@ struct SteamWorkshopItemRow: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
-            AsyncImage(url: URL(string: item.previewURL)) { image in
-                image.resizable().scaledToFill()
-            } placeholder: {
-                Image(systemName: "square.stack.3d.up").foregroundStyle(.secondary)
+            Group {
+                if let url = URL(string: item.previewURL),
+                   let data = URLCache.shared.cachedResponse(for: URLRequest(url: url))?.data,
+                   let image = UIImage(data: data) {
+                    Image(uiImage: image).resizable().scaledToFill()
+                } else {
+                    Image(systemName: "square.stack.3d.up").foregroundStyle(.secondary)
+                }
             }
             .frame(width: 56, height: 56)
             .background(Color(uiColor: .tertiarySystemFill))
@@ -374,7 +392,7 @@ struct SteamWorkshopItemRow: View {
                 Text(progress.totalBytes > 0 ? LF("%@%% of %@", String(describing: (Int(progress.fraction * 100))), String(describing: (workshopBytes(progress.totalBytes)))) : L("Preparing…"))
                     .font(.caption).foregroundStyle(.secondary).monospacedDigit()
             }
-        case .failed(let message):
+        case .paused(let message), .failed(let message):
             Text(message).font(.caption).foregroundStyle(.orange)
         case nil:
             Text(caption).font(.caption).foregroundStyle(captionIsWarning ? Color.orange : Color.secondary)
@@ -421,6 +439,8 @@ struct SteamWorkshopSections: View {
                 Text("Not available while a game runs. Steam gives your account to the game until it ends.")
                     .foregroundStyle(.secondary)
             }
+            Button("联网刷新工坊订阅") { Task { await model.refresh(appID) } }
+                .disabled(!installed || !steam.workshopReady || model.loading.contains(appID))
             NavigationLink {
                 SteamWorkshopBrowseView(appID: appID, title: title)
             } label: {
@@ -439,7 +459,7 @@ struct SteamWorkshopSections: View {
         } footer: {
             Text("Items download from Steam with your account into Steam's Workshop folder beside the game, so the game finds them when it starts through Madeira Dock. Subscriptions are your Steam account's, the same as on a PC.")
         }
-        .task(id: "\(appID) \(steam.workshopReady) \(installed)") { await model.refresh(appID) }
+        .task(id: appID) { await model.reloadRecord(appID) }
         .alert("Steam Workshop", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
             Button("OK", role: .cancel) { model.error = nil }
         } message: { Text(model.error ?? "") }
@@ -472,6 +492,8 @@ struct SteamWorkshopSections: View {
         let onDisk = model.isOnDisk(item, appID: appID)
         let job = model.jobs[item.id]
         SteamWorkshopItemRow(item: item, appID: appID)
+            // A on an item (pad-pages): stop its download, else download or update it, the row's first
+            // action; the rest stay in its menu and swipes, by touch.
             .contextMenu { actions(item, subscribed: subscribed, onDisk: onDisk, job: job) }
             .swipeActions(edge: .trailing) {
                 if subscribed {
@@ -498,6 +520,9 @@ struct SteamWorkshopSections: View {
                     Label(model.record(appID).needsUpdate(item) ? L("Update") : L("Download again"), systemImage: "arrow.triangle.2.circlepath")
                 }
             }
+        }
+        if case .paused = job {
+            Button("继续下载") { model.download(item, appID: appID) }
         }
         if job != nil {
             Button { model.cancel(item.id) } label: { Label("Stop download", systemImage: "stop.circle") }
@@ -543,6 +568,7 @@ struct SteamWorkshopBrowseView: View {
     var body: some View {
         List {
             Section {
+                Button("联网加载工坊内容") { Task { await load(reset: true) } }.disabled(loading)
                 Picker("Show", selection: $order) {
                     ForEach(SteamWorkshopRequests.Order.allCases.filter { $0 != .search }) { Text($0.label).tag($0) }
                     if order == .search { Text("Search results").tag(SteamWorkshopRequests.Order.search) }
@@ -573,13 +599,13 @@ struct SteamWorkshopBrowseView: View {
         .navigationTitle("\(title) Workshop").navigationBarTitleDisplayMode(.inline)
         .searchable(text: $search, prompt: L("Search the Workshop"))
         .onSubmit(of: .search) {
-            // A new order loads through .task(id:); a new search in Search loads here.
+            // Changing the order is an explicit query.
             if order == .search { Task { await load(reset: true) } } else { order = .search }
         }
         .onChange(of: search) { _, text in
             if text.isEmpty && order == .search { order = .trend }
         }
-        .task(id: order) { await load(reset: true) }
+        .onChange(of: order) { _, _ in Task { await load(reset: true) } }
     }
 
     @ViewBuilder private func subscribeButton(_ item: SteamWorkshopItem) -> some View {
@@ -628,26 +654,29 @@ struct SteamWorkshopHub: View {
         let others = installed.filter { game in steam.game(game.id)?.workshop != false && !withWorkshop.contains(game) }
         NavigationStack {
             List {
-                if !steam.workshopReady {
-                    Text(steam.signedIn ? L("Not available while a game runs.") : L("Sign in to Steam (Settings › Steam) to use the Workshop."))
-                        .foregroundStyle(.secondary)
-                }
-                if installed.isEmpty {
-                    Text("No Steam games are installed yet.").foregroundStyle(.secondary)
-                }
-                if !withWorkshop.isEmpty {
-                    Section("Games with a Workshop") { ForEach(withWorkshop) { link($0) } }
-                }
-                if !others.isEmpty {
-                    Section {
-                        ForEach(others) { link($0) }
-                    } header: {
-                        Text("Other installed games")
-                    } footer: {
-                        Text("Steam has not said yet whether these games have a Workshop. Pull down on the library to refresh it.")
+                Group {
+                    if !steam.workshopReady {
+                        Text(steam.signedIn ? L("Not available while a game runs.") : L("Sign in to Steam (Settings › Steam) to use the Workshop."))
+                            .foregroundStyle(.secondary)
                     }
-                }
+                    if installed.isEmpty {
+                        Text("No Steam games are installed yet.").foregroundStyle(.secondary)
+                    }
+                    if !withWorkshop.isEmpty {
+                        Section("Games with a Workshop") { ForEach(withWorkshop) { link($0) } }
+                    }
+                    if !others.isEmpty {
+                        Section {
+                            ForEach(others) { link($0) }
+                        } header: {
+                            Text("Other installed games")
+                        } footer: {
+                            Text("Steam has not said yet whether these games have a Workshop. Pull down on the library to refresh it.")
+                        }
+                    }
+                }.listRowBackground(DeckAppearance.shared.palette().surface)
             }
+            .modifier(DeckFormSkin())
             .navigationTitle("Steam Workshop").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
             .task(id: installed.map(\.id)) {
@@ -661,7 +690,8 @@ struct SteamWorkshopHub: View {
         let count = model.record(appID).installed.count
         let pending = model.subscribed[appID].map { _ in model.pending(appID).count } ?? 0
         return NavigationLink {
-            Form { SteamWorkshopSections(appID: appID, title: game.name) }
+            Form { SteamWorkshopSections(appID: appID, title: game.name).listRowBackground(DeckAppearance.shared.palette().surface) }
+                .modifier(DeckFormSkin())
                 .navigationTitle(game.name).navigationBarTitleDisplayMode(.inline)
         } label: {
             HStack(spacing: 12) {

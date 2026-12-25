@@ -23,7 +23,7 @@ private final class SteamWebSocketDelegate: NSObject, URLSessionWebSocketDelegat
     ) {
         // This is the ground truth — what protocol the server actually agreed to.
         // If nil, the server did not echo "steamdataport" in its 101 response.
-        SteamLog.trace("WS handshake complete — server protocol: \(`protocol` ?? "(none, server did not echo)")")
+        SteamLog.trace("WS handshake complete — steamdataport=\(`protocol` == "steamdataport" ? 1 : 0)")
     }
 
     func urlSession(
@@ -32,8 +32,7 @@ private final class SteamWebSocketDelegate: NSObject, URLSessionWebSocketDelegat
         didCloseWith closeCode: URLSessionWebSocketTask.CloseCode,
         reason: Data?
     ) {
-        let reasonStr = reason.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-        SteamLog.trace("WS server closed — code: \(closeCode.rawValue) reason: \"\(reasonStr)\"")
+        SteamLog.trace("WS server closed — code: \(closeCode.rawValue)")
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
@@ -113,7 +112,7 @@ actor SteamConnection {
 
     private func connect(to server: CMServerList.CMServer) async throws {
         currentEndpoint = server.endpoint
-        SteamLog.trace("Connecting to CM: \(server.url)")
+        SteamLog.trace("Connecting to CM")
 
         // Build a custom URLSession with our delegate so we can observe the WS handshake.
         // The delegate tells us what protocol the server actually negotiated.
@@ -135,7 +134,14 @@ actor SteamConnection {
         // Verify the connection completed (WebSocket handshake + ping round-trip)
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                // [steam-ping] the ping's completion can come twice (once more with an error after the
+                // cancel below), and a CheckedContinuation resumed twice traps (Sentry B8, SIGTRAP on an iPad).
+                let once = PingResumeOnce()
                 task.sendPing { error in
+                    guard once.claim() else {
+                        SteamLog.trace("[steam-ping] a second ping completion was ignored")
+                        return
+                    }
                     if let error {
                         cont.resume(throwing: error)
                     } else {
@@ -164,7 +170,7 @@ actor SteamConnection {
         case .success(let message):
             switch message {
             case .data(let data): messageHandler?(data)
-            case .string(let text): SteamLog.trace(LF("unexpected text frame (%@ bytes)", String(describing: (text.utf8.count))))
+            case .string(let text): SteamLog.trace("unexpected text frame (\(text.utf8.count) bytes)")
             @unknown default: break
             }
             scheduleReceive(task)
@@ -214,8 +220,8 @@ actor SteamConnection {
         let endpoint = currentEndpoint
         clearTransport()
         currentEndpoint = endpoint // reconnect() must still mark the disconnected CM as failed
-        if let error {
-            SteamLog.trace("Connection lost: \(error.localizedDescription)")
+        if error != nil {
+            SteamLog.trace("Connection lost")
         } else {
             SteamLog.trace("Connection closed cleanly")
         }
@@ -244,5 +250,18 @@ actor SteamConnection {
         }
         disconnect()
         try await connect()
+    }
+}
+
+/// [steam-ping] Lets exactly one sendPing completion resume the connect continuation.
+private final class PingResumeOnce: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+    /// True for the first caller only.
+    func claim() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if done { return false }
+        done = true
+        return true
     }
 }
