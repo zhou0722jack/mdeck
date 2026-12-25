@@ -40,22 +40,31 @@ void ng_cancel(NGGuest *g) {
 NGStatus ng_run(NGGuest *g, uint32_t slice) {
     NGReport *r = &g->report;
     while (r->status == NG_RUNNING && slice != 0 && r->steps < g->step_limit) {
+        ng_signal_pending(g);
+        if (r->status != NG_RUNNING) break;
         if (g->children && ng_process_tick(g)) {
             ++r->steps;
             --slice;
             continue;
         }
+        if (g->futex_waiting || (g->retry && !g->threads && !g->parent && !g->children)) {
+            r->status = NG_THREAD_DEADLOCK;
+            break;
+        }
         uint8_t b[4];
         r->instruction = 0;
         if ((r->pc & 3) || !ng_read(g, r->pc, b, sizeof b, NG_X)) {
             r->status = NG_FETCH_FAULT;
+            ng_process_progress(g);
             break;
         }
         r->instruction = (uint32_t)b[0] | ((uint32_t)b[1] << 8) |
                          ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
         ++r->steps;
         --slice;
+        g->retry = false;
         r->status = ng_execute(g, r->instruction);
+        if (g->children || g->parent) ng_process_progress(g);
         if (r->status == NG_RUNNING && g->threads && !ng_thread_tick(g))
             r->status = NG_THREAD_DEADLOCK;
     }

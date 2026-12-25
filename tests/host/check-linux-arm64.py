@@ -12,7 +12,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 CORE = ROOT / "integration/LinuxArm64"
 TESTS = ROOT / "tests/linux-arm64"
-ENTRIES = "_start loop write_rx exec_rw bad_ptr unknown tls".split()
+ENTRIES = "_start loop write_rx exec_rw bad_ptr unknown tls p3_ipc".split()
 
 
 def tool(name):
@@ -59,6 +59,11 @@ def check_debian(tmp, cli, directory):
     guest("/bin/fork-hello", output="child\nparent: pid=1 child=2 status=10752 token=17\n")
     guest("/bin/dlopen-hello", output="dlopen: libm sqrt=42\n")
     guest("/bin/dash", "-c", "(echo child); echo parent", output="child\nparent\n")
+    # More than two pipe capacities, with three simultaneous children.
+    guest("/bin/dash", "-c", "/bin/busybox seq 1 2500 | /bin/busybox cat | /bin/busybox wc -l",
+          output="2500\n")
+    guest("/bin/dash", "-c", "/bin/busybox seq 1 2500 | /bin/busybox head -n 1; echo after",
+          output="1\nafter\n")
     guest("/bin/dash", "-c", "echo out; echo err >&2; echo end", output="out\nend\n", error="err\n")
     guest("/bin/sh", "-c", "cd /bin && ./echo relative; /bin/false; echo status=$?",
           output="relative\nstatus=1\n")
@@ -73,7 +78,7 @@ def check_debian(tmp, cli, directory):
     missing = tmp / "missing.ngfs"
     run(sys.executable, TESTS / "import-rootfs.py", limited, missing)
     check_command(cli, ["--root", missing, "/true"], "", 125, "load error 15\n")
-    print("PASS: Debian glibc, dlopen, pthread, fork/wait, execve, cwd, env and missing paths")
+    print("PASS: Debian glibc, dlopen, pthread, fork/wait, execve, dash pipelines, cwd, env and missing paths")
 
 
 def check_distribution(tmp, cli, source, distro):
@@ -100,7 +105,8 @@ def check_swift(tmp, objects):
         imports += "#if canImport(Darwin)\nimport Darwin\n#else\nimport Glibc\n#endif\n"
     main = tmp / "main.swift"
     main.write_text(imports + runner + '\nlet report = runLinuxArm64Sample()\nprint(report)\n'
-                    'precondition(report.contains("PASS") && report.contains("20/20"))\n',
+                    'precondition(report.contains("PASS") && report.contains("20/20") '
+                    '&& report.contains("P3 pipe + wait ✓"))\n',
                     encoding="utf-8")
     exe = tmp / ("swift-check.exe" if os.name == "nt" else "swift-check")
     run(tool("swiftc"), "-swift-version", "5", "-import-objc-header", CORE / "NativeGuest.h",
@@ -243,6 +249,16 @@ def main():
             run(build(src), *(fixtures if src.stem in ("check-session", "check-startup") else []))
         run(sys.executable, TESTS / "test-rootfs-import.py")
         cli = build(TESTS / "run-elf.c")
+        for name, expected in [
+            ("p3-hello", "p3: pipe socketpair shared wait ok\n"),
+            ("p3-futex", "p3: shared futex wait wake ok\n"),
+        ]:
+            obj, elf = tmp / (name + ".o"), tmp / name
+            run(clang, "--target=aarch64-linux-gnu", "-std=c11", "-ffreestanding", "-O2",
+                "-Wall", "-Wextra", "-Werror", "-c", TESTS / (name + ".c"), "-o", obj)
+            run(linker, "-static", "-z", "max-page-size=4096", "-e", "_start", obj, "-o", elf)
+            check_command(cli, [elf, "/bin/" + name], expected)
+            print("PASS: AArch64", expected.strip())
         if options.fixtures:
             check_linux(tmp, cli, options.fixtures.resolve(), clang, linker)
         if options.debian:

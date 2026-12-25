@@ -108,7 +108,8 @@ static NGStatus literal(NGGuest *g, uint32_t op) {
     return transfer(g, addr, op & 31, 32, bytes, vector, true, size == 2, false);
 }
 
-// One guest thread owns the address space. Acquire/release need no host barriers.
+// Guest tasks execute serially. A shared-page write in another process must
+// still invalidate a reservation even if it restores the original value.
 static NGStatus exclusive(NGGuest *g, uint32_t op) {
     const unsigned size = op >> 30;
     const bool ordered = (op >> 23) & 1, load = (op >> 22) & 1, two = (op >> 21) & 1;
@@ -140,7 +141,9 @@ static NGStatus exclusive(NGGuest *g, uint32_t op) {
     if ((!two && rt2 != 31) || ((ordered || load) && rs != 31))
         return NG_UNSUPPORTED_INSTRUCTION;
     if (!ordered && !load) {
-        bool match = g->exclusive_addr == addr && g->exclusive_size == total;
+        bool match = g->exclusive_addr == addr && g->exclusive_size == total &&
+                     addr / NG_PAGE_SIZE < NG_PAGE_COUNT &&
+                     ng_page_version(&g->pages[addr / NG_PAGE_SIZE]) == g->exclusive_version;
         g->exclusive_size = 0;
         if (!match) {
             put(g, rs, 1);
@@ -152,6 +155,7 @@ static NGStatus exclusive(NGGuest *g, uint32_t op) {
         if (load) {
             g->exclusive_addr = addr;
             g->exclusive_size = (uint8_t)total;
+            g->exclusive_version = ng_page_version(&g->pages[addr / NG_PAGE_SIZE]);
         } else put(g, rs, 0);
     }
     return status;

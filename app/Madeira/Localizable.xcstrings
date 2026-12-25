@@ -89134,13 +89134,13 @@
         }
       }
     },
-    "Runs 20 offline launches and 6 Linux ARM64 checks. No JIT or downloads required.": {
+    "Runs 20 offline launches and 7 Linux ARM64 checks, including a parent–child pipe test. No JIT or downloads required.": {
       "extractionState": "manual",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "离线执行 20 次启动和 6 项 Linux ARM64 检查。无需 JIT 或下载。"
+            "value": "离线启动 20 次并执行 7 项 Linux ARM64 检查，包括父子进程管道通信。无需 JIT 或下载。"
           }
         }
       }

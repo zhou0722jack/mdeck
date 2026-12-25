@@ -92,6 +92,15 @@ static void linked_fixture(const char *path, int index) {
             assert(ng_run(g, 64) == NG_EXITED && r->exit_code == 42);
             assert(g->tpidr == 42 && g->x[18] == 42 && g->x[5] == 0xa0000000);
             break;
+        case 8: {
+            static const char expected[] = "p3 ipc ok\n";
+            while (ng_run(g, 16) == NG_RUNNING) {}
+            assert(r->status == NG_EXITED && r->exit_code == 0 && !g->children);
+            assert(!r->stderr_size && r->output_size == sizeof expected - 1);
+            assert(!memcmp(ng_output(r), expected, r->output_size));
+            break;
+        }
+        default: assert(0);
     }
     assert(ng_run(built_in, 64) == r->status);
     const NGReport *sample = ng_report(built_in);
@@ -103,7 +112,7 @@ static void linked_fixture(const char *path, int index) {
 }
 
 int main(int argc, char **argv) {
-    assert(argc == 8);
+    assert(argc == 9);
     for (int i = 1; i < argc; ++i) linked_fixture(argv[i], i);
     for (int i = 0; i < 20; ++i) {
         NGGuest *g = NULL;
@@ -118,6 +127,6 @@ int main(int argc, char **argv) {
     ng_cancel(g);
     assert(ng_run(g, 1) == NG_CANCELLED && ng_report(g)->steps == 2);
     ng_free(g);
-    puts("PASS: 7 ELF entries, malformed images, cancellation and 20 Debug sample sessions");
+    puts("PASS: 8 ELF entries including P3 IPC, malformed images, cancellation and 20 Debug sample sessions");
     return 0;
 }

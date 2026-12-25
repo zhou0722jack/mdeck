@@ -3,12 +3,29 @@
 #include <stdlib.h>
 #include <string.h>
 
-// A single guest child runs before its parent. Only the immutable root is
-// borrowed. No host process, address space, descriptor or signal is involved.
+// Slot zero is the owner. Only the owner schedules, and its step budget
+// covers every interpreted instruction in the session.
+enum { QUANTUM = 64, SLOTS = NG_MAX_CHILDREN + 1 };
 typedef struct {
-    NGGuest *guest;
-    uint64_t started;
-} Child;
+    NGGuest *slots[SLOTS];
+    unsigned current, remaining;
+    unsigned stalled;
+} Family;
+
+NGGuest *ng_process_at(NGGuest *g, unsigned slot) {
+    NGGuest *root = g->parent ? g->parent : g;
+    Family *family = root->children;
+    if (!slot) return root;
+    return family && slot < SLOTS ? family->slots[slot] : NULL;
+}
+
+NGGuest *ng_process_find(NGGuest *g, uint32_t pid) {
+    for (unsigned i = 0; i < SLOTS; ++i) {
+        NGGuest *p = ng_process_at(g, i);
+        if (p && (p->pid ? p->pid : 1) == pid) return p;
+    }
+    return NULL;
+}
 
 enum {
     LX_SIGCHLD = 17, LX_VM = 0x100, LX_VFORK = 0x4000, LX_PARENT_SETTID = 0x100000,
@@ -17,17 +34,18 @@ enum {
 };
 
 void ng_process_destroy(NGGuest *g) {
-    Child *child = g->children;
-    if (!child) return;
+    Family *family = g->children;
+    if (!family) return;
     g->children = NULL;
-    ng_free(child->guest);
-    free(child);
+    for (unsigned i = 1; i < SLOTS; ++i) ng_free(family->slots[i]);
+    free(family);
 }
 
-static bool copy_process(NGGuest *dst, const NGGuest *src) {
+static bool copy_process(NGGuest *dst, NGGuest *src) {
+    dst->parent = src;
     // The syscall's PC has not advanced yet. Parent and child resume after SVC.
-    dst->report = src->report;
-    dst->report.pc += 4;
+    dst->report.pc = src->report.pc + 4;
+    dst->report.exit_code = -1;
     dst->step_limit = src->step_limit;
     memcpy(dst->x, src->x, sizeof dst->x);
     dst->x[0] = 0;
@@ -56,12 +74,7 @@ static bool copy_process(NGGuest *dst, const NGGuest *src) {
     for (size_t i = 0; i < NG_PAGE_COUNT; ++i) {
         const NGPage *from = &src->pages[i];
         if (!from->bytes) continue;
-        NGPage *to = &dst->pages[i];
-        to->bytes = malloc(NG_PAGE_SIZE);
-        if (!to->bytes) return false;
-        memcpy(to->bytes, from->bytes, NG_PAGE_SIZE);
-        to->kind = from->kind;
-        to->flags = from->flags;
+        if (!ng_page_clone(&dst->pages[i], from)) return false;
     }
     return true;
 }
@@ -69,88 +82,141 @@ static bool copy_process(NGGuest *dst, const NGGuest *src) {
 static int64_t clone_process(NGGuest *g) {
     const uint64_t flags = g->x[0];
     const uint64_t supported = LX_CHILD_SETTID | LX_CHILD_CLEARTID | LX_PARENT_SETTID | 255;
-    // vfork + execve users need child-first scheduling. This subset never shares
-    // writable memory with the parent, even between vfork and execve.
+    // vfork suspends the owner until exec or exit. Only MAP_SHARED is shared.
     bool vfork = flags == (LX_VM | LX_VFORK | LX_SIGCHLD);
     if ((flags & 255) != LX_SIGCHLD || (!vfork && (flags & ~supported)) || (g->x[1] & 15))
         return -22;
-    if (g->children || g->threads || g->fork_depth) return -11;
+    if (g->threads || g->fork_depth) return -11;
+    Family *family = g->children;
+    unsigned slot = 1;
+    while (family && slot < SLOTS && family->slots[slot]) ++slot;
+    if (slot == SLOTS) return -11;
     if (!g->next_tid) {
         uint32_t current = g->tid ? g->tid : g->pid;
         g->next_tid = current ? current + 1 : 2;
     }
     if (!g->next_tid || g->next_tid > INT32_MAX) return -11;
-    Child *child = calloc(1, sizeof *child);
-    if (!child) return -12;
+    if (!family) family = calloc(1, sizeof *family);
+    if (!family) return -12;
     NGGuest *c = calloc(1, sizeof *c);
     if (!c || !copy_process(c, g)) {
         ng_free(c);
-        free(child);
+        if (!g->children) free(family);
         return -12;
     }
 
     // Linux arm64 clone uses x2 for parent_tid, x4 for child_tid.
     if (flags & LX_CHILD_CLEARTID) c->clear_child_tid = g->x[4];
-    if (((flags & LX_CHILD_SETTID) && !ng_write(c, g->x[4], &c->pid, sizeof c->pid)) ||
+    // Check the parent's destination before publishing a TID in shared memory.
+    if (((flags & LX_PARENT_SETTID) && !ng_accessible(g, g->x[2], sizeof c->pid, NG_W)) ||
+        ((flags & LX_CHILD_SETTID) && !ng_write(c, g->x[4], &c->pid, sizeof c->pid)) ||
         ((flags & LX_PARENT_SETTID) && !ng_write(g, g->x[2], &c->pid, sizeof c->pid))) {
         ng_free(c);
-        free(child);
+        if (!g->children) free(family);
         return -14;
     }
-    child->guest = c;
-    child->started = g->report.steps;
-    g->children = child;
+    c->vfork_child = vfork;
+    family->slots[slot] = c;
+    family->current = slot;
+    family->remaining = QUANTUM;
+    family->stalled = 0;
+    g->children = family;
     ++g->next_tid;
     return c->pid;
 }
 
+// A completed child keeps its wait status, but not open pipe endpoints.
+static void finish(NGGuest *c) {
+    if (c->reaped_resources) return;
+    c->reaped_resources = true;
+    ng_fs_destroy(c);
+    ng_thread_destroy(c);
+    ng_free_pages(c);
+    c->futex_waiting = false;
+    c->vfork_child = false;
+}
+
 bool ng_process_tick(NGGuest *g) {
-    Child *child = g->children;
-    if (!child || child->guest->report.status != NG_RUNNING) return false;
-    NGGuest *c = child->guest;
-    ng_run(c, 1);
-    NGReport *r = &g->report;
-    r->instruction = 0;
-    const NGReport *p = &c->report;
-    if (p->status == NG_THREAD_DEADLOCK) r->status = NG_THREAD_DEADLOCK;
-    // Parent execution is suspended, so only the child appends to either log.
-    if (p->output_size > r->output_size) {
-        memcpy(r->output + r->output_size, p->output + r->output_size, p->output_size - r->output_size);
-        r->output_size = p->output_size;
+    Family *family = g->children;
+    if (!family) return false;
+    bool suspended = false;
+    for (unsigned i = 1; i < SLOTS; ++i) {
+        NGGuest *p = family->slots[i];
+        if (!p) continue;
+        if (p->report.status != NG_RUNNING) finish(p);
+        if (p->vfork_child) suspended = true;
     }
-    if (p->stderr_size > r->stderr_size) {
-        memcpy(r->stderr_data + r->stderr_size, p->stderr_data + r->stderr_size,
-               p->stderr_size - r->stderr_size);
-        r->stderr_size = p->stderr_size;
+    // A retry leaves the SVC and all arguments intact. A full round of
+    // retries with no successful instruction has no external wake source.
+    for (unsigned count = 0; count <= SLOTS; ++count) {
+        unsigned i = family->current;
+        NGGuest *p = i ? family->slots[i] : g;
+        if (family->remaining && p && p->report.status == NG_RUNNING &&
+            !p->futex_waiting && (i || !suspended) && !(family->stalled & (1u << i))) {
+            --family->remaining;
+            if (!i) return false;
+            g->report.instruction = 0; // This step did not execute the owner's last SVC again.
+            ng_run(p, 1);
+            if (p->report.status != NG_RUNNING) {
+                finish(p);
+                family->stalled = 0;
+                if (p->report.status == NG_THREAD_DEADLOCK) g->report.status = NG_THREAD_DEADLOCK;
+            }
+            return true;
+        }
+        family->current = (i + 1) % SLOTS;
+        family->remaining = QUANTUM;
     }
-    r->last_unknown_syscall = p->last_unknown_syscall;
+    g->report.status = NG_THREAD_DEADLOCK;
     return true;
+}
+
+void ng_process_progress(NGGuest *g) {
+    NGGuest *root = g->parent ? g->parent : g;
+    Family *family = root->children;
+    if (!family) return;
+    if (g->retry && !g->threads) family->stalled |= 1u << family->current;
+    else family->stalled = 0;
 }
 
 static int64_t wait_child(NGGuest *g) {
     int32_t wanted = (int32_t)g->x[0];
     uint32_t options = (uint32_t)g->x[2];
     if (options & ~(LX_NOHANG | LX_UNTRACED | LX_CONTINUED)) return -22;
-    Child *child = g->children;
-    if (!child) return -10;
-    NGGuest *c = child->guest;
+    Family *family = g->children;
+    if (!family) return -10;
+    unsigned slot = 1;
+    bool live = false;
+    for (; slot < SLOTS; ++slot) {
+        NGGuest *p = family->slots[slot];
+        if (!p || (wanted != -1 && wanted != 0 && wanted != (int32_t)p->pid)) continue;
+        if (p->report.status != NG_RUNNING) break;
+        live = true;
+    }
+    if (slot == SLOTS) {
+        if (!live) return -10;
+        return (options & LX_NOHANG) ? 0 : NG_RETRY;
+    }
+    NGGuest *c = family->slots[slot];
     uint32_t pid = c->pid;
-    if (wanted != -1 && wanted != 0 && wanted != (int32_t)pid) return -10;
     uint32_t status;
     switch (c->report.status) {
-        case NG_RUNNING: return (options & LX_NOHANG) ? 0 : -11;
-        case NG_EXITED: status = (uint32_t)c->report.exit_code << 8; break;
+        case NG_EXITED: status = c->term_signal ? c->term_signal : (uint32_t)c->report.exit_code << 8; break;
         case NG_FETCH_FAULT: case NG_DATA_FAULT: status = 11; break; // SIGSEGV
         case NG_UNSUPPORTED_INSTRUCTION: status = 4; break; // SIGILL
         default: return -5;
     }
     if (g->x[3]) {
         // Linux arm64 rusage starts with ru_utime. Match the virtual clock's microseconds.
-        uint64_t elapsed = c->report.steps - child->started;
+        uint64_t elapsed = c->report.steps;
         uint64_t usage[18] = {elapsed / 1000000, elapsed % 1000000};
         if (!ng_write(g, g->x[3], usage, sizeof usage)) return -14;
     }
     if (g->x[1] && !ng_write(g, g->x[1], &status, sizeof status)) return -14;
+    family->slots[slot] = NULL;
+    ng_free(c);
+    for (unsigned i = 1; i < SLOTS; ++i)
+        if (family->slots[i]) return pid;
     ng_process_destroy(g);
     return pid;
 }
@@ -162,6 +228,7 @@ NGStatus ng_process_call(NGGuest *g, uint32_t nr) {
         case 260: result = wait_child(g); break;
         default: result = -38;
     }
-    g->x[0] = (uint64_t)result;
+    g->retry = result == NG_RETRY;
+    if (!g->retry) g->x[0] = (uint64_t)result;
     return NG_RUNNING;
 }

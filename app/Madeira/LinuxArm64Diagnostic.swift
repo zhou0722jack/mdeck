@@ -38,7 +38,7 @@ struct LinuxArm64Diagnostic: View {
                     Button("Run ARM64 sample", action: run)
                 }
             } footer: {
-                Text("Runs 20 offline launches and 6 Linux ARM64 checks. No JIT or downloads required.")
+                Text("Runs 20 offline launches and 7 Linux ARM64 checks, including a parent–child pipe test. No JIT or downloads required.")
             }
             if let result {
                 Section("NativeGuest") {
@@ -79,13 +79,14 @@ private func runLinuxArm64Sample() -> String {
         ("execute RW", NG_EXEC_RW, NG_FETCH_FAULT, -1),
         ("EFAULT", NG_BAD_PTR, NG_EXITED, 242),
         ("ENOSYS", NG_UNKNOWN, NG_EXITED, 218),
-        ("step limit", NG_LOOP, NG_STEP_LIMIT, -1)
+        ("step limit", NG_LOOP, NG_STEP_LIMIT, -1),
+        ("P3 pipe + wait", NG_P3_IPC, NG_EXITED, 0)
     ]
     let hello: Probe = ("hello", NG_HELLO, NG_EXITED, 42)
     var steps: UInt64 = 0
     for probe in Array(repeating: hello, count: 20) + checks {
         var session: OpaquePointer?
-        let load = ng_load_sample(&session, probe.id, 64)
+        let load = ng_load_sample(&session, probe.id, probe.id == NG_P3_IPC ? 1024 : 64)
         guard load == NG_RUNNING, let guest = session else {
             return summary("FAIL · \(probe.name) load \(load.rawValue)", steps: steps)
         }
@@ -101,7 +102,7 @@ private func runLinuxArm64Sample() -> String {
         guard let report = ng_report(guest) else { return summary("FAIL · no report") }
         steps += report.pointee.steps
         let code = report.pointee.exit_code
-        let output = probe.id == NG_HELLO ? expected : ""
+        let output = probe.id == NG_HELLO ? expected : (probe.id == NG_P3_IPC ? "p3 ipc ok\n" : "")
         let matches = report.pointee.output_size == output.utf8.count &&
             UnsafeBufferPointer(start: ng_output(report), count: output.utf8.count).elementsEqual(output.utf8)
         guard status == probe.status, code == probe.code, matches,

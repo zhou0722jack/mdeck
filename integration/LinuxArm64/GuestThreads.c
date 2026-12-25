@@ -127,12 +127,14 @@ static int64_t clone_thread(NGGuest *g) {
     if (!s) return -12;
     unsigned slot = 0;
     while (slot < MAX_TASKS && s->tasks[slot].state != UNUSED) ++slot;
-    if (slot == MAX_TASKS || g->next_tid > INT32_MAX) return -11;
+    // A child can create threads while its parent creates another process.
+    NGGuest *owner = g->parent ? g->parent : g;
+    if (slot == MAX_TASKS || owner->next_tid > INT32_MAX) return -11;
     Task *child = &s->tasks[slot];
     save(child, g);
     child->state = READY;
     child->pc += 4;
-    child->tid = g->next_tid++;
+    child->tid = owner->next_tid++;
     ++s->live;
     child->x[0] = 0;
     if (g->x[1]) child->sp = g->x[1];
@@ -156,6 +158,24 @@ static unsigned wake(Threads *s, uint64_t addr, bool local, uint32_t bits, unsig
     return n;
 }
 
+// An anonymous shared futex is keyed by backing page and word offset.
+// Equal virtual addresses can refer to distinct mappings after MAP_FIXED.
+static unsigned wake_processes(NGGuest *g, uint64_t addr, uint32_t bits, uint32_t limit) {
+    const NGPage *page = &g->pages[addr / NG_PAGE_SIZE];
+    unsigned n = 0;
+    for (unsigned slot = 0; slot <= NG_MAX_CHILDREN && n < limit; ++slot) {
+        NGGuest *p = ng_process_at(g, slot);
+        if (!p || p->report.status != NG_RUNNING || !p->futex_waiting ||
+            !(p->futex_mask & bits) || p->futex_addr % NG_PAGE_SIZE != addr % NG_PAGE_SIZE)
+            continue;
+        const NGPage *other = &p->pages[p->futex_addr / NG_PAGE_SIZE];
+        if (!other->shared || other->bytes != page->bytes) continue;
+        p->futex_waiting = false;
+        ++n;
+    }
+    return n;
+}
+
 static int64_t futex(NGGuest *g) {
     const uint64_t addr = g->x[0];
     const uint32_t op = (uint32_t)g->x[1], val = (uint32_t)g->x[2];
@@ -167,9 +187,20 @@ static int64_t futex(NGGuest *g) {
     if (!bits || (addr & 3)) return -22;
     uint32_t word;
     if (!ng_read(g, addr, &word, sizeof word, NG_R)) return -14;
-    if (cmd == WAKE || cmd == WAKE_BITSET) return wake(g->threads, addr, local, bits, val);
+    const bool shared = !local && g->pages[addr / NG_PAGE_SIZE].shared;
+    if (shared && g->threads) return -38; // Only single-threaded process waiters.
+    if (cmd == WAKE || cmd == WAKE_BITSET) {
+        if (shared) return wake_processes(g, addr, bits, val);
+        return wake(g->threads, addr, local, bits, val);
+    }
     if (word != val) return -11;
     if (g->x[3]) return -38; // Timed waits require a scheduler deadline.
+    if (shared) {
+        g->futex_addr = addr;
+        g->futex_mask = bits;
+        g->futex_waiting = true;
+        return 0;
+    }
     Threads *s = scheduler(g);
     if (!s) return -12;
     Task *task = &s->tasks[s->current];

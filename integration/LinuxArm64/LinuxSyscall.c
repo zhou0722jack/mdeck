@@ -12,7 +12,7 @@ enum {
 static int64_t capture(NGGuest *g, bool vector) {
     const uint32_t fd = ng_fs_output(g, (uint32_t)g->x[0]);
     if (!fd) return LX_EBADF;
-    NGReport *r = &g->report;
+    NGReport *r = g->parent ? &g->parent->report : &g->report;
     uint8_t *bytes = fd == 1 ? r->output : r->stderr_data;
     size_t *used = fd == 1 ? &r->output_size : &r->stderr_size;
     const size_t cap = fd == 1 ? sizeof r->output : sizeof r->stderr_data;
@@ -93,7 +93,10 @@ static int64_t signal_state(NGGuest *g, uint32_t nr) {
         uint64_t action[4];
         if (g->x[1] && !ng_read(g, g->x[1], action, sizeof action, NG_R)) return LX_EFAULT;
         if (g->x[2] && !ng_write(g, g->x[2], g->sigactions[arg], sizeof action)) return LX_EFAULT;
-        if (g->x[1]) memcpy(g->sigactions[arg], action, sizeof action);
+        if (g->x[1]) {
+            memcpy(g->sigactions[arg], action, sizeof action);
+            if (action[0] == 1) g->pending_signals &= ~(UINT64_C(1) << (arg - 1));
+        }
     } else {
         uint64_t mask = g->sigmask;
         if (g->x[1]) {
@@ -106,18 +109,32 @@ static int64_t signal_state(NGGuest *g, uint32_t nr) {
         }
         if (g->x[2] && !ng_write(g, g->x[2], &g->sigmask, sizeof mask)) return LX_EFAULT;
         g->sigmask = mask & ~((UINT64_C(1) << 8) | (UINT64_C(1) << 18));
+        ng_signal_pending(g);
     }
     return 0;
 }
 
 static int64_t dispatch(NGGuest *g, uint32_t nr) {
     switch (nr) {
-        case 64: case 66: return capture(g, nr == 66); // write, writev
+        case 64: case 66:
+            if (ng_fs_ipc(g, (uint32_t)g->x[0])) return ng_fs_call(g, nr);
+            return capture(g, nr == 66);
         case 96: // set_tid_address
             g->clear_child_tid = g->x[0];
             return g->tid ? g->tid : GUEST_TID;
         case 113: case 114: case 169: return guest_clock(g, nr);
+        case 129: { // kill, individual guest PIDs only
+            int32_t pid = (int32_t)g->x[0];
+            if (pid <= 0) return LX_ENOSYS;
+            NGGuest *target = ng_process_find(g, (uint32_t)pid);
+            return target ? ng_signal_send(g, target, (int32_t)g->x[1]) : LX_ESRCH;
+        }
         case 134: case 135: return signal_state(g, nr);
+        case 136: { // rt_sigpending
+            uint64_t pending = g->pending_signals & g->sigmask;
+            if (g->x[1] != sizeof pending) return LX_EINVAL;
+            return copy_out(g, g->x[0], &pending, sizeof pending);
+        }
         case 144: case 146: // setgid, setuid: real, effective and saved IDs all match
             if ((uint32_t)g->x[0] == UINT32_MAX) return LX_EINVAL;
             return (uint32_t)g->x[0] == GUEST_USER ? 0 : LX_EPERM;
@@ -151,6 +168,7 @@ static int64_t dispatch(NGGuest *g, uint32_t nr) {
 }
 
 NGStatus ng_syscall(NGGuest *g) {
+    g->retry = false;
     const uint32_t nr = (uint32_t)g->x[8];
     if (nr == 260 || (nr == 220 && !(g->x[0] & 0x10000)))
         return ng_process_call(g, nr);
@@ -166,7 +184,16 @@ NGStatus ng_syscall(NGGuest *g) {
         return NG_EXITED;
     }
     const int64_t result = dispatch(g, nr);
-    if (result == LX_ENOSYS) g->report.last_unknown_syscall = nr;
+    if (result == -32 && !(nr == 206 && (g->x[3] & 0x4000)))
+        ng_signal_send(g, g, 13); // EPIPE raises SIGPIPE unless MSG_NOSIGNAL
+    if (result == NG_RETRY) {
+        g->retry = true;
+        return NG_RUNNING;
+    }
+    if (result == LX_ENOSYS) {
+        g->report.last_unknown_syscall = nr;
+        if (g->parent) g->parent->report.last_unknown_syscall = nr;
+    }
     g->x[0] = (uint64_t)result;
-    return NG_RUNNING;
+    return g->term_signal ? NG_EXITED : NG_RUNNING;
 }

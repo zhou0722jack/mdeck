@@ -6,13 +6,20 @@
 #include <stdbool.h>
 
 enum { NG_X = 1, NG_W = 2, NG_R = 4, NG_PAGE_SIZE = 4096,
-       NG_PAGE_COUNT = 16384 };
+       NG_PAGE_COUNT = 16384, NG_MAX_CHILDREN = 4, NG_RETRY = -4096 };
 
 typedef struct {
     uint8_t *bytes;
     uint8_t flags;
     uint8_t kind;
+    bool shared;
 } NGPage;
+
+bool ng_page_create(NGPage *page, uint8_t flags, uint8_t kind, bool shared);
+bool ng_page_clone(NGPage *dst, const NGPage *src);
+void ng_page_drop(NGPage *page);
+uint64_t ng_page_version(const NGPage *page);
+bool ng_accessible(const NGGuest *g, uint64_t addr, size_t size, uint8_t access);
 
 struct NGGuest {
     NGReport report;
@@ -24,6 +31,7 @@ struct NGGuest {
     uint8_t v[32][16];
     uint32_t fpcr, fpsr;
     uint64_t exclusive_addr;
+    uint64_t exclusive_version;
     uint8_t exclusive_size;
     uint64_t phdr, phnum, load_bias;
     uint64_t interpreter_base, interpreter_entry;
@@ -35,6 +43,12 @@ struct NGGuest {
     const NGRoot *root;
     void *threads;
     void *children;
+    NGGuest *parent;
+    bool retry, futex_waiting, vfork_child, reaped_resources;
+    uint64_t futex_addr;
+    uint32_t futex_mask;
+    uint64_t pending_signals;
+    uint32_t term_signal;
     uint32_t pid, ppid, tid;
     uint32_t next_tid;
     unsigned fork_depth;
@@ -62,6 +76,7 @@ NGStatus ng_load_store(NGGuest *g, uint32_t insn);
 int64_t ng_vm_call(NGGuest *g, uint32_t nr);
 int64_t ng_fs_call(NGGuest *g, uint32_t nr);
 bool ng_fs_open(const NGGuest *g, uint32_t fd);
+bool ng_fs_ipc(const NGGuest *g, uint32_t fd);
 unsigned ng_fs_output(const NGGuest *g, uint32_t fd);
 void ng_fs_destroy(NGGuest *g);
 int64_t ng_fs_bytes(const NGGuest *g, uint32_t fd, const uint8_t **data, size_t *size);
@@ -73,7 +88,12 @@ NGStatus ng_thread_call(NGGuest *g, uint32_t nr);
 bool ng_thread_tick(NGGuest *g);
 void ng_thread_destroy(NGGuest *g);
 NGStatus ng_process_call(NGGuest *g, uint32_t nr);
+NGGuest *ng_process_at(NGGuest *g, unsigned slot);
+NGGuest *ng_process_find(NGGuest *g, uint32_t pid);
+int64_t ng_signal_send(NGGuest *sender, NGGuest *target, int sig);
+void ng_signal_pending(NGGuest *g);
 bool ng_process_tick(NGGuest *g);
+void ng_process_progress(NGGuest *g);
 void ng_process_destroy(NGGuest *g);
 NGStatus ng_syscall(NGGuest *g);
 

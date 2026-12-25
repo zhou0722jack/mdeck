@@ -11,7 +11,7 @@ python3 tests/host/check-linux-arm64.py
 python3 tests/host/check-linux-arm64.py --swift
 ```
 
-脚本在临时目录交叉编译 [guest.S](../../tests/linux-arm64/guest.S)，用[链接脚本](../../tests/linux-arm64/fixture.ld)分别生成七个入口不同的静态 ELF。它检查各入口的加载段与内置样本是否一致，并编译运行内存、CPU 和会话测试。更改样本后用 `--update-sample` 重建 `NGSampleData.inc`，检查生成的差异。正常测试不会改写仓库。
+脚本在临时目录交叉编译 [guest.S](../../tests/linux-arm64/guest.S)，用[链接脚本](../../tests/linux-arm64/fixture.ld)分别生成八个入口不同的静态 ELF。它检查各入口的加载段与内置样本是否一致，并编译运行内存、CPU 和会话测试。更改样本后用 `--update-sample` 重建 `NGSampleData.inc`，检查生成的差异。正常测试不会改写仓库。
 
 `--swift` 会提取应用中不依赖 SwiftUI 的诊断函数，使用本机的页大小查询接口并链接同一套 C 源码。此项不验证 SwiftUI、签名或真机内存行为。
 
@@ -62,10 +62,24 @@ python3 tests/host/check-linux-arm64.py --ubuntu ubuntu-base-24.04.5-base-arm64.
 
 调用方用 `ng_root_open` 建立索引，再用 `ng_load_root` 从绝对路径启动程序。路径和链接只能解析到镜像内部。镜像字节保持只读且有效，依次调用 `ng_free`、`ng_root_close` 后才能释放。
 
-## iPad 调试（P1 内置样本）
+## P3 多进程和通信
+
+默认宿主测试会交叉编译两个不依赖 libc 的 AArch64 Linux 程序，在解释器中执行并核对输出和退出码。所有任务均在宿主进程内运行。客户 PID、信号、共享内存、管道和本地套接字都由解释器管理。
+
+| 测试 | 验收内容 |
+|---|---|
+| [p3-hello.c](../../tests/linux-arm64/p3-hello.c) | 父进程写管道，子进程修改共享页并通过 Unix 流套接字回复，父进程核对状态和 EOF |
+| [p3-futex.c](../../tests/linux-arm64/p3-futex.c) | 两个共享字上双向等待与唤醒，校验唤醒数和共享数据 |
+| [check-multiprocess.c](../../tests/linux-arm64/check-multiprocess.c) | 同一虚拟地址的私有数据相互隔离，四个子进程逆序回收，异常退出、槽位复用和阻塞检测 |
+| [check-exec-ipc.c](../../tests/linux-arm64/check-exec-ipc.c) | 父子任务替换进程映像，验证失败回滚、CLOEXEC、继承和输出不重放 |
+| 可选 `--debian` | 在 dash 中串联 BusyBox 的 seq、cat 和 wc，预期输出 2500。另测读取端提前退出，父 Shell 能继续执行 |
+
+调度器每个时间片最多执行 64 条指令。阻塞的读写和 wait4 保留 SVC 及参数，切换到其他任务。所有任务均等待且无法继续时报告 `NG_THREAD_DEADLOCK`。子进程终止时释放页和管道端点，保留状态供 wait4 读取。根任务退出即结束整个会话。
+
+## iPad 调试（内置样本）
 
 1. 使用 Madeira 应用的 Debug 配置。进入设置的“诊断”区，打开 **NativeGuest · Linux ARM64**，点击“运行 ARM64 样本”。Release 构建排除了诊断入口和执行器。
-2. 查看结果。当前版本期望 `PASS`、总计 255 步、20/20、退出码 42 和文本 `hello from linux-arm64`。单次正常样本执行 8 条指令。下表六项均符合预期才通过。
+2. 查看结果。当前版本期望 `PASS`、20/20、退出码 42 和文本 `hello from linux-arm64`。单次正常样本执行 8 条指令。下表七项均符合预期才通过。
 3. 分享诊断文本，记录设备、系统版本、构建号和实际页大小。独立进行三次应用冷启动，比较退出前后内存占用，再复测现有引擎。Windows 本机测试不计入真机验收。
 
 | 入口 | 预期行为 |
@@ -76,14 +90,18 @@ python3 tests/host/check-linux-arm64.py --ubuntu ubuntu-base-24.04.5-base-arm64.
 | `bad_ptr` | 无效客户地址令 write 返回 −14，作为 Linux 退出状态取低 8 位得到 242 |
 | `unknown` | 系统调用 999 返回 −38，退出 218 |
 | `loop` | 达到 64 步上限后停止，宿主保持运行 |
+| `p3_ipc` | 子进程写入字节 0x88 并退出 42。父进程从管道读回该字节，验证 wait4 状态，输出 `p3 ipc ok` 并退出 0 |
 
 ## 实现范围
 
-- 仅支持小端宿主和受信任的 Linux AArch64 ELF。支持静态 `ET_EXEC`、自行重定位的静态 PIE 和上述动态程序。Debug 界面仅运行内置 P1 样本，不提供外部文件导入。宿主测试的解释器不构成安全沙箱。
+- 仅支持小端宿主和受信任的 Linux AArch64 ELF。支持静态 `ET_EXEC`、自行重定位的静态 PIE 和上述动态程序。Debug 界面仅运行内置样本，不提供外部文件导入。宿主测试的解释器不构成安全沙箱。
 - 64 MiB 客户地址范围，按 4 KiB 分配普通数据页。取指、读、写分别检查权限。样本的 RX 和 RW 段落在同一 16 KiB 对齐区间内的不同客户页。该测试不创建宿主可执行映射。
 - 进程映像和堆位于 0–32 MiB，匿名和私有文件映射位于 32–60 MiB，解释器位于 60–63 MiB，初始栈位于最后 1 MiB。指令覆盖常用整数、访存、分支、部分 NEON 和标量浮点，未完整模拟浮点异常。
 - 同一进程最多 16 个客户线程，宿主单线程每 256 条指令轮转，支持主动让出及无超时 futex 等待与唤醒。没有真正的多核并行、限时等待和异步信号投递。
-- 允许一个未回收的子进程，子进程先执行。fork 复制客户页，文件偏移共享。受限 vfork 也复制内存，执行 execve 前的写入不会传回父进程。暂不支持嵌套 fork、多线程派生、跨进程共享映射、管道或交互终端。
+- 根进程最多持有四个未回收的直接子进程。fork 复制私有页，共享匿名页及打开的文件描述。受限 vfork 挂起父任务至 execve 或退出，仍复制私有页。暂不支持嵌套 fork 或从多线程进程派生。
+- 支持匿名共享页及其单线程跨进程 futex 等待、位掩码唤醒。暂不支持文件共享映射、共享可执行页和带超时的 futex。
+- 管道及 AF_UNIX 流式 socketpair 每个方向缓冲 4096 字节，支持继承、重定向、非阻塞、向量读写与关闭。暂不支持路径套接字、传递文件描述符、poll/epoll 或交互终端。
+- 虚拟信号支持按正 PID 探测、默认终止、忽略、屏蔽及挂起查询。没有自定义信号处理器调用、实时信号队列或作业控制。
 - 只读虚拟目录与宿主磁盘隔离。`uname`、用户 ID、时钟及 `/etc/os-release` 描述的是模拟环境。时钟从 2024 年 1 月 1 日 UTC 起每条指令推进一微秒。标准输出、错误各限 4096 字节。未知指令停止，未实现的系统调用返回 Linux ENOSYS。BusyBox 启动中的 `set_robust_list`、`rseq`、`getrandom` 依赖客户程序自行降级。
 - 每个会话由单一调用者管理。只在执行片之间取消。退出和错误不会终止宿主。诊断界面每 16 步检查取消和两秒总超时。
 - 验证记录为 Windows x86_64、4 KiB 宿主页，C 与 Swift 诊断均通过。iPad 真机、标准 ARM64 Linux 对照和完整 Xcode 类型检查尚未完成。

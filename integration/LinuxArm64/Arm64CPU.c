@@ -102,7 +102,7 @@ NGStatus ng_execute(NGGuest *g, uint32_t insn) {
             g->x[0] = (uint64_t)error;
         } else {
             NGStatus status = ng_syscall(g);
-            if (status != NG_RUNNING) return status;
+            if (status != NG_RUNNING || g->retry) return status;
         }
     } else if ((insn & 0xfffff0ffu) == 0xd503305fu) { // CLREX
         g->exclusive_size = 0;

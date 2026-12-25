@@ -6,7 +6,7 @@
 // Linux arm64 flags and errno values differ from those of the host.
 enum {
     PROT_R = 1, PROT_W = 2, PROT_X = 4,
-    VM_PRIVATE = 2, VM_FIXED = 0x10, VM_ANON = 0x20,
+    VM_SHARED = 1, VM_PRIVATE = 2, VM_FIXED = 0x10, VM_ANON = 0x20,
     VM_DENYWRITE = 0x800, VM_EXECUTABLE = 0x1000,
     VM_NORESERVE = 0x4000, VM_POPULATE = 0x8000, VM_STACK = 0x20000,
     VM_NOREPLACE = 0x100000,
@@ -40,10 +40,7 @@ static bool allocate_pages(NGGuest *g, size_t first, size_t end, int flags, uint
 
 static void drop_pages(NGGuest *g, size_t first, size_t end) {
     g->exclusive_size = 0;
-    for (size_t i = first; i < end; ++i) {
-        free(g->pages[i].bytes);
-        g->pages[i] = (NGPage){0};
-    }
+    for (size_t i = first; i < end; ++i) ng_page_drop(&g->pages[i]);
 }
 
 static int64_t change_break(NGGuest *g, uint64_t requested) {
@@ -69,17 +66,15 @@ static bool replaceable(const NGPage *p) {
 // Stage the whole range so MAP_FIXED failures leave the previous mapping intact.
 // Shared object loaders reserve a large region, then overlay individual PT_LOADs.
 static bool install_map(NGGuest *g, size_t first, size_t count, uint8_t perm,
-                        bool file, const uint8_t *src, size_t left) {
+                        bool file, bool shared, const uint8_t *src, size_t left) {
     NGPage *pages = calloc(count, sizeof *pages);
     if (!pages) return false;
     for (size_t i = 0; i < count; ++i) {
-        uint8_t *bytes = calloc(NG_PAGE_SIZE, 1);
-        if (!bytes) {
-            while (i) free(pages[--i].bytes);
+        if (!ng_page_create(&pages[i], perm, ANONYMOUS, shared)) {
+            while (i) ng_page_drop(&pages[--i]);
             free(pages);
             return false;
         }
-        pages[i] = (NGPage){bytes, perm, ANONYMOUS};
         if (!file) continue;
         // Only the final partial page is zero-filled. Entire pages past EOF
         // fault through guest permissions until replaced by an anonymous map.
@@ -90,7 +85,7 @@ static bool install_map(NGGuest *g, size_t first, size_t count, uint8_t perm,
         }
         pages[i].kind = FILE_PRIVATE;
         size_t n = left < NG_PAGE_SIZE ? left : NG_PAGE_SIZE;
-        memcpy(bytes, src, n);
+        memcpy(pages[i].bytes, src, n);
         src += n;
         left -= n;
     }
@@ -100,18 +95,22 @@ static bool install_map(NGGuest *g, size_t first, size_t count, uint8_t perm,
     return true;
 }
 
-static int64_t map_private(NGGuest *g) {
+static int64_t map_pages(NGGuest *g) {
     uint64_t hint = g->x[0], len = g->x[1], flags = g->x[3];
     int perm = permissions(g->x[2]);
     if (perm < 0) return perm;
     if (!len || g->x[5] % NG_PAGE_SIZE) return VM_INVAL;
     if (len > MAP_END - MAP_START) return VM_NOMEM;
-    if ((flags & 0xf) != VM_PRIVATE ||
-        (flags & ~(uint64_t)(VM_PRIVATE | VM_ANON | VM_FIXED | VM_NOREPLACE |
+    const bool shared = (flags & 0xf) == VM_SHARED;
+    if ((!shared && (flags & 0xf) != VM_PRIVATE) ||
+        (flags & ~(uint64_t)(VM_SHARED | VM_PRIVATE | VM_ANON | VM_FIXED | VM_NOREPLACE |
                               VM_DENYWRITE | VM_EXECUTABLE |
                               VM_STACK | VM_NORESERVE | VM_POPULATE))) return VM_INVAL;
 
     const bool file = !(flags & VM_ANON);
+    if (shared && file) return VM_NOSYS;
+    // A sibling may still have a writable alias of any shared page.
+    if (shared && (perm & NG_X)) return VM_ACCESS;
     const uint8_t *src = NULL;
     size_t left = 0;
     if (file) {
@@ -156,7 +155,7 @@ static int64_t map_private(NGGuest *g) {
         }
         if (run < count) return VM_NOMEM;
     }
-    if (!install_map(g, first, count, (uint8_t)perm, file, src, left)) return VM_NOMEM;
+    if (!install_map(g, first, count, (uint8_t)perm, file, shared, src, left)) return VM_NOMEM;
     return (int64_t)(first * NG_PAGE_SIZE);
 }
 
@@ -180,6 +179,7 @@ static int64_t change_pages(NGGuest *g, uint32_t nr) {
     for (size_t i = first; i < end; ++i) {
         NGPage *p = &g->pages[i];
         if (!p->bytes) return VM_NOMEM;
+        if (p->shared && (perm & NG_X)) return VM_ACCESS;
         if (nr == 233 && arg == 4 && p->kind == FILE_PRIVATE) return VM_NOSYS;
         // The loader may narrow image permissions for RELRO.
         if (!p->kind && ((perm & ~p->flags) || (nr == 233 && arg == 4))) return VM_ACCESS;
@@ -188,7 +188,8 @@ static int64_t change_pages(NGGuest *g, uint32_t nr) {
     for (size_t i = first; i < end; ++i) {
         NGPage *p = &g->pages[i];
         if (nr == 226) p->flags = p->kind == PAST_EOF ? 0 : (uint8_t)perm;
-        else if (arg == 4) memset(p->bytes, 0, NG_PAGE_SIZE); // MADV_DONTNEED
+        // MADV_DONTNEED discards private pages, never shared object contents.
+        else if (arg == 4 && !p->shared) memset(p->bytes, 0, NG_PAGE_SIZE);
     }
     return 0;
 }
@@ -196,7 +197,7 @@ static int64_t change_pages(NGGuest *g, uint32_t nr) {
 int64_t ng_vm_call(NGGuest *g, uint32_t nr) {
     switch (nr) {
         case 214: return change_break(g, g->x[0]);
-        case 222: return map_private(g);
+        case 222: return map_pages(g);
         case 215: case 226: case 233: return change_pages(g, nr);
         default: return VM_NOSYS;
     }

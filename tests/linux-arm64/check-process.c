@@ -83,7 +83,6 @@ static void errors(void) {
     assert(call(g, 220, 17, 0, 0, 0) == -11);
     g->fork_depth = 0;
     assert(call(g, 220, 17, 0, 0, 0) == 2);
-    assert(call(g, 220, 17, 0, 0, 0) == -11);
     assert(call(g, 260, -1, 0, 1, 0) == 0); // WNOHANG
     assert(ng_run(g, 2) == NG_RUNNING && !ng_process_tick(g));
     assert(call(g, 260, 3, 0, 0, 0) == -10);

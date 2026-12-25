@@ -6,10 +6,13 @@ message:
 .if (. - message) != 23
 .error "update the write byte count"
 .endif
+ipc_message:
+    .ascii "p3 ipc ok\n"
+.equ ipc_length, . - ipc_message
 
 .text
 .p2align 3
-.global _start, loop, write_rx, exec_rw, bad_ptr, unknown, tls
+.global _start, loop, write_rx, exec_rw, bad_ptr, unknown, tls, p3_ipc
 
 _start:
     movz x0, #1
@@ -59,6 +62,71 @@ tls:
     str  x4, [x1, #8]
     ldr  x0, [x1]
     ldr  x5, [x1, #8]
+    b    exit_x0
+
+// scratch holds the pipe descriptors, received byte and wait status.
+p3_ipc:
+    adr  x19, scratch
+    mov  x0, x19
+    mov  x1, #0
+    mov  x8, #59                 // pipe2
+    svc  #0
+    cbnz x0, ipc_fail
+    mov  x0, #17                 // SIGCHLD, inherit SP (x1 = 0)
+    mov  x8, #220                // clone
+    svc  #0
+    cbnz x0, ipc_parent
+    ldr  w0, [x19, #4]
+    adr  x1, data
+    mov  x2, #1
+    mov  x8, #64                 // child writes 0x88
+    svc  #0
+    cmp  x0, #1
+    b.ne ipc_fail
+    mov  x0, #42
+    b    exit_x0
+
+ipc_parent:
+    tbnz x0, #63, ipc_fail
+    mov  x20, x0
+    ldr  w0, [x19, #4]
+    mov  x8, #57                 // close parent's writer
+    svc  #0
+    cbnz x0, ipc_fail
+    ldr  w0, [x19]
+    add  x1, x19, #8
+    mov  x2, #1
+    mov  x8, #63                 // read
+    svc  #0
+    cmp  x0, #1
+    b.ne ipc_fail
+    ldrb w0, [x19, #8]
+    cmp  w0, #0x88
+    b.ne ipc_fail
+    mov  x0, x20
+    add  x1, x19, #12
+    mov  x2, #0
+    mov  x3, #0
+    mov  x8, #260                // wait4
+    svc  #0
+    cmp  x0, x20
+    b.ne ipc_fail
+    ldr  w0, [x19, #12]
+    mov  w1, #(42 << 8)
+    cmp  w0, w1
+    b.ne ipc_fail
+    mov  x0, #1
+    adr  x1, ipc_message
+    mov  x2, #ipc_length
+    mov  x8, #64
+    svc  #0
+    cmp  x0, x2
+    b.ne ipc_fail
+    mov  x0, #0
+    b    exit_x0
+
+ipc_fail:
+    mov  x0, #1
     b    exit_x0
 
 .data

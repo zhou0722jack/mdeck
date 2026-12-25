@@ -8,14 +8,14 @@
 // Linux arm64 ABI constants. Paths and descriptors never leave the guest.
 enum {
     AT_CWD = -100, AT_NOFOLLOW = 0x100, AT_EMPTY = 0x1000,
-    F_DIR = 0x4000, F_NOFOLLOW = 0x8000, F_CLOEXEC = 0x80000, F_PATH = 0x200000,
+    F_NONBLOCK = 0x800, F_DIR = 0x4000, F_NOFOLLOW = 0x8000, F_CLOEXEC = 0x80000, F_PATH = 0x200000,
     DIRECTORY = 0040000, FILE_MODE = 0100000, LINK = 0120000, CHAR_DEV = 0020000,
     MAX_FDS = 64, MAX_PATH_BYTES = 4096
 };
 
 enum {
     ROOT, BIN, DEV, ETC, HOME, LIB, PROC, TMP, USR, USR_BIN, USR_LIB, SELF,
-    EXE, NULL_DEV, OS_RELEASE, CONSOLE, NODE_COUNT
+    EXE, NULL_DEV, OS_RELEASE, CONSOLE, PIPE_NODE, SOCKET_NODE, NODE_COUNT
 };
 
 static const struct {
@@ -40,12 +40,29 @@ static const struct {
     [NULL_DEV] = { DEV, "/dev/null", CHAR_DEV | 0444, "" },
     [OS_RELEASE] = { ETC, "/etc/os-release", FILE_MODE | 0444,
         "NAME=\"NativeGuest\"\nID=nativeguest\nPRETTY_NAME=\"NativeGuest ARM64\"\n" },
-    [CONSOLE] = { -1, NULL, CHAR_DEV | 0600, "" }
+    [CONSOLE] = { -1, NULL, CHAR_DEV | 0600, "" },
+    [PIPE_NODE] = { -1, NULL, 0010000 | 0600, "" },
+    [SOCKET_NODE] = { -1, NULL, 0140000 | 0600, "" }
 };
 
+// One bounded receive queue per endpoint. A pipe uses only queue 0.
+typedef struct {
+    uint8_t data[4096];
+    size_t used;
+    bool read_closed, write_closed, released;
+} Endpoint;
+
+typedef struct {
+    Endpoint end[2];
+} Channel;
+
+// Open file description shared by fork and dup. CLOEXEC stays on File.
 typedef struct {
     int64_t offset;
     size_t references;
+    Channel *channel;
+    unsigned side;
+    bool nonblock;
 } Position;
 
 typedef struct {
@@ -71,8 +88,21 @@ unsigned ng_fs_output(const NGGuest *g, uint32_t fd) {
     return fd < MAX_FDS ? fs->fd[fd].stream : 0;
 }
 
+bool ng_fs_ipc(const NGGuest *g, uint32_t fd) {
+    const GuestFS *fs = g->fs;
+    return fs && fd < MAX_FDS && fs->fd[fd].position && fs->fd[fd].position->channel;
+}
+
 static void close_file(File *file) {
-    if (file->position && !--file->position->references) free(file->position);
+    Position *pos = file->position;
+    if (pos && !--pos->references) {
+        if (pos->channel) {
+            Endpoint *self = &pos->channel->end[pos->side];
+            self->released = self->read_closed = self->write_closed = true;
+            if (pos->channel->end[pos->side ^ 1].released) free(pos->channel);
+        }
+        free(pos);
+    }
     *file = (File){ .node = -1 };
 }
 
@@ -90,7 +120,7 @@ bool ng_fs_copy(NGGuest *dst, const NGGuest *src) {
     GuestFS *to = malloc(sizeof *to);
     if (!to) return false;
     *to = *from;
-    // A fork gets independent descriptor flags and cwd, but shares open file offsets.
+    // Each descriptor retains the same description, including its IPC endpoint.
     for (int i = 0; i < MAX_FDS; ++i)
         if (to->fd[i].position) ++to->fd[i].position->references;
     dst->fs = to;
@@ -241,7 +271,7 @@ static int64_t read_file(NGGuest *g, File *file, uint64_t dst, uint64_t bytes,
 
 static int64_t seek_file(NGGuest *g, File *file, int64_t offset, int whence) {
     if (file->flags & F_PATH) return -9;
-    if (file->node == CONSOLE) return -29;
+    if (file->node == CONSOLE || file->position->channel) return -29;
     int64_t base = 0;
     if (whence == 1) base = file->position->offset;
     else if (whence == 2 && !is_dir(g, file->node))
@@ -367,6 +397,116 @@ static int duplicate(GuestFS *fs, int fd, int target, bool fixed, bool cloexec) 
     return target;
 }
 
+static int make_pair(NGGuest *g, bool socket) {
+    GuestFS *fs = g->fs;
+    const uint64_t *x = g->x;
+    unsigned flags = (uint32_t)x[1];
+    if (socket) {
+        if ((uint32_t)x[0] != 1) return -97; // AF_UNIX
+        if ((flags & 0xf) != 1) return -94; // SOCK_STREAM
+        if ((uint32_t)x[2]) return -93;
+        flags &= ~0xfu;
+    }
+    if (flags & ~(F_NONBLOCK | F_CLOEXEC)) return -22;
+
+    int32_t fds[2];
+    int n = 0;
+    for (int i = 0; i < MAX_FDS && n < 2; ++i)
+        if (fs->fd[i].node < 0) fds[n++] = i;
+    if (n != 2) return -24;
+    Channel *channel = calloc(1, sizeof *channel);
+    if (!channel) return -12;
+    Position *pos[2] = {calloc(1, sizeof(Position)), calloc(1, sizeof(Position))};
+    if (!pos[0] || !pos[1] || !ng_write(g, x[socket ? 3 : 0], fds, sizeof fds)) {
+        int error = (!pos[0] || !pos[1]) ? -12 : -14;
+        free(pos[0]);
+        free(pos[1]);
+        free(channel);
+        return error;
+    }
+    for (unsigned i = 0; i < 2; ++i) {
+        *pos[i] = (Position){.references = 1, .channel = channel, .side = i,
+                             .nonblock = (flags & F_NONBLOCK) != 0};
+        fs->fd[fds[i]] = (File){socket ? SOCKET_NODE : PIPE_NODE,
+                                (flags & F_CLOEXEC) | (socket ? 2 : i), pos[i], 0};
+    }
+    return 0;
+}
+
+typedef struct { uint64_t base, length; } GuestIOVec;
+
+static int64_t transfer(NGGuest *g, File *file, bool writing, unsigned flags,
+                        const GuestIOVec *iov, size_t count) {
+    Position *pos = file->position;
+    Endpoint *self = &pos->channel->end[pos->side];
+    Endpoint *peer = &pos->channel->end[pos->side ^ 1];
+    Endpoint *queue = writing ? peer : self;
+    uint64_t requested = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (iov[i].length > INT64_MAX - requested) return -22;
+        requested += iov[i].length;
+    }
+    if (!requested) return 0;
+
+    size_t available = writing ? sizeof queue->data - queue->used : queue->used;
+    if (writing && (self->write_closed || peer->read_closed)) return -32;
+    if (!writing && !available && (self->read_closed || peer->write_closed)) return 0;
+    // A pipe write up to PIPE_BUF is indivisible even when split over iovecs.
+    bool atomic = writing && file->node == PIPE_NODE && requested <= sizeof queue->data;
+    if (!available || (atomic && requested > available))
+        return pos->nonblock || (flags & 0x40) ? -11 : NG_RETRY;
+
+    size_t total = requested < available ? (size_t)requested : available;
+    // A bad later vector must not change guest memory or consume queued data.
+    size_t used = 0;
+    for (size_t i = 0; i < count && used < total; ++i) {
+        size_t len = iov[i].length < total - used ? (size_t)iov[i].length : total - used;
+        if (len && !ng_accessible(g, iov[i].base, len, writing ? NG_R : NG_W)) return -14;
+        used += len;
+    }
+    used = 0;
+    for (size_t i = 0; i < count && used < total; ++i) {
+        size_t len = iov[i].length < total - used ? (size_t)iov[i].length : total - used;
+        if (!len) continue;
+        if (writing) {
+            if (!ng_read(g, iov[i].base, queue->data + queue->used + used, len, NG_R)) return -14;
+        } else if (!ng_write(g, iov[i].base, queue->data + used, len)) return -14;
+        used += len;
+    }
+    if (writing) queue->used += total;
+    else if (!(flags & 2)) { // MSG_PEEK
+        queue->used -= total;
+        memmove(queue->data, queue->data + total, queue->used);
+    }
+    return (int64_t)total;
+}
+
+static int64_t channel_io(NGGuest *g, File *file, uint32_t nr) {
+    const uint64_t *x = g->x;
+    bool writing = nr == 64 || nr == 66 || nr == 206;
+    if (file->node == PIPE_NODE && file->position->side != (unsigned)writing) return -9;
+    unsigned flags = 0;
+    if (nr == 206 || nr == 207) {
+        flags = (uint32_t)x[3];
+        // Connected streams only, MSG_DONTWAIT plus MSG_NOSIGNAL or MSG_PEEK.
+        if (flags & ~(0x40u | (writing ? 0x4000u : 2u))) return -95;
+        if (x[4]) return -95;
+    }
+    if (nr != 65 && nr != 66) {
+        GuestIOVec single = {x[1], x[2]};
+        return transfer(g, file, writing, flags, &single, 1);
+    }
+    if (x[2] > 1024) return -22;
+    if (!x[2]) return 0;
+    size_t size = (size_t)x[2] * sizeof(GuestIOVec);
+    GuestIOVec *iov = malloc(size);
+    if (!iov) return -12;
+    int64_t result = ng_read(g, x[1], iov, size, NG_R)
+                   ? transfer(g, file, writing, 0, iov, (size_t)x[2]) : -14;
+    free(iov);
+    return result;
+}
+
 int64_t ng_fs_call(NGGuest *g, uint32_t nr) {
     GuestFS *fs = g->fs;
     if (!fs) {
@@ -382,6 +522,7 @@ int64_t ng_fs_call(NGGuest *g, uint32_t nr) {
     const uint64_t *x = g->x;
     int fd = (int32_t)x[0];
     File *file = ng_fs_open(g, (uint32_t)fd) ? &fs->fd[fd] : NULL;
+    bool ipc = ng_fs_ipc(g, (uint32_t)fd);
     switch (nr) {
     case 17: { // getcwd
         const char *cwd = entry(g, fs->cwd).path;
@@ -401,10 +542,22 @@ int64_t ng_fs_call(NGGuest *g, uint32_t nr) {
         case 2:
             file->flags = (file->flags & ~F_CLOEXEC) | ((x[2] & 1) ? F_CLOEXEC : 0);
             return 0;
-        case 3: return file->flags & ~F_CLOEXEC;
+        case 3: return (file->flags & ~F_CLOEXEC) |
+                       ((ipc && file->position->nonblock) ? F_NONBLOCK : 0);
+        case 4: // F_SETFL status flags belong to the open file description.
+            if (!ipc) return -22;
+            file->position->nonblock = (x[2] & F_NONBLOCK) != 0;
+            return 0;
         default: return -22;
         }
-    case 29: return file ? -25 : -9; // ioctl
+    case 29: // ioctl
+        if (ipc && x[1] == 0x541b) { // FIONREAD
+            Position *pos = file->position;
+            unsigned side = file->node == PIPE_NODE ? 0 : pos->side;
+            uint32_t size = (uint32_t)pos->channel->end[side].used;
+            return ng_write(g, x[2], &size, sizeof size) ? 0 : -14;
+        }
+        return file ? -25 : -9;
     case 48: // faccessat
     case 439: { // faccessat2
         unsigned flags = nr == 48 ? 0 : (unsigned)x[3];
@@ -427,14 +580,32 @@ int64_t ng_fs_call(NGGuest *g, uint32_t nr) {
         if (!file) return -9;
         close_file(file);
         return 0;
+    case 59: case 199: return make_pair(g, nr == 199); // pipe2, socketpair
     case 61: return file ? list_dir(g, file, x[1], (uint32_t)x[2]) : -9;
     case 62: return file ? seek_file(g, file, (int64_t)x[1], (int)x[2]) : -9;
-    case 63: return file ? read_file(g, file, x[1], x[2],
-                                   file->position ? file->position->offset : 0, true) : -9;
-    case 67: return file ? read_file(g, file, x[1], x[2], (int64_t)x[3], false) : -9;
+    case 63: case 64: case 65: case 66:
+        if (!file) return -9;
+        if (ipc) return channel_io(g, file, nr);
+        if (nr != 63) return nr == 65 ? -38 : -9;
+        return read_file(g, file, x[1], x[2], file->position ? file->position->offset : 0, true);
+    case 67:
+        if (ipc) return -29;
+        return file ? read_file(g, file, x[1], x[2], (int64_t)x[3], false) : -9;
     case 78: return read_link(g, fd, x[1], x[2], (int)x[3]);
     case 79: return metadata(g, resolve(g, fd, x[1], (unsigned)x[3]), x[2], false);
     case 80: return file ? metadata(g, file->node, x[1], false) : -9;
+    case 206: case 207: case 210: { // sendto, recvfrom, shutdown
+        if (!file) return -9;
+        if (file->node != SOCKET_NODE) return -88;
+        if (nr != 210) return channel_io(g, file, nr);
+        uint32_t how = (uint32_t)x[1];
+        if (how > 2) return -22;
+        Position *pos = file->position;
+        Endpoint *self = &pos->channel->end[pos->side];
+        if (how != 1) self->read_closed = true;
+        if (how != 0) self->write_closed = true;
+        return 0;
+    }
     case 291: return metadata(g, resolve(g, fd, x[1], (unsigned)x[2]), x[4], true);
     default: return -38;
     }

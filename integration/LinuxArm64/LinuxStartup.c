@@ -178,7 +178,7 @@ static int read_vector(const NGGuest *g, uint64_t ptr, const char **v,
 
 int ng_execve(NGGuest *g) {
     if (!g->root) return -38;
-    if (g->threads || g->children) return -11;
+    if (g->threads) return -11;
     char path[4096];
     for (size_t i = 0; ; i++) {
         if (i == sizeof path) return -36;
@@ -226,6 +226,9 @@ int ng_execve(NGGuest *g) {
     fresh->step_limit = g->step_limit;
     fresh->pid = fresh->tid = g->pid;
     fresh->ppid = g->ppid;
+    fresh->parent = g->parent;
+    fresh->children = g->children;
+    fresh->pending_signals = g->pending_signals;
     fresh->fork_depth = g->fork_depth;
     fresh->next_tid = g->next_tid;
     fresh->sigmask = g->sigmask;
