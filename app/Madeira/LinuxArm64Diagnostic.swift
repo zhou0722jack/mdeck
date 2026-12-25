@@ -24,7 +24,7 @@ struct LinuxArm64DiagnosticLink: View {
     }
 }
 
-private struct LinuxArm64Diagnostic: View {
+struct LinuxArm64Diagnostic: View {
     @State private var worker: Task<String, Never>?
     @State private var result: String?
 
