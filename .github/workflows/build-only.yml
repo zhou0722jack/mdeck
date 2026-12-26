@@ -1,5 +1,5 @@
 name: Build IPA Only
-run-name: "Debug IPA · ${{ github.ref == 'refs/heads/main' && 'codex/port-0.2.216' || github.ref_name }} · ${{ inputs.runner || 'xcode-27' }}"
+run-name: "${{ inputs.prepare_only && 'SDK preflight' || 'Debug IPA' }} · ${{ github.ref == 'refs/heads/main' && 'codex/port-0.2.216' || github.ref_name }} · ${{ inputs.runner || 'xcode-27' }}"
 
 on:
   workflow_dispatch:
@@ -9,6 +9,10 @@ on:
         type: choice
         default: xcode-27
         options: [xcode-27, macos-26-intel, macos-26]
+      prepare_only:
+        description: Check the app against the iOS SDK and prepare LLVM-independent components only
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -47,6 +51,7 @@ jobs:
       - id: sdk
         run: bash tools/build/ci-input-key.sh
       - id: llvm
+        if: ${{ !inputs.prepare_only }}
         uses: actions/cache@v4
         with:
           key: plan19-${{ runner.os }}-${{ runner.arch }}-${{ steps.sdk.outputs.key }}-llvm-ios-15.0.7-${{ hashFiles('tools/build/build-llvm-ios.sh') }}
@@ -56,11 +61,12 @@ jobs:
             toolchains/llvm-ios-build/include
             toolchains/llvm-project/llvm/include
       - name: Compile LLVM
-        if: steps.llvm.outputs.cache-hit != 'true'
+        if: "!inputs.prepare_only && steps.llvm.outputs.cache-hit != 'true'"
         run: |
           brew install ninja
           bash tools/build/build-llvm-ios.sh
       - uses: actions/upload-artifact@v4
+        if: ${{ !inputs.prepare_only }}
         with:
           name: direct-llvm
           path: |
@@ -82,7 +88,7 @@ jobs:
       fail-fast: false
       max-parallel: 5
       matrix:
-        component: [windows, i386, kosmickrisp, zink, mesa-d3d12, moltenvk, vulkan-pe, dock]
+        component: ${{ fromJSON(inputs.prepare_only && '["i386","kosmickrisp","zink","mesa-d3d12","moltenvk","vulkan-pe","dock"]' || '["windows","i386","kosmickrisp","zink","mesa-d3d12","moltenvk","vulkan-pe","dock"]') }}
     env:
       MADEIRA_RUNTIME_SDK: ${{ needs.native.outputs.sdk }}
       PART: ${{ matrix.component }}
@@ -145,8 +151,10 @@ jobs:
             python3 tools/build/direct-runtime.py collect "$PART"
           fi
       - name: Transfer runtime files
+        if: ${{ !inputs.prepare_only }}
         run: tar -C .direct-runtime -cf "$RUNNER_TEMP/$PART.tar" "$PART"
       - uses: actions/upload-artifact@v4
+        if: ${{ !inputs.prepare_only }}
         with:
           name: direct-part-${{ matrix.component }}
           path: ${{ runner.temp }}/${{ matrix.component }}.tar
@@ -154,7 +162,28 @@ jobs:
           overwrite: true
           if-no-files-found: error
 
+  preflight:
+    name: Typecheck mdeck Debug with iPhoneOS
+    if: inputs.prepare_only
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check NativeGuest and main app
+        run: |
+          xcodebuild -version
+          xcodebuild -version | grep -Eq "^Xcode ${REQUIRED_XCODE}([.]|$)"
+          sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang -target arm64-apple-ios18.0 -isysroot "$sdk" -std=c11 -DDEBUG=1 -fsyntax-only integration/LinuxArm64/*.c
+          git ls-files 'app/Madeira/*.swift' > "$RUNNER_TEMP/swift-inputs"
+          xcrun --sdk iphoneos swiftc -typecheck -parse-as-library -swift-version 5 -D DEBUG -Xcc -DDEBUG=1 \
+            -target arm64-apple-ios18.0 -sdk "$sdk" -module-name Madeira \
+            -import-objc-header app/Madeira/Madeira-Bridging-Header.h @"$RUNNER_TEMP/swift-inputs"
+
   ipa:
+    if: ${{ !inputs.prepare_only }}
     name: Compile and package Madeira
     needs: [native, runtime]
     runs-on: ${{ inputs.runner || 'xcode-27' }}
