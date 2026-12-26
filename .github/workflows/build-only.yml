@@ -9,6 +9,10 @@ on:
         description: macOS build host
         options: [xcode-27, macos-26-intel]
         default: xcode-27
+      prepare_only:
+        type: boolean
+        description: Warm independent component caches while LLVM is building
+        default: false
 
 permissions:
   contents: read
@@ -42,6 +46,7 @@ jobs:
       - id: sdk
         run: bash tools/build/ci-input-key.sh
       - id: llvm
+        if: ${{ !inputs.prepare_only }}
         uses: actions/cache@v4
         with:
           key: plan19-${{ runner.os }}-${{ runner.arch }}-${{ steps.sdk.outputs.key }}-llvm-ios-15.0.7-${{ hashFiles('tools/build/build-llvm-ios.sh') }}
@@ -51,11 +56,12 @@ jobs:
             toolchains/llvm-ios-build/include
             toolchains/llvm-project/llvm/include
       - name: Compile LLVM
-        if: steps.llvm.outputs.cache-hit != 'true'
+        if: "!inputs.prepare_only && steps.llvm.outputs.cache-hit != 'true'"
         run: |
           brew install ninja
           bash tools/build/build-llvm-ios.sh
       - uses: actions/upload-artifact@v4
+        if: ${{ !inputs.prepare_only }}
         with:
           name: direct-llvm
           path: |
@@ -77,7 +83,7 @@ jobs:
       fail-fast: false
       max-parallel: 5
       matrix:
-        component: [windows, i386, kosmickrisp, zink, mesa-d3d12, moltenvk, vulkan-pe, dock]
+        component: ${{ fromJSON(inputs.prepare_only && '["i386","kosmickrisp","zink","mesa-d3d12","moltenvk","vulkan-pe","dock"]' || '["windows","i386","kosmickrisp","zink","mesa-d3d12","moltenvk","vulkan-pe","dock"]') }}
     env:
       MADEIRA_RUNTIME_SDK: ${{ needs.native.outputs.sdk }}
       PART: ${{ matrix.component }}
@@ -130,11 +136,16 @@ jobs:
             mkdir -p .direct-runtime/i386
             cp -R app/Madeira/i386-windows .direct-runtime/i386/
           else
+            if [[ "$PART" == mesa-d3d12 ]]; then
+              export BISON_DIR="$(brew --prefix)/opt/bison/bin"
+            fi
             python3 tools/build/direct-runtime.py collect "$PART"
           fi
       - name: Transfer runtime files
+        if: ${{ !inputs.prepare_only }}
         run: tar -C .direct-runtime -cf "$RUNNER_TEMP/$PART.tar" "$PART"
       - uses: actions/upload-artifact@v4
+        if: ${{ !inputs.prepare_only }}
         with:
           name: direct-part-${{ matrix.component }}
           path: ${{ runner.temp }}/${{ matrix.component }}.tar
@@ -145,6 +156,7 @@ jobs:
   ipa:
     name: Compile and package Madeira
     needs: [native, runtime]
+    if: ${{ !inputs.prepare_only }}
     runs-on: ${{ inputs.runner || 'xcode-27' }}
     timeout-minutes: 360
     env:
