@@ -26,6 +26,7 @@ EXPECTED = {
     "p3-futex": (0, b"p3: shared futex wait wake ok\n"),
     "reference-memory": (0, bytes.fromhex("341f34f2")),
     "p35-io": (0, b"p35: fd transfer, mapped file and timeout ok\n"),
+    "p36": (42, b"p36 jit workload ok\n"),
 }
 FLAGS = ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"]
 
@@ -34,6 +35,8 @@ def build_elf(tmp, name, source, entry="_start"):
     obj = tmp / (name + ".o")
     asm = source.suffix == ".S"
     options = ["-I", tmp] if asm else [*FLAGS, "-ffreestanding", "-fno-stack-protector", "-I", tmp]
+    if source.name == "jit-native.S":
+        options.append("-DNG_JIT_EXTENDED")
     subprocess.run(["clang", "--target=aarch64-linux-gnu", *options, "-c", source, "-o", obj],
                    check=True, timeout=30)
     layout = ["-T", HERE / "fixture.ld", "--no-relax"] if source.name == "guest.S" else []
@@ -81,10 +84,17 @@ def linux_vm(tmp, samples, qemu, kernel):
     ramdisk = initramfs(tmp, samples)
     print("ARM64 Linux under QEMU system emulation, kernel SHA-256",
           hashlib.sha256(kernel.read_bytes()).hexdigest())
-    args = [qemu, "-machine", "virt", "-cpu", "cortex-a72", "-m", "256", "-no-reboot",
+    args = [qemu, "-machine", "virt", "-cpu", "cortex-a72", "-accel", "tcg,thread=single,tb-size=32",
+            "-m", "256", "-no-reboot",
             "-display", "none", "-serial", "stdio", "-monitor", "none", "-nic", "none",
             "-kernel", kernel, "-initrd", ramdisk, "-append", "console=ttyAMA0 panic=1 quiet"]
-    proc = subprocess.run(args, capture_output=True, timeout=60)
+    for attempt in range(1, 6):
+        proc = subprocess.run(args, capture_output=True, timeout=60)
+        # Some 32-bit Windows QEMU 7.2 processes crash at the first SIMD use.
+        # Only retry the host exception. Never retry a guest result or mismatch.
+        if os.name != "nt" or proc.returncode != 0xC0000005 or attempt == 5:
+            break
+        print(f"QEMU host process exited 0xC0000005, restarting VM ({attempt}/4)", file=sys.stderr)
     text = proc.stdout.decode(errors="replace").replace("\r", "")
     if proc.returncode or "NGREF done\n" not in text:
         raise SystemExit(f"ARM64 boot or test failed (QEMU exit {proc.returncode})\n"
@@ -118,21 +128,22 @@ def main():
     parser.add_argument("--qemu", default="qemu-system-aarch64")
     parser.add_argument("--kernel", type=Path, help="uncompressed AArch64 Linux Image, 4 KiB pages")
     parser.add_argument("--native-probe", type=Path, help="additional trusted Linux-only ELF (VM mode)")
-    parser.add_argument("--jit", action="store_true", help="run a fresh sample of emitted ARM64 instructions")
+    parser.add_argument("--jit", action="store_true", help="check fresh ARM64 scalar and NEON blocks against native instructions")
     args = parser.parse_args()
-    samples = ASM + PROBES
+    samples = ASM + PROBES + ["p36"]
     with tempfile.TemporaryDirectory(prefix="nativeguest-ref-") as directory:
         tmp = Path(directory)
         for name in ASM:
             build_elf(tmp, name, HERE / "guest.S", name)
         for name in PROBES:
             build_elf(tmp, name, HERE / (name + ".c"))
+        build_elf(tmp, "p36", HERE / "p36.S")
         if args.jit:
-            emitter = build_cli(tmp, "check-jit")
-            ops = subprocess.check_output([emitter, "--emit-arm64"], timeout=20)
-            (tmp / "jit-code.inc").write_bytes(ops)
+            emitter = build_cli(tmp, "reference-jit")
+            ops = subprocess.check_output([emitter], timeout=20)
+            (tmp / "jit-extended.inc").write_bytes(ops)
             build_elf(tmp, "jit", HERE / "jit-native.S")
-            samples.append("jit")
+            samples.insert(0, "jit")
         if args.kernel:
             if args.native_probe:
                 (tmp / "extra").write_bytes(args.native_probe.read_bytes())
@@ -151,7 +162,7 @@ def main():
         if args.jit:
             if ref["jit"] != (0, b"arm64 jit code ok\n"):
                 raise SystemExit(f"ARM64 JIT emission check failed: {ref['jit']!r}")
-            print("PASS freshly emitted arithmetic block on ARM64 Linux")
+            print("PASS ARM64 Linux scalar and NEON blocks matched all 31 GPRs and 32 vector registers")
             samples.remove("jit")
         cli = build_cli(tmp)
         for name in samples:

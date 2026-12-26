@@ -60,6 +60,43 @@ import SwiftUI
     private var pendingLaunch: (() -> Void)?
     private var pendingFailure: ((String) -> Void)?
 
+    #if DEBUG && !NATIVEGUEST_STANDALONE
+    private var nativeGuestActive = false
+
+    func beginNativeGuest() -> Bool {
+        guard !nativeGuestActive, entered, foreground, allowed, state == .monitoring,
+              !stoppedForLaunch, !releasedForLaunch, !probing, !releasing, !enableInFlight,
+              !cleanupFailed, !nativeFailed, pendingLaunch == nil, services.ready(),
+              services.canProbe(), let finished = lastProbeFinishedAt,
+              (0...(Self.interval * 2)).contains(Date().timeIntervalSince(finished)),
+              lastProbeResult == 42 || lastProbeResult == 1,
+              regionResults.contains(where: { $0.name == "A" && $0.available && $0.tested && $0.result == 42 })
+        else { return false }
+        nativeGuestActive = true
+        stopTimer()
+        return true
+    }
+
+    func endNativeGuest(restored: Bool) {
+        guard nativeGuestActive else { return }
+        nativeGuestActive = false
+        guard restored else {
+            cleanupFailed = true
+            nativeFailed = true
+            let message = L("The JIT probe could not restore the borrowed code. Close and reopen mdeck before starting Steam.")
+            error = message
+            state = .failed
+            let failure = pendingFailure
+            pendingLaunch = nil
+            pendingFailure = nil
+            failure?(message)
+            return
+        }
+        if pendingLaunch != nil { releaseBeforeLaunch() }
+        else { armTimer(); tick() }
+    }
+    #endif
+
     init(services: Services) { self.services = services }
 
     /// Called by App.init, before the startup movie or the root view exists.
@@ -92,6 +129,13 @@ import SwiftUI
     /// Entry, Settings/Play callers share the same pending attachment. This
     /// prevents a cached-component Steam tap from launching a second helper.
     func enable(completion: @escaping (Result<Void, Error>) -> Void = { _ in }) {
+        #if DEBUG && !NATIVEGUEST_STANDALONE
+        if nativeGuestActive {
+            // Only the existing pool can be used until the diagnostic finishes.
+            completion(services.ready() && services.canProbe() ? .success(()) : .failure(CancellationError()))
+            return
+        }
+        #endif
         guard !cleanupFailed else {
             let message = error ?? L("The JIT probe could not restore the borrowed code. Close and reopen mdeck before starting Steam.")
             state = .failed
@@ -146,6 +190,9 @@ import SwiftUI
     }
 
     private func armTimer() {
+        #if DEBUG && !NATIVEGUEST_STANDALONE
+        guard !nativeGuestActive else { return }
+        #endif
         guard entered, foreground, allowed, !stoppedForLaunch, !nativeFailed, cancelTimer == nil else { return }
         cancelTimer = services.schedule(Self.interval) { [weak self] in self?.tick() }
     }
@@ -153,6 +200,9 @@ import SwiftUI
     private func stopTimer() { cancelTimer?(); cancelTimer = nil }
 
     func tick() {
+        #if DEBUG && !NATIVEGUEST_STANDALONE
+        guard !nativeGuestActive else { return }
+        #endif
         guard entered, foreground, allowed, !stoppedForLaunch, !nativeFailed, !probing, !releasing, !enableInFlight else { return }
         guard services.ready(), services.canProbe() else {
             state = .waiting
@@ -219,6 +269,9 @@ import SwiftUI
     }
 
     private func releaseBeforeLaunch() {
+        #if DEBUG && !NATIVEGUEST_STANDALONE
+        guard !nativeGuestActive else { return }
+        #endif
         guard !enableInFlight, !probing, !releasing, pendingLaunch != nil else { return }
         releasing = true
         services.release { [weak self] result in

@@ -40,7 +40,7 @@ struct NGGuest {
     uint64_t sp;
     uint64_t tpidr;
     uint32_t nzcv;
-    uint8_t v[32][16];
+    _Alignas(16) uint8_t v[32][16];
     uint32_t fpcr, fpsr;
     uint64_t exclusive_addr;
     uint64_t exclusive_version;

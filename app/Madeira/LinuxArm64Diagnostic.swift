@@ -38,10 +38,15 @@ struct LinuxArm64Diagnostic: View {
                     Button("Cancel", role: .cancel) { worker.cancel() }
                 } else {
                     Button("Run ARM64 sample") { run(seconds: 0) }
+                    #if NATIVEGUEST_STANDALONE
+                    Button("Run P3.6 interpreter workload", action: compareJIT)
+                    #else
+                    Button("Compare interpreter and JIT", action: compareJIT)
+                    #endif
                     Button("Run 60-second CPU baseline") { run(seconds: 60) }
                 }
             } footer: {
-                Text("Runs 20 offline launches and 8 Linux ARM64 checks, including file sharing and process communication. No JIT or downloads required.")
+                Text("The ARM64 sample runs offline. P3.6 uses the same workload for both modes when JIT is available.")
             }
             if let result {
                 Section("NativeGuest") {
@@ -69,10 +74,106 @@ struct LinuxArm64Diagnostic: View {
             worker = nil
         }
     }
+
+    @MainActor private func compareJIT() {
+        guard worker == nil else { return }
+        result = nil
+        #if NATIVEGUEST_STANDALONE
+        let job = Task.detached(priority: .utility) {
+            runP36(cache: nil, method: "Standalone diagnostic has no JIT pool.")
+        }
+        #else
+        let lease = LinuxArm64JIT.acquire()
+        let method = lease?.method ?? LinuxArm64JIT.unavailableReason
+        let job = Task.detached(priority: .utility) {
+            let report = runP36(cache: lease?.cache, method: method)
+            if let lease, !(await lease.close()) {
+                return "P3.6 · FAIL · JIT pool restoration failed. Restart mdeck."
+            }
+            return report
+        }
+        #endif
+        worker = job
+        Task {
+            result = await job.value
+            worker = nil
+        }
+    }
 }
 
 private func runLinuxArm64Sample() -> String {
     runLinuxArm64Sample(seconds: 0)
+}
+
+private func runP36(cache: OpaquePointer?, method: String) -> String {
+    let expected = "p36 jit workload ok\n"
+    let steps: UInt64 = 1_000_034
+    let start = DispatchTime.now().uptimeNanoseconds
+    let pressure = NGPressureEvents()
+    let thermalStart = ngThermal()
+    var peak: UInt64 = 0
+    var plain = [UInt64](), accelerated = [UInt64]()
+    let rounds = cache == nil ? 1 : 3
+    for i in 0..<rounds {
+        for enabled in (cache == nil ? [false] : [i == 1, i != 1]) {
+            var session: OpaquePointer?
+            guard ng_load_sample(&session, NG_P36, steps + 1) == NG_RUNNING, let guest = session else {
+                return "P3.6 · FAIL · ELF load"
+            }
+            defer {
+                ng_jit_attach(guest, nil)
+                ng_free(guest)
+            }
+            if enabled { ng_jit_attach(guest, cache) }
+            let begin = DispatchTime.now().uptimeNanoseconds
+            var status = NG_RUNNING
+            repeat {
+                let thermal = ngThermal()
+                if Task.isCancelled || (pressure.memoryWarnings ?? 0) > 0 ||
+                    thermal == "serious" || thermal == "critical" ||
+                    DispatchTime.now().uptimeNanoseconds - start > 15_000_000_000 {
+                    ng_cancel(guest)
+                    return "P3.6 · STOP · Cancelled, timeout or system pressure"
+                }
+                status = ng_run(guest, 16_384)
+            } while status == NG_RUNNING
+            let ns = DispatchTime.now().uptimeNanoseconds - begin
+            peak = max(peak, NGMemorySample().processPeakBytes ?? 0)
+            guard let r = ng_report(guest), status == NG_EXITED, r.pointee.exit_code == 42,
+                  r.pointee.steps == steps, r.pointee.stderr_size == 0,
+                  r.pointee.output_size == expected.utf8.count,
+                  UnsafeBufferPointer(start: ng_output(r), count: expected.utf8.count)
+                    .elementsEqual(expected.utf8) else {
+                return "P3.6 · FAIL · Workload mismatch (status \(status.rawValue))"
+            }
+            if enabled { accelerated.append(ns) } else { plain.append(ns) }
+        }
+    }
+    let median = plain.sorted()[rounds / 2]
+    let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "host"
+    let headline = "P3.6 · \(steps) steps · exit 42\nInterpreter · \(median) ns\n\(method)" +
+        "\nBuild \(build) · page \(getpagesize()) B · thermal \(thermalStart) → \(ngThermal())" +
+        (peak == 0 ? "" : "\nProcess peak \(peak / 1024) KiB")
+    guard let cache else { return headline + "\nJIT unavailable · interpreter only" }
+    let s = ng_jit_stats(cache)
+    guard s.instructions + s.memory_instructions + s.branches + s.syscalls + s.fallback
+            == steps * UInt64(rounds), s.vector_instructions <= s.instructions else {
+        return "P3.6 · FAIL · Inconsistent instruction counts"
+    }
+    let info = "\nCompiled \(s.compiled) · hits \(s.hits) · rejected \(s.rejected)" +
+        "\nNative \(s.instructions) · NEON \(s.vector_instructions)" +
+        "\nMemory \(s.memory_instructions) · branches \(s.branches) · links \(s.links)" +
+        "\nSVC \(s.syscalls) · interpreter fallback \(s.fallback)"
+    guard s.instructions > 0, s.compiled > 0 else {
+        return headline + "\nJIT unavailable · no native blocks executed" + info
+    }
+    guard s.rejected == 0, s.vector_instructions > 0, s.hits > 0 else {
+        return headline + "\nPartial JIT coverage · timing comparison skipped" + info
+    }
+    let fast = accelerated.sorted()[rounds / 2]
+    let ratio = String(format: "%.2f", Double(median) / Double(max(fast, 1)))
+    return headline + "\nJIT · \(fast) ns · \(ratio)× (median of 3)" + info +
+        "\nInterpreter ns \(plain)\nJIT ns \(accelerated)"
 }
 
 private func runLinuxArm64Sample(seconds: Int) -> String {

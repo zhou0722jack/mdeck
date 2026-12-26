@@ -1,6 +1,8 @@
 # mdeck 在 iPad 上运行 ARM64 Linux 的技术方案
 
-2026-12-26 · P3.5 主机复核 · 开发分支 `codex/linux-arm64` · iPad 真机待验收
+2026-12-26 · P3.6 主机复核 · 开发分支 `codex/linux-arm64`
+
+**当前进度**　Build #5 已有 iPad 解释器报告。P3.6 已接入主应用 Debug 的可选 JIT 对照，宿主测试和 10 份 ARM64 Linux ELF 对照通过。新版 iPad 动态执行、缓存交接及性能待验收。见 [P3.6 复核结果](P36_JIT_PLAN_ZH_CN.md)。下表保留 P3.5 时点记录。
 
 <a id="p35"></a>
 ## P3.5 十四项复核

@@ -89145,13 +89145,35 @@
         }
       }
     },
-    "Runs 20 offline launches and 8 Linux ARM64 checks, including file sharing and process communication. No JIT or downloads required.": {
+    "Run P3.6 interpreter workload": {
       "extractionState": "manual",
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "离线启动 20 次并执行 8 项 Linux ARM64 检查，包括文件共享和进程通信。无需 JIT 或下载。"
+            "value": "运行 P3.6 解释器测试"
+          }
+        }
+      }
+    },
+    "Compare interpreter and JIT": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "对比解释器和 JIT"
+          }
+        }
+      }
+    },
+    "The ARM64 sample runs offline. P3.6 uses the same workload for both modes when JIT is available.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ARM64 样本可离线运行。JIT 可用时，P3.6 会用同一程序对比两种模式。"
           }
         }
       }

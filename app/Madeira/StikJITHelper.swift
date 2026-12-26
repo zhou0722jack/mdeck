@@ -242,6 +242,31 @@ enum StikJITHelper {
     private static var entryProbeBound = false
     private static var detachSent = false
 
+    #if DEBUG && !NATIVEGUEST_STANDALONE
+    private static var boundProbeA: JITEntryProbeRegion?
+
+    // The caller owns the pre-Wine lease. Never allocate, attach, move, or
+    // reconfigure a pool for this diagnostic. Skip the trampoline and A probe.
+    @MainActor static func nativeGuestWindow() -> (rx: UnsafeMutableRawPointer, rw: UnsafeMutableRawPointer, size: Int)? {
+        guard allocationLock.try() else { return nil }
+        defer { allocationLock.unlock() }
+        let page = 0x4000, size = 64 * 1024
+        let offset = page * 2
+        guard poolTaken, entryProbeBound, let pool = preparedPool, let probe = boundProbeA,
+              pool.size >= offset + size + page,
+              (poolHole?.off ?? pool.size) >= offset + size,
+              (poolHole2?.off ?? pool.size) >= offset + size,
+              UInt(bitPattern: pool.rx) <= 0x10_0000_0000 - UInt(offset + size),
+              UInt(bitPattern: pool.rw) <= UInt.max - UInt(offset + size),
+              probe.size == page, probe.rx == UInt(bitPattern: pool.rx) + UInt(page),
+              probe.rw == UInt(bitPattern: pool.rw) + UInt(page) else { return nil }
+        let end = UInt(bitPattern: pool.rx) + UInt(offset + size)
+        if let b = probeBBase, b < end { return nil }
+        if let m = poolMid, m.base < end { return nil }
+        return (pool.rx.advanced(by: offset), pool.rw.advanced(by: offset), size)
+    }
+    #endif
+
     private static func configurationValue(_ key: String) -> String? {
         if let allocationValues { return allocationValues[key] }
         return MadeiraConfig.gameValue(key) ?? MadeiraConfig.get(key)
@@ -278,6 +303,9 @@ enum StikJITHelper {
         }
         let result = regions.withUnsafeBufferPointer { jit_entry_probe_bind($0.baseAddress, $0.count) }
         if result == 0 {
+            #if DEBUG && !NATIVEGUEST_STANDALONE
+            boundProbeA = regions[0]
+            #endif
             entryProbeBound = true
             for (index, region) in regions.enumerated() {
                 let label = ["A", "B", "C"][index]

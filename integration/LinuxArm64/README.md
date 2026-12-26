@@ -1,5 +1,7 @@
 # NativeGuest · ARM64 Linux 离线诊断
 
+**P3.6**　mdeck 主应用 Debug 增加了解释器与 JIT 同负载对比。独立 IPA 只运行解释器。见[复核报告和设备操作](../../docs/P36_JIT_PLAN_ZH_CN.md)、[发布器](GuestPublisher.md)和[统计字段](../../docs/P36_JIT_STATS_ZH_CN.md)。
+
 NativeGuest 在宿主进程内运行 AArch64 Linux 程序。Debug 默认离线，使用解释器，不需要 Wine、Obelisk 或 JIT。P3.5 已加入可写目录、进程通信和可选网络与算术块翻译。范围与实测结果见[十四项复核](../../docs/NATIVEGUEST_IOS_PLAN_ZH_CN.md#p35)。
 
 ## 本机复测

@@ -51,6 +51,7 @@
 		E42B2B7E11AC6B9B6B4F7FCD /* AutoTuneCore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8312D019063339D7B124DB9E /* AutoTuneCore.swift */; };
 		019023E7D085CAC8BEE64FDB /* LinuxRuntimeStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = FCD24C05452758798949C111 /* LinuxRuntimeStore.swift */; };
 		DFC06BAF25A148C5B0000000 /* LinuxArm64Diagnostic.swift in Sources */ = {isa = PBXBuildFile; fileRef = DFC06BAF25A148C5A0000000 /* LinuxArm64Diagnostic.swift */; };
+		DFC06BAF25A148C5B0000015 /* LinuxArm64JIT.swift in Sources */ = {isa = PBXBuildFile; fileRef = DFC06BAF25A148C5A0000015 /* LinuxArm64JIT.swift */; };
 		DFC06BAF25A148C5B0000001 /* NativeGuest.c in Sources */ = {isa = PBXBuildFile; fileRef = DFC06BAF25A148C5A0000001 /* NativeGuest.c */; };
 		DFC06BAF25A148C5B0000002 /* GuestMemory.c in Sources */ = {isa = PBXBuildFile; fileRef = DFC06BAF25A148C5A0000002 /* GuestMemory.c */; };
 		DFC06BAF25A148C5B0000003 /* Arm64CPU.c in Sources */ = {isa = PBXBuildFile; fileRef = DFC06BAF25A148C5A0000003 /* Arm64CPU.c */; };
@@ -435,6 +436,7 @@
 		8312D019063339D7B124DB9E /* AutoTuneCore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AutoTuneCore.swift"; sourceTree = "<group>"; };
 		FCD24C05452758798949C111 /* LinuxRuntimeStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "LinuxRuntimeStore.swift"; sourceTree = "<group>"; };
 		DFC06BAF25A148C5A0000000 /* LinuxArm64Diagnostic.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "LinuxArm64Diagnostic.swift"; sourceTree = "<group>"; };
+		DFC06BAF25A148C5A0000015 /* LinuxArm64JIT.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "LinuxArm64JIT.swift"; sourceTree = "<group>"; };
 		DFC06BAF25A148C5A0000001 /* NativeGuest.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "../../integration/LinuxArm64/NativeGuest.c"; sourceTree = "<group>"; };
 		DFC06BAF25A148C5A0000002 /* GuestMemory.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "../../integration/LinuxArm64/GuestMemory.c"; sourceTree = "<group>"; };
 		DFC06BAF25A148C5A0000003 /* Arm64CPU.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = "../../integration/LinuxArm64/Arm64CPU.c"; sourceTree = "<group>"; };
@@ -818,6 +820,7 @@
 			isa = PBXGroup;
 			children = (
 				DFC06BAF25A148C5A0000000 /* LinuxArm64Diagnostic.swift */,
+				DFC06BAF25A148C5A0000015 /* LinuxArm64JIT.swift */,
 				DFC06BAF25A148C5A0000001 /* NativeGuest.c */,
 				DFC06BAF25A148C5A0000002 /* GuestMemory.c */,
 				DFC06BAF25A148C5A0000003 /* Arm64CPU.c */,
@@ -1631,6 +1634,7 @@
 				E42B2B7E11AC6B9B6B4F7FCD /* AutoTuneCore.swift in Sources */,
 				019023E7D085CAC8BEE64FDB /* LinuxRuntimeStore.swift in Sources */,
 				DFC06BAF25A148C5B0000000 /* LinuxArm64Diagnostic.swift in Sources */,
+				DFC06BAF25A148C5B0000015 /* LinuxArm64JIT.swift in Sources */,
 				DFC06BAF25A148C5B0000001 /* NativeGuest.c in Sources */,
 				DFC06BAF25A148C5B0000002 /* GuestMemory.c in Sources */,
 				DFC06BAF25A148C5B0000003 /* Arm64CPU.c in Sources */,
@@ -1863,6 +1867,7 @@
 				EXCLUDED_SOURCE_FILE_NAMES = (
 					"$(inherited)",
 					LinuxArm64Diagnostic.swift,
+					LinuxArm64JIT.swift,
 					NativeGuest.c,
 					GuestMemory.c,
 					Arm64CPU.c,

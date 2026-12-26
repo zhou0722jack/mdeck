@@ -124,7 +124,13 @@ def check_swift(tmp, objects):
     main = tmp / "main.swift"
     main.write_text(imports + runner + '\nlet report = runLinuxArm64Sample()\nprint(report)\n'
                     'precondition(report.contains("PASS") && report.contains("20/20") '
-                    '&& report.contains("P3 pipe + wait ✓") && report.contains("P3.5 IPC + mmap + futex ✓"))\n',
+                    '&& report.contains("P3 pipe + wait ✓") && report.contains("P3.5 IPC + mmap + futex ✓"))\n'
+                    'let fallback = runP36(cache: nil, method: "No publisher")\n'
+                    'precondition(fallback.contains("interpreter only"))\n'
+                    'let cache = ng_jit_create_host()\n'
+                    'let comparison = runP36(cache: cache, method: "Desktop test")\n'
+                    'ng_jit_free(cache)\nprint(comparison)\n'
+                    'precondition(comparison.contains("1000034 steps") && !comparison.contains("FAIL"))\n',
                     encoding="utf-8")
     exe = tmp / ("swift-check.exe" if os.name == "nt" else "swift-check")
     run(tool("swiftc"), "-swift-version", "5", "-import-objc-header", CORE / "NativeGuest.h",
@@ -268,6 +274,7 @@ def main():
     parser.add_argument("--ubuntu", type=Path, help="Ubuntu Base arm64 tar archive")
     parser.add_argument("--alpine", type=Path, help="Alpine minirootfs aarch64 tar archive")
     options = parser.parse_args()
+    run(sys.executable, TESTS / "build-p36.py", *(["--update-sample"] if options.update_sample else []))
     clang, linker = tool("clang"), tool("ld.lld")
     with tempfile.TemporaryDirectory(prefix="nativeguest-") as tmp:
         tmp = Path(tmp)

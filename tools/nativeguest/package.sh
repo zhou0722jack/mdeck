@@ -14,7 +14,7 @@ for src in "$core"/{NativeGuest,Arm64CPU,Arm64Integer,Arm64Memory,Arm64Vector,El
   xcrun --sdk iphoneos clang -isysroot "$sdk" -target "$target" -std=c11 -DDEBUG=1 -O0 -g \
     -c "$src" -o "$work/$(basename "$src" .c).o"
 done
-xcrun --sdk iphoneos swiftc -swift-version 5 -parse-as-library -D DEBUG -Onone -g \
+xcrun --sdk iphoneos swiftc -swift-version 5 -parse-as-library -D DEBUG -D NATIVEGUEST_STANDALONE -Onone -g \
   -sdk "$sdk" -target "$target" -module-name NativeGuestDebug \
   -import-objc-header "$core/NativeGuest.h" tools/nativeguest/NativeGuestApp.swift \
   app/Madeira/LinuxArm64Diagnostic.swift "$work"/*.o -o "$work/NativeGuest"
@@ -31,7 +31,7 @@ catalog = json.loads(pathlib.Path("app/Madeira/Localizable.xcstrings").read_text
 view = pathlib.Path("app/Madeira/LinuxArm64Diagnostic.swift").read_text()
 strings = {k: v["localizations"]["zh-Hans"]["stringUnit"]["value"]
            for k, v in catalog.items() if '"' + k + '"' in view}
-assert {"Run ARM64 sample", "Run 60-second CPU baseline", "Share result"} <= strings.keys()
+assert {"Run ARM64 sample", "Run P3.6 interpreter workload", "Run 60-second CPU baseline", "Share result"} <= strings.keys()
 pathlib.Path(sys.argv[1]).write_bytes(plistlib.dumps(strings, fmt=plistlib.FMT_BINARY))
 PY
 plutil -lint "$app/Info.plist"

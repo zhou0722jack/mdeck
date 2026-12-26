@@ -67,19 +67,27 @@ static const uint32_t ops[] = {
 static void encoding(void) {
     // Expected words assembled separately with clang --target=aarch64-linux-gnu.
     const uint32_t expected[] = {
-        0xd503245f, 0xd2e24681, 0xf9004801, 0xf9404801, 0x91403c21,
-        0xf9005001, 0xf9405001, 0x51000421, 0xf9000001, 0xd65f03c0
+        0xd503245f, 0xd2e24681, 0x91403c22, 0x51000443,
+        0xf9004801, 0xf9005002, 0xf9000003, 0xd65f03c0
     };
     uint8_t code[NG_JIT_BUFFER];
     assert(ng_jit_emit_arm64(ops, 3, code) == sizeof expected);
     assert(!memcmp(expected, code, sizeof expected));
     const uint32_t unsupported[] = {
         0xd4000001, 0x17fffffd, 0x910003ff, 0xf1000400, 0x52c00000,
-        0xd280001f, 0xf9000001, 0xd53bd040
+        0xd280001f, 0xf9000001, 0xd53bd040, 0x6a010002, 0xab010002,
+        0x0b018002, 0x0b210002, 0x8bc10002, 0x0a018002, 0x32800001
     };
     for (size_t i = 0; i < sizeof unsupported / sizeof *unsupported; ++i)
         assert(!ng_jit_emit_arm64(&unsupported[i], 1, code));
     assert(!ng_jit_emit_arm64(ops, NG_JIT_MAX_OPS + 1, code));
+
+    // All 16 updates share one cached destination. One initial load and
+    // one final store suffice, even when both operands alias the result.
+    uint32_t chain[NG_JIT_MAX_OPS];
+    for (unsigned i = 0; i < NG_JIT_MAX_OPS; ++i)
+        chain[i] = 0x8b120252; // add x18,x18,x18
+    assert(ng_jit_emit_arm64(chain, NG_JIT_MAX_OPS, code) == 4 * (NG_JIT_MAX_OPS + 4));
 }
 
 static NGGuest *session(NGJITCache *cache, unsigned limit) {
@@ -107,16 +115,55 @@ static uint32_t random_word(uint32_t *state) {
     return *state;
 }
 
+// Interpret the emitted AArch64 instructions in a separate context, even on
+// x64. The template may only touch the array via x0 and the scratch bank.
+static void check_arm_block(NGGuest *host, const uint32_t *block, const uint64_t *input) {
+    uint8_t code[NG_JIT_BUFFER];
+    size_t size = ng_jit_emit_arm64(block, NG_JIT_MAX_OPS, code);
+    assert(size && !(size & 3) && size <= sizeof code);
+    assert(ng_write(host, PC, input, sizeof host->x));
+    host->x[0] = PC;
+    for (unsigned i = 16; i <= 30; ++i) host->x[i] = UINT64_MAX - i;
+    for (size_t off = 0; off < size; off += 4) {
+        uint32_t op;
+        memcpy(&op, code + off, sizeof op);
+        assert(ng_execute(host, op) == NG_RUNNING);
+    }
+    assert(host->x[0] == PC && host->report.pc == UINT64_MAX - 30);
+    for (unsigned i = 16; i <= 30; ++i) assert(host->x[i] == UINT64_MAX - i);
+}
+
 static void differential(NGJITCache *cache) {
     NGGuest *g = session(cache, 10000), *ref = session(NULL, 10000);
+    NGGuest *host = session(NULL, 10000);
+    host->pages[PC / NG_PAGE_SIZE].flags = NG_R | NG_W;
     uint32_t state = 42;
     uint64_t before = ng_jit_stats(cache).instructions;
-    for (unsigned n = 0; n < 64; ++n) {
+    for (unsigned n = 0; n < 256; ++n) {
         uint32_t block[NG_JIT_MAX_OPS];
         for (unsigned i = 0; i < NG_JIT_MAX_OPS; ++i) {
             uint32_t r = random_word(&state);
             unsigned rd = r % 31, rn = (r >> 16) % 31;
-            if (r & 1) {
+            if (n >= 64) {
+                uint32_t bits = random_word(&state);
+                unsigned wide = bits >> 31;
+                unsigned shift = (bits >> 10) & (wide ? 63 : 31);
+                unsigned rm = (bits >> 16) & 31;
+                // Alternate high register pressure and dependency chains.
+                if (n & 1) rn = i ? block[i-1] & 31 : 31;
+                if (n % 3 == 0) rm = rd;
+                unsigned cls = (bits >> 24) & 7;
+                if (cls == 0) { // MOVN / MOVK
+                    block[i] = (wide << 31) | (r & 0x1000 ? 0x72800000u : 0x12800000u) |
+                               (r & (wide ? 0x7fffe0u : 0x3fffe0u)) | rd;
+                } else {
+                    unsigned kind = (r >> 6) % (cls <= 2 ? 3 : 4);
+                    uint32_t base = cls <= 2 ? (cls == 1 ? 0x0b000000u : 0x4b000000u) :
+                                    0x0a000000u | ((bits % 3) << 29) | (bits & (1u << 21));
+                    block[i] = base | (wide << 31) | (kind << 22) | (rm << 16) |
+                               (shift << 10) | (rn << 5) | rd;
+                }
+            } else if (r & 1) {
                 block[i] = 0x11000000u | (r & 0xc07ffc00u) | (rn << 5) | rd;
             } else {
                 block[i] = 0x52800000u | (r & 0x807fffe0u) | rd;
@@ -131,9 +178,14 @@ static void differential(NGJITCache *cache) {
             assert(ng_write(p, PC, block, sizeof block));
             p->pages[PC / NG_PAGE_SIZE].flags = NG_X;
         }
+        check_arm_block(host, block, ref->x);
         compare(g, ref, NG_JIT_MAX_OPS);
+        uint64_t actual[31];
+        assert(ng_read(host, PC, actual, sizeof actual, NG_R));
+        assert(!memcmp(actual, ref->x, sizeof actual));
     }
-    assert(ng_jit_stats(cache).instructions - before == 64 * NG_JIT_MAX_OPS);
+    assert(ng_jit_stats(cache).instructions - before == 256 * NG_JIT_MAX_OPS);
+    ng_free(host);
     ng_free(g);
     ng_free(ref);
 }
@@ -157,6 +209,7 @@ int main(int argc, char **argv) {
     compare(g, reference, 4);
     assert(ng_jit_stats(cache).rejected && !state.live);
     state.deny = false;
+    ng_jit_attach(g, cache);
     compare(g, reference, 16);
     NGJITStats stats = ng_jit_stats(cache);
     if (!stats.compiled) {

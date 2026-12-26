@@ -59,7 +59,7 @@ NGStatus ng_load_root(NGGuest **out, const NGRoot *root, uint64_t step_limit,
                       size_t argc, const char *const argv[]);
 typedef enum {
     NG_HELLO, NG_LOOP, NG_WRITE_RX, NG_EXEC_RW, NG_BAD_PTR, NG_UNKNOWN, NG_TLS, NG_P3_IPC,
-    NG_P35_IO
+    NG_P35_IO, NG_P36
 } NGSample;
 NGStatus ng_load_sample(NGGuest **out, NGSample sample, uint64_t step_limit);
 static inline const uint8_t *ng_output(const NGReport *report) { return report->output; }
@@ -73,4 +73,5 @@ void ng_cancel(NGGuest *guest);
 #ifdef __cplusplus
 }
 #endif
+#include "GuestJIT.h"
 #endif

@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
 #include "NGInternal.h"
 #include <stdlib.h>
 #include "GuestJIT.inc"
+#include "GuestPublisher.inc"
 
 NGStatus ng_load(NGGuest **out, const uint8_t *elf, size_t size, uint64_t step_limit) {
     if (!out) return NG_INVALID_ELF;
@@ -72,6 +76,7 @@ NGStatus ng_run(NGGuest *g, uint32_t slice) {
         ++r->steps;
         --slice;
         g->retry = false;
+        if (g->jit) ++g->jit->stats.fallback;
         r->status = ng_execute(g, r->instruction);
         if (g->children || g->parent) ng_process_progress(g);
         if (r->status == NG_RUNNING && g->threads && !ng_thread_tick(g))
