@@ -1,13 +1,20 @@
 name: Build IPA Only
-run-name: "Pure IPA · ${{ github.ref == 'refs/heads/main' && 'codex/port-0.2.216' || github.ref_name }} · Xcode 27"
+run-name: "Debug IPA · ${{ github.ref == 'refs/heads/main' && 'codex/port-0.2.216' || github.ref_name }} · ${{ inputs.runner || 'xcode-27' }}"
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        type: choice
+        description: macOS build host
+        options: [xcode-27, macos-26-intel]
+        default: xcode-27
 
 permissions:
   contents: read
 
 env:
+  CONFIGURATION: Debug
   MADEIRA_BUILD_ONLY: '1'
   MADEIRA_RPMALLOC_MIRROR: ${{ vars.MADEIRA_RPMALLOC_MIRROR || '1' }}
   GIT_CONFIG_COUNT: ${{ vars.MADEIRA_RPMALLOC_MIRROR == '0' && '0' || '1' }}
@@ -20,7 +27,7 @@ env:
 jobs:
   native:
     name: LLVM for iOS
-    runs-on: xcode-27
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
     timeout-minutes: 360
     outputs:
       source: ${{ steps.source.outputs.sha }}
@@ -64,7 +71,7 @@ jobs:
   runtime:
     name: Compile ${{ matrix.component }}
     needs: native
-    runs-on: xcode-27
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
     timeout-minutes: 360
     strategy:
       fail-fast: false
@@ -138,7 +145,7 @@ jobs:
   ipa:
     name: Compile and package Madeira
     needs: [native, runtime]
-    runs-on: xcode-27
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
     timeout-minutes: 360
     env:
       MADEIRA_RUNTIME_SDK: ${{ needs.native.outputs.sdk }}
@@ -223,6 +230,15 @@ jobs:
           done
       - name: Build and sign the universal IPA
         run: bash tools/build-ipa.sh
+      - name: Verify Debug app and record checksum
+        run: |
+          export LC_ALL=C
+          binary=app/DerivedData/Build/Products/Debug-iphoneos/Madeira.app/Madeira
+          xcrun lipo "$binary" -verify_arch arm64
+          grep -aqF 'p36 jit workload ok' "$binary"
+          grep -aqF 'Compare interpreter and JIT' "$binary"
+          unzip -tq dist/Madeira.ipa
+          shasum -a 256 dist/Madeira.ipa
       - uses: actions/upload-artifact@v4
         with:
           name: Madeira-ipa
