@@ -13,6 +13,10 @@ on:
         description: Check the app against the iOS SDK and prepare LLVM-independent components only
         type: boolean
         default: false
+      reuse_216:
+        description: Reuse verified unchanged runtime resources from this repo's 216 build 4
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -80,6 +84,7 @@ jobs:
           if-no-files-found: error
 
   runtime:
+    if: ${{ !inputs.reuse_216 }}
     name: Compile ${{ matrix.component }}
     needs: native
     runs-on: ${{ inputs.runner || 'xcode-27' }}
@@ -183,8 +188,11 @@ jobs:
             -import-objc-header app/Madeira/Madeira-Bridging-Header.h @"$RUNNER_TEMP/swift-inputs"
 
   ipa:
-    if: ${{ !inputs.prepare_only }}
+    if: ${{ !cancelled() && !inputs.prepare_only && needs.native.result == 'success' && (inputs.reuse_216 || needs.runtime.result == 'success') }}
     name: Compile and package Madeira
+    permissions:
+      contents: read
+      actions: read
     needs: [native, runtime]
     runs-on: ${{ inputs.runner || 'xcode-27' }}
     timeout-minutes: 360
@@ -263,16 +271,31 @@ jobs:
             app/Madeira/libdxmt_combined.a
             build/dxmt-ios/shader-headers
       - uses: actions/download-artifact@v4
+        if: ${{ !inputs.reuse_216 }}
         with:
           pattern: direct-part-*
           path: ${{ runner.temp }}/direct-parts
           merge-multiple: true
       - name: Assemble runtime files
+        if: ${{ !inputs.reuse_216 }}
         run: |
           mkdir -p .direct-runtime
           for part in "$RUNNER_TEMP"/direct-parts/*.tar; do
             tar -C .direct-runtime -xf "$part"
           done
+      - name: Fetch verified runtime input from Build 4
+        if: inputs.reuse_216
+        uses: actions/download-artifact@v4
+        with:
+          name: Madeira-ipa
+          run-id: 50584088401
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/runtime-input
+      - name: Check and stage unchanged runtime resources
+        if: inputs.reuse_216
+        run: |
+          python3 tools/build/restore-runtime-216.py "$RUNNER_TEMP/runtime-input/Madeira.ipa"
+          echo 'MADEIRA_RUNTIME_INPUT=50584088401' >> "$GITHUB_ENV"
       - name: Build and sign the universal IPA
         run: bash tools/build-ipa.sh
       - name: Verify Debug app and record checksum

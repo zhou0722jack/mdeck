@@ -85,6 +85,11 @@ def manifest(bundle):
         records[name] = {"schema": 1, "key": runtime["input_key"](name, runtime["sdk_key"]()), "files": files}
     data = {"schema": 1, "tree": runtime["git"]("rev-parse", "HEAD^{tree}"), "components": records,
             "graphics216": {}, "build_only": True}
+    if os.environ.get("MADEIRA_RUNTIME_INPUT") == "50584088401":
+        base = json.loads((OUTPUT / "source.json").read_text())
+        data["runtime_input"] = {"run": 50584088401, "tree": base["tree"]}
+        for name, record in records.items():
+            record["key"] = base["components"][name]["key"]
     (bundle / runtime["MANIFEST"]).write_text(json.dumps(data, sort_keys=True, indent=2) + "\n")
 
 

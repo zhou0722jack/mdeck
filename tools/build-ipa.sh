@@ -22,7 +22,15 @@ elif [[ -n "${MADEIRA_GRAPHICS_216_IPA:-}" ]]; then
 fi
 
 log "Installing build dependencies"
-brew install cmake ninja meson pkg-config autoconf automake libtool bison flex sevenzip llvm
+if [[ "${MADEIRA_RUNTIME_INPUT:-}" == 50584088401 && "$(uname -m)" == x86_64 ]]; then
+  # The Intel image has CMake and Ninja. Meson is needed only by the PE recipes.
+  brew install bison flex
+  for tool in cmake ninja pkg-config; do
+    command -v "$tool" >/dev/null || brew install "$tool"
+  done
+else
+  brew install cmake ninja meson pkg-config autoconf automake libtool bison flex sevenzip llvm
+fi
 export PATH="$(brew --prefix bison)/bin:$(brew --prefix llvm)/bin:$PATH"
 
 log "Checking out submodules"
@@ -34,6 +42,9 @@ if [[ "${MADEIRA_BUILD_ONLY:-0}" != 1 ]]; then
 fi
 
 "$ROOT/tools/build/setup-llvm-mingw.sh"
+if [[ "${MADEIRA_RUNTIME_INPUT:-}" == 50584088401 ]]; then
+  export PATH="$PATH:$ROOT/toolchains/llvm-mingw-20260421-ucrt-macos-universal/bin"
+fi
 bash "$ROOT/build/steam-bootstrap/build.sh"
 # Madeira Dock: without dockhost.exe in the bundle the app hides Dock and the Steam library.
 if [[ "${MADEIRA_BUILD_ONLY:-0}" != 1 ]]; then
