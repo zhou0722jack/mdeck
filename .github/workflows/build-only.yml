@@ -190,6 +190,9 @@ jobs:
   ipa:
     if: ${{ !cancelled() && !inputs.prepare_only && needs.native.result == 'success' && (inputs.reuse_216 || needs.runtime.result == 'success') }}
     name: Compile and package Madeira
+    outputs:
+      backup: ${{ steps.upload.outcome == 'failure' && steps.retry.outcome == 'failure' }}
+      sha256: ${{ steps.verify.outputs.sha256 }}
     permissions:
       contents: read
       actions: read
@@ -320,7 +323,8 @@ jobs:
           CARGO_HTTP_TIMEOUT: '300'
           CARGO_NET_RETRY: '5'
         run: bash tools/build-ipa.sh
-      - name: Verify Debug app and record checksum
+      - id: verify
+        name: Verify Debug app and record checksum
         run: |
           export LC_ALL=C
           binary=app/DerivedData/Build/Products/Debug-iphoneos/Madeira.app/Madeira
@@ -329,14 +333,53 @@ jobs:
           grep -aqF 'Compare interpreter and JIT' "$binary"
           unzip -tq dist/Madeira.ipa
           shasum -a 256 dist/Madeira.ipa
-      - uses: actions/upload-artifact@v4
+          echo "sha256=$(shasum -a 256 dist/Madeira.ipa | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - id: upload
+        uses: actions/upload-artifact@v7.0.2
+        continue-on-error: true
         with:
           name: Madeira-ipa
           path: dist/Madeira.ipa
           if-no-files-found: error
           compression-level: 0
-          overwrite: true
+      - name: Preserve verified IPA for recovery on a separate Mac
+        if: steps.upload.outcome == 'failure'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          key: verified-ipa-${{ github.run_id }}-${{ steps.verify.outputs.sha256 }}
+          path: dist/Madeira.ipa
+      - name: Wait for artifact service
+        if: steps.upload.outcome == 'failure'
+        run: sleep 60
+      - id: retry
+        if: steps.upload.outcome == 'failure'
+        uses: actions/upload-artifact@v7.0.2
+        continue-on-error: true
+        with:
+          name: Madeira-ipa-retry
+          path: dist/Madeira.ipa
+          if-no-files-found: error
+          compression-level: 0
       - name: Record source revision
         env:
           SOURCE_SHA: ${{ needs.native.outputs.source }}
         run: echo "Madeira.ipa · source [$SOURCE_SHA]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$SOURCE_SHA)" >> "$GITHUB_STEP_SUMMARY"
+
+  recover:
+    needs: ipa
+    if: needs.ipa.outputs.backup == 'true'
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
+    steps:
+      - uses: actions/cache/restore@v4
+        with:
+          key: verified-ipa-${{ github.run_id }}-${{ needs.ipa.outputs.sha256 }}
+          path: dist/Madeira.ipa
+          fail-on-cache-miss: true
+      - run: echo "${{ needs.ipa.outputs.sha256 }}  dist/Madeira.ipa" | shasum -a 256 -c -
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: Madeira-ipa-recovered
+          path: dist/Madeira.ipa
+          if-no-files-found: error
+          compression-level: 0
