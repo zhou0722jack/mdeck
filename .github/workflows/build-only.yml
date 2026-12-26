@@ -1,14 +1,21 @@
 name: Build IPA Only
-run-name: "Debug IPA · ${{ github.ref == 'refs/heads/main' && 'codex/port-0.2.216' || github.ref_name }} · Xcode 27"
+run-name: "Debug IPA · ${{ github.ref == 'refs/heads/main' && 'codex/port-0.2.216' || github.ref_name }} · ${{ inputs.runner || 'xcode-27' }}"
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: Build host (Xcode 27 by default, or Xcode 26)
+        type: choice
+        default: xcode-27
+        options: [xcode-27, macos-26-intel, macos-26]
 
 permissions:
   contents: read
 
 env:
   CONFIGURATION: Debug
+  REQUIRED_XCODE: ${{ startsWith(inputs.runner, 'macos-26') && '26' || '27' }}
   MADEIRA_BUILD_ONLY: '1'
   MADEIRA_RPMALLOC_MIRROR: ${{ vars.MADEIRA_RPMALLOC_MIRROR || '1' }}
   GIT_CONFIG_COUNT: ${{ vars.MADEIRA_RPMALLOC_MIRROR == '0' && '0' || '1' }}
@@ -21,16 +28,16 @@ env:
 jobs:
   native:
     name: LLVM for iOS
-    runs-on: xcode-27
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
     timeout-minutes: 360
     outputs:
       source: ${{ steps.source.outputs.sha }}
       sdk: ${{ steps.sdk.outputs.key }}
     steps:
-      - name: Verify Xcode 27
+      - name: Verify selected Xcode
         run: |
           xcodebuild -version
-          xcodebuild -version | grep -Eq '^Xcode 27([.]|$)'
+          xcodebuild -version | grep -Eq "^Xcode ${REQUIRED_XCODE}([.]|$)"
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.ref == 'refs/heads/main' && 'codex/port-0.2.216' || github.sha }}
@@ -69,7 +76,7 @@ jobs:
   runtime:
     name: Compile ${{ matrix.component }}
     needs: native
-    runs-on: xcode-27
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
     timeout-minutes: 360
     strategy:
       fail-fast: false
@@ -80,10 +87,10 @@ jobs:
       MADEIRA_RUNTIME_SDK: ${{ needs.native.outputs.sdk }}
       PART: ${{ matrix.component }}
     steps:
-      - name: Verify Xcode 27
+      - name: Verify selected Xcode
         run: |
           xcodebuild -version
-          xcodebuild -version | grep -Eq '^Xcode 27([.]|$)'
+          xcodebuild -version | grep -Eq "^Xcode ${REQUIRED_XCODE}([.]|$)"
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.native.outputs.source }}
@@ -132,6 +139,9 @@ jobs:
             mkdir -p .direct-runtime/i386
             cp -R app/Madeira/i386-windows .direct-runtime/i386/
           else
+            if [[ "$PART" == mesa-d3d12 ]]; then
+              export BISON_DIR="$(brew --prefix)/opt/bison/bin"
+            fi
             python3 tools/build/direct-runtime.py collect "$PART"
           fi
       - name: Transfer runtime files
@@ -147,15 +157,15 @@ jobs:
   ipa:
     name: Compile and package Madeira
     needs: [native, runtime]
-    runs-on: xcode-27
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
     timeout-minutes: 360
     env:
       MADEIRA_RUNTIME_SDK: ${{ needs.native.outputs.sdk }}
     steps:
-      - name: Verify Xcode 27
+      - name: Verify selected Xcode
         run: |
           xcodebuild -version
-          xcodebuild -version | grep -Eq '^Xcode 27([.]|$)'
+          xcodebuild -version | grep -Eq "^Xcode ${REQUIRED_XCODE}([.]|$)"
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.native.outputs.source }}
