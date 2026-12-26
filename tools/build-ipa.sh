@@ -24,7 +24,8 @@ fi
 log "Installing build dependencies"
 if [[ "${MADEIRA_RUNTIME_INPUT:-}" == 50584088401 && "$(uname -m)" == x86_64 ]]; then
   # The Intel image has CMake and Ninja. Meson is needed only by the PE recipes.
-  brew install bison flex
+  brew install bison
+  command -v flex >/dev/null || brew install flex
   for tool in cmake ninja pkg-config; do
     command -v "$tool" >/dev/null || brew install "$tool"
   done

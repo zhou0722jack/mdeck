@@ -296,7 +296,29 @@ jobs:
         run: |
           python3 tools/build/restore-runtime-216.py "$RUNNER_TEMP/runtime-input/Madeira.ipa"
           echo 'MADEIRA_RUNTIME_INPUT=50584088401' >> "$GITHUB_ENV"
+      - name: Prepare the pinned Rust iOS standard library
+        if: steps.cache-rppairing.outputs.cache-hit != 'true'
+        working-directory: build/rppairing-ios
+        run: |
+          if [[ "$(rustc --version)" == "rustc 1.100.0 "* ]]; then
+            sha=416f20fd9b27fbad13e10812e4e26fc75cd0e4829a43d10b485e64b197dc92ae
+            file="${RUSTUP_HOME:-$HOME/.rustup}/downloads/$sha"
+            mkdir -p "$(dirname "$file")"
+            curl --fail --location --retry 4 --retry-all-errors --max-time 300 \
+              https://static.rust-lang.org/dist/2026-11-12/rust-std-1.100.0-aarch64-apple-ios.tar.xz \
+              -o "$file.tmp"
+            echo "$sha  $file.tmp" | shasum -a 256 -c -
+            mv "$file.tmp" "$file"
+          fi
+          for attempt in 1 2 3; do
+            if rustup target add aarch64-apple-ios; then exit 0; fi
+            sleep 5
+          done
+          exit 1
       - name: Build and sign the universal IPA
+        env:
+          CARGO_HTTP_TIMEOUT: '300'
+          CARGO_NET_RETRY: '5'
         run: bash tools/build-ipa.sh
       - name: Verify Debug app and record checksum
         run: |
